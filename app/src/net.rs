@@ -573,6 +573,13 @@ pub enum Request {
         route: String,
         body: Option<Value>,
     },
+    RestWithCaptcha {
+        key: Option<String>,
+        method: reqwest::Method,
+        route: String,
+        body: Option<Value>,
+        captcha: dc_http::CaptchaHeaders,
+    },
     /// Op 31 `REQUEST_SOUNDBOARD_SOUNDS`: the soundboard sounds of these guilds, answered by `SOUNDBOARD_SOUNDS`
     /// dispatches.
     SoundboardSounds {
@@ -1070,7 +1077,7 @@ static SETTINGS_PROTO_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 fn is_settings_write(request: &Request) -> bool {
     matches!(
         request,
-        Request::Rest { method, route, .. }
+        Request::Rest { method, route, .. } | Request::RestWithCaptcha { method, route, .. }
             if *method == reqwest::Method::PATCH && route == "/users/@me/settings-proto/1"
     )
 }
@@ -1384,6 +1391,7 @@ impl Request {
             Request::GuildSettings { .. } => "GuildSettings",
             Request::DmSettings { .. } => "DmSettings",
             Request::Rest { .. } => "Rest",
+            Request::RestWithCaptcha { .. } => "RestWithCaptcha",
             Request::SoundboardSounds { .. } => "SoundboardSounds",
             Request::GuildMembers { .. } => "GuildMembers",
             Request::Download { .. } => "Download",
@@ -1437,7 +1445,7 @@ impl Request {
             | Request::Sprite { .. }
             | Request::EmojiSheet
             | Request::EmojiButtonSprites => Inert::Allow,
-            Request::Rest { method, route, .. } => {
+            Request::Rest { method, route, .. } | Request::RestWithCaptcha { method, route, .. } => {
                 // `POST /channels/{id}/post-data` is how the official forum list reads post previews; it changes nothing.
                 if method == reqwest::Method::GET
                     || (method == reqwest::Method::POST
@@ -1507,7 +1515,9 @@ impl Request {
     /// The method and route for the log line, with every number masked.
     fn inert_route(&self) -> String {
         let (method, route) = match self {
-            Request::Rest { method, route, .. } => (method.as_str(), route.as_str()),
+            Request::Rest { method, route, .. } | Request::RestWithCaptcha { method, route, .. } => {
+                (method.as_str(), route.as_str())
+            }
             Request::RestForm { route, .. } => ("POST", route.as_str()),
             _ => ("-", "-"),
         };
@@ -1565,7 +1575,7 @@ pub(crate) fn inert_refuses(request: &Request, updates: &mpsc::UnboundedSender<U
         request.inert_route()
     ));
     let key = match request {
-        Request::Rest { key, .. } => key.clone(),
+        Request::Rest { key, .. } | Request::RestWithCaptcha { key, .. } => key.clone(),
         Request::RestForm { key, .. } => Some(key.clone()),
         _ => None,
     };
@@ -2511,6 +2521,83 @@ async fn installation_id(identity: &Identity) -> Option<String> {
     Some(known)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rest_request(
+    client: &Arc<Client>,
+    commands: &mpsc::UnboundedSender<Command>,
+    updates: &mpsc::UnboundedSender<Update>,
+    mut settings_write: Option<SettingsWrite>,
+    key: Option<String>,
+    method: reqwest::Method,
+    route: String,
+    body: Option<Value>,
+    captcha: Option<dc_http::CaptchaHeaders>,
+) {
+    let updates = updates.clone();
+    if refuses_ring(&method, &route) {
+        warn!("call ring refused in this run");
+        if let Some(key) = key {
+            let body = json!({"ok": false, "status": 0, "body": null, "refused": true});
+            let _ = updates.send(Update::Fetched { key, body });
+        }
+        return;
+    }
+    if refuses_account_write(&method, &route, body.as_ref()) {
+        warn!("account write refused in this run");
+        if let Some(key) = key {
+            let body = json!({"ok": false, "status": 0, "body": null, "refused": true});
+            let _ = updates.send(Update::Fetched { key, body });
+        }
+        return;
+    }
+    let client = Arc::clone(client);
+    let gateway = commands.clone();
+    tokio::spawn(async move {
+        // The server merges a settings PATCH into what it read a moment before, so two sent at once lose
+        // one of them: they go one after the other.
+        let _turn = if route.starts_with("/users/@me/settings-proto/") {
+            Some(SETTINGS_PROTO_TURN.lock().await)
+        } else {
+            None
+        };
+        let method_name = method.to_string();
+        let outcome = match captcha.as_ref() {
+            Some(headers) => {
+                client
+                    .request_with_captcha(method, &route, body.as_ref(), headers)
+                    .await
+            }
+            None => client.request(method, &route, body.as_ref()).await,
+        };
+        if let (Some(write), Ok(value)) = (settings_write.as_mut(), outcome.as_ref()) {
+            write.answer = value["settings"].as_str().map(str::to_owned);
+        }
+        // The count goes down before the answer reaches the app, so the app sees "none pending" with it.
+        drop(settings_write);
+        let report = match outcome {
+            Ok(mut value) => {
+                if let Some(token) = take_renewed_token(&method_name, &route, &mut value) {
+                    client.set_token(token.clone());
+                    let _ = gateway.send(Command::SetToken(token.clone()));
+                    let _ = updates.send(Update::TokenRenewed(token));
+                }
+                json!({"ok": true, "status": 200, "body": value})
+            }
+            Err(dc_http::Error::Status { status, body, .. }) => {
+                warn!("{} failed: {status}", dc_http::redact::url(&route));
+                json!({"ok": false, "status": status.as_u16(), "body": body})
+            }
+            Err(error) => {
+                warn!("{} failed: {error}", dc_http::redact::url(&route));
+                json!({"ok": false, "status": 0, "body": null})
+            }
+        };
+        if let Some(key) = key {
+            let _ = updates.send(Update::Fetched { key, body: report });
+        }
+    });
+}
+
 pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests: RequestQueue) {
     crate::start_trace::mark("net_run");
     let RequestQueue {
@@ -2627,7 +2714,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
     });
 
     while let Some(request) = requests.recv().await {
-        let mut settings_write = is_settings_write(&request).then(|| SettingsWrite {
+        let settings_write = is_settings_write(&request).then(|| SettingsWrite {
             count: settings_writes.clone(),
             updates: updates.clone(),
             answer: None,
@@ -3037,63 +3124,36 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 route,
                 body,
             } => {
-                let updates = updates.clone();
-                if refuses_ring(&method, &route) {
-                    warn!("call ring refused in this run");
-                    if let Some(key) = key {
-                        let body = json!({"ok": false, "status": 0, "body": null, "refused": true});
-                        let _ = updates.send(Update::Fetched { key, body });
-                    }
-                    continue;
-                }
-                if refuses_account_write(&method, &route, body.as_ref()) {
-                    warn!("account write refused in this run");
-                    if let Some(key) = key {
-                        let body = json!({"ok": false, "status": 0, "body": null, "refused": true});
-                        let _ = updates.send(Update::Fetched { key, body });
-                    }
-                    continue;
-                }
-                let gateway = commands.clone();
-                tokio::spawn(async move {
-                    // The server merges a settings PATCH into what it read a moment before, so two sent at once lose
-                    // one of them: they go one after the other.
-                    let _turn = if route.starts_with("/users/@me/settings-proto/") {
-                        Some(SETTINGS_PROTO_TURN.lock().await)
-                    } else {
-                        None
-                    };
-                    let method_name = method.to_string();
-                    let outcome = client.request(method, &route, body.as_ref()).await;
-                    if let (Some(write), Ok(value)) = (settings_write.as_mut(), outcome.as_ref()) {
-                        write.answer = value["settings"].as_str().map(str::to_owned);
-                    }
-                    // The count goes down before the answer reaches the app, so the app sees "none pending" with it.
-                    drop(settings_write);
-                    let report = match outcome {
-                        Ok(mut value) => {
-                            if let Some(token) =
-                                take_renewed_token(&method_name, &route, &mut value)
-                            {
-                                client.set_token(token.clone());
-                                let _ = gateway.send(Command::SetToken(token.clone()));
-                                let _ = updates.send(Update::TokenRenewed(token));
-                            }
-                            json!({"ok": true, "status": 200, "body": value})
-                        }
-                        Err(dc_http::Error::Status { status, body, .. }) => {
-                            warn!("{} failed: {status}", dc_http::redact::url(&route));
-                            json!({"ok": false, "status": status.as_u16(), "body": body})
-                        }
-                        Err(error) => {
-                            warn!("{} failed: {error}", dc_http::redact::url(&route));
-                            json!({"ok": false, "status": 0, "body": null})
-                        }
-                    };
-                    if let Some(key) = key {
-                        let _ = updates.send(Update::Fetched { key, body: report });
-                    }
-                });
+                dispatch_rest_request(
+                    &client,
+                    &commands,
+                    &updates,
+                    settings_write,
+                    key,
+                    method,
+                    route,
+                    body,
+                    None,
+                );
+            }
+            Request::RestWithCaptcha {
+                key,
+                method,
+                route,
+                body,
+                captcha,
+            } => {
+                dispatch_rest_request(
+                    &client,
+                    &commands,
+                    &updates,
+                    settings_write,
+                    key,
+                    method,
+                    route,
+                    body,
+                    Some(captcha),
+                );
             }
             #[cfg(feature = "capture")]
             Request::WebhookDemo { channel } => {

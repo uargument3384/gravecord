@@ -1287,6 +1287,7 @@ impl Root {
             silent_since: None,
             detecting: true,
         });
+        self.sync_ptt_hook();
         if let Some(call) = &self.call {
             call.controls.set_loopback(true);
             self.voice.preview = None;
@@ -1304,6 +1305,7 @@ impl Root {
         let Some(test) = self.voice.mic_test.take() else {
             return;
         };
+        self.sync_ptt_hook();
         tracing::debug!(
             seconds = test.started.elapsed().as_secs(),
             "mic test stopped"
@@ -1347,6 +1349,7 @@ impl Root {
                 self.voice.recording_held.clear();
                 self.sync_ptt_hook();
                 self.kb_sync_hooks();
+                self.sync_mouse_record_tap();
             } else if let Some(code) = code {
                 self.record_part(KEYBOARD_KEY, code);
             }
@@ -1393,6 +1396,7 @@ impl Root {
         if self.voice.recording && before > 0 && self.voice.recording_held.is_empty() {
             self.voice.recording = false;
             self.kb_sync_hooks();
+            self.sync_mouse_record_tap();
         }
     }
 
@@ -1443,6 +1447,7 @@ impl Root {
     pub(in crate::ui) fn voice_stop_recording(&mut self) {
         self.voice.recording = false;
         self.voice.recording_held.clear();
+        self.sync_mouse_record_tap();
     }
 
     pub(in crate::ui) fn voice_is_recording(&self) -> bool {
@@ -1575,7 +1580,8 @@ impl Root {
         let stored = &self.voice.stored;
         let wanted = !storage::is_capture_run()
             && !self.voice.recording
-            && self.call.as_ref().is_some_and(|call| call.connected)
+            && (self.call.as_ref().is_some_and(|call| call.connected)
+                || self.voice.mic_test.is_some())
             && stored.effective().push_to_talk
             && !stored.shortcut.is_empty();
         if !wanted {
@@ -1587,7 +1593,7 @@ impl Root {
             return;
         }
         let shortcut = stored.shortcut.clone();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let hide = stored.hide_mouse_button;
             match &self.ptt_hook {
@@ -1610,7 +1616,7 @@ impl Root {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = shortcut;
     }
 
@@ -2719,6 +2725,7 @@ impl Root {
                 this.ptt_down = false;
                 this.sync_ptt_hook();
                 this.kb_sync_hooks();
+                this.sync_mouse_record_tap();
                 cx.notify();
             }))
             .child(

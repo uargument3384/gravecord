@@ -1250,6 +1250,7 @@ impl Root {
     /// `motion::driver`.
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = None;
+        self.close_plugin_filter();
         self.settings_extra.authorized_apps_query.clear();
         self.settings_extra.authorized_apps_search = None;
         self.settings_extra.authorized_apps_search_sub = None;

@@ -263,7 +263,7 @@ pub(super) struct Overlay {
     hwnd: Option<isize>,
     opening: bool,
     /// Where the window is shown now, and with which lock state its styles were set.
-    shown: Option<(Rect, bool)>,
+    pub(super) shown: Option<(Rect, bool)>,
     #[cfg(any(windows, target_os = "linux"))]
     watcher: Option<dc_overlay::platform::Watcher>,
     demo: Option<Demo>,

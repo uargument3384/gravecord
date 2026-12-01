@@ -202,6 +202,10 @@ pub(super) struct State {
     /// Active desktop Play Quest heartbeat timers keyed by quest ID (module 378187).
     pub(super) active_heartbeats: std::collections::HashMap<String, ActiveQuestHeartbeat>,
     pub heartbeat_seq: u64,
+    /// Pending quest REST requests saved for CAPTCHA challenge retries.
+    pub(super) pending_claims: std::collections::HashMap<String, dc_state::quests::QuestRequest>,
+    pub(super) pending_bounty_claims: std::collections::HashMap<String, serde_json::Value>,
+    pub(super) pending_enrolls: std::collections::HashMap<String, dc_state::quests::QuestRequest>,
 }
 
 impl Default for State {
@@ -233,6 +237,18 @@ impl Default for State {
             video_modal_seq: 0,
             active_heartbeats: std::collections::HashMap::new(),
             heartbeat_seq: 0,
+            pending_claims: std::collections::HashMap::new(),
+            pending_bounty_claims: std::collections::HashMap::new(),
+            pending_enrolls: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl State {
+    pub fn load() -> Self {
+        Self {
+            bar: QuestBarState::load(),
+            ..Self::default()
         }
     }
 }
@@ -318,8 +334,10 @@ fn rollback_quest_claim(
     }
     if matches!(
         reward_modal,
-        Some(super::quest_reward_modal::QuestRewardModalState::Claimed { quest_id, .. })
-            if quest_id == qid
+        Some(
+            super::quest_reward_modal::QuestRewardModalState::Loading { quest_id }
+                | super::quest_reward_modal::QuestRewardModalState::Claimed { quest_id, .. }
+        ) if quest_id == qid
     ) {
         *reward_modal = Some(super::quest_reward_modal::QuestRewardModalState::Error {
             quest_id: qid.to_owned(),
@@ -549,8 +567,40 @@ impl Root {
             }
             _ => {
                 if let Some(qid) = key.strip_prefix("quests:enroll:") {
-                    if !failed && self.apply_quest_rest_status(qid, &body).is_some() {
-                        self.sync_quest_heartbeats(cx);
+                    if !failed && body["ok"].as_bool() == Some(true) {
+                        self.quests.pending_enrolls.remove(qid);
+                        if self.apply_quest_rest_status(qid, &body).is_some() {
+                            self.sync_quest_heartbeats(cx);
+                        }
+                    } else if let Some((challenge, invalid_retry)) =
+                        super::rest_captcha::parse_captcha_response(&body)
+                    {
+                        let req = self.quests.pending_enrolls.get(qid).cloned().unwrap_or_else(|| {
+                            dc_state::quests::enroll_request(
+                                qid,
+                                dc_state::quests::QUEST_HOME_DESKTOP,
+                            )
+                        });
+                        let retry_note = invalid_retry.then(|| {
+                            "Verification was not accepted. Please try again in your browser."
+                                .to_owned()
+                        });
+                        self.open_rest_captcha(
+                            challenge,
+                            super::rest_captcha::PendingRestRequest {
+                                key: key.to_owned(),
+                                method: reqwest::Method::POST,
+                                route: req.route,
+                                body: req.body,
+                                context: super::rest_captcha::CaptchaContext::QuestEnroll {
+                                    quest_id: qid.to_owned(),
+                                },
+                            },
+                            retry_note,
+                            cx,
+                        );
+                    } else {
+                        self.quests.pending_enrolls.remove(qid);
                     }
                 } else if let Some(qid) = key.strip_prefix("quests:heartbeat:") {
                     if !failed
@@ -594,25 +644,117 @@ impl Root {
                     }
                 } else if let Some(qid) = key.strip_prefix("quests:claim:") {
                     if !failed && body["ok"].as_bool() == Some(true) {
+                        self.quests.pending_claims.remove(qid);
                         self.apply_quest_rest_status(qid, &body);
+                        if let Some(quest) =
+                            self.quests.store.quests.iter_mut().find(|q| q.id == qid)
+                        {
+                            let status =
+                                quest
+                                    .user_status
+                                    .get_or_insert_with(|| dc_state::quests::UserStatus {
+                                        quest_id: qid.to_owned(),
+                                        ..Default::default()
+                                    });
+                            if status.claimed_at.is_none() {
+                                status.claimed_at = Some(
+                                    body["body"]["claimed_at"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map_or_else(
+                                            || chrono::Utc::now().to_rfc3339(),
+                                            str::to_owned,
+                                        ),
+                                );
+                            }
+                        }
+                        if let Some(bal) = body["body"]["virtual_currency_balance"]
+                            .as_u64()
+                            .or_else(|| body["body"]["balance"].as_u64())
+                        {
+                            self.sync_orbs_balance(bal);
+                        }
+                        self.open_quest_reward_modal(qid, cx);
+                        if let Some(code) = body["body"]["code"].as_str().filter(|s| !s.is_empty())
+                            && let Some(
+                                super::quest_reward_modal::QuestRewardModalState::Claimed {
+                                    quest_id,
+                                    reward_code,
+                                    ..
+                                },
+                            ) = self.quest_reward_modal.as_mut()
+                            && quest_id == qid
+                        {
+                            *reward_code = Some(code.to_owned());
+                        }
                         self.quests_fetch(CURRENT_KEY, dc_state::quests::CURRENT_ROUTE);
                         self.quests_fetch(BALANCE_KEY, dc_state::quests::BALANCE_ROUTE);
                         self.quests.currency.begin();
+                    } else if let Some((challenge, invalid_retry)) =
+                        super::rest_captcha::parse_captcha_response(&body)
+                    {
+                        let req = self.quests.pending_claims.get(qid).cloned().unwrap_or_else(|| {
+                            let (platform, meta, traffic) = self
+                                .quests
+                                .store
+                                .quests
+                                .iter()
+                                .find(|q| q.id == qid)
+                                .map(|q| {
+                                    (
+                                        q.config.claim_platform(),
+                                        q.metadata_sealed.clone(),
+                                        q.traffic_metadata_sealed.clone(),
+                                    )
+                                })
+                                .unwrap_or((0, None, None));
+                            dc_state::quests::claim_reward_request_with_metadata(
+                                qid,
+                                platform,
+                                dc_state::quests::QUEST_HOME_DESKTOP,
+                                meta.as_deref(),
+                                traffic.as_deref(),
+                            )
+                        });
+                        let retry_note = invalid_retry.then(|| {
+                            "Verification was not accepted. Please try again in your browser."
+                                .to_owned()
+                        });
+                        self.open_rest_captcha(
+                            challenge,
+                            super::rest_captcha::PendingRestRequest {
+                                key: key.to_owned(),
+                                method: reqwest::Method::POST,
+                                route: req.route,
+                                body: req.body,
+                                context: super::rest_captcha::CaptchaContext::QuestClaim {
+                                    quest_id: qid.to_owned(),
+                                },
+                            },
+                            retry_note,
+                            cx,
+                        );
                     } else {
+                        self.quests.pending_claims.remove(qid);
+                        tracing::warn!(
+                            "quests:claim:{qid} failed: status={} code={:?}",
+                            body["status"],
+                            body["body"]["code"]
+                        );
                         rollback_quest_claim(
                             &mut self.quests.store.quests,
                             &mut self.quest_reward_modal,
                             qid,
                         );
-                        let msg = body["body"]["message"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Failed to claim quest reward.")
-                            .to_owned();
+                        let msg = super::rest_captcha::extract_rest_error_message(
+                            &body,
+                            "Failed to claim quest reward.",
+                        );
                         self.put_app_toast(msg, false, cx);
                     }
                 } else if let Some(bounty_id) = key.strip_prefix("quests:bounty-claim:") {
                     if !failed && body["ok"].as_bool() == Some(true) {
+                        self.quests.pending_bounty_claims.remove(bounty_id);
                         let payload = &body["body"];
                         if let Some(bal) = payload["virtual_currency_balance"]
                             .as_u64()
@@ -648,19 +790,50 @@ impl Root {
                         } else {
                             self.show_success_toast(dc_intl::t("EMp8/M").to_owned(), cx);
                         }
+                    } else if let Some((challenge, invalid_retry)) =
+                        super::rest_captcha::parse_captcha_response(&body)
+                    {
+                        let req_body = self
+                            .quests
+                            .pending_bounty_claims
+                            .get(bounty_id)
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let retry_note = invalid_retry.then(|| {
+                            "Verification was not accepted. Please try again in your browser."
+                                .to_owned()
+                        });
+                        self.open_rest_captcha(
+                            challenge,
+                            super::rest_captcha::PendingRestRequest {
+                                key: key.to_owned(),
+                                method: reqwest::Method::POST,
+                                route: format!("/quests/creatives/{bounty_id}/claim-reward"),
+                                body: Some(req_body),
+                                context: super::rest_captcha::CaptchaContext::QuestBountyClaim {
+                                    bounty_id: bounty_id.to_owned(),
+                                },
+                            },
+                            retry_note,
+                            cx,
+                        );
                     } else {
+                        self.quests.pending_bounty_claims.remove(bounty_id);
                         if let Some(v) = self.quests.video_modal.as_mut()
                             && v.quest_id == bounty_id
                         {
                             v.claim_error = true;
                         }
-                        let msg = body["body"]["message"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| dc_intl::t("uLjCfn"))
-                            .to_owned();
+                        let msg = super::rest_captcha::extract_rest_error_message(
+                            &body,
+                            dc_intl::t("uLjCfn"),
+                        );
                         self.put_app_toast(msg, false, cx);
                     }
+                } else if let Some(qid) = key.strip_prefix("quests:dismiss:")
+                    && !failed
+                {
+                    self.apply_quest_rest_status(qid, &body);
                 }
             }
         }
@@ -683,6 +856,7 @@ impl Root {
             || payload["enrolled_at"].is_string()
             || payload["completed_at"].is_string()
             || payload["claimed_at"].is_string()
+            || payload["dismissed_quest_content"].is_number()
             || payload["progress"].is_object()
             || payload["stream_progress_seconds"].is_number();
         if !has_status_shape {
@@ -3571,12 +3745,16 @@ impl Root {
 
     /// Claims a completed video bounty reward (`POST /quests/creatives/{bountyId}/claim-reward`,
     /// module 579666 / 845890.Hq).
-    fn claim_video_bounty_reward(&self, bounty_id: &str) {
+    fn claim_video_bounty_reward(&mut self, bounty_id: &str) {
+        let req_body = serde_json::json!({});
+        self.quests
+            .pending_bounty_claims
+            .insert(bounty_id.to_owned(), req_body.clone());
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("quests:bounty-claim:{bounty_id}")),
             method: reqwest::Method::POST,
             route: format!("/quests/creatives/{bounty_id}/claim-reward"),
-            body: Some(serde_json::json!({})),
+            body: Some(req_body),
         });
     }
 
@@ -5167,6 +5345,16 @@ mod tests {
         assert_eq!(quests[0].user_status.as_ref().unwrap().claimed_at, None);
         assert!(matches!(
             modal,
+            Some(super::super::quest_reward_modal::QuestRewardModalState::Error { ref quest_id })
+                if quest_id == "q_claim_fail"
+        ));
+
+        let mut loading_modal = Some(super::super::quest_reward_modal::QuestRewardModalState::Loading {
+            quest_id: "q_claim_fail".to_owned(),
+        });
+        rollback_quest_claim(&mut quests, &mut loading_modal, "q_claim_fail");
+        assert!(matches!(
+            loading_modal,
             Some(super::super::quest_reward_modal::QuestRewardModalState::Error { ref quest_id })
                 if quest_id == "q_claim_fail"
         ));

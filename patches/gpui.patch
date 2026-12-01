@@ -1922,10 +1922,18 @@ index fea2c79..8b8f15c 100644
      fn test_wrap_line_break_opportunities() {
          let mut wrapper = build_wrapper();
 diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
-index 3741851..b68f3d9 100644
+index 3741851..0f6d669 100644
 --- a/crates/gpui/src/view.rs
 +++ b/crates/gpui/src/view.rs
-@@ -533,6 +533,8 @@ fn prepaint_view(
+@@ -334,6 +334,7 @@ struct ViewElementCacheKey {
+     content_mask: ContentMask<Pixels>,
+     text_style: TextStyle,
+     opacity: f32,
++    focus_generation: u64,
+ }
+ 
+ #[cfg(not(gpui_hot_reload))]
+@@ -533,6 +534,8 @@ fn prepaint_view(
      cx: &mut App,
      render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
  ) -> Option<AnyElement> {
@@ -1934,7 +1942,15 @@ index 3741851..b68f3d9 100644
      window.set_view_id(entity_id);
      window.with_rendered_view(entity_id, |window| {
          if let Some(mut element) = element.take() {
-@@ -571,7 +573,9 @@ fn prepaint_view(
+@@ -554,6 +557,7 @@ fn prepaint_view(
+                     && element_state.cache_key.content_mask == content_mask
+                     && element_state.cache_key.text_style == text_style
+                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
++                    && element_state.cache_key.focus_generation == window.focus_generation
+                     && !window.dirty_views.contains(&entity_id)
+                     && !window.refreshing
+                 {
+@@ -571,7 +575,9 @@ fn prepaint_view(
                  let prepaint_start = window.prepaint_index();
                  let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                      let mut element = render(window, cx);
@@ -1945,8 +1961,16 @@ index 3741851..b68f3d9 100644
                      element.prepaint_at(bounds.origin, window, cx);
                      element
                  });
+@@ -590,6 +596,7 @@ fn prepaint_view(
+                             content_mask,
+                             text_style,
+                             opacity,
++                            focus_generation: window.focus_generation,
+                         },
+                     },
+                 )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..dd1604e 100644
+index 4e2e1a7..4458ca0 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -1968,16 +1992,18 @@ index 4e2e1a7..dd1604e 100644
  }
  
  pub(crate) struct Frame {
-@@ -1049,6 +1050,8 @@ pub(crate) struct Frame {
+@@ -1049,7 +1050,10 @@ pub(crate) struct Frame {
      pub(crate) hitboxes: Vec<Hitbox>,
      pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
      pub(crate) deferred_draws: Vec<DeferredDraw>,
 +    /// The deferred layers whose root element has an id, with the paint operations they made.
 +    pub(crate) layer_records: Vec<LayerRecord>,
      pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
++    pub(crate) active_input_handler_index: Option<usize>,
      pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
      pub(crate) cursor_styles: Vec<CursorStyleRequest>,
-@@ -1081,6 +1084,7 @@ pub(crate) struct PaintIndex {
+     #[cfg(any(test, feature = "test-support"))]
+@@ -1081,6 +1085,7 @@ pub(crate) struct PaintIndex {
      mouse_listeners_index: usize,
      input_handlers_index: usize,
      cursor_styles_index: usize,
@@ -1985,15 +2011,23 @@ index 4e2e1a7..dd1604e 100644
      accessed_element_states_index: usize,
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
-@@ -1105,6 +1109,7 @@ impl Frame {
+@@ -1105,7 +1110,9 @@ impl Frame {
              hitboxes: Vec::new(),
              window_control_hitboxes: Vec::new(),
              deferred_draws: Vec::new(),
 +            layer_records: Vec::new(),
              input_handlers: Vec::new(),
++            active_input_handler_index: None,
              tooltip_requests: Vec::new(),
              cursor_styles: Vec::new(),
-@@ -1135,6 +1140,7 @@ impl Frame {
+ 
+@@ -1130,11 +1137,13 @@ impl Frame {
+         self.dispatch_tree.clear();
+         self.scene.clear();
+         self.input_handlers.clear();
++        self.active_input_handler_index = None;
+         self.tooltip_requests.clear();
+         self.cursor_styles.clear();
          self.hitboxes.clear();
          self.window_control_hitboxes.clear();
          self.deferred_draws.clear();
@@ -2001,7 +2035,7 @@ index 4e2e1a7..dd1604e 100644
          self.tab_stops.clear();
          self.focus = None;
  
-@@ -1216,17 +1222,113 @@ enum InputModality {
+@@ -1216,17 +1225,113 @@ enum InputModality {
      Touch,
  }
  
@@ -2115,7 +2149,7 @@ index 4e2e1a7..dd1604e 100644
      text_system: Rc<WindowTextSystem>,
      text_rendering_mode: Rc<Cell<TextRenderingMode>>,
      rem_size: Pixels,
-@@ -1242,6 +1344,7 @@ pub struct Window {
+@@ -1242,6 +1347,7 @@ pub struct Window {
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -2123,7 +2157,7 @@ index 4e2e1a7..dd1604e 100644
      pub(crate) element_opacity: f32,
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
-@@ -1267,6 +1370,9 @@ pub struct Window {
+@@ -1267,6 +1373,9 @@ pub struct Window {
      modifiers: Modifiers,
      capslock: Capslock,
      scale_factor: f32,
@@ -2133,7 +2167,7 @@ index 4e2e1a7..dd1604e 100644
      pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
      appearance: WindowAppearance,
      pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
-@@ -1288,6 +1394,7 @@ pub struct Window {
+@@ -1288,6 +1397,7 @@ pub struct Window {
      long_press_timer: Option<Task<()>>,
      long_press_capture: Option<EntityId>,
      pub(crate) refreshing: bool,
@@ -2141,7 +2175,7 @@ index 4e2e1a7..dd1604e 100644
      pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
      pub(crate) focus: Option<FocusId>,
      focus_enabled: bool,
-@@ -1926,6 +2033,7 @@ impl Window {
+@@ -1926,6 +2036,7 @@ impl Window {
                  // Take the deferred flag first: `||` short-circuits, and leaving
                  // the flag set when this request already forces a render would
                  // force a second, redundant render on the next frame.
@@ -2149,7 +2183,7 @@ index 4e2e1a7..dd1604e 100644
                  let force_render =
                      mem::take(&mut deferred_force_render) || request_frame_options.force_render;
  
-@@ -2007,6 +2115,7 @@ impl Window {
+@@ -2007,6 +2118,7 @@ impl Window {
  
                  let pending_next_frame_callbacks = next_frame_callbacks.take();
                  if !pending_next_frame_callbacks.is_empty() {
@@ -2157,7 +2191,7 @@ index 4e2e1a7..dd1604e 100644
                      handle
                          .update(&mut cx, |_, window, cx| {
                              for callback in pending_next_frame_callbacks {
-@@ -2039,9 +2148,12 @@ impl Window {
+@@ -2039,9 +2151,12 @@ impl Window {
                                      // atlas tile references after a GPU device recovery.
                                      window.refresh();
                                  }
@@ -2170,7 +2204,7 @@ index 4e2e1a7..dd1604e 100644
                              })
                              .with_context(|| {
                                  format!(
-@@ -2133,7 +2245,7 @@ impl Window {
+@@ -2133,7 +2248,7 @@ impl Window {
              let mut cx = cx.to_async();
              move || {
                  handle
@@ -2179,7 +2213,7 @@ index 4e2e1a7..dd1604e 100644
                      .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                      .log_err();
              }
-@@ -2353,11 +2465,16 @@ impl Window {
+@@ -2353,11 +2468,16 @@ impl Window {
              invalidator,
              removed: false,
              platform_window,
@@ -2196,7 +2230,7 @@ index 4e2e1a7..dd1604e 100644
              text_system,
              text_rendering_mode: cx.text_rendering_mode.clone(),
              rem_size: px(16.),
-@@ -2369,6 +2486,7 @@ impl Window {
+@@ -2369,6 +2489,7 @@ impl Window {
              text_style_stack: Vec::new(),
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
@@ -2204,7 +2238,7 @@ index 4e2e1a7..dd1604e 100644
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
              requested_autoscroll: None,
-@@ -2390,6 +2508,7 @@ impl Window {
+@@ -2390,6 +2511,7 @@ impl Window {
              modifiers,
              capslock,
              scale_factor,
@@ -2212,7 +2246,7 @@ index 4e2e1a7..dd1604e 100644
              bounds_observers: SingleSubscriberSet::new(),
              appearance,
              appearance_observers: SingleSubscriberSet::new(),
-@@ -2412,6 +2531,7 @@ impl Window {
+@@ -2412,6 +2534,7 @@ impl Window {
              long_press_timer: None,
              long_press_capture: None,
              refreshing: false,
@@ -2220,7 +2254,7 @@ index 4e2e1a7..dd1604e 100644
              activation_observers: SingleSubscriberSet::new(),
              focus: None,
              focus_enabled: true,
-@@ -2475,6 +2595,110 @@ impl ContentMask<Pixels> {
+@@ -2475,6 +2598,110 @@ impl ContentMask<Pixels> {
      }
  }
  
@@ -2331,7 +2365,7 @@ index 4e2e1a7..dd1604e 100644
  impl Window {
      fn mark_view_dirty(&mut self, view_id: EntityId) {
          // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-@@ -2595,11 +2819,155 @@ impl Window {
+@@ -2595,11 +2822,155 @@ impl Window {
          }
      }
  
@@ -2487,7 +2521,7 @@ index 4e2e1a7..dd1604e 100644
      /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
      pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
          self.focus
-@@ -2995,15 +3363,37 @@ impl Window {
+@@ -2995,15 +3366,37 @@ impl Window {
          })
      }
  
@@ -2528,7 +2562,7 @@ index 4e2e1a7..dd1604e 100644
  
          self.refresh();
  
-@@ -3222,6 +3612,9 @@ impl Window {
+@@ -3222,6 +3615,9 @@ impl Window {
  
      /// Toggle zoom on the window.
      pub fn zoom_window(&self) {
@@ -2538,7 +2572,7 @@ index 4e2e1a7..dd1604e 100644
          self.platform_window.zoom();
      }
  
-@@ -3321,6 +3714,70 @@ impl Window {
+@@ -3321,6 +3717,70 @@ impl Window {
          self.platform_window.show_character_palette();
      }
  
@@ -2609,7 +2643,7 @@ index 4e2e1a7..dd1604e 100644
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
-@@ -3507,6 +3964,12 @@ impl Window {
+@@ -3507,6 +3967,12 @@ impl Window {
      }
  
      fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
@@ -2622,7 +2656,82 @@ index 4e2e1a7..dd1604e 100644
          Underline {
              order: 0,
              pad: 0,
-@@ -3910,6 +4373,16 @@ impl Window {
+@@ -3683,18 +4149,28 @@ impl Window {
+         // cached paint_range indices in reuse_paint find the handler at the
+         // expected position.
+         if let Some(input_handler) = self.platform_window.take_input_handler() {
+-            if let Some(slot) = self
++            let preferred = self
+                 .rendered_frame
+-                .input_handlers
+-                .iter_mut()
+-                .rev()
+-                .find(|h| h.is_none())
+-            {
+-                *slot = Some(input_handler);
++                .active_input_handler_index
++                .filter(|&index| {
++                    self.rendered_frame
++                        .input_handlers
++                        .get(index)
++                        .is_some_and(Option::is_none)
++                })
++                .or_else(|| {
++                    self.rendered_frame
++                        .input_handlers
++                        .iter()
++                        .rposition(Option::is_none)
++                });
++            if let Some(index) = preferred {
++                self.rendered_frame.input_handlers[index] = Some(input_handler);
+             } else {
+                 self.rendered_frame.input_handlers.push(Some(input_handler));
+             }
+         }
++        let focus_before_draw = self.focus;
+         if !cx.mode.skip_drawing() {
+             self.draw_roots(cx);
+             #[cfg(feature = "profiler")]
+@@ -3716,19 +4192,21 @@ impl Window {
+         // paint_range indices remain valid for reuse_paint on the next frame.
+         // Search backwards to find the last Some entry, since reuse_paint may
+         // have copied None slots from the previous frame. (Fixes #50456)
+-        let focused_text_input = if let Some(mut input_handler) = self
+-            .next_frame
+-            .input_handlers
+-            .iter_mut()
+-            .rev()
+-            .find_map(|h| h.take())
++        let (active_input_handler_index, focused_text_input) = if let Some((index, mut input_handler)) =
++            self.next_frame
++                .input_handlers
++                .iter_mut()
++                .enumerate()
++                .rev()
++                .find_map(|(index, h)| h.take().map(|handler| (index, handler)))
+         {
+             let accepts_text_input = input_handler.accepts_text_input(self, cx);
+             self.platform_window.set_input_handler(input_handler);
+-            self.focus.filter(|_| accepts_text_input)
++            (Some(index), self.focus.filter(|_| accepts_text_input))
+         } else {
+-            None
++            (None, None)
+         };
++        self.next_frame.active_input_handler_index = active_input_handler_index;
+         self.apply_text_input_configuration(cx);
+         let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
+         if previous.is_some() != focused_text_input.is_some() {
+@@ -3795,7 +4273,7 @@ impl Window {
+         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
+         // schedule another frame here to render the new focus state and dispatch the
+         // resulting focus events.
+-        if self.focus != focus_before_listeners {
++        if self.focus != focus_before_listeners || self.focus != focus_before_draw {
+             self.refresh();
+         }
+         self.needs_present.set(true);
+@@ -3910,6 +4388,16 @@ impl Window {
              self.a11y.begin_frame();
          }
  
@@ -2639,7 +2748,7 @@ index 4e2e1a7..dd1604e 100644
          let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
          let root_size = {
              #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -3928,14 +4401,8 @@ impl Window {
+@@ -3928,14 +4416,8 @@ impl Window {
              }
          };
  
@@ -2655,7 +2764,7 @@ index 4e2e1a7..dd1604e 100644
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3974,6 +4441,7 @@ impl Window {
+@@ -3974,6 +4456,7 @@ impl Window {
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
  
@@ -2663,7 +2772,7 @@ index 4e2e1a7..dd1604e 100644
          // Now actually paint the elements.
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
-@@ -3996,6 +4464,13 @@ impl Window {
+@@ -3996,6 +4479,13 @@ impl Window {
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
  
@@ -2677,7 +2786,7 @@ index 4e2e1a7..dd1604e 100644
          #[cfg(feature = "profiler")]
          self.window_profiler
              .record_draw_phases(profiler::DrawPhases {
-@@ -4202,6 +4677,10 @@ impl Window {
+@@ -4202,6 +4692,10 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
@@ -2688,7 +2797,7 @@ index 4e2e1a7..dd1604e 100644
              if let Some(element) = deferred_draw.element.as_mut() {
                  let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                      self.with_rendered_view(deferred_draw.current_view, |window| {
-@@ -4217,6 +4696,19 @@ impl Window {
+@@ -4217,6 +4711,19 @@ impl Window {
                  self.reuse_paint(deferred_draw.paint_range.clone());
              }
              let paint_end = self.paint_index();
@@ -2708,7 +2817,7 @@ index 4e2e1a7..dd1604e 100644
              deferred_draw.paint_range = paint_start..paint_end;
          }
          self.next_frame.deferred_draws = deferred_draws;
-@@ -4289,6 +4781,7 @@ impl Window {
+@@ -4289,6 +4796,7 @@ impl Window {
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -2716,7 +2825,7 @@ index 4e2e1a7..dd1604e 100644
                  }),
          );
      }
-@@ -4301,6 +4794,7 @@ impl Window {
+@@ -4301,6 +4809,7 @@ impl Window {
              mouse_listeners_index: self.next_frame.mouse_listeners.len(),
              input_handlers_index: self.next_frame.input_handlers.len(),
              cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -2724,7 +2833,7 @@ index 4e2e1a7..dd1604e 100644
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
-@@ -4328,6 +4822,14 @@ impl Window {
+@@ -4328,6 +4837,14 @@ impl Window {
                  .iter_mut()
                  .map(|handler| handler.take()),
          );
@@ -2739,7 +2848,7 @@ index 4e2e1a7..dd1604e 100644
          self.next_frame.mouse_listeners.extend(
              self.rendered_frame.mouse_listeners
                  [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-@@ -4416,6 +4918,9 @@ impl Window {
+@@ -4416,6 +4933,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -2749,7 +2858,7 @@ index 4e2e1a7..dd1604e 100644
              let mask = mask.intersect(&self.content_mask());
              self.content_mask_stack.push(mask);
              let result = f(self);
-@@ -4458,7 +4963,9 @@ impl Window {
+@@ -4458,7 +4978,9 @@ impl Window {
          result
      }
  
@@ -2760,7 +2869,7 @@ index 4e2e1a7..dd1604e 100644
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -4772,6 +5279,7 @@ impl Window {
+@@ -4772,6 +5294,7 @@ impl Window {
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -2768,7 +2877,7 @@ index 4e2e1a7..dd1604e 100644
          });
      }
  
-@@ -4780,10 +5288,201 @@ impl Window {
+@@ -4780,10 +5303,201 @@ impl Window {
      /// for performance reasons.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
@@ -2970,7 +3079,7 @@ index 4e2e1a7..dd1604e 100644
          let clipped_bounds = bounds.intersect(&content_mask.bounds);
          if !clipped_bounds.is_empty() {
              self.next_frame
-@@ -4816,9 +5515,12 @@ impl Window {
+@@ -4816,9 +5530,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -2983,7 +3092,7 @@ index 4e2e1a7..dd1604e 100644
              if shadow.inset {
                  continue;
              }
-@@ -4838,6 +5540,55 @@ impl Window {
+@@ -4838,6 +5555,55 @@ impl Window {
          }
      }
  
@@ -3039,7 +3148,7 @@ index 4e2e1a7..dd1604e 100644
      /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
      /// be called after the element's background so the shadow layers on top of the fill.
      /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
-@@ -4852,9 +5603,12 @@ impl Window {
+@@ -4852,9 +5618,12 @@ impl Window {
          let scale_factor = self.scale_factor();
          let content_mask = self.snapped_content_mask();
          let opacity = self.element_opacity();
@@ -3052,7 +3161,7 @@ index 4e2e1a7..dd1604e 100644
              if !shadow.inset {
                  continue;
              }
-@@ -4935,6 +5689,12 @@ impl Window {
+@@ -4935,6 +5704,12 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let opacity = self.element_opacity();
@@ -3065,7 +3174,7 @@ index 4e2e1a7..dd1604e 100644
          let snapped_bounds = self.snap_bounds(quad.bounds);
          let snapped_border_widths = self.snap_border_widths(quad.border_widths);
          let quad = Quad {
-@@ -5009,6 +5769,11 @@ impl Window {
+@@ -5009,6 +5784,11 @@ impl Window {
          let content_mask = self.content_mask();
          let opacity = self.element_opacity();
          path.content_mask = content_mask;
@@ -3077,7 +3186,7 @@ index 4e2e1a7..dd1604e 100644
          let color: Background = color.into();
          path.color = color.opacity(opacity);
          self.next_frame
-@@ -5042,7 +5807,10 @@ impl Window {
+@@ -5042,7 +5822,10 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -3089,7 +3198,7 @@ index 4e2e1a7..dd1604e 100644
          let bounds = Bounds {
              origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
-@@ -5054,7 +5822,7 @@ impl Window {
+@@ -5054,7 +5837,7 @@ impl Window {
              pad: 0,
              bounds,
              content_mask: self.snapped_content_mask(),
@@ -3098,7 +3207,7 @@ index 4e2e1a7..dd1604e 100644
              color: style.color.unwrap_or_default().opacity(opacity),
              wavy: false.into(),
          });
-@@ -5080,6 +5848,9 @@ impl Window {
+@@ -5080,6 +5863,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -3108,7 +3217,7 @@ index 4e2e1a7..dd1604e 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -5100,7 +5871,7 @@ impl Window {
+@@ -5100,7 +5886,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -3117,7 +3226,7 @@ index 4e2e1a7..dd1604e 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -5183,6 +5954,8 @@ impl Window {
+@@ -5183,6 +5969,8 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -3126,7 +3235,7 @@ index 4e2e1a7..dd1604e 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -5190,7 +5963,7 @@ impl Window {
+@@ -5190,7 +5978,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -3135,7 +3244,7 @@ index 4e2e1a7..dd1604e 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -5242,7 +6015,7 @@ impl Window {
+@@ -5242,7 +6030,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let element_opacity = self.element_opacity();
@@ -3144,7 +3253,7 @@ index 4e2e1a7..dd1604e 100644
  
          let params = RenderSvgParams {
              path,
-@@ -5311,6 +6084,9 @@ impl Window {
+@@ -5311,6 +6099,9 @@ impl Window {
      ) -> Result<()> {
          self.invalidator.debug_assert_paint();
  
@@ -3154,7 +3263,7 @@ index 4e2e1a7..dd1604e 100644
          let visible_bounds = bounds.intersect(&image_bounds);
          if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
              return Ok(());
-@@ -5319,23 +6095,48 @@ impl Window {
+@@ -5319,23 +6110,48 @@ impl Window {
              return Ok(());
          }
  
@@ -3210,7 +3319,7 @@ index 4e2e1a7..dd1604e 100644
  
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
-@@ -5411,7 +6212,7 @@ impl Window {
+@@ -5411,7 +6227,7 @@ impl Window {
  
          self.invalidator.debug_assert_paint();
  
@@ -3219,7 +3328,7 @@ index 4e2e1a7..dd1604e 100644
          let content_mask = self.snapped_content_mask();
          self.next_frame.scene.insert_primitive(PaintSurface {
              order: 0,
-@@ -5421,15 +6222,65 @@ impl Window {
+@@ -5421,15 +6237,65 @@ impl Window {
          });
      }
  
@@ -3285,7 +3394,7 @@ index 4e2e1a7..dd1604e 100644
          }
  
          Ok(())
-@@ -5444,6 +6295,7 @@ impl Window {
+@@ -5444,6 +6310,7 @@ impl Window {
                      &RenderImageParams {
                          image_id: data.id,
                          frame_index,
@@ -3293,7 +3402,7 @@ index 4e2e1a7..dd1604e 100644
                      }
                      .into(),
                  )
-@@ -5525,6 +6377,7 @@ impl Window {
+@@ -5525,6 +6392,7 @@ impl Window {
      pub fn layout_bounds(&mut self, layout_id: LayoutId) -> Bounds<Pixels> {
          self.invalidator.debug_assert_prepaint();
  
@@ -3301,7 +3410,19 @@ index 4e2e1a7..dd1604e 100644
          let scale_factor = self.scale_factor();
          let mut bounds = self
              .layout_engine
-@@ -5864,6 +6717,7 @@ impl Window {
+@@ -5665,6 +6533,11 @@ impl Window {
+         }
+     }
+ 
++    /// Returns whether `focus_handle` currently owns the registered platform text input handler.
++    pub fn has_focused_text_input(&self, focus_handle: &FocusHandle) -> bool {
++        self.focused_text_input == Some(focus_handle.id)
++    }
++
+     /// Notifies native text services that the focused component's selection changed.
+     ///
+     /// Text components should call this after application-driven selection changes,
+@@ -5864,6 +6737,7 @@ impl Window {
      /// Dispatch a mouse, keyboard, or touch event on the window.
      #[profiling::function]
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -3309,7 +3430,7 @@ index 4e2e1a7..dd1604e 100644
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
          let update_count_before = self.invalidator.update_count();
-@@ -6925,14 +7779,31 @@ impl Window {
+@@ -6925,14 +7799,31 @@ impl Window {
  
      /// Minimize the current window at the platform level.
      pub fn minimize_window(&self) {
@@ -3341,7 +3462,7 @@ index 4e2e1a7..dd1604e 100644
      /// Toggle simple (borderless) fullscreen, where the window covers the entire
      /// screen including the menu bar and, on notched displays, the area around the
      /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window
-@@ -10517,6 +11388,69 @@ mod tests {
+@@ -10517,6 +11408,69 @@ mod tests {
      }
  }
  
@@ -3411,7 +3532,7 @@ index 4e2e1a7..dd1604e 100644
  #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
  mod inspector_tests {
      use super::*;
-@@ -10677,4 +11611,121 @@ mod inspector_tests {
+@@ -10677,4 +11631,121 @@ mod inspector_tests {
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
      }
