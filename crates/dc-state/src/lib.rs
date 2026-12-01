@@ -611,6 +611,11 @@ pub struct Guild {
     pub tag_badge: Option<String>,
 }
 
+fn is_lurking_guild_json(data: &Value) -> bool {
+    !data["unavailable"].as_bool().unwrap_or(false)
+        && data.get("joined_at").is_some_and(Value::is_null)
+}
+
 fn guild_tag_pair(value: &Value) -> (Option<String>, Option<String>) {
     let source = if value["profile"].is_object() {
         &value["profile"]
@@ -2869,7 +2874,10 @@ impl Stores {
                             self.read_states.latest.insert(channel.id, latest);
                         }
                     }
-                    if data.get("joined_at").is_some_and(Value::is_null) {
+                    if is_lurking_guild_json(data)
+                        || (data.get("joined_at").is_none()
+                            && self.lurking_guilds.contains(&guild.id))
+                    {
                         self.lurking_guilds.insert(guild.id);
                     } else {
                         self.lurking_guilds.remove(&guild.id);
@@ -2981,6 +2989,21 @@ impl Stores {
                     }
                 }
             }
+            "GUILD_MEMBER_ADD" => {
+                let me = self.current_user.as_ref().map(|user| user.id);
+                if me.is_some()
+                    && (id(&data["user"]["id"]) == me || id(&data["user_id"]) == me)
+                    && let Some(guild_id) = id(&data["guild_id"])
+                {
+                    if let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild_id) {
+                        guild.set_my_member(data);
+                    }
+                    self.my_members_by_guild.insert(guild_id, data.clone());
+                    if data["joined_at"].is_string() {
+                        self.mark_guild_joined(guild_id);
+                    }
+                }
+            }
             "GUILD_MEMBER_UPDATE" => {
                 if let Some(guild) = id(&data["guild_id"]) {
                     self.member_lists.member_updated(guild, data);
@@ -2988,13 +3011,13 @@ impl Stores {
                 let me = self.current_user.as_ref().map(|user| user.id);
                 if me.is_some()
                     && (id(&data["user"]["id"]) == me || id(&data["user_id"]) == me)
-                    && let Some(guild) = id(&data["guild_id"])
-                        .and_then(|guild| self.guilds.iter_mut().find(|known| known.id == guild))
+                    && let Some(guild_id) = id(&data["guild_id"])
+                    && let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild_id)
                 {
                     guild.set_my_member(data);
-                    self.my_members_by_guild.insert(guild.id, data.clone());
+                    self.my_members_by_guild.insert(guild_id, data.clone());
                     if data["joined_at"].is_string() {
-                        self.lurking_guilds.remove(&guild.id);
+                        self.mark_guild_joined(guild_id);
                     }
                 }
             }
@@ -4069,7 +4092,7 @@ impl Stores {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|guild| guild.get("joined_at").is_some_and(Value::is_null))
+            .filter(|guild| is_lurking_guild_json(guild))
             .filter_map(|guild| id(&guild["id"]))
             .collect();
         // A stub has no channels, so `Guild::from_value` skipped it; GUILD_CREATE fills it in later.
@@ -4154,6 +4177,20 @@ impl Stores {
         unread::guild_counts(self, guild, chrono::Utc::now()).unread
     }
 
+    /// Marks a guild as actively lurking (previewed from Discovery) and keeps it off the rail.
+    pub fn mark_guild_lurking(&mut self, guild: Id) {
+        if self.lurking_guilds.insert(guild) {
+            self.sort_guilds();
+        }
+    }
+
+    /// Promotes a lurked guild to a joined guild and places it onto the rail.
+    pub fn mark_guild_joined(&mut self, guild: Id) {
+        if self.lurking_guilds.remove(&guild) {
+            self.sort_guilds();
+        }
+    }
+
     /// The order from the settings proto. Guilds it does not list yet go on top, newest first. The folders are
     /// rebuilt from the same settings (`SortedGuildStore` `N`).
     fn sort_guilds(&mut self) {
@@ -4183,8 +4220,18 @@ impl Stores {
                 .flat_map(|entry| entry.guild_ids.iter().copied())
                 .collect()
         };
-        let mut known: Vec<Id> = self.guilds.iter().map(|guild| guild.id).collect();
-        known.extend(self.unavailable_guilds.iter().copied());
+        let mut known: Vec<Id> = self
+            .guilds
+            .iter()
+            .filter(|guild| !self.lurking_guilds.contains(&guild.id))
+            .map(|guild| guild.id)
+            .collect();
+        known.extend(
+            self.unavailable_guilds
+                .iter()
+                .copied()
+                .filter(|id| !self.lurking_guilds.contains(id)),
+        );
         let unlisted: Vec<Id> = known
             .iter()
             .copied()
@@ -4278,7 +4325,12 @@ impl Stores {
                 ..settings::GuildFolderEntry::default()
             })
             .collect();
-        let known: Vec<Id> = self.guilds.iter().map(|guild| guild.id).collect();
+        let known: Vec<Id> = self
+            .guilds
+            .iter()
+            .filter(|guild| !self.lurking_guilds.contains(&guild.id))
+            .map(|guild| guild.id)
+            .collect();
         self.folders.rebuild(&entries, &[], &known, &[]);
     }
 
@@ -7359,5 +7411,50 @@ mod tests {
         }))
         .expect("thread parses without slowmode");
         assert_eq!(without_rate.rate_limit_per_user, 0);
+    }
+
+    #[test]
+    fn lurking_guilds_are_hidden_from_rail_until_joined() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "1", "username": "me"},
+                "guilds": [{
+                    "id": "10",
+                    "properties": {"name": "Joined"},
+                    "channels": [{"id": "100", "name": "general", "type": 0}],
+                    "roles": []
+                }],
+                "private_channels": []
+            }),
+        );
+        // Lurk guild arrives via GUILD_CREATE with joined_at: null.
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({
+                "id": "20",
+                "joined_at": null,
+                "properties": {"name": "Previewed"},
+                "channels": [{"id": "200", "name": "welcome", "type": 0}],
+                "roles": []
+            }),
+        );
+        assert!(stores.lurking_guilds.contains(&20));
+        assert!(stores.guilds.iter().any(|g| g.id == 20));
+        assert!(stores.folders.flattened().contains(&10));
+        assert!(!stores.folders.flattened().contains(&20));
+
+        // GUILD_MEMBER_ADD for the current user promotes the server onto the rail.
+        stores.dispatch(
+            "GUILD_MEMBER_ADD",
+            &json!({
+                "guild_id": "20",
+                "user": {"id": "1", "username": "me"},
+                "joined_at": "2026-12-01T12:00:00Z"
+            }),
+        );
+        assert!(!stores.lurking_guilds.contains(&20));
+        assert!(stores.folders.flattened().contains(&20));
     }
 }

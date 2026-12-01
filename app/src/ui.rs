@@ -320,6 +320,7 @@ mod reorder_hint;
 mod coded_link_cards;
 mod reply_content;
 mod report;
+mod rest_captcha;
 mod route_mentions;
 mod report_issue;
 mod role_connection_verify;
@@ -931,6 +932,7 @@ pub struct Root {
     /// Cached sidebar and content views for User Settings (`settings.rs`).
     settings_views: settings::Views,
     notification_sounds: crate::notifications::SoundThrottle,
+    last_sound_message_id: Option<Id>,
     rows: Vec<Row>,
     row_keys: Vec<Option<RowKey>>,
     row_heights: HashMap<RowKey, Pixels>,
@@ -1157,6 +1159,8 @@ pub struct Root {
     guild_sub_selection_modal: Option<app_storefront::GuildSubscriptionSelectionModal>,
     /// Quest reward code claim instructions sub-modal (module 639852).
     quest_code_instructions_modal: Option<quest_reward_modal::QuestCodeInstructionsModal>,
+    /// Interactive browser CAPTCHA retry prompt for authenticated REST calls.
+    rest_captcha: Option<rest_captcha::RestCaptchaState>,
     /// Quest Orbs Multiplier Info / Nitro Upsell modal (module 50292).
     orb_multiplier_modal: Option<orb_multiplier_modal::OrbMultiplierModal>,
     /// Forum "Choose a default reaction" modal (module 939940).
@@ -1810,6 +1814,7 @@ impl Root {
             smooth_scroll: smooth_scroll::Shared::default(),
             settings_views: settings::Views::default(),
             notification_sounds: Default::default(),
+            last_sound_message_id: None,
             rows: Vec::new(),
             row_keys: Vec::new(),
             row_heights: HashMap::new(),
@@ -1897,6 +1902,7 @@ impl Root {
             raid_alert_preview: None,
             nitro_resubscribe_modal: None,
             quest_reward_modal: None,
+            rest_captcha: None,
             member_quest_popout: None,
             boost_uncancel_modal: None,
             server_subscriptions_page: None,
@@ -2231,7 +2237,7 @@ impl Root {
             nitro_open: false,
             discover: discover::State::default(),
             shop: shop::State::default(),
-            quests: quests::State::default(),
+            quests: quests::State::load(),
             message_requests: message_requests::State::default(),
             sound_dialog: None,
             stream_report: None,
@@ -3870,6 +3876,29 @@ impl Root {
                 if self.friends_fetched(&key, &body, cx) || self.slash_fetched(&key, &body, cx) {
                     return;
                 }
+                if let Some(id_str) = key.strip_prefix("lurker:join:") {
+                    if let Ok(guild_id) = id_str.parse::<Id>() {
+                        self.discover.servers.lurked.retain(|id| *id != guild_id);
+                        if body["ok"] == true && body["fetch_failed"] != true {
+                            self.stores.mark_guild_joined(guild_id);
+                            self.lurker_popout = None;
+                        } else {
+                            if let Some(pop) = self.lurker_popout.as_mut()
+                                && pop.guild_id == guild_id
+                            {
+                                pop.submitting = false;
+                            }
+                            let msg = body["body"]["message"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Unable to join server.")
+                                .to_owned();
+                            self.put_app_toast(msg, false, cx);
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
                 if self.full_profile.is_some()
                     && [
                         "outbox:",
@@ -4624,10 +4653,20 @@ impl Root {
             self.onboarding_flow = None;
         }
         self.voice_record_stop_leaving(channel);
+        if self.guild != Some(guild) {
+            self.sidebar_scroll
+                .handle
+                .set_offset(gpui::point(px(0.), px(0.)));
+        }
         self.guild = Some(guild);
         self.channel = channel;
         if !same_channel {
             self.pins_loading_more = false;
+            self.picker = None;
+            self.plus_menu = false;
+        }
+        if channel.is_some() {
+            self.keys.pending_composer_focus = true;
         }
         self.channel_notice_wanted();
         // A message menu and the delete question act on the channel that was open when they were asked.
@@ -4743,6 +4782,7 @@ impl Root {
             self.security_actions_modal.is_some(),
             self.nitro_resubscribe_modal.is_some(),
             self.quest_reward_modal.is_some(),
+            self.rest_captcha.is_some(),
             self.member_quest_popout.is_some(),
             self.boost_uncancel_modal.is_some(),
             self.server_subscriptions_page.is_some(),
@@ -4784,6 +4824,7 @@ impl Root {
             self.premium_announcement_modal.is_some(),
             self.checkpoint_2026.is_some(),
             self.game_server_success_modal.is_some(),
+            self.shop.game_servers.plans_modal_game_id.is_some(),
             self.library.launch_menu.is_some(),
             self.vv.soundboard_nux_preview,
             self.stream_privacy_code_modal.is_some(),
@@ -4999,11 +5040,17 @@ impl Root {
             self.close_game_server_success_modal();
             return true;
         }
+        if self.shop.game_servers.plans_modal_game_id.take().is_some() {
+            return true;
+        }
         if self.changelog_modal.is_some() {
             self.close_changelog_modal();
             return true;
         }
         if self.event_rsvp_picker.take().is_some() {
+            return true;
+        }
+        if self.cancel_rest_captcha_silent() {
             return true;
         }
         if self.quests.video_modal.is_some() {
@@ -8713,7 +8760,7 @@ impl Root {
                         cx.stop_propagation();
                     }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if voice {
                         // The clicked row keeps its action icons until a press lands elsewhere (`:focus-within`).
                         this.vv.row_focus = true;
@@ -8731,6 +8778,9 @@ impl Root {
                         if let Some(guild) = guild {
                             this.select(guild, Some(target));
                             this.request_images();
+                            if this.composer_reachable() {
+                                this.focus_composer(window, cx);
+                            }
                         }
                         cx.notify();
                     }
@@ -8905,11 +8955,14 @@ impl Root {
                                                 })
                                                 .when(open_chat, |this| {
                                                     this.cursor_pointer().on_click(cx.listener(
-                                                        move |this, _, _, cx| {
+                                                        move |this, _, window, cx| {
                                                             cx.stop_propagation();
                                                             if let Some(guild) = this.guild {
                                                                 this.vv.chat_open.insert(target);
                                                                 this.select(guild, Some(target));
+                                                                if this.composer_reachable() {
+                                                                    this.focus_composer(window, cx);
+                                                                }
                                                                 if !this
                                                                     .stores
                                                                     .messages
@@ -8979,10 +9032,86 @@ impl Root {
             .children(self.tutorial_channel_tip(channel, cx))
             .into_any_element()
     }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BannerScrollState {
+    progress: f32,
+    visible_height: f32,
+    dim_alpha: f32,
+    header_bg_alpha: f32,
+}
+
+fn guild_banner_scroll_state(scroll_y: f32) -> BannerScrollState {
+    const BANNER_H: f32 = 130.;
+    const HEADER_H: f32 = 49.;
+    const RANGE: f32 = BANNER_H - HEADER_H;
+    let scroll = scroll_y.max(0.);
+    let progress = (scroll / RANGE).clamp(0., 1.);
+    BannerScrollState {
+        progress,
+        visible_height: (BANNER_H - scroll).clamp(0., BANNER_H),
+        dim_alpha: progress * 0.72,
+        header_bg_alpha: ((progress - 0.15) / 0.85).clamp(0., 1.),
+    }
+}
+
+impl Root {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let guild = self.current_guild();
         let name = guild.map(|guild| guild.name.clone()).unwrap_or_default();
+        let has_banner = guild.is_some_and(|known| known.banner.is_some());
+        let guild_banner = guild.and_then(|known| {
+            let hash = known.banner.as_deref()?;
+            let key = format!("guild-banner:{}", known.id);
+            if let Some(image) = self.images.get(&key) {
+                Some(image.clone())
+            } else {
+                self.images.want(key, guild_banner_url(known.id, hash));
+                None
+            }
+        });
+        let raw_scroll_y = (-f32::from(self.sidebar_scroll.handle.offset().y)).max(0.);
+        let banner_state = guild_banner_scroll_state(raw_scroll_y);
+        let channel_notice = self.channel_notice(cx);
+        let live_now = self.live_now_card(cx);
+        let guide_rows = self.guild_guide_rows(cx);
+        let hub_rows = self.hub_sidebar_action_rows(cx);
+        let boost_row = self.boost_progress_row(cx);
+        let has_events = self.sidebar_has_events();
+        let browser_row = self.channel_browser_row(cx);
+        let safety_row = self.member_safety_row(cx);
+        let game_shop_row = self.guild_game_shop_row(cx);
+        let has_boosts = self.sidebar_has_boosts();
+        let mut top_content_height = if has_banner { 81. } else { 0. } + 12. + 12.;
+        if channel_notice.is_some() {
+            top_content_height += 56.;
+        }
+        if live_now.is_some() {
+            top_content_height += 68.;
+        }
+        if guide_rows.is_some() {
+            top_content_height += 34.;
+        }
+        top_content_height += 34. * (hub_rows.len() as f32);
+        if boost_row.is_some() {
+            top_content_height += 57.;
+        }
+        if has_events {
+            top_content_height += 34.;
+        }
+        if browser_row.is_some() {
+            top_content_height += 34.;
+        }
+        if safety_row.is_some() {
+            top_content_height += 34.;
+        }
+        if game_shop_row.is_some() {
+            top_content_height += 34.;
+        }
+        if has_boosts {
+            top_content_height += 34.;
+        }
         // A channel-like row: `.wrapper:hover .link`, `:active .link` and the hovered name colour (f4b2f93f8f92b7).
         let plain_row = |icon_name: &str, label: &str| {
             let group = SharedString::from(format!("plain-row-{icon_name}"));
@@ -9061,7 +9190,7 @@ impl Root {
                     !pinned.iter().any(|known| known.id == row.id) && collapsed(row.parent_id)
                 };
                 let now = chrono::Utc::now();
-                let mut y = rows_pt;
+                let mut y = top_content_height + rows_pt;
                 let mut rows = Vec::new();
                 for row in ordered
                     .into_iter()
@@ -9150,8 +9279,7 @@ impl Root {
         let view_h = f32::from(self.sidebar_scroll.handle.bounds().size.height);
         let max_scroll = f32::from(self.sidebar_scroll.handle.max_offset().y);
         let (top_bar, bottom_bar) = if view_h > 1. && max_scroll > 0.5 {
-            let scroll_y =
-                (-f32::from(self.sidebar_scroll.handle.offset().y)).clamp(0., max_scroll);
+            let scroll_y = raw_scroll_y.clamp(0., max_scroll);
             let mut top_mentions = false;
             let mut top_unread = false;
             let mut top_target: Option<f32> = None;
@@ -9187,27 +9315,28 @@ impl Root {
         } else {
             (None, None)
         };
-        let guild_banner = guild.and_then(|known| {
-            let hash = known.banner.as_deref()?;
-            let key = format!("guild-banner:{}", known.id);
-            if let Some(image) = self.images.get(&key) {
-                Some(image.clone())
-            } else {
-                self.images.want(key, guild_banner_url(known.id, hash));
-                None
-            }
-        });
-        let has_banner = guild.is_some_and(|known| known.banner.is_some());
-        let header_fg = if has_banner {
+        let banner_visible = has_banner && banner_state.progress < 1.0;
+        let show_header_border = !has_banner || banner_state.progress >= 0.95;
+        let over_banner = has_banner && banner_state.progress < 0.85;
+        let header_fg = if over_banner {
             gpui::rgba(0xffffffff)
         } else {
             color("--text-strong")
         };
-        let header_hover = if has_banner {
+        let header_hover = if over_banner {
             gpui::rgba(0x00000044)
         } else {
             color("--background-mod-subtle")
         };
+        let header_bg = (has_banner
+            && settings::client_theme::active().is_none()
+            && banner_state.header_bg_alpha > 0.001)
+            .then(|| {
+                let mut bg = color("--background-base-lowest");
+                bg.a *= banner_state.header_bg_alpha;
+                bg
+            });
+        let weak_root = cx.entity().downgrade();
         div()
             .parity("sidebar")
             .relative()
@@ -9225,26 +9354,27 @@ impl Root {
                     .border_color(color("--background-mod-subtle")),
             )
             .child(div().flex_none().h(px(1.)))
-            .child(
-                div()
-                    .parity_below("guild-header", 1.)
-                    .relative()
-                    .flex_none()
-                    .h(px(if has_banner { 130. } else { 49. }))
-                    .when(has_banner, |header| {
-                        // `--custom-guild-banner-height: 130px` (`container_XH4OpX`, modules 182179/486506).
-                        // Inset 1px from the left so the sidebar's 1px border stays visible along the rounded corner.
-                        header.child(
+            .when(banner_visible, |sidebar| {
+                // `--custom-guild-banner-height: 130px` (`container_XH4OpX`, modules 182179/486506).
+                // Sits underneath the pinned 49px header and the transparent 81px scroll spacer,
+                // dimming smoothly as scrolled content rises over it.
+                let banner_img = guild_banner.clone();
+                sidebar.child(
+                    div()
+                        .absolute()
+                        .top(px(1.))
+                        .left(px(1.))
+                        .right_0()
+                        .h(px(banner_state.visible_height))
+                        .rounded_tl(px(11.))
+                        .overflow_hidden()
+                        .bg(color("--interactive-background-active"))
+                        .child(
                             div()
-                                .absolute()
-                                .top_0()
-                                .left(px(1.))
-                                .right_0()
+                                .w_full()
                                 .h(px(130.))
-                                .rounded_tl(px(11.))
-                                .overflow_hidden()
-                                .bg(color("--interactive-background-active"))
-                                .children(guild_banner.map(|image| {
+                                .relative()
+                                .children(banner_img.map(|image| {
                                     img(image).size_full().object_fit(gpui::ObjectFit::Cover)
                                 }))
                                 .child(
@@ -9254,6 +9384,7 @@ impl Root {
                                         .left_0()
                                         .right_0()
                                         .h(px(64.))
+                                        .opacity(1. - banner_state.progress)
                                         .bg(gpui::linear_gradient(
                                             180.,
                                             gpui::linear_color_stop(gpui::rgba(0x000000a8), 0.),
@@ -9261,11 +9392,36 @@ impl Root {
                                         )),
                                 ),
                         )
-                    })
-                    .when(!has_banner, |header| {
+                        .child(div().absolute().inset_0().bg(gpui::Rgba {
+                            r: 0.,
+                            g: 0.,
+                            b: 0.,
+                            a: banner_state.dim_alpha,
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .parity_below("guild-header", 1.)
+                    .relative()
+                    .flex_none()
+                    .h(px(49.))
+                    .when(show_header_border, |header| {
                         header
                             .border_b_1()
                             .border_color(color("--background-mod-subtle"))
+                    })
+                    .when_some(header_bg, |header, bg| {
+                        header.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(1.))
+                                .right_0()
+                                .bottom_0()
+                                .rounded_tl(px(11.))
+                                .bg(bg),
+                        )
                     })
                     .px(px(8.))
                     .pt(px(8.))
@@ -9349,46 +9505,14 @@ impl Root {
                                     }))
                                     .child(
                                         icon("invite", 20., "--text-strong")
-                                            .when(has_banner, |svg| svg.text_color(header_fg)),
+                                            .when(over_banner, |svg| svg.text_color(header_fg)),
                                     ),
                                 cx,
                             )),
                     ),
             )
-            .children(self.channel_notice(cx))
-            .children(self.live_now_card(cx))
-            .child(div().flex_none().h(px(12.)))
-            .children(self.guild_guide_rows(cx))
-            .children(self.hub_sidebar_action_rows(cx))
-            .children(self.boost_progress_row(cx))
-            .when(self.sidebar_has_events(), |sidebar| {
-                sidebar.child(self.guild_events_row(cx))
-            })
-            .children(self.channel_browser_row(cx))
-            .children(self.member_safety_row(cx))
-            .children(self.guild_game_shop_row(cx))
-            .when(self.sidebar_has_boosts(), |sidebar| {
-                sidebar.child(
-                    plain_row("boosts", dc_intl::tr("Server Boosts"))
-                        .id("sidebar-boosts")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings_section(dc_intl::tr("Server Boost"), cx);
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(11.))
-                    .mx(px(16.))
-                    .h(px(1.))
-                    .bg(color("--background-mod-subtle")),
-            )
-            // The rows scroll under the fixed header, as the official channel list does.
-            // `container_H5ozaj` pads its bottom by the panel's height + 8px - 16px and `scroller_ysO7Gy` keeps 4px of margin
-            // and 16px of padding, so the list ends 54px above the window's bottom: nothing paints in the strip below
-            // the panel or beside its rounded corners (`design/dom/channel/text-darker-cozy.json`).
+            // Everything below the pinned 49px header (the 81px banner window, Events/Boosts/Channels & Roles rows,
+            // and the channels) scrolls together under the header, so the scrollbar spans all the way up.
             .child(
                 div()
                     .flex_1()
@@ -9400,45 +9524,109 @@ impl Root {
                     .child(
                         div()
                             .id("sidebar-rows")
-                            .on_mouse_up(
-                                MouseButton::Right,
-                                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                                    if let Some(guild) = this.guild {
-                                        this.open_channel_list_menu(guild, event.position, cx);
-                                        cx.stop_propagation();
-                                    }
-                                }),
-                            )
                             .track_scroll(&self.sidebar_scroll.handle)
-                            // 2px of room above the list for the drop line of its first row (`top: -2px`), taken back
-                            // from the margin so nothing moves.
-                            .mt(px(-2.))
-                            // 12px more above uncategorized channels (stage-ann/ann-view: divider at 207, spacer 208 to 220,
-                            // first row at 220).
-                            .pt(px(rows_pt))
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                             .flex_1()
                             .min_h(px(0.))
                             .mb(px(4.))
                             .flex()
                             .flex_col()
                             .overflow_y_scroll()
-                            .on_drag_move::<channel_drag::ChannelDrag>(cx.listener(
-                                |this,
-                                 event: &gpui::DragMoveEvent<channel_drag::ChannelDrag>,
-                                 _,
-                                 cx| {
-                                    this.channel_drag_moved(event, cx)
-                                },
-                            ))
-                            .on_drop(cx.listener(
-                                |this, drag: &channel_drag::ChannelDrag, _, cx| {
-                                    this.channel_dropped(drag, cx)
-                                },
-                            ))
-                            .children(rows)
-                            .child(div().flex_none().h(px(16.))),
+                            .when(has_banner, |list| list.child(div().flex_none().h(px(81.))))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .when(
+                                        has_banner && settings::client_theme::active().is_none(),
+                                        |content| {
+                                            content.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left(px(1.))
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .bg(color("--background-base-lowest")),
+                                            )
+                                        },
+                                    )
+                                    .children(channel_notice)
+                                    .children(live_now)
+                                    .child(div().flex_none().h(px(12.)))
+                                    .children(guide_rows)
+                                    .children(hub_rows)
+                                    .children(boost_row)
+                                    .when(has_events, |content| {
+                                        content.child(self.guild_events_row(cx))
+                                    })
+                                    .children(browser_row)
+                                    .children(safety_row)
+                                    .children(game_shop_row)
+                                    .when(has_boosts, |content| {
+                                        content.child(
+                                            plain_row("boosts", dc_intl::tr("Server Boosts"))
+                                                .id("sidebar-boosts")
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_settings_section(
+                                                        dc_intl::tr("Server Boost"),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .mt(px(11.))
+                                            .mx(px(16.))
+                                            .h(px(1.))
+                                            .bg(color("--background-mod-subtle")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-channel-list")
+                                            .flex_none()
+                                            .flex()
+                                            .flex_col()
+                                            .pt(px(rows_pt))
+                                            .on_mouse_up(
+                                                MouseButton::Right,
+                                                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                                                    if let Some(guild) = this.guild {
+                                                        this.open_channel_list_menu(
+                                                            guild,
+                                                            event.position,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            )
+                                            .on_drag_move::<channel_drag::ChannelDrag>(
+                                                cx.listener(
+                                                    |this,
+                                                     event: &gpui::DragMoveEvent<channel_drag::ChannelDrag>,
+                                                     _,
+                                                     cx| {
+                                                        this.channel_drag_moved(event, cx)
+                                                    },
+                                                ),
+                                            )
+                                            .on_drop(cx.listener(
+                                                |this, drag: &channel_drag::ChannelDrag, _, cx| {
+                                                    this.channel_dropped(drag, cx)
+                                                },
+                                            ))
+                                            .children(rows)
+                                            .child(div().flex_none().h(px(16.))),
+                                    ),
+                            ),
                     )
-                    .child(self.sidebar_scroll.bar())
+                    .child(self.sidebar_scroll.bar_notifying(weak_root))
                     .children(self.sidebar_unread_pill(
                         "sidebar-unread-top",
                         self.guild.unwrap_or(0),
@@ -12068,14 +12256,20 @@ impl Root {
         element
     }
 
+    pub(super) fn is_lurking_guild(&self, guild: Id) -> bool {
+        self.stores.lurking_guilds.contains(&guild)
+            || self.discover.servers.lurked.contains(&guild)
+    }
+
+    pub(super) fn is_lurking_current_guild(&self) -> bool {
+        self.guild.is_some_and(|guild| self.is_lurking_guild(guild))
+    }
+
     /// `#channel` in a message: the channel opens, in its own server.
     /// The server of `channel` when the account only lurks there (`isLurking` of module 30492's reaction).
     fn lurked_guild_of(&self, channel: Id) -> Option<Id> {
-        if self.stores.lurking_guilds.is_empty() {
-            return None;
-        }
         let guild = self.guild_of_channel(channel)?;
-        self.stores.lurking_guilds.contains(&guild).then_some(guild)
+        self.is_lurking_guild(guild).then_some(guild)
     }
 
     /// A click on a channel mention opens what it names: a channel, a thread or a forum post of a server, or a direct
@@ -12381,10 +12575,9 @@ impl Root {
                             }
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            // Module 30492 `eS`: a lurker's press reacts with nothing (it only focuses the call to
-                            // action of module 698405's popout, which no click opens: the reaction's `onClick` replaces
-                            // the popout's own).
-                            if this.lurked_guild_of(channel).is_some() {
+                            // Module 30492 `eS`: a lurker's press opens the lurker reactions popout (module 698405).
+                            if let Some(guild) = this.lurked_guild_of(channel) {
+                                this.open_lurker_popout(guild, blocked::LurkerPopoutKind::Reactions, cx);
                                 return;
                             }
                             // `B&&!ei`: a super reaction pill opens the Nitro upsell for an account without Nitro (not
@@ -14341,6 +14534,14 @@ impl Root {
                             cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(guild) = this.lurked_guild_of(channel) {
+                                this.open_lurker_popout(
+                                    guild,
+                                    blocked::LurkerPopoutKind::Reactions,
+                                    cx,
+                                );
+                                return;
+                            }
                             // `nC`: a reaction of your own is taken back.
                             if !reacted {
                                 this.track_reaction(&track_key);
@@ -14370,6 +14571,17 @@ impl Root {
                     }),
                 Button::AddReaction => {
                     bar.child(tipped(cx).on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(channel) = this.channel
+                            && let Some(guild) = this.lurked_guild_of(channel)
+                        {
+                            this.tip = None;
+                            this.open_lurker_popout(
+                                guild,
+                                blocked::LurkerPopoutKind::Reactions,
+                                cx,
+                            );
+                            return;
+                        }
                         let anchor = this.tip_anchors.borrow().get("toolbar-msg_react").copied();
                         if let (Some(bounds), Some(channel)) = (anchor, this.channel) {
                             this.tip = None;
@@ -16678,12 +16890,22 @@ impl Render for Root {
             // Push to talk and the keybind recorder see every key in the window first.
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 this.equissant_on_click();
-                if this.voice_mouse(event.button, true, cx) {
+                let raw_handled = dc_hotkey::raw_mouse_active()
+                    && this.mouse_record_tap.is_some()
+                    && this.is_recording_shortcut()
+                    && matches!(event.button, MouseButton::Navigate(_));
+                if raw_handled || this.voice_mouse(event.button, true, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                this.voice_mouse(event.button, false, cx);
+                let raw_handled = dc_hotkey::raw_mouse_active()
+                    && this.mouse_record_tap.is_some()
+                    && this.is_recording_shortcut()
+                    && matches!(event.button, MouseButton::Navigate(_));
+                if !raw_handled {
+                    this.voice_mouse(event.button, false, cx);
+                }
                 this.end_browser_resize();
                 this.mr_end_resize();
                 this.clips_mouse_up(cx);
@@ -17588,6 +17810,12 @@ impl Render for Root {
                 } else if event.keystroke.key == "escape" && this.go_live.is_some() {
                     this.close_go_live(cx);
                     cx.stop_propagation();
+                } else if event.keystroke.key == "escape"
+                    && this.shop.game_servers.plans_modal_game_id.is_some()
+                {
+                    this.shop.game_servers.plans_modal_game_id = None;
+                    cx.notify();
+                    cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.shop.modal.is_some() {
                     this.shop_close_modal(cx);
                     cx.stop_propagation();
@@ -17846,6 +18074,7 @@ impl Render for Root {
             .children(self.sticker_popout_layer(cx))
             .children(self.emoji_popout_layer(cx))
             .children(self.shop_modal(window, cx))
+            .children(self.shop_game_servers_modal_layer(cx))
             .children(self.discover_layers(window, cx))
             .children(self.purchase_modal(window, cx))
             .children(self.tip_layer())
@@ -18057,6 +18286,12 @@ impl Render for Root {
                                                             self.verification_gate() =>
                                                         {
                                                             self.verification_composer(gate, cx)
+                                                        }
+                                                        None if let Some(guild) = self
+                                                            .guild
+                                                            .filter(|g| self.is_lurking_guild(*g)) =>
+                                                        {
+                                                            self.lurker_composer(guild, cx)
                                                         }
                                                         None => self
                                                             .regions
@@ -18493,6 +18728,7 @@ impl Render for Root {
             .children(self.raid_alerts_layer(cx))
             .children(self.nitro_resubscribe_layer(cx))
             .children(self.quest_reward_and_member_popout_layer(cx))
+            .children(self.rest_captcha_layer(cx))
             .children(self.boost_uncancel_layer(cx))
             .children(self.server_subscriptions_layer(cx))
             .children(self.monetization_terms_layer(cx))
@@ -19896,5 +20132,31 @@ mod tests {
             ..dc_state::User::default()
         };
         assert_eq!(super::dm_user_tag(&legacy), "legacy#1234");
+    }
+
+    #[test]
+    fn guild_banner_scroll_dims_banner_and_fades_header() {
+        let top = super::guild_banner_scroll_state(0.0);
+        assert_eq!(top.progress, 0.0);
+        assert_eq!(top.visible_height, 130.0);
+        assert_eq!(top.dim_alpha, 0.0);
+        assert_eq!(top.header_bg_alpha, 0.0);
+
+        let mid = super::guild_banner_scroll_state(40.5);
+        assert!((mid.progress - 0.5).abs() < 0.001);
+        assert!((mid.visible_height - 89.5).abs() < 0.001);
+        assert!((mid.dim_alpha - 0.36).abs() < 0.001);
+        assert!(mid.header_bg_alpha > 0.3 && mid.header_bg_alpha < 0.5);
+
+        let past = super::guild_banner_scroll_state(81.0);
+        assert_eq!(past.progress, 1.0);
+        assert_eq!(past.visible_height, 49.0);
+        assert!((past.dim_alpha - 0.72).abs() < 0.001);
+        assert_eq!(past.header_bg_alpha, 1.0);
+
+        let far = super::guild_banner_scroll_state(200.0);
+        assert_eq!(far.progress, 1.0);
+        assert_eq!(far.visible_height, 0.0);
+        assert_eq!(far.header_bg_alpha, 1.0);
     }
 }
