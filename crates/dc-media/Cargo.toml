@@ -19,6 +19,12 @@ thiserror.workspace = true
 tracing.workspace = true
 zune-jpeg = "0.5"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11 screen capture and enumeration (screen/capture_x11.rs, screen/enumerate_x11.rs): RandR displays,
+# MIT-SHM grabs and the XFixes pointer; libc carries the SysV shared-memory calls MIT-SHM needs.
+libc = "0.2"
+x11rb = { version = "0.13", features = ["randr", "shm", "xfixes"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
 windows = { version = "0.62", features = [
