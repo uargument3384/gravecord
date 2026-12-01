@@ -6,7 +6,7 @@
 //! editor and the toast are in `ui::clips`. What follows module 489496 `yd` (the save), module 419490 (the store's counters and its handling of
 //! `CLIPS_SAVE_CLIP_*` and `CLIPS_LOAD_DIRECTORY_SUCCESS`) and module 596339 (the keybind).
 use super::*;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::net::Update;
 use dc_clips::{Clip, ClipMetadata, SnapshotError, SourceInfo};
 use dc_voice::sound::Output;
@@ -64,7 +64,7 @@ pub(in crate::ui) struct Engine {
     pub last_error: Option<String>,
     /// The account is listed for Clips (Nitro): the settings the recorder gets depend on it.
     listed: std::cell::Cell<bool>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     hook: Option<dc_hotkey::Hook>,
     /// What the engine did, newest last: dispatches, sounds and the texts of the notifications.
     pub trace: Vec<String>,
@@ -508,7 +508,7 @@ impl Root {
             && !self.clips.recording
             && self.clips_enabled()
             && !self.clips.keybind.is_empty();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             if !wanted {
                 if let Some(hook) = self.clips.engine.hook.take() {
@@ -532,7 +532,7 @@ impl Root {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = wanted;
     }
 
