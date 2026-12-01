@@ -50,11 +50,14 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.98.1"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-        run: cargo build --release -p gravecord
+        run: cargo build --release -p gravecord --target-dir target/dist-linux
 
       - name: Package the Linux tarball
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          GRAVECORD_DIST_DIR: ${{ github.workspace }}/gravecord-dist
         run: cargo xtask package-linux
 
       - name: Upload the tarball
