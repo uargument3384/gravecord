@@ -3,6 +3,9 @@ name: build-linux
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -19,7 +22,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libx11-dev libx11-xcb-dev libvulkan-dev libasound2-dev \
             libdbus-1-dev libfontconfig-dev libfreetype-dev libssl-dev \
-            libglib2.0-dev libspeechd-dev libzstd-dev
+            libglib2.0-dev libspeechd-dev libzstd-dev libpulse-dev xz-utils
 
       - name: Install Rust 1.98.1
         run: |
@@ -51,27 +54,106 @@ jobs:
           git checkout -q FETCH_HEAD
           git apply ../../patches/gpui.patch
 
+      - name: Install appimagetool (extracted, no FUSE in the runner)
+        run: |
+          curl -sL -o /tmp/appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool.AppImage
+          cd /tmp && ./appimagetool.AppImage --appimage-extract > /dev/null
+          mkdir -p "$HOME/bin"
+          printf '#!/bin/sh\nexec /tmp/squashfs-root/AppRun "$@"\n' > "$HOME/bin/appimagetool"
+          chmod +x "$HOME/bin/appimagetool"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
       - name: Build gravecord (release)
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          GRAVECORD_UPDATE_REPOSITORY: "https://github.com/uargument3384/gravecord"
         run: cargo build --release -p gravecord --target-dir target/dist-linux
 
-      - name: Package the Linux tarball
+      - name: Test (release profile, reuses the build's artifacts)
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          GRAVECORD_UPDATE_REPOSITORY: "https://github.com/uargument3384/gravecord"
+        run: cargo test --release -p gravecord -p dc-hotkey -p dc-media -p dc-overlay -p dc-detect -p xtask --target-dir target/dist-linux
+
+      # The release seed comes from the GRAVECORD_RELEASE_SEED secret (hex, 64 chars). Without
+      # it package-linux would mint a fresh key in the runner and every installed copy would
+      # refuse the next update, so the step fails loudly instead.
+      - name: Package the Linux builds (tarball folder + AppImage, signed update manifest)
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           GRAVECORD_DIST_DIR: ${{ github.workspace }}/gravecord-dist
-        run: cargo xtask package-linux
+          GRAVECORD_UPDATE_REPOSITORY: "https://github.com/uargument3384/gravecord"
+          GRAVECORD_RELEASE_KEYS: ${{ runner.temp }}/gravecord-release-keys
+          RELEASE_SEED: ${{ secrets.GRAVECORD_RELEASE_SEED }}
+        run: |
+          if [ -z "$RELEASE_SEED" ]; then
+            echo "::error::The GRAVECORD_RELEASE_SEED secret is not set on this repository."
+            exit 1
+          fi
+          mkdir -p "$GRAVECORD_RELEASE_KEYS"
+          printf %s "$RELEASE_SEED" > "$GRAVECORD_RELEASE_KEYS/gravecord-release-ed25519.seed"
+          cargo xtask package-linux --appimage
 
-      - name: Upload the tarball
+      - name: Make the tar.xz and the .deb from the staged folder
+        run: |
+          cd gravecord-dist/linux
+          FOLDER=$(ls -d gravecord-*-x86_64-linux)
+          VERSION=${FOLDER#gravecord-}
+          VERSION=${VERSION%-x86_64-linux}
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          tar -cJf "gravecord-$VERSION-x86_64-linux.tar.xz" "$FOLDER"
+          DEB="gravecord_${VERSION}_amd64"
+          mkdir -p "$DEB/DEBIAN" "$DEB/usr/lib/gravecord" "$DEB/usr/bin" \
+            "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/256x256/apps"
+          cp -a "$FOLDER/gravecord" "$FOLDER/app" "$DEB/usr/lib/gravecord/"
+          printf '#!/bin/sh\nexec /usr/lib/gravecord/gravecord "$@"\n' > "$DEB/usr/bin/gravecord"
+          chmod 755 "$DEB/usr/bin/gravecord"
+          cp "$FOLDER/gravecord.desktop" "$DEB/usr/share/applications/"
+          cp "$FOLDER/gravecord.png" "$DEB/usr/share/icons/hicolor/256x256/apps/"
+          cat > "$DEB/DEBIAN/control" <<EOF
+          Package: gravecord
+          Version: $VERSION
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libasound2t64 | libasound2, libdbus-1-3, libfontconfig1, libglib2.0-0t64 | libglib2.0-0, libpulse0, libspeechd2, libssl3t64 | libssl3, libvulkan1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libzstd1
+          Maintainer: uargument3384 <muse@kakyu0630.xyz>
+          Description: gravecord, a native Discord client (Linux build)
+           A from-scratch Discord desktop client in Rust. This package is the
+           Linux (X11) build of the uargument3384 fork.
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB"
+          ls -la
+
+      - name: Upload the builds as an artifact
         uses: actions/upload-artifact@v4
         with:
           name: gravecord-linux
           path: gravecord-dist/linux/
           if-no-files-found: error
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd gravecord-dist/linux
+          TAG="v$VERSION"
+          ASSETS="gravecord-$VERSION-x86_64-linux.tar.xz gravecord_${VERSION}_amd64.deb gravecord-$VERSION-x86_64.AppImage"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" $ASSETS --clobber
+          else
+            gh release create "$TAG" --title "gravecord $VERSION (Linux)" \
+              --notes "Linux (X11) build of the fork: global keybinds, tray, screen share with system audio, game overlay, and a working updater fed by these releases. Assets: tar.xz (install with its install.sh; this is the install the updater can update), .deb, AppImage." \
+              $ASSETS
+          fi
 
       - name: Save cargo download cache
         if: always()
