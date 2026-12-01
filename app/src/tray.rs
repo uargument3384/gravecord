@@ -2,12 +2,19 @@
 use crate::{branding::IconSet, net::Update};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+use linux::Binding;
+#[cfg(windows)]
+use windows::Binding;
+
 /// Whether this platform has a tray icon. Without one the window is never hidden to it: closing the main window quits
 /// and `--start-minimized` opens the window as usual.
-pub const AVAILABLE: bool = cfg!(windows);
+pub const AVAILABLE: bool = cfg!(any(windows, target_os = "linux"));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
@@ -190,57 +197,94 @@ impl State {
 }
 
 /// Wait before attaching again after the window could not be hooked.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const ATTACH_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Runtime {
     capture: bool,
     state: State,
     observed: Option<State>,
-    #[cfg(windows)]
-    binding: Option<windows::Binding>,
+    #[cfg(any(windows, target_os = "linux"))]
+    binding: Option<Binding>,
     /// When a failed attach may be tried again; `attach` is called from render and must not retry every frame.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     attach_after: Option<std::time::Instant>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     sender: UnboundedSender<Update>,
+    /// Linux close-to-tray: the state and tray presence the window's should-close callback reads, mirrored from
+    /// `state` and `binding` because the callback outlives any one render.
+    #[cfg(target_os = "linux")]
+    close_mirror: std::rc::Rc<std::cell::Cell<(State, bool)>>,
+    #[cfg(target_os = "linux")]
+    close_hooked: bool,
 }
 impl Runtime {
     pub fn new(sender: UnboundedSender<Update>) -> Self {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = sender;
         Self {
             capture: crate::storage::is_capture_run(),
             state: State::default(),
             observed: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             binding: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             attach_after: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             sender,
+            #[cfg(target_os = "linux")]
+            close_mirror: std::rc::Rc::new(std::cell::Cell::new((State::default(), false))),
+            #[cfg(target_os = "linux")]
+            close_hooked: false,
         }
     }
     pub fn attach(&mut self, window: &gpui::Window) {
         if self.capture {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.binding.is_none()
             && self
                 .attach_after
                 .is_none_or(|after| std::time::Instant::now() >= after)
         {
-            self.binding = windows::Binding::new(window, self.sender.clone(), self.state);
+            self.binding = Binding::new(window, self.sender.clone(), self.state);
             self.attach_after = self
                 .binding
                 .is_none()
                 .then(|| std::time::Instant::now() + ATTACH_RETRY);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = window;
+        #[cfg(target_os = "linux")]
+        self.close_mirror
+            .set((self.state, self.binding.is_some()));
     }
-    #[cfg_attr(not(windows), allow(clippy::needless_return))]
+
+    /// Linux: closing the main window minimizes it into the tray while the state says to hide on close, the
+    /// counterpart of the Windows binding intercepting `WM_CLOSE` in its subclass. Registered once; the
+    /// callback reads the mirrored state, so a settings change applies without re-registering.
+    #[cfg(target_os = "linux")]
+    pub fn hook_close(&mut self, window: &gpui::Window, cx: &gpui::App) {
+        if self.close_hooked || self.capture {
+            return;
+        }
+        self.close_hooked = true;
+        let mirror = self.close_mirror.clone();
+        window.on_window_should_close(cx, move |window, _cx| {
+            let (state, present) = mirror.get();
+            if state.hide_on_close(present) {
+                window.minimize_window();
+                false
+            } else {
+                true
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn hook_close(&mut self, _window: &gpui::Window, _cx: &gpui::App) {}
+
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(clippy::needless_return))]
     pub fn refresh(&mut self, state: State) {
         self.state = state;
         if self.capture {
@@ -250,7 +294,17 @@ impl Runtime {
             }
             return;
         }
-        #[cfg(windows)]
+        #[cfg(target_os = "linux")]
+        {
+            // A service that ended on its own (the session bus went away) is dropped here; `attach` retries
+            // it on the backoff instead of refreshing a dead icon forever.
+            if self.binding.as_ref().is_some_and(Binding::is_closed) {
+                self.binding = None;
+                self.attach_after = Some(std::time::Instant::now() + ATTACH_RETRY);
+            }
+            self.close_mirror.set((state, self.binding.is_some()));
+        }
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(binding) = &self.binding {
             binding.refresh(state);
         }

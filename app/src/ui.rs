@@ -16504,6 +16504,7 @@ impl Render for Root {
             self.refresh_notification_badge_soon(cx);
         }
         self.tray_runtime.attach(window);
+        self.tray_runtime.hook_close(window, cx);
         self.restore_slowmode_draft(cx);
         set_saturation(self.saturation_factor());
         // The composer styles typed markdown unless the legacy input is on or the preview is off (module 814390).
