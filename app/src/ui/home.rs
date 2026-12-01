@@ -101,9 +101,14 @@ impl Root {
         if channel != self.channel {
             super::motion::arrival::clear();
             super::motion::reactions::clear();
+            self.picker = None;
+            self.plus_menu = false;
         }
         self.guild = None;
         self.channel = channel;
+        if channel.is_some() {
+            self.keys.pending_composer_focus = true;
+        }
         if !same_channel {
             self.pins_loading_more = false;
         }
@@ -441,8 +446,11 @@ impl Root {
                 .pt(px(1.))
                 .pl(px(9.))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_home(Some(id));
+                    if this.composer_reachable() {
+                        this.focus_composer(window, cx);
+                    }
                     cx.notify();
                 }))
                 .children(look.pill.then(|| unread_pill(look.dimmed)))

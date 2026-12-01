@@ -23,6 +23,20 @@ pub use upload::Progress;
 /// The connection a WebSocket of [`chromium::websocket`] runs on.
 pub use wreq::Upgraded;
 
+/// Solved CAPTCHA challenge headers sent alongside retried authenticated REST requests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CaptchaHeaders {
+    pub key: String,
+    pub rqtoken: Option<String>,
+    pub session_id: Option<String>,
+}
+
+impl std::fmt::Debug for CaptchaHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaptchaHeaders(<redacted>)")
+    }
+}
+
 /// The answer of [`Client::fetch_public_timed`].
 #[derive(Debug)]
 pub struct PublicFetch {
@@ -636,6 +650,7 @@ impl Client {
         route: &str,
         body: Option<&Value>,
         context: Option<&str>,
+        captcha: Option<&CaptchaHeaders>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
         let url = format!("{}{route}", self.api_base);
@@ -647,6 +662,15 @@ impl Client {
         } else {
             self.api_request(method.clone(), &url, None)
         };
+        if let Some(captcha) = captcha {
+            request = request.header("x-captcha-key", &captcha.key);
+            if let Some(rqtoken) = &captcha.rqtoken {
+                request = request.header("x-captcha-rqtoken", rqtoken);
+            }
+            if let Some(session_id) = &captcha.session_id {
+                request = request.header("x-captcha-session-id", session_id);
+            }
+        }
         if let Some(context) = context {
             request = request.header("x-context-properties", context);
         }
@@ -669,7 +693,18 @@ impl Client {
         route: &str,
         body: Option<&Value>,
     ) -> Result<Value, Error> {
-        self.request_in(method, route, body, None).await
+        self.request_in(method, route, body, None, None).await
+    }
+
+    pub async fn request_with_captcha(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Value>,
+        captcha: &CaptchaHeaders,
+    ) -> Result<Value, Error> {
+        self.request_in(method, route, body, None, Some(captcha))
+            .await
     }
 
     /// [`Client::request`] with `X-Context-Properties`: the base64 JSON of the request's `context` (module 620632
@@ -683,7 +718,8 @@ impl Client {
         context: &Value,
     ) -> Result<Value, Error> {
         let encoded = context_properties(context);
-        self.request_in(method, route, body, Some(&encoded)).await
+        self.request_in(method, route, body, Some(&encoded), None)
+            .await
     }
 
     async fn request_in(
@@ -692,12 +728,13 @@ impl Client {
         route: &str,
         body: Option<&Value>,
         context: Option<&str>,
+        captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
             let asked = std::time::Instant::now();
-            let response = self.send(&method, route, body, context).await?;
+            let response = self.send(&method, route, body, context, captcha).await?;
             let status = response.status();
             let content_type = content_type(response.headers());
             debug!("{method} {}: {status}", log_path(route));
@@ -2246,5 +2283,60 @@ mod tests {
         let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
         assert!(client.reset_pool());
         assert!(!client.reset_pool());
+    }
+
+    #[tokio::test]
+    async fn request_with_captcha_sends_captcha_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let captcha = CaptchaHeaders {
+            key: "SECRET_CAPTCHA_TOKEN".to_owned(),
+            rqtoken: Some("SECRET_RQTOKEN".to_owned()),
+            session_id: Some("SECRET_SESSION".to_owned()),
+        };
+        assert_eq!(format!("{captcha:?}"), "CaptchaHeaders(<redacted>)");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = captured.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *seen.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+            let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}";
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let value = client
+            .request_with_captcha(
+                Method::POST,
+                "/quests/42/claim-reward",
+                Some(&serde_json::json!({"platform": 0})),
+                &captcha,
+            )
+            .await
+            .expect("captcha retry succeeds");
+        assert_eq!(value["ok"], serde_json::json!(true));
+        server.await.unwrap();
+
+        let raw_headers = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(raw_headers.contains("x-captcha-key: secret_captcha_token"));
+        assert!(raw_headers.contains("x-captcha-rqtoken: secret_rqtoken"));
+        assert!(raw_headers.contains("x-captcha-session-id: secret_session"));
     }
 }

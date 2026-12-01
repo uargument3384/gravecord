@@ -542,8 +542,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.shop.wishlist_open = false;
-        self.shop.menu_open = None;
-        self.shop.pointer_in = None;
+        self.shop.close_menu();
         self.shop.modal = None;
         self.shop.tab = Tab::Featured;
         self.shop.game_shop = Some(View {
@@ -658,7 +657,11 @@ impl Root {
                     .gap(px(8.))
                     .cursor_pointer()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.shop_pointer(Menu::GameShops, *hovered, cx);
+                        this.shop_pointer(Menu::GameShops, false, *hovered, cx);
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shop.toggle_menu(Menu::GameShops);
+                        cx.notify();
                     }))
                     .child(
                         div()
@@ -794,17 +797,23 @@ impl Root {
             gpui::deferred(
                 div()
                     .id("shop-menu")
+                    .occlude()
                     .absolute()
-                    .top(px(HEADER - 2.))
+                    .top(px(HEADER - 4.))
                     .left(px(89.))
-                    .pt(px(4.))
+                    .pt(px(6.))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.shop_pointer(Menu::GameShops, *hovered, cx);
+                        this.shop_pointer(Menu::GameShops, true, *hovered, cx);
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if this.shop.pointer_in_trigger != Some(Menu::GameShops) {
+                            this.shop.close_menu();
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
                             .parity("shop-menu")
-                            .occlude()
                             .min_w(px(150.))
                             .p(px(8.))
                             .rounded(px(8.))

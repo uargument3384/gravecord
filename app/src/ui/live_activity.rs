@@ -203,10 +203,39 @@ pub(super) struct DistributorOption {
 /// Resolves all available Play-on-Distributor storefronts in priority order (module 607781):
 /// 1. `xbox_game_pass` -> `"Play with Xbox Game Pass"` (`s7+3um`) / menu `"Xbox Game Pass"` (`QpN/Iz`)
 /// 2. `steam` -> `"Get on Steam"` (`L1N2gh`) / menu `"Steam"` (`FsANs4`)
-pub(super) fn distributor_options(application: &Value) -> Vec<DistributorOption> {
-    let Some(skus) = application["third_party_skus"].as_array() else {
-        return Vec::new();
+///
+/// Prefers `game_record["third_party_skus"]` (`GET /games?game_ids=...`), falls back to
+/// `application["third_party_skus"]` (`GET /applications/public?...`), and also accepts a Steam
+/// storefront URL (`category == 13` / `store.steampowered.com/app/`) from `game_record["websites"]`.
+pub(super) fn distributor_options(
+    game_record: Option<&Value>,
+    application: Option<&Value>,
+) -> Vec<DistributorOption> {
+    let find_sku = |dist: &str| -> Option<String> {
+        for source in [game_record, application].into_iter().flatten() {
+            if let Some(skus) = source["third_party_skus"].as_array()
+                && let Some(sku) = skus
+                    .iter()
+                    .find(|s| s["distributor"].as_str().is_some_and(|d| d.eq_ignore_ascii_case(dist)))
+                && let Some(id) = field(sku, "id").or_else(|| field(sku, "sku"))
+            {
+                return Some(id.to_owned());
+            }
+        }
+        None
     };
+    let steam_website_url = || -> Option<String> {
+        let sites = game_record?["websites"].as_array()?;
+        sites.iter().find_map(|site| {
+            let url = site["url"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            if site["category"].as_u64() == Some(13) || url.contains("store.steampowered.com/app/") {
+                Some(url.to_owned())
+            } else {
+                None
+            }
+        })
+    };
+
     let mut out = Vec::new();
     for (dist, single_key, menu_key, icon_name) in [
         (
@@ -217,15 +246,19 @@ pub(super) fn distributor_options(application: &Value) -> Vec<DistributorOption>
         ),
         ("steam", "L1N2gh", "FsANs4", "activity_steam"),
     ] {
-        if let Some(sku) = skus.iter().find(|s| s["distributor"] == dist)
-            && let Some(id) = field(sku, "id").or_else(|| field(sku, "sku"))
-        {
-            let encoded = component(id);
-            let url = if dist == "xbox_game_pass" {
-                format!("https://www.xbox.com/games/store/title/{encoded}?ocid=discord7937464")
+        let url = if let Some(id) = find_sku(dist) {
+            let encoded = component(&id);
+            if dist == "xbox_game_pass" {
+                Some(format!("https://www.xbox.com/games/store/title/{encoded}?ocid=discord7937464"))
             } else {
-                format!("https://store.steampowered.com/app/{encoded}")
-            };
+                Some(format!("https://store.steampowered.com/app/{encoded}"))
+            }
+        } else if dist == "steam" {
+            steam_website_url()
+        } else {
+            None
+        };
+        if let Some(url) = url {
             out.push(DistributorOption {
                 distributor: dist,
                 single_label: dc_intl::t(single_key).to_owned(),
@@ -238,9 +271,21 @@ pub(super) fn distributor_options(application: &Value) -> Vec<DistributorOption>
     out
 }
 
+pub(super) fn card_distributors(
+    own: bool,
+    game_record: Option<&Value>,
+    application: Option<&Value>,
+) -> Vec<DistributorOption> {
+    if own {
+        Vec::new()
+    } else {
+        distributor_options(game_record, application)
+    }
+}
+
 #[cfg(test)]
 fn steam_url(application: &Value) -> Option<String> {
-    distributor_options(application)
+    distributor_options(None, Some(application))
         .into_iter()
         .find(|d| d.distributor == "steam")
         .map(|d| d.url)
@@ -386,8 +431,8 @@ impl Root {
             .filter_map(|user| self.stores.presence.get(user, self.guild))
             .flat_map(|presence| presence.visible_activities().into_iter().cloned())
             .collect();
-        // A game's record tells whether its card's menu offers View Game Profile.
-        for activity in activities.iter().filter(|activity| activity["type"] == 0) {
+        // A game's record tells whether its card's menu offers View Game Profile and storefront links.
+        for activity in &activities {
             if let Some(app) = activity["application_id"].as_str() {
                 self.request_game_record(app);
             }
@@ -701,6 +746,7 @@ impl Root {
                     pick.iter().any(|(shown, buttons)| *shown == index && !buttons)
                 });
                 let app_id = field(activity, "application_id");
+                let game_record = app_id.and_then(|id| self.game_record(id));
                 let application = app_id
                     .and_then(|id| self.fetched.get(&format!("presence-app:{id}")))
                     .and_then(|a| a.as_array())
@@ -1003,82 +1049,88 @@ impl Root {
                 }
                 let mut actions: Option<AnyElement> = None;
                 let buttons = activity["buttons"].as_array().filter(|b| !b.is_empty());
-                if let Some(buttons) = buttons {
-                    let buttons = buttons
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(button_index, label)| {
-                            // 802880 `tc`: a Crunchyroll activity's buttons read Watch (`I6JG46`).
-                            let label = if platform_presence::is_crunchyroll(activity) {
-                                dc_intl::t("I6JG46").to_owned()
-                            } else {
-                                label.as_str()?.to_owned()
-                            };
-                            let activity_right_click = activity.clone();
-                            let activity = activity.clone();
-                            Some(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "activity-button-{user}-{index}-{button_index}-{large}"
-                                    )))
-                                    .when(!large, |this| this.w_full())
-                                    .px(px(12.))
-                                    .h(px(32.))
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(color("--control-secondary-border-default"))
-                                    .bg(color("--control-secondary-background-default"))
-                                    .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(strong)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.live_button_clicked(user, &activity, button_index, cx);
-                                    }))
-                                    .on_mouse_up(
-                                        gpui::MouseButton::Right,
-                                        cx.listener({
-                                            let activity = activity_right_click.clone();
-                                            move |this, _, _, cx| {
-                                                if super::plugin_hooks::copy_status_urls::on() {
-                                                    cx.stop_propagation();
-                                                    this.live_button_right_clicked(
-                                                        user,
-                                                        &activity,
-                                                        button_index,
-                                                        cx,
-                                                    );
-                                                }
-                                            }
-                                        }),
-                                    )
-                                    .child(label),
-                            )
-                        });
-                    actions = Some(
-                        div()
-                            .flex()
-                            .when(!large, |this| this.flex_col())
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .children(buttons)
-                            .into_any_element(),
-                    );
-                } else if !application
-                    .map(distributor_options)
-                    .unwrap_or_default()
-                    .is_empty()
+                let distributors = card_distributors(own, game_record.as_ref(), application);
+                let cloud_play_app =
+                    application.and_then(|a| cloud_play_launch_app_id(a, "en-US"));
+                if buttons.is_some()
+                    || !distributors.is_empty()
                     || connect_url.is_some()
-                    || application.and_then(|a| cloud_play_launch_app_id(a, "en-US")).is_some()
+                    || cloud_play_app.is_some()
                 {
-                    let distributors = application.map(distributor_options).unwrap_or_default();
-                    let cloud_play_app = application.and_then(|a| cloud_play_launch_app_id(a, "en-US"));
                     let mut stack = div().flex().flex_col().gap(px(8.));
+                    if let Some(buttons) = buttons {
+                        let buttons = buttons
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(button_index, label)| {
+                                // 802880 `tc`: a Crunchyroll activity's buttons read Watch (`I6JG46`).
+                                let label = if platform_presence::is_crunchyroll(activity) {
+                                    dc_intl::t("I6JG46").to_owned()
+                                } else {
+                                    label.as_str()?.to_owned()
+                                };
+                                let activity_right_click = activity.clone();
+                                let activity = activity.clone();
+                                Some(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "activity-button-{user}-{index}-{button_index}-{large}"
+                                        )))
+                                        .when(!large, |this| this.w_full())
+                                        .px(px(12.))
+                                        .h(px(32.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(color("--control-secondary-border-default"))
+                                        .bg(color("--control-secondary-background-default"))
+                                        .hover(|s| {
+                                            s.bg(color("--control-secondary-background-hover"))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(strong)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.live_button_clicked(
+                                                user,
+                                                &activity,
+                                                button_index,
+                                                cx,
+                                            );
+                                        }))
+                                        .on_mouse_up(
+                                            gpui::MouseButton::Right,
+                                            cx.listener({
+                                                let activity = activity_right_click.clone();
+                                                move |this, _, _, cx| {
+                                                    if super::plugin_hooks::copy_status_urls::on() {
+                                                        cx.stop_propagation();
+                                                        this.live_button_right_clicked(
+                                                            user,
+                                                            &activity,
+                                                            button_index,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                        )
+                                        .child(label),
+                                )
+                            });
+                        stack = stack.child(
+                            div()
+                                .flex()
+                                .when(!large, |this| this.flex_col())
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(buttons),
+                        );
+                    }
                     // Module 985629 (`CloudPlayCtaButton`): "Try Game" (`jaYS/h`) with top tooltip `JVwWva`.
                     if let Some(cp_app_id) = cloud_play_app {
                         let cp_btn = div()
@@ -2188,7 +2240,7 @@ mod tests {
                 {"distributor": "xbox_game_pass", "id": "9NBLGGH2JHXJ"}
             ]
         });
-        let opts = distributor_options(&app);
+        let opts = distributor_options(None, Some(&app));
         assert_eq!(opts.len(), 2);
         // Priority order: Xbox Game Pass before Steam.
         assert_eq!(opts[0].distributor, "xbox_game_pass");
@@ -2198,6 +2250,27 @@ mod tests {
         );
         assert_eq!(opts[1].distributor, "steam");
         assert_eq!(opts[1].url, "https://store.steampowered.com/app/730");
+
+        // Resolves Steam CTA from GameRecord third_party_skus or websites category 13 when application lacks it,
+        // and hides it on own activity cards.
+        let game_rec_sku = json!({
+            "third_party_skus": [{"distributor": "steam", "id": "3219630"}]
+        });
+        let rec_opts = card_distributors(false, Some(&game_rec_sku), Some(&json!({})));
+        assert_eq!(rec_opts.len(), 1);
+        assert_eq!(rec_opts[0].single_label, "Get on Steam");
+        assert_eq!(rec_opts[0].url, "https://store.steampowered.com/app/3219630");
+        assert!(card_distributors(true, Some(&game_rec_sku), Some(&json!({}))).is_empty());
+
+        let game_rec_site = json!({
+            "websites": [{"category": 13, "url": "https://store.steampowered.com/app/3219630/Halloween/"}]
+        });
+        let site_opts = distributor_options(Some(&game_rec_site), None);
+        assert_eq!(site_opts.len(), 1);
+        assert_eq!(
+            site_opts[0].url,
+            "https://store.steampowered.com/app/3219630/Halloween/"
+        );
     }
 
     #[test]

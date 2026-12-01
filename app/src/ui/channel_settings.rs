@@ -1687,15 +1687,12 @@ impl Root {
                 title: delete_title.into(),
                 subtitle: Some(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .child("Are you sure you want to delete\u{a0}")
-                        .child(
-                            div()
-                                .font_weight(FontWeight(600.))
-                                .child(format!("#{name}")),
-                        )
-                        .child("? This cannot be undone.")
+                        .w_full()
+                        .child(super::bold_message(
+                            "a6Gz9J",
+                            &[("channelName", dc_intl::Arg::Str(format!("#{name}").into()))],
+                            FontWeight(600.),
+                        ))
                         .into_any_element(),
                 ),
                 body: None,

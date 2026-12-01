@@ -12,6 +12,7 @@ pub(in crate::ui) mod collections;
 pub(super) mod data;
 mod editor_wishlist;
 mod featured;
+mod game_servers;
 pub(crate) mod game_server_success;
 pub(in crate::ui) mod game_shop;
 pub(crate) mod gift_cta;
@@ -47,6 +48,7 @@ pub(super) enum Tab {
     Featured,
     Browse,
     Orbs,
+    GameServers,
 }
 
 /// The hover menus of the header and the balance popout.
@@ -68,7 +70,9 @@ pub(super) struct State {
     /// closes 100 ms after the pointer arrives or leaves (`useHoverDelay(100, 100)` of module 971458); the
     /// balance popout opens by click.
     pub menu_open: Option<Menu>,
-    pub pointer_in: Option<Menu>,
+    pub pointer_in_trigger: Option<Menu>,
+    pub pointer_in_menu: Option<Menu>,
+    pub menu_seq: u64,
     /// The Game Shops menu: the storefronts that list themselves in the navigation and their applications.
     pub game_shops: Vec<data::GameShop>,
     pub storefront_apps: Vec<String>,
@@ -166,6 +170,78 @@ pub(super) struct State {
     pub owned_skus: HashSet<String>,
     /// Scroll handle for the Browse tab floating filter panel.
     pub filter_scroll: ScrollHandle,
+    pub game_servers: game_servers::GameServersState,
+}
+
+impl State {
+    pub(super) fn pointer_has_menu(&self, menu: Menu) -> bool {
+        self.pointer_in_trigger == Some(menu) || self.pointer_in_menu == Some(menu)
+    }
+
+    pub(super) fn close_menu(&mut self) {
+        self.menu_open = None;
+        self.pointer_in_trigger = None;
+        self.pointer_in_menu = None;
+        self.menu_seq = self.menu_seq.wrapping_add(1);
+    }
+
+    pub(super) fn toggle_menu(&mut self, menu: Menu) {
+        self.menu_seq = self.menu_seq.wrapping_add(1);
+        if self.menu_open == Some(menu) {
+            self.menu_open = None;
+            self.pointer_in_menu = None;
+        } else {
+            self.menu_open = Some(menu);
+            self.pointer_in_menu = None;
+        }
+    }
+
+    pub(super) fn pointer_update(
+        &mut self,
+        menu: Menu,
+        from_menu: bool,
+        inside: bool,
+    ) -> Option<u64> {
+        let slot = if from_menu {
+            &mut self.pointer_in_menu
+        } else {
+            &mut self.pointer_in_trigger
+        };
+        let changed = if inside {
+            let prev = *slot;
+            *slot = Some(menu);
+            prev != Some(menu) || self.menu_open != Some(menu)
+        } else if *slot == Some(menu) {
+            *slot = None;
+            true
+        } else {
+            false
+        };
+        if !changed {
+            return None;
+        }
+        self.menu_seq = self.menu_seq.wrapping_add(1);
+        Some(self.menu_seq)
+    }
+
+    pub(super) fn apply_menu_timer(&mut self, seq: u64, menu: Menu, inside: bool) -> bool {
+        if seq != self.menu_seq {
+            return false;
+        }
+        if inside {
+            if self.pointer_has_menu(menu) && self.menu_open != Some(menu) {
+                self.menu_open = Some(menu);
+                return true;
+            }
+        } else if self.pointer_in_trigger.is_none()
+            && self.pointer_in_menu.is_none()
+            && self.menu_open.is_some_and(|open| open == menu || open != Menu::Balance)
+        {
+            self.menu_open = None;
+            return true;
+        }
+        false
+    }
 }
 
 /// Visual gradient theme for `CollectiblesShopNagbar` (module 814124).
@@ -188,7 +264,7 @@ pub(super) struct ShopNagbar {
 
 /// Module 814124: whether the Shop nagbar should render for the current Shop sub-surface.
 pub(super) fn shop_nagbar_visible(tab: Tab, in_game_shop: bool, wishlist_open: bool) -> bool {
-    tab != Tab::Orbs && !in_game_shop && !wishlist_open
+    !matches!(tab, Tab::Orbs | Tab::GameServers) && !in_game_shop && !wishlist_open
 }
 
 /// Origin of the Shop load error view (module 599062 `A`: `SHOP_PAGE = 0`, `GIFT_MODAL = 1`).
@@ -292,12 +368,13 @@ impl Root {
         self.shop.tab = tab;
         self.shop.game_shop = None;
         self.shop.wishlist_open = false;
-        self.shop.menu_open = None;
-        self.shop.pointer_in = None;
+        self.shop.close_menu();
         self.shop.modal = None;
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
         if tab == Tab::Browse {
             self.shop_browse_enter();
+        } else if tab == Tab::GameServers {
+            self.shop_game_servers_enter();
         }
         cx.notify();
     }
@@ -460,6 +537,10 @@ impl Root {
                     .to_owned();
                 self.put_app_toast(msg, false, cx);
             }
+            cx.notify();
+            return;
+        }
+        if self.shop_game_servers_fetched(key, &body, cx) {
             cx.notify();
             return;
         }
@@ -975,6 +1056,7 @@ impl Root {
             Tab::Featured => "shop:home",
             Tab::Orbs => "shop:orbs",
             Tab::Browse => "shop:collections:0",
+            Tab::GameServers => "shop:gameservers:catalog",
         };
         let has_load_error = self.shop.load_error.is_some()
             || (self.fetch_failures.contains_key(active_key)
@@ -989,6 +1071,7 @@ impl Root {
                 Tab::Featured => self.shop_featured(false, window, cx),
                 Tab::Orbs => self.shop_featured(true, window, cx),
                 Tab::Browse => self.shop_browse(window, cx),
+                Tab::GameServers => self.shop_game_servers(window, cx),
             }
         };
         let scroller = div()
@@ -1294,10 +1377,10 @@ impl Root {
             "featured" => Some(Tab::Featured),
             "browse" => Some(Tab::Browse),
             "orbs" => Some(Tab::Orbs),
+            "game-servers" => Some(Tab::GameServers),
             _ => None,
         };
         let beta = id == "game-servers";
-        // Game Servers leads to a tab that is not built: it neither takes a click nor underlines on hover.
         let live = tab.is_some() || menu.is_some();
         div()
             .id(SharedString::from(format!("shop-nav-{id}")))
@@ -1345,12 +1428,15 @@ impl Root {
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if let Some(menu) = menu {
-                    this.shop_pointer(menu, *hovered, cx);
+                    this.shop_pointer(menu, false, *hovered, cx);
                 }
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(tab) = tab {
                     this.shop_set_tab(tab, cx);
+                } else if let Some(menu) = menu {
+                    this.shop.toggle_menu(menu);
+                    cx.notify();
                 }
             }))
     }
@@ -1463,7 +1549,7 @@ impl Root {
             .cursor_pointer()
             .hover(|pill| pill.bg(color("--background-mod-strong")))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.shop.menu_open = None;
+                this.shop.close_menu();
                 this.toggle_orb_wallet(cx);
             }))
             .child(icon("shop_orb_18", 20., "--text-default"))
@@ -1491,7 +1577,7 @@ impl Root {
         options.push(NavOption {
             id: "game-servers",
             label: "Game Servers",
-            tab: None,
+            tab: Some(Tab::GameServers),
             menu: None,
             width: 148.70,
         });
@@ -1512,26 +1598,24 @@ impl Root {
         (options[..=last].to_vec(), overflow)
     }
 
-    /// The pointer arrives in or leaves a menu's entry or popout: 100 ms later the menu opens or closes if the
-    /// pointer is still there or still gone.
-    fn shop_pointer(&mut self, menu: Menu, inside: bool, cx: &mut Context<Self>) {
-        if inside {
-            self.shop.pointer_in = Some(menu);
-        } else if self.shop.pointer_in == Some(menu) {
-            self.shop.pointer_in = None;
-        }
+    /// The pointer arrives in or leaves a menu's trigger or popout: 100 ms later the menu opens or closes if the
+    /// pointer is still there or has left both surfaces.
+    pub(super) fn shop_pointer(
+        &mut self,
+        menu: Menu,
+        from_menu: bool,
+        inside: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(seq) = self.shop.pointer_update(menu, from_menu, inside) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(100))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if inside {
-                    if this.shop.pointer_in == Some(menu) && this.shop.menu_open != Some(menu) {
-                        this.shop.menu_open = Some(menu);
-                        cx.notify();
-                    }
-                } else if this.shop.pointer_in.is_none() && this.shop.menu_open == Some(menu) {
-                    this.shop.menu_open = None;
+                if this.shop.apply_menu_timer(seq, menu, inside) {
                     cx.notify();
                 }
             });
@@ -1611,15 +1695,13 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    // A Game Shops row opens that game's storefront page; Game Servers has its own tab, which is not
-                    // built, so that row neither highlights nor takes a click.
+                    // A Game Shops row opens that game's storefront page; Game Servers opens Tab::GameServers.
                     .when(tab.is_some() || game.is_some(), |row| {
                         row.cursor_pointer()
                             .hover(|row| row.bg(color("--background-mod-subtle")))
                             .on_click(cx.listener(move |this, _, _, cx| match &game {
                                 Some(app) => {
-                                    this.shop.menu_open = None;
-                                    this.shop.pointer_in = None;
+                                    this.shop.close_menu();
                                     this.shop_open_game_shop(app, 0, cx);
                                 }
                                 None => this.shop_menu_choose(menu, &label, tab, cx),
@@ -1641,17 +1723,23 @@ impl Root {
             deferred(
                 div()
                     .id("shop-menu")
+                    .occlude()
                     .absolute()
-                    .top(px(HEADER - 2.))
+                    .top(px(HEADER - 4.))
                     .left(px(left))
-                    .pt(px(4.))
+                    .pt(px(6.))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.shop_pointer(menu, *hovered, cx);
+                        this.shop_pointer(menu, true, *hovered, cx);
+                    }))
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                        if this.shop.pointer_in_trigger != Some(menu) {
+                            this.shop.close_menu();
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
                             .parity("shop-menu")
-                            .occlude()
                             .min_w(px(150.))
                             .p(px(8.))
                             .rounded(px(8.))
@@ -1690,8 +1778,7 @@ impl Root {
         tab: Option<Tab>,
         cx: &mut Context<Self>,
     ) {
-        self.shop.menu_open = None;
-        self.shop.pointer_in = None;
+        self.shop.close_menu();
         if menu == Menu::Browse {
             let kind = match label {
                 "Avatar Decorations" => Some("AVATAR_DECORATION"),
@@ -1765,7 +1852,7 @@ impl Root {
                                 .justify_center()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.shop.menu_open = None;
+                                    this.shop.close_menu();
                                     this.open_quests(cx);
                                 }))
                                 .child(
@@ -1782,8 +1869,7 @@ impl Root {
     /// The heart button opens `FullProfileModal` for the current user directly on `Tab::Wishlist` (module 685491).
     fn shop_open_wishlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shop.wishlist_open = false;
-        self.shop.menu_open = None;
-        self.shop.pointer_in = None;
+        self.shop.close_menu();
         self.shop.modal = None;
         let order = self.shop.wishlist_order.clone();
         self.shop_need_products(&order);
@@ -1954,9 +2040,73 @@ mod nagbar_tests {
         assert!(shop_nagbar_visible(Tab::Featured, false, false));
         assert!(shop_nagbar_visible(Tab::Browse, false, false));
         assert!(!shop_nagbar_visible(Tab::Orbs, false, false));
+        assert!(!shop_nagbar_visible(Tab::GameServers, false, false));
         assert!(!shop_nagbar_visible(Tab::Featured, true, false));
         assert!(!shop_nagbar_visible(Tab::Featured, false, true));
         assert_eq!(dc_intl::t("WQdkbb"), "Terms apply.");
         assert!(!dc_intl::t("WAI6xu").is_empty());
+    }
+
+    #[test]
+    fn menu_hover_stays_open_across_trigger_and_popout_and_invalidates_stale_timers() {
+        let mut state = State::default();
+        // Hover GameShops trigger -> opens after timer fires.
+        let open_seq = state
+            .pointer_update(Menu::GameShops, false, true)
+            .expect("trigger enter schedules open timer");
+        assert!(state.apply_menu_timer(open_seq, Menu::GameShops, true));
+        assert_eq!(state.menu_open, Some(Menu::GameShops));
+
+        // Move into overlap / popout, then leave trigger: menu remains open.
+        let _menu_seq = state
+            .pointer_update(Menu::GameShops, true, true)
+            .expect("menu enter updates state");
+        let leave_trigger_seq = state
+            .pointer_update(Menu::GameShops, false, false)
+            .expect("trigger leave schedules timer");
+        assert!(!state.apply_menu_timer(leave_trigger_seq, Menu::GameShops, false));
+        assert_eq!(state.menu_open, Some(Menu::GameShops));
+
+        // Move back up to trigger and leave popout: menu remains open.
+        let _reenter_trigger = state.pointer_update(Menu::GameShops, false, true);
+        let leave_menu_seq = state
+            .pointer_update(Menu::GameShops, true, false)
+            .expect("menu leave schedules timer");
+        assert!(!state.apply_menu_timer(leave_menu_seq, Menu::GameShops, false));
+        assert_eq!(state.menu_open, Some(Menu::GameShops));
+
+        // Start leaving trigger, then immediately enter popout before timer fires:
+        // stale timer seq is invalidated.
+        let stale_leave_seq = state
+            .pointer_update(Menu::GameShops, false, false)
+            .expect("leaving trigger schedules timer");
+        let _reenter_menu_seq = state
+            .pointer_update(Menu::GameShops, true, true)
+            .expect("entering menu bumps menu_seq");
+        assert!(!state.apply_menu_timer(stale_leave_seq, Menu::GameShops, false));
+        assert_eq!(state.menu_open, Some(Menu::GameShops));
+
+        // Leave popout completely -> closes after timer.
+        let final_leave_seq = state
+            .pointer_update(Menu::GameShops, true, false)
+            .expect("leaving menu when trigger empty schedules close");
+        assert!(state.apply_menu_timer(final_leave_seq, Menu::GameShops, false));
+        assert_eq!(state.menu_open, None);
+    }
+
+    #[test]
+    fn menu_click_toggle_opens_and_closes_and_cancels_pending_timer() {
+        let mut state = State::default();
+        let hover_seq = state
+            .pointer_update(Menu::GameShops, false, true)
+            .expect("hover trigger schedules timer");
+        state.toggle_menu(Menu::GameShops);
+        assert_eq!(state.menu_open, Some(Menu::GameShops));
+        // Stale hover timer from before the click is ignored.
+        assert!(!state.apply_menu_timer(hover_seq, Menu::GameShops, true));
+
+        // Second click toggles closed immediately.
+        state.toggle_menu(Menu::GameShops);
+        assert_eq!(state.menu_open, None);
     }
 }

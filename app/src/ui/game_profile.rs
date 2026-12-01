@@ -648,7 +648,7 @@ impl Root {
             .unwrap_or_default()
     }
 
-    fn game_record(&self, id: &str) -> Option<Value> {
+    pub(super) fn game_record(&self, id: &str) -> Option<Value> {
         self.fetched
             .get(&format!("{KEY_PREFIX}{id}"))?
             .as_array()?

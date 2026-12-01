@@ -957,7 +957,13 @@ impl Editor {
             "enter" if !buffer.is_single_line() && (shift || enter_inserts_newline) => {
                 buffer.insert("\n");
             }
-            "enter" => self.submit(cx),
+            "enter" => {
+                self.submit(cx);
+                self.settle();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             "escape" => cx.emit(EditorEvent::Cancel),
             // A void goes as one unit (Slate deletes a void node whole).
             "backspace" => {
@@ -1030,6 +1036,30 @@ impl Editor {
                 }
             }
             _ => {
+                let altgr =
+                    stroke.modifiers.control && stroke.modifiers.alt && stroke.key_char.is_some();
+                let plain = !stroke.modifiers.platform
+                    && !stroke.modifiers.function
+                    && (!stroke.modifiers.control || altgr)
+                    && (!stroke.modifiers.alt || altgr || stroke.key_char.is_some());
+                if plain
+                    && self.focus.is_focused(window)
+                    && !window.has_focused_text_input(&self.focus)
+                    && let Some(text) = stroke
+                        .key_char
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
+                {
+                    buffer.insert(text);
+                    self.settle();
+                    if before.is_some_and(|before| before != self.buffer.text()) {
+                        cx.emit(EditorEvent::Edited);
+                    }
+                    window.refresh();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 cx.propagate();
                 return;
             }
@@ -1054,6 +1084,9 @@ impl Editor {
         window.prevent_default();
         cx.stop_propagation();
         window.focus(&self.focus, cx);
+        if !window.has_focused_text_input(&self.focus) {
+            window.refresh();
+        }
         if let Some(spell) = self.spell.as_mut() {
             spell.typing_hold = false;
         }
@@ -2178,5 +2211,40 @@ mod navigation_tests {
                 assert_eq!(editor.buffer.caret(), 0);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn enter_submit_does_not_emit_edited_after_submit(cx: &mut gpui::TestAppContext) {
+        let mut style = editor_style();
+        style.single_line = true;
+        let window = cx.add_window(|_, cx| Editor::new(style, cx));
+        let editor = window.root(cx).unwrap();
+        let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let recorded = events.clone();
+        let _sub = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&editor, move |_, event, _| match event {
+                    EditorEvent::Submit(_) => recorded.borrow_mut().push("submit"),
+                    EditorEvent::Edited => recorded.borrow_mut().push("edited"),
+                    EditorEvent::Cancel => recorded.borrow_mut().push("cancel"),
+                })
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_reports_all_edits(true);
+                editor.set_text("hello");
+                editor.on_key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        assert_eq!(*events.borrow(), vec!["submit"]);
     }
 }

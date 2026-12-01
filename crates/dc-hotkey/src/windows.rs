@@ -34,15 +34,16 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RI_MOUSE_BUTTON_4_DOWN,
-    RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_UP, RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx,
+    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
+    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
+    RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx,
     UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
@@ -51,6 +52,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_SYNC_MOUSE_HOOK: u32 = WM_APP + 1;
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+const VK_BROWSER_BACK: u16 = 0xA6;
+const VK_BROWSER_FORWARD: u16 = 0xA7;
 
 fn has_mouse_part(shortcut: &[Part]) -> bool {
     shortcut.iter().any(|&[kind, _, _]| kind == MOUSE_BUTTON)
@@ -235,6 +239,12 @@ static WANT_MOUSE: AtomicBool = AtomicBool::new(false);
 static MOUSE_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// True while Windows Raw Input (`RIDEV_INPUTSINK`) is actively receiving hardware mouse events on the hook thread.
 static RAW_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while Windows Raw Input keyboard sink is active for hardware browser back/forward keys.
+static RAW_BROWSER_KEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn raw_mouse_active() -> bool {
+    RAW_MOUSE_ACTIVE.load(Ordering::Acquire)
+}
 
 /// One keybind: its matcher and what to tell when it goes down or up.
 struct Entry {
@@ -409,18 +419,42 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     {
         // SAFETY: for HC_ACTION, lParam points at the KBDLLHOOKSTRUCT of this event.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let modifiers = modifier_mask(|vk| {
-            // SAFETY: a plain query of the key state.
-            (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
-        });
-        submit(Input::Key {
-            code: info.vkCode,
-            down,
-            modifiers,
-        });
+        if should_submit_browser_key_from_hook(
+            RAW_BROWSER_KEYS_ACTIVE.load(Ordering::Acquire),
+            info.vkCode,
+            info.flags,
+        ) {
+            let modifiers = modifier_mask(|vk| {
+                // SAFETY: a plain query of the key state.
+                (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+            });
+            submit(Input::Key {
+                code: info.vkCode,
+                down,
+                modifiers,
+            });
+        }
     }
     // SAFETY: passing the call on unchanged is what a hook must do.
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Only hardware VK_BROWSER_BACK / VK_BROWSER_FORWARD go through the raw keyboard path; all other keys
+/// stay purely on WH_KEYBOARD_LL.
+fn raw_browser_key_event(vkey: u16, flags: u16) -> Option<(u32, bool)> {
+    if vkey != VK_BROWSER_BACK && vkey != VK_BROWSER_FORWARD {
+        return None;
+    }
+    let down = (u32::from(flags) & RI_KEY_BREAK) == 0;
+    Some((u32::from(vkey), down))
+}
+
+fn should_submit_browser_key_from_hook(raw_active: bool, vkey: u32, flags: u32) -> bool {
+    if vkey != u32::from(VK_BROWSER_BACK) && vkey != u32::from(VK_BROWSER_FORWARD) {
+        return true;
+    }
+    let injected = flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+    injected || !raw_active
 }
 
 /// Maps Windows Raw Input `usButtonFlags` to `(native_button_code, down)` pairs.
@@ -489,6 +523,20 @@ unsafe extern "system" fn raw_mouse_wnd_proc(
                 for (code, down) in events[..count].iter().flatten().copied() {
                     submit(Input::Button { code, down });
                 }
+            }
+        } else if read != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD {
+            // SAFETY: `dwType == RIM_TYPEKEYBOARD` guarantees the `keyboard` union variant is active.
+            let kb = unsafe { raw.data.keyboard };
+            if let Some((code, down)) = raw_browser_key_event(kb.VKey, kb.Flags) {
+                let modifiers = modifier_mask(|vk| {
+                    // SAFETY: a plain query of the key state.
+                    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+                });
+                submit(Input::Key {
+                    code,
+                    down,
+                    modifiers,
+                });
             }
         }
     }
@@ -675,6 +723,17 @@ fn register_raw_mouse(hwnd_target: HWND, enable: bool) -> bool {
     unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
+fn register_raw_keyboard(hwnd_target: HWND, enable: bool) -> bool {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_KEYBOARD,
+        dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if enable { hwnd_target } else { ptr::null_mut() },
+    };
+    // SAFETY: `device` points at one initialized RAWINPUTDEVICE whose `hwndTarget` lives on this thread while enabled.
+    unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
 /// The hook thread: install the keyboard hook (and the mouse hook + Raw Input sink when asked), pump messages until
 /// `WM_QUIT`, then remove them cleanly. It never runs keybind callbacks, so highest priority cannot starve anything.
 fn run_hooks(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>) {
@@ -725,6 +784,12 @@ fn run_hooks(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>) {
     } else {
         ptr::null_mut()
     };
+    let raw_kb_registered = if !raw_hwnd.is_null() {
+        register_raw_keyboard(raw_hwnd, true)
+    } else {
+        false
+    };
+    RAW_BROWSER_KEYS_ACTIVE.store(raw_kb_registered, Ordering::Release);
     let mut raw_registered = false;
     let mut mouse: HHOOK = ptr::null_mut();
     let reconcile = |mouse: &mut HHOOK, raw_registered: &mut bool| {
@@ -783,6 +848,10 @@ fn run_hooks(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>) {
         register_raw_mouse(ptr::null_mut(), false);
     }
     RAW_MOUSE_ACTIVE.store(false, Ordering::Release);
+    if raw_kb_registered {
+        register_raw_keyboard(ptr::null_mut(), false);
+    }
+    RAW_BROWSER_KEYS_ACTIVE.store(false, Ordering::Release);
     if !raw_hwnd.is_null() {
         // SAFETY: `raw_hwnd` was created on this thread.
         unsafe { DestroyWindow(raw_hwnd) };
@@ -1535,5 +1604,24 @@ mod tests {
             CloseHandle(handle);
         }
         hook.stop();
+    }
+
+    #[test]
+    fn raw_browser_keys_filter_and_dedup_injected_vs_hardware() {
+        assert_eq!(raw_browser_key_event(VK_BROWSER_BACK, 0), Some((0xA6, true)));
+        assert_eq!(
+            raw_browser_key_event(VK_BROWSER_FORWARD, RI_KEY_BREAK as u16),
+            Some((0xA7, false))
+        );
+        assert_eq!(raw_browser_key_event(b'A' as u16, 0), None);
+
+        // Normal keys always go through WH_KEYBOARD_LL even when raw keyboard sink is active.
+        assert!(should_submit_browser_key_from_hook(true, b'A' as u32, 0));
+        // Hardware VK_BROWSER_BACK/FORWARD (including LLKHF_EXTENDED = 1) skipped on WH_KEYBOARD_LL
+        // when raw sink is active, while injected events (LLKHF_INJECTED = 16) and inactive fallback pass.
+        assert!(!should_submit_browser_key_from_hook(true, 0xA6, 0));
+        assert!(!should_submit_browser_key_from_hook(true, 0xA6, 1));
+        assert!(should_submit_browser_key_from_hook(true, 0xA6, LLKHF_INJECTED));
+        assert!(should_submit_browser_key_from_hook(false, 0xA7, 0));
     }
 }

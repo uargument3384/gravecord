@@ -601,6 +601,7 @@ impl Root {
         if !self.images.contains_key(&avatar_key) && user.id != 0 {
             self.want_image(avatar_key, avatar_url, cx);
         }
+        self.want_account_avatars(cx);
         let body = self.fetched.get(&super::profile::profile_key(user.id));
         if let Some(body) = body
             && let Some((banner_key, banner_url)) =

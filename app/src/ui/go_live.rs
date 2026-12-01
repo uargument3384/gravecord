@@ -1517,6 +1517,25 @@ impl Root {
                         .child(tabs),
                 )
             })
+            // Linux has no per-process audio loopback: a window share there sends the whole system's
+            // audio, not just the window's. Say so before the user picks one.
+            .when(
+                !is_game && state.tab == Tab::Applications && cfg!(target_os = "linux"),
+                |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px(px(24.))
+                            .pb(px(8.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(color("--text-muted"))
+                            .child(dc_intl::tr(
+                                "On Linux, sharing a window also shares all system audio, not just that window's.",
+                            )),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("golive-content")

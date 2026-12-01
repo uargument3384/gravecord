@@ -4,35 +4,141 @@
 //! `crate::plugins`.
 
 use super::{ButtonKind, button, color, divider, mask_icon, render};
-use crate::plugins::{self, Def, Kind, ListField, ListFieldKind, Report};
+use crate::plugins::{self, Def, Kind, ListField, ListFieldKind, Origin, PluginTag, Report};
 use crate::ui::{Root, motion, scrollbar};
 use gpui::{
-    AnyElement, Context, FontWeight, ListAlignment, ListOffset, ListState, SharedString, div, list,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, ListAlignment, ListOffset, ListState, ScrollHandle,
+    SharedString, div, list, prelude::*, px,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 type ListFieldEntry = (gpui::Entity<crate::editor::Editor>, gpui::Subscription);
 type ListFieldKey = (&'static str, &'static str, usize, &'static str);
 type ListFieldMap = HashMap<ListFieldKey, ListFieldEntry>;
 
 /// Typical height of a collapsed plugin card plus its 8 px vertical gap, used to compute the virtualized scrollbar
-/// range across all 281 cards without laying out off-screen cards.
+/// range across all cards without laying out off-screen cards.
 const CARD_HEIGHT_HINT: f32 = 128.;
 
 /// Threshold at or under which filtered search results are measured exactly so short lists hide their scrollbar.
 const MEASURE_ALL_LIMIT: usize = 12;
 
+const FIRST_SEEN_STORAGE_KEY: &str = "plugin-first-seen";
+const NEW_PLUGIN_WINDOW_SECS: u64 = 60 * 60 * 24 * 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StatusFilter {
+    #[default]
+    All,
+    Favorites,
+    Enabled,
+    Disabled,
+    New,
+    Vencord,
+    Equicord,
+}
+
+impl StatusFilter {
+    const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Favorites,
+        Self::Enabled,
+        Self::Disabled,
+        Self::New,
+        Self::Vencord,
+        Self::Equicord,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Show All",
+            Self::Favorites => "Show Favorites",
+            Self::Enabled => "Show Enabled",
+            Self::Disabled => "Show Disabled",
+            Self::New => "Show New",
+            Self::Vencord => "Show Vencord",
+            Self::Equicord => "Show Equicord",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterDropdown {
+    Status,
+    Tags,
+}
+
+fn compute_new_plugins(
+    ids: &[&str],
+    stored: Option<&BTreeMap<String, u64>>,
+    now_secs: u64,
+) -> (BTreeMap<String, u64>, HashSet<String>) {
+    let mut timestamps = BTreeMap::new();
+    let Some(prev) = stored else {
+        for &id in ids {
+            timestamps.insert(id.to_owned(), now_secs);
+        }
+        return (timestamps, HashSet::new());
+    };
+    let mut new_set = HashSet::new();
+    for &id in ids {
+        let seen_at = prev.get(id).copied().unwrap_or(now_secs);
+        timestamps.insert(id.to_owned(), seen_at);
+        if seen_at.saturating_add(NEW_PLUGIN_WINDOW_SECS) > now_secs {
+            new_set.insert(id.to_owned());
+        }
+    }
+    if new_set.len() == ids.len() {
+        new_set.clear();
+    }
+    (timestamps, new_set)
+}
+
+fn built_in_new_plugins() -> &'static HashSet<String> {
+    static CACHE: OnceLock<HashSet<String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        if cfg!(test) || crate::storage::is_capture_run() {
+            return HashSet::new();
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let ids: Vec<&str> = plugins::DEFS.iter().map(|def| def.id).collect();
+        let stored = crate::storage::get(FIRST_SEEN_STORAGE_KEY)
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, u64>>(v).ok());
+        let (timestamps, new_set) = compute_new_plugins(&ids, stored.as_ref(), now_secs);
+        if stored.as_ref() != Some(&timestamps)
+            && let Ok(val) = serde_json::to_value(&timestamps)
+        {
+            crate::storage::set(FIRST_SEEN_STORAGE_KEY, val);
+        }
+        new_set
+    })
+}
+
+fn is_plugin_new(id: &str) -> bool {
+    super::super::plugin_hooks::new_plugins_manager::is_plugin_new(id)
+        || built_in_new_plugins().contains(id)
+}
+
 /// Estimated heights for each item in the virtualized Plugins list: item 0 is the top margin + optional master-off
-/// banner + search box, items `1..=shown.len()` are plugin cards (last card includes the 65 px bottom padding).
+/// banner + search box + filter dropdowns, items `1..=shown.len()` are plugin cards (last card includes 65 px padding).
 fn plugin_item_heights(
     shown: &[&'static Def],
     expanded: &HashSet<&'static str>,
     master_on: bool,
+    has_selected_tags: bool,
 ) -> Vec<f32> {
-    let header_h = 64. + if master_on { 0. } else { 78. } + 40. + 24.;
+    let header_h = 64.
+        + if master_on { 0. } else { 78. }
+        + 40.
+        + 8.
+        + 40.
+        + if has_selected_tags { 34. } else { 0. }
+        + 24.;
     let mut heights = Vec::with_capacity(1 + shown.len().max(1));
     heights.push(header_h);
     if shown.is_empty() {
@@ -58,10 +164,19 @@ pub(in crate::ui) struct State {
     /// The Plugins page's search box.
     search: Option<gpui::Entity<crate::editor::Editor>>,
     search_sub: Option<gpui::Subscription>,
+    /// The searchable tag filter input inside "Filter by Tags".
+    tag_search: Option<gpui::Entity<crate::editor::Editor>>,
+    tag_search_sub: Option<gpui::Subscription>,
+    status: StatusFilter,
+    selected_tags: Vec<PluginTag>,
+    open_filter: Option<FilterDropdown>,
+    tag_list_scroll: ScrollHandle,
     /// Virtualized list state for the Plugins page so only visible cards are built, laid out, and painted.
     list: Option<ListState>,
-    /// Cached filtered plugin list for `cached_query`.
+    /// Cached filtered plugin list for the current filters.
     cached_query: String,
+    cached_status: StatusFilter,
+    cached_tags: Vec<PluginTag>,
     cached_shown: Vec<&'static Def>,
     cached_master: Option<bool>,
     cached_rev: u64,
@@ -142,18 +257,62 @@ fn row(title: impl Into<SharedString>, description: &str, control: impl IntoElem
         .into_any_element()
 }
 
-/// The settings that the plugin search matches: name, description and setting labels, ignoring case.
+/// The settings that the plugin search matches: name (including compact/acronym), description, authors, tags, and
+/// setting labels, ignoring case.
 fn matches(def: &Def, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
     if query.is_empty() {
         return true;
     }
-    let found = |text: &str| text.to_lowercase().contains(query);
+    let found = |text: &str| text.to_lowercase().contains(&query);
+    let compact: String = query.chars().filter(|c| !c.is_whitespace()).collect();
+    let acronym: String = def
+        .name
+        .chars()
+        .filter(|c| c.is_ascii_uppercase())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     found(def.name)
+        || (!compact.is_empty() && def.name.to_lowercase().contains(&compact))
+        || (!compact.is_empty() && acronym.contains(&compact))
         || found(def.description)
+        || def.authors.iter().any(|author| found(author))
+        || plugins::tags_for(def.id)
+            .iter()
+            .any(|tag| found(tag.label()))
         || def
             .settings
             .iter()
             .any(|setting| found(setting.label) || found(setting.description))
+}
+
+fn filter_plugins(
+    state: &plugins::State,
+    query: &str,
+    status: StatusFilter,
+    selected_tags: &[PluginTag],
+    is_new: impl Fn(&str) -> bool,
+) -> Vec<&'static Def> {
+    let mut out: Vec<&'static Def> = plugins::DEFS
+        .iter()
+        .filter(|def| match status {
+            StatusFilter::All => true,
+            StatusFilter::Favorites => state.favorite(def.id),
+            StatusFilter::Enabled => state.enabled(def.id),
+            StatusFilter::Disabled => !state.enabled(def.id),
+            StatusFilter::New => is_new(def.id),
+            StatusFilter::Vencord => def.origin == Origin::Vencord,
+            StatusFilter::Equicord => def.origin == Origin::Equicord,
+        })
+        .filter(|def| {
+            selected_tags
+                .iter()
+                .all(|tag| plugins::tags_for(def.id).contains(tag))
+        })
+        .filter(|def| matches(def, query))
+        .collect();
+    out.sort_by_key(|def| !state.favorite(def.id));
+    out
 }
 
 /// The report of an import, in words.
@@ -227,21 +386,46 @@ fn import_file(path: &std::path::Path) -> Result<Report, String> {
 
 impl Root {
     pub(super) fn plugin_search_ready(&mut self, cx: &mut Context<Self>) {
-        if self.settings_extra.mods.search.is_some() {
-            return;
+        if self.settings_extra.mods.search.is_none() {
+            let editor = cx.new(|cx| {
+                let mut editor = crate::editor::Editor::new(super::search::field_style(), cx);
+                editor.set_single_line(true);
+                editor.set_placeholder_message("Search plugins");
+                editor
+            });
+            self.settings_extra.mods.search_sub = Some(
+                cx.subscribe(&editor, |_, _, _: &crate::editor::EditorEvent, cx| {
+                    cx.notify()
+                }),
+            );
+            self.settings_extra.mods.search = Some(editor);
         }
-        let editor = cx.new(|cx| {
-            let mut editor = crate::editor::Editor::new(super::search::field_style(), cx);
-            editor.set_single_line(true);
-            editor.set_placeholder_message("Search plugins");
-            editor
-        });
-        self.settings_extra.mods.search_sub = Some(
-            cx.subscribe(&editor, |_, _, _: &crate::editor::EditorEvent, cx| {
-                cx.notify()
-            }),
-        );
-        self.settings_extra.mods.search = Some(editor);
+        if self.settings_extra.mods.tag_search.is_none() {
+            let tag_editor = cx.new(|cx| {
+                let mut editor = crate::editor::Editor::new(super::search::field_style(), cx);
+                editor.set_single_line(true);
+                editor.set_placeholder_message("Filter by Tags");
+                editor
+            });
+            self.settings_extra.mods.tag_search_sub = Some(cx.subscribe(
+                &tag_editor,
+                |this, _, event: &crate::editor::EditorEvent, cx| {
+                    if matches!(event, crate::editor::EditorEvent::Edited) {
+                        this.settings_extra.mods.open_filter = Some(FilterDropdown::Tags);
+                        cx.notify();
+                    }
+                },
+            ));
+            self.settings_extra.mods.tag_search = Some(tag_editor);
+        }
+    }
+
+    pub(in crate::ui) fn plugin_filter_open(&self) -> bool {
+        self.settings_extra.mods.open_filter.is_some()
+    }
+
+    pub(in crate::ui) fn close_plugin_filter(&mut self) {
+        self.settings_extra.mods.open_filter = None;
     }
 
     fn plugin_query(&self, cx: &gpui::App) -> String {
@@ -251,6 +435,26 @@ impl Root {
             .as_ref()
             .map(|editor| editor.read(cx).text().trim().to_lowercase())
             .unwrap_or_default()
+    }
+
+    fn plugin_tag_query(&self, cx: &gpui::App) -> String {
+        self.settings_extra
+            .mods
+            .tag_search
+            .as_ref()
+            .map(|editor| editor.read(cx).text().trim().to_lowercase())
+            .unwrap_or_default()
+    }
+
+    fn toggle_plugin_tag(&mut self, tag: PluginTag, cx: &mut Context<Self>) {
+        let tags = &mut self.settings_extra.mods.selected_tags;
+        if let Some(pos) = tags.iter().position(|t| *t == tag) {
+            tags.remove(pos);
+        } else {
+            tags.push(tag);
+            tags.sort();
+        }
+        cx.notify();
     }
 
     /// The Gravecord page: the master switch and what is on.
@@ -350,13 +554,28 @@ impl Root {
         let state = Rc::new(plugins::snapshot());
         let rev = plugins::revision();
         let query = self.plugin_query(cx);
+        let tag_query = self.plugin_tag_query(cx);
         let mods = &mut self.settings_extra.mods;
-        if mods.list.is_none() || mods.cached_query != query {
-            mods.cached_shown = plugins::DEFS
+        let next_shown = filter_plugins(&state, &query, mods.status, &mods.selected_tags, is_plugin_new);
+        let tags_had_chips = !mods.cached_tags.is_empty();
+        let tags_have_chips = !mods.selected_tags.is_empty();
+        let filter_changed = mods.list.is_none()
+            || mods.cached_query != query
+            || mods.cached_status != mods.status
+            || mods.cached_tags != mods.selected_tags;
+        let list_changed = filter_changed
+            || mods.cached_shown.len() != next_shown.len()
+            || mods
+                .cached_shown
                 .iter()
-                .filter(|def| matches(def, &query))
-                .collect();
+                .zip(&next_shown)
+                .any(|(a, b)| a.id != b.id);
+        if list_changed {
+            let prev_top = mods.list.as_ref().map(|existing| existing.logical_scroll_top());
+            mods.cached_shown = next_shown;
             mods.cached_query = query;
+            mods.cached_status = mods.status;
+            mods.cached_tags = mods.selected_tags.clone();
             mods.cached_master = Some(state.master);
             mods.cached_rev = rev;
             let count = 1 + mods.cached_shown.len().max(1);
@@ -366,9 +585,17 @@ impl Root {
             } else {
                 list = list.with_uniform_item_height(px(CARD_HEIGHT_HINT));
             }
+            if !filter_changed
+                && let Some(prev) = prev_top
+            {
+                list.scroll_to(ListOffset {
+                    item_ix: prev.item_ix.min(count.saturating_sub(1)),
+                    offset_in_item: prev.offset_in_item,
+                });
+            }
             mods.list = Some(list);
         } else {
-            if mods.cached_master != Some(state.master) {
+            if mods.cached_master != Some(state.master) || tags_had_chips != tags_have_chips {
                 mods.cached_master = Some(state.master);
                 if let Some(existing) = &mods.list {
                     existing.remeasure_items(0..1);
@@ -385,11 +612,20 @@ impl Root {
                 }
             }
         }
+        let status = mods.status;
+        let selected_tags = mods.selected_tags.clone();
+        let open_filter = mods.open_filter;
+        let tag_scroll = mods.tag_list_scroll.clone();
         let list_state = mods.list.clone().expect("plugins list initialized");
         let list_for_bar = list_state.clone();
         let shown_len = mods.cached_shown.len();
         let (known_total, scroll_to_px) = if shown_len > MEASURE_ALL_LIMIT {
-            let heights = plugin_item_heights(&mods.cached_shown, &mods.expanded, state.master);
+            let heights = plugin_item_heights(
+                &mods.cached_shown,
+                &mods.expanded,
+                state.master,
+                tags_have_chips,
+            );
             let top = list_state.logical_scroll_top();
             let before: f32 = heights[..top.item_ix.min(heights.len())].iter().sum();
             let total: f32 = heights.iter().sum();
@@ -454,9 +690,11 @@ impl Root {
                     if let Some(editor) = this.settings_extra.mods.search.clone() {
                         let focused =
                             gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window);
+                        let has_text = !editor.read(cx).text().is_empty();
+                        let clear_editor = editor.clone();
                         header.push(
                             div()
-                                .mb(px(16.))
+                                .mb(px(8.))
                                 .h(px(40.))
                                 .px(px(8.))
                                 .flex()
@@ -472,6 +710,244 @@ impl Root {
                                 .bg(color("--input-background-default"))
                                 .child(mask_icon("settings_search", 16., "--icon-default"))
                                 .child(div().flex_1().min_w(px(0.)).child(editor))
+                                .when(has_text, |row| {
+                                    row.child(
+                                        div()
+                                            .id("plugins-search-clear")
+                                            .size(px(24.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(color("--background-mod-normal")))
+                                            .child(mask_icon("settings_close", 14., "--icon-default"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                clear_editor.update(cx, |ed, cx| {
+                                                    ed.set_text("");
+                                                    cx.notify();
+                                                });
+                                                this.plugins_scroll_to_top();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    let status_open =
+                        this.settings_extra.mods.open_filter == Some(FilterDropdown::Status);
+                    let tags_open =
+                        this.settings_extra.mods.open_filter == Some(FilterDropdown::Tags);
+                    let status_trigger = render::select_field_open(
+                        this.settings_extra.mods.status.label(),
+                        None,
+                        status_open,
+                    )
+                    .id("plugins-status-field")
+                    .relative()
+                    .child(this.anchor_probe("plugins-status-field"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_extra.mods.open_filter =
+                            if this.settings_extra.mods.open_filter == Some(FilterDropdown::Status)
+                            {
+                                None
+                            } else {
+                                Some(FilterDropdown::Status)
+                            };
+                        cx.notify();
+                    }));
+                    let tag_editor_opt = this.settings_extra.mods.tag_search.clone();
+                    let tag_focused = tag_editor_opt.as_ref().is_some_and(|ed| {
+                        gpui::Focusable::focus_handle(ed.read(cx), cx).is_focused(window)
+                    });
+                    let tag_has_text = tag_editor_opt
+                        .as_ref()
+                        .is_some_and(|ed| !ed.read(cx).text().is_empty());
+                    let tag_count = this.settings_extra.mods.selected_tags.len();
+                    let focus_tag_editor = tag_editor_opt.clone();
+                    let clear_tag_editor = tag_editor_opt.clone();
+                    let tags_trigger = div()
+                        .id("plugins-tags-field")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(40.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if tags_open || tag_focused {
+                            color("--text-brand")
+                        } else {
+                            color("--input-border-default")
+                        })
+                        .bg(color("--input-background-default"))
+                        .pl(px(12.))
+                        .pr(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_text()
+                        .child(this.anchor_probe("plugins-tags-field"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .capture_any_mouse_down(cx.listener(
+                                    |this, _: &gpui::MouseDownEvent, _, cx| {
+                                        this.settings_extra.mods.open_filter =
+                                            Some(FilterDropdown::Tags);
+                                        cx.notify();
+                                    },
+                                ))
+                                .children(tag_editor_opt),
+                        )
+                        .when(tag_count > 0 && !tag_has_text, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(px(10.))
+                                    .bg(color("--brand-500"))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight(700.))
+                                    .text_color(color("--white"))
+                                    .child(format!("{tag_count}")),
+                            )
+                        })
+                        .when(tag_count > 0 || tag_has_text, |row| {
+                            row.child(
+                                div()
+                                    .id("plugins-tags-clear")
+                                    .size(px(24.))
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(color("--background-mod-normal")))
+                                    .child(mask_icon("settings_close", 13., "--icon-default"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.settings_extra.mods.selected_tags.clear();
+                                        if let Some(ed) = &clear_tag_editor {
+                                            ed.update(cx, |ed, cx| {
+                                                ed.set_text("");
+                                                cx.notify();
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("plugins-tags-chevron")
+                                .flex_none()
+                                .w(px(28.))
+                                .h(px(32.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    mask_icon("settings_select_chevron", 20., "--text-strong")
+                                        .when(tags_open, |ico| {
+                                            ico.with_transformation(gpui::Transformation::rotate(
+                                                gpui::percentage(0.5),
+                                            ))
+                                        }),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.settings_extra.mods.open_filter =
+                                        if this.settings_extra.mods.open_filter
+                                            == Some(FilterDropdown::Tags)
+                                        {
+                                            None
+                                        } else {
+                                            Some(FilterDropdown::Tags)
+                                        };
+                                    cx.notify();
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.settings_extra.mods.open_filter = Some(FilterDropdown::Tags);
+                            if let Some(ed) = &focus_tag_editor {
+                                let handle = gpui::Focusable::focus_handle(ed.read(cx), cx);
+                                window.focus(&handle, cx);
+                            }
+                            cx.notify();
+                        }));
+                    header.push(
+                        div()
+                            .mb(px(if tag_count > 0 { 8. } else { 16. }))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(status_trigger))
+                            .child(tags_trigger)
+                            .into_any_element(),
+                    );
+                    if !this.settings_extra.mods.selected_tags.is_empty() {
+                        let selected = this.settings_extra.mods.selected_tags.clone();
+                        header.push(
+                            div()
+                                .mb(px(16.))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .children(selected.iter().copied().map(|tag| {
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "plugin-tag-chip-{}",
+                                            tag.label()
+                                        )))
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(color("--background-mod-normal"))
+                                        .hover(|s| s.bg(color("--background-mod-strong")))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(12.))
+                                        .text_color(color("--text-strong"))
+                                        .child(tag.label())
+                                        .child(mask_icon("settings_close", 10., "--text-muted"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_plugin_tag(tag, cx);
+                                        }))
+                                }))
+                                .when(selected.len() > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .id("plugin-tags-chip-clear-all")
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.))
+                                            .text_color(color("--text-muted"))
+                                            .hover(|s| s.text_color(color("--text-strong")))
+                                            .child("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings_extra.mods.selected_tags.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .into_any_element(),
                         );
                     }
@@ -481,7 +957,6 @@ impl Root {
                             .pb(px(8.))
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
                             .children(header)
                             .into_any_element(),
                     )
@@ -489,7 +964,7 @@ impl Root {
                     centered(
                         div()
                             .pb(px(65.))
-                            .child(subtle("No plugin matches."))
+                            .child(subtle("No plugins meet the search criteria."))
                             .into_any_element(),
                     )
                 } else if let Some(&def) = this.settings_extra.mods.cached_shown.get(index - 1) {
@@ -508,6 +983,9 @@ impl Root {
             }),
         )
         .size_full();
+        let dropdown = open_filter.and_then(|kind| {
+            self.plugins_filter_dropdown(kind, status, &selected_tags, &tag_query, tag_scroll, cx)
+        });
         div()
             .id("settings-content")
             .relative()
@@ -520,7 +998,219 @@ impl Root {
                 known_total,
                 scroll_to_px,
             ))
+            .children(dropdown)
             .into_any_element()
+    }
+
+    fn plugins_filter_dropdown(
+        &self,
+        kind: FilterDropdown,
+        status: StatusFilter,
+        selected_tags: &[PluginTag],
+        tag_query: &str,
+        tag_scroll: ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let anchor_key = match kind {
+            FilterDropdown::Status => "plugins-status-field",
+            FilterDropdown::Tags => "plugins-tags-field",
+        };
+        let anchor = self.tip_anchors.borrow().get(anchor_key).copied()?;
+        if f32::from(anchor.bottom()) < 56. || f32::from(anchor.top()) >= self.viewport.1 {
+            return None;
+        }
+        let body = match kind {
+            FilterDropdown::Status => {
+                let items: Vec<AnyElement> = StatusFilter::ALL
+                    .iter()
+                    .copied()
+                    .map(|option| {
+                        let chosen = option == status;
+                        div()
+                            .id(SharedString::from(format!(
+                                "plugins-status-option-{}",
+                                option.label()
+                            )))
+                            .flex_none()
+                            .h(px(38.))
+                            .px(px(10.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color("--background-mod-normal")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(20.))
+                                    .text_color(color("--text-strong"))
+                                    .child(option.label()),
+                            )
+                            .when(chosen, |row| {
+                                row.child(mask_icon("select_check", 18., "--text-strong"))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings_extra.mods.status = option;
+                                this.settings_extra.mods.open_filter = None;
+                                this.plugins_scroll_to_top();
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+                div().flex().flex_col().children(items).into_any_element()
+            }
+            FilterDropdown::Tags => {
+                let matched_tags: Vec<PluginTag> = PluginTag::ALL
+                    .iter()
+                    .copied()
+                    .filter(|tag| {
+                        tag_query.is_empty() || tag.label().to_lowercase().contains(tag_query)
+                    })
+                    .collect();
+                if matched_tags.is_empty() {
+                    div()
+                        .h(px(48.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(14.))
+                        .text_color(color("--text-muted"))
+                        .child("No tags match.")
+                        .into_any_element()
+                } else {
+                    let rows: Vec<AnyElement> = matched_tags
+                        .into_iter()
+                        .map(|tag| {
+                            let checked = selected_tags.contains(&tag);
+                            div()
+                                .id(SharedString::from(format!(
+                                    "plugins-tag-option-{}",
+                                    tag.label()
+                                )))
+                                .flex_none()
+                                .h(px(36.))
+                                .px(px(10.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color("--background-mod-normal")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .line_height(px(20.))
+                                        .text_color(color("--text-strong"))
+                                        .child(tag.label()),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(18.))
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(color(if checked {
+                                            "--brand-500"
+                                        } else {
+                                            "--input-border-default"
+                                        }))
+                                        .when(checked, |bx| {
+                                            bx.bg(color("--brand-500")).child(mask_icon(
+                                                "checkbox_check",
+                                                12.,
+                                                "--white",
+                                            ))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_plugin_tag(tag, cx);
+                                }))
+                                .into_any_element()
+                        })
+                        .collect();
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("plugins-tags-rows")
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .track_scroll(&tag_scroll)
+                                .child(div().flex().flex_col().children(rows)),
+                        )
+                        .child(super::auto_scrollbar(tag_scroll))
+                        .into_any_element()
+                }
+            }
+        };
+        let est_h = match kind {
+            FilterDropdown::Status => (StatusFilter::ALL.len() as f32 * 38. + 10.).min(276.),
+            FilterDropdown::Tags => 248.,
+        };
+        let below = self.viewport.1 - f32::from(anchor.bottom()) - 12.;
+        let above = f32::from(anchor.top()) - 56.;
+        let flip_up = below < est_h && above > below;
+        let pos = gpui::point(
+            anchor.left(),
+            if flip_up {
+                anchor.top() - px(4.)
+            } else {
+                anchor.bottom() + px(4.)
+            },
+        );
+        let menu = div()
+            .id("plugins-filter-dropdown")
+            .occlude()
+            .w(anchor.size.width)
+            .p(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(color("--background-surface-higher"))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.16),
+                offset: gpui::point(px(0.), px(2.)),
+                blur_radius: px(8.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(body)
+            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                if this.settings_extra.mods.open_filter != Some(kind) {
+                    return;
+                }
+                let in_trigger = this
+                    .tip_anchors
+                    .borrow()
+                    .get(anchor_key)
+                    .is_some_and(|bounds| bounds.contains(&event.position));
+                if !in_trigger {
+                    this.settings_extra.mods.open_filter = None;
+                    cx.notify();
+                }
+            }));
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(if flip_up {
+                        gpui::Anchor::BottomLeft
+                    } else {
+                        gpui::Anchor::TopLeft
+                    })
+                    .position(pos)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
     }
 
     fn plugin_card(
@@ -532,6 +1222,45 @@ impl Root {
         let id = def.id;
         let open = self.settings_extra.mods.expanded.contains(id);
         let enabled = state.enabled(id);
+        let favorited = state.favorite(id);
+        let favorite = self.with_tip(
+            format!("plugin-fav-tip-{id}"),
+            super::super::tooltip::Tip::text(
+                if favorited {
+                    "Remove Favorite"
+                } else {
+                    "Favorite"
+                },
+                super::super::tooltip::Side::Top,
+            ),
+            div()
+                .id(SharedString::from(format!("plugin-fav-{id}")))
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(color("--control-icon-only-background-hover")))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    plugins::update(|state| state.set_favorite(id, !favorited));
+                    cx.notify();
+                }))
+                .child(mask_icon(
+                    if favorited {
+                        "gif_favorite_filled"
+                    } else {
+                        "gif_favorite"
+                    },
+                    18.,
+                    if favorited {
+                        "--status-warning"
+                    } else {
+                        "--icon-default"
+                    },
+                )),
+            cx,
+        );
         let toggle = render::plain_switch(
             SharedString::from(format!("plugin-switch-{id}")),
             enabled,
@@ -597,21 +1326,18 @@ impl Root {
                                     .text_color(color("--text-muted"))
                                     .child(def.origin.name()),
                             )
-                            .when(
-                                super::super::plugin_hooks::new_plugins_manager::is_plugin_new(id),
-                                |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .px(px(6.))
-                                            .rounded(px(4.))
-                                            .bg(color("--status-positive"))
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight(700.))
-                                            .text_color(color("--white"))
-                                            .child("NEW"),
-                                    )
-                                },
-                            ),
+                            .when(is_plugin_new(id), |hdr| {
+                                hdr.child(
+                                    div()
+                                        .px(px(6.))
+                                        .rounded(px(4.))
+                                        .bg(color("--status-positive"))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight(700.))
+                                        .text_color(color("--white"))
+                                        .child("NEW"),
+                                )
+                            }),
                     )
                     .child(subtle(def.description))
                     .child(
@@ -630,6 +1356,7 @@ impl Root {
                             .child(format!("By {}", def.authors.join(", "))),
                     ),
             )
+            .child(favorite)
             .children(fold)
             .child(toggle);
         div()
@@ -1657,13 +2384,103 @@ mod tests {
     }
 
     #[test]
-    fn the_search_reads_names_descriptions_and_settings() {
+    fn the_search_reads_names_descriptions_authors_tags_and_settings() {
         let def = plugins::def("MessageClickActions").unwrap();
         assert!(matches(def, ""));
         assert!(matches(def, "messageclick"));
+        assert!(matches(def, "mca"));
         assert!(matches(def, "double-click"));
         assert!(matches(def, "direct messages"));
+        assert!(matches(def, "chat"));
         assert!(!matches(def, "tracking"));
+
+        let bf = plugins::def("BetterFolders").unwrap();
+        assert!(matches(bf, "better folders"));
+        assert!(matches(bf, "bf"));
+    }
+
+    #[test]
+    fn filter_plugins_handles_status_tags_and_favorites_sort() {
+        let mut state = plugins::State::default();
+        state.set_enabled("ClearURLs", true);
+        state.set_favorite("ClearURLs", true);
+        state.set_enabled("MessageClickActions", false);
+
+        let favs = filter_plugins(&state, "", StatusFilter::Favorites, &[], |_| false);
+        assert_eq!(favs.iter().map(|d| d.id).collect::<Vec<_>>(), vec!["ClearURLs"]);
+
+        let enabled = filter_plugins(&state, "", StatusFilter::Enabled, &[], |_| false);
+        assert_eq!(enabled[0].id, "ClearURLs");
+        assert!(!enabled.iter().any(|d| d.id == "MessageClickActions"));
+
+        let disabled = filter_plugins(&state, "", StatusFilter::Disabled, &[], |_| false);
+        assert!(disabled.iter().any(|d| d.id == "MessageClickActions"));
+        assert!(!disabled.iter().any(|d| d.id == "ClearURLs"));
+
+        let only_new = filter_plugins(&state, "", StatusFilter::New, &[], |id| {
+            id == "MessageClickActions"
+        });
+        assert_eq!(
+            only_new.iter().map(|d| d.id).collect::<Vec<_>>(),
+            vec!["MessageClickActions"]
+        );
+
+        let equicord = filter_plugins(&state, "", StatusFilter::Equicord, &[], |_| false);
+        assert!(!equicord.is_empty());
+        assert!(equicord.iter().all(|d| d.origin == Origin::Equicord));
+
+        let vencord = filter_plugins(&state, "", StatusFilter::Vencord, &[], |_| false);
+        assert!(!vencord.is_empty());
+        assert!(vencord.iter().all(|d| d.origin == Origin::Vencord));
+
+        let multi_privacy = filter_plugins(
+            &state,
+            "",
+            StatusFilter::All,
+            &[PluginTag::Privacy, PluginTag::Utility],
+            |_| false,
+        );
+        assert!(!multi_privacy.is_empty());
+        assert!(multi_privacy.iter().all(|d| {
+            let t = plugins::tags_for(d.id);
+            t.contains(&PluginTag::Privacy) && t.contains(&PluginTag::Utility)
+        }));
+        assert_eq!(multi_privacy[0].id, "ClearURLs");
+
+        state.set_favorite("AutoJumpToMessage", true);
+        let multi_chat = filter_plugins(
+            &state,
+            "",
+            StatusFilter::All,
+            &[PluginTag::Chat, PluginTag::Utility],
+            |_| false,
+        );
+        assert!(!multi_chat.is_empty());
+        assert!(multi_chat.iter().all(|d| {
+            let t = plugins::tags_for(d.id);
+            t.contains(&PluginTag::Chat) && t.contains(&PluginTag::Utility)
+        }));
+        assert_eq!(multi_chat[0].id, "AutoJumpToMessage");
+    }
+
+    #[test]
+    fn new_plugin_tracker_seeds_first_launch_and_expires_after_48_hours() {
+        let ids = ["Alpha", "Beta", "Gamma"];
+        let (seeded, first_new) = compute_new_plugins(&ids, None, 1_000_000);
+        assert!(first_new.is_empty());
+        assert_eq!(seeded["Alpha"], 1_000_000);
+
+        let ids_with_delta = ["Alpha", "Beta", "Gamma", "Delta"];
+        let (updated, second_new) =
+            compute_new_plugins(&ids_with_delta, Some(&seeded), 1_000_000 + NEW_PLUGIN_WINDOW_SECS + 1);
+        assert_eq!(second_new, HashSet::from(["Delta".to_owned()]));
+
+        let (_, expired_new) = compute_new_plugins(
+            &ids_with_delta,
+            Some(&updated),
+            1_000_000 + NEW_PLUGIN_WINDOW_SECS * 2 + 2,
+        );
+        assert!(expired_new.is_empty());
     }
 
     #[test]

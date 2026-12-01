@@ -351,11 +351,14 @@ impl Root {
             field.set_token_ranges(inline::token_ranges);
             field
         });
-        let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
+        let events = cx.subscribe_in(&field, window, |this, editor, event: &EditorEvent, window, cx| {
             match event {
                 EditorEvent::Submit(text) => {
                     editor.update(cx, |editor, _| editor.set_text(text));
                     this.run_search(text.clone(), cx);
+                    if this.search.as_ref().is_some_and(|search| !search.focused) {
+                        window.focus(&this.focus, cx);
+                    }
                 }
                 EditorEvent::Cancel => this.clear_search(cx),
                 EditorEvent::Edited => {

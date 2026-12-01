@@ -768,11 +768,11 @@ fn mp4_vod_timing(
             let row = ctts.get(8 + index * 8..)?;
             let samples = be32(row)? as usize;
             let value = be32(row.get(4..)?)?;
-            let offset = if version == 1 {
-                i64::from(value as i32)
-            } else {
-                i64::from(value)
-            };
+            // FFmpeg/QuickTime encoders often write negative composition offsets in version 0 ctts
+            // boxes as two's-complement 32-bit integers even though ISO BMFF only standardized signed
+            // offsets in version 1.
+            let _ = version;
+            let offset = i64::from(value as i32);
             let end = at.checked_add(samples)?.min(count);
             for pts in pts_list.get_mut(at..end)? {
                 *pts = pts.checked_add(offset)?;
@@ -1718,5 +1718,29 @@ mod tests {
         assert_eq!(flip.dimensions(), (2, 1));
         assert_eq!(flip.get_pixel(0, 0).0, [0, 0, 255, 255]);
         assert_eq!(flip.get_pixel(1, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mp4_vod_timing_treats_v0_ctts_offsets_as_signed() {
+        let mut stts = Vec::new();
+        stts.extend_from_slice(&[0u8; 4]);
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&2u32.to_be_bytes());
+        stts.extend_from_slice(&200_000u32.to_be_bytes());
+
+        let mut ctts = Vec::new();
+        ctts.extend_from_slice(&[0u8; 4]); // version 0
+        ctts.extend_from_slice(&2u32.to_be_bytes());
+        ctts.extend_from_slice(&1u32.to_be_bytes());
+        ctts.extend_from_slice(&0xFFF9_E580u32.to_be_bytes()); // -400_000
+        ctts.extend_from_slice(&1u32.to_be_bytes());
+        ctts.extend_from_slice(&0u32.to_be_bytes());
+
+        let (samples, total_100ns, _) =
+            mp4_vod_timing(&stts, Some(&ctts), 6_000_000, &[true, false]).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(total_100ns < 10_000_000, "unexpected duration: {total_100ns}");
+        assert_eq!(samples[0].pts_100ns, 0);
+        assert_eq!(samples[1].pts_100ns, 1_000_000);
     }
 }

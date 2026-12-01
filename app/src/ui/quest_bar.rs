@@ -91,15 +91,77 @@ pub(crate) struct ActivityPanelQuestCard {
     pub enroll_error: bool,
 }
 
+const DISMISSED_STORAGE_KEY: &str = "quest-bar-dismissed-ids";
+
 /// Interactive state for the bottom-left Quest Bar (module 66246).
 #[derive(Clone, Debug, Default)]
 pub struct QuestBarState {
     pub expanded: bool,
     pub menu_open: bool,
     pub dismissed_ids: Vec<String>,
+    pub promos_hidden: bool,
     /// Optional platform warning override (exercised by capture/tests or non-Windows streams).
     pub warning_override: Option<PlatformWarning>,
     pub refreshing_console: bool,
+}
+
+impl QuestBarState {
+    pub fn load() -> Self {
+        if cfg!(test) || crate::storage::is_capture_run() {
+            return Self::default();
+        }
+        let dismissed_ids = crate::storage::get(DISMISSED_STORAGE_KEY)
+            .and_then(|v| v.as_array().cloned())
+            .map(|list| {
+                list.into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            dismissed_ids,
+            ..Self::default()
+        }
+    }
+
+    pub fn save_dismissed(&self) {
+        if cfg!(test) || crate::storage::is_capture_run() {
+            return;
+        }
+        crate::storage::set(DISMISSED_STORAGE_KEY, serde_json::json!(self.dismissed_ids));
+    }
+
+    pub fn undismiss(&mut self, quest_id: &str) {
+        let before = self.dismissed_ids.len();
+        self.dismissed_ids.retain(|id| id != quest_id);
+        if self.dismissed_ids.len() != before {
+            self.save_dismissed();
+        }
+    }
+}
+
+fn select_active_bar_quest<'a>(
+    quests: &'a [Quest],
+    dismissed_ids: &[String],
+    promos_hidden: bool,
+    now_ms: i64,
+    allow_enrolled: bool,
+    allow_promo: bool,
+) -> Option<&'a Quest> {
+    quests
+        .iter()
+        .filter(|q| !dismissed_ids.iter().any(|id| id == &q.id))
+        .filter(|q| q.allows_quest_bar())
+        .filter(|q| !q.is_claimed() && (!q.is_expired(now_ms) || q.awaits_claim()))
+        .filter(|q| {
+            if q.is_enrolled() || q.is_completed() {
+                allow_enrolled
+            } else {
+                allow_promo && !promos_hidden
+            }
+        })
+        // Prefer enrolled/completed quests first, then the first active quest.
+        .max_by_key(|q| (q.is_completed(), q.is_enrolled()))
 }
 
 impl Root {
@@ -112,19 +174,16 @@ impl Root {
             return None;
         }
         let now = chrono::Utc::now().timestamp_millis();
-        self.quests
-            .store
-            .quests
-            .iter()
-            .filter(|q| !self.quests.bar.dismissed_ids.contains(&q.id))
-            .filter(|q| !q.is_claimed() && (!q.is_expired(now) || q.awaits_claim()))
-            .filter(|q| {
-                super::plugin_hooks::questify::allows_account_panel_quest(
-                    q.is_enrolled() || q.is_completed(),
-                )
-            })
-            // Prefer enrolled/completed quests first, then the first active quest.
-            .max_by_key(|q| (q.is_completed(), q.is_enrolled()))
+        let allow_enrolled = super::plugin_hooks::questify::allows_account_panel_quest(true);
+        let allow_promo = super::plugin_hooks::questify::allows_account_panel_quest(false);
+        select_active_bar_quest(
+            &self.quests.store.quests,
+            &self.quests.bar.dismissed_ids,
+            self.quests.bar.promos_hidden,
+            now,
+            allow_enrolled,
+            allow_promo,
+        )
     }
 
     /// Whether the signed-in user has any connected Xbox or PlayStation account (`Du` of module 61387).
@@ -208,13 +267,26 @@ impl Root {
     ) -> AnyElement {
         let quest_id = quest.id.clone();
         let cta_link = quest.config.cta_link.clone();
-        let reward_url = quest
+        let is_static = |asset: &str| {
+            let lower = asset.to_ascii_lowercase();
+            !lower.ends_with(".mp4") && !lower.ends_with(".webm")
+        };
+        let reward_img = quest
             .config
             .assets_reward_tile
             .as_deref()
-            .or(quest.config.assets_game_tile.as_deref())
-            .map(|a| super::quests::quest_asset_url(&quest.id, a));
-        let reward_img = reward_url.and_then(|u| self.images.get(&u).cloned());
+            .filter(|a| is_static(a))
+            .map(|a| super::quests::quest_asset_url(&quest.id, a))
+            .and_then(|u| self.images.get(&u).cloned())
+            .or_else(|| {
+                quest
+                    .config
+                    .assets_game_tile
+                    .as_deref()
+                    .filter(|a| is_static(a))
+                    .map(|a| super::quests::quest_asset_url(&quest.id, a))
+                    .and_then(|u| self.images.get(&u).cloned())
+            });
         let title = dc_intl::format(
             "EQa7os",
             &[(
@@ -260,15 +332,13 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .children(
-                                reward_img.map(|im| {
-                                    img(im).size_full().object_fit(gpui::ObjectFit::Cover)
-                                }),
+                                reward_img
+                                    .as_ref()
+                                    .map(|im| img(im.clone()).size_full().object_fit(gpui::ObjectFit::Cover)),
                             )
-                            .when(
-                                quest.config.assets_reward_tile.is_none()
-                                    && quest.config.assets_game_tile.is_none(),
-                                |this| this.child(icon("home_quests", 20., "--text-brand")),
-                            ),
+                            .when(reward_img.is_none(), |this| {
+                                this.child(icon("home_quests", 20., "--text-brand"))
+                            }),
                     )
                     .child(
                         div()
@@ -1105,6 +1175,7 @@ impl Root {
                 status.enrolled_at = Some(chrono::Utc::now().to_rfc3339());
             }
         }
+        self.quests.bar.undismiss(quest_id);
         cx.notify();
     }
 
@@ -1783,6 +1854,99 @@ mod tests {
                 "Switch to Windows",
                 "This Quest can't be completed on macOS"
             )
+        );
+    }
+
+    #[test]
+    fn active_bar_quest_respects_dismissed_content_promos_hidden_and_flags() {
+        let now = 1_780_000_000_000;
+        let q1 = Quest::from_value(&serde_json::json!({
+            "id": "q_promo_1",
+            "config": {
+                "config_version": 2,
+                "id": "q_promo_1",
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Promo 1", "game_title": "G1", "game_publisher": "P"},
+                "task_config_v2": {"tasks": {"PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}}},
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        let q2 = Quest::from_value(&serde_json::json!({
+            "id": "q_promo_2",
+            "config": {
+                "config_version": 2,
+                "id": "q_promo_2",
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Promo 2", "game_title": "G2", "game_publisher": "P"},
+                "task_config_v2": {"tasks": {"PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}}},
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        let q_enrolled = Quest::from_value(&serde_json::json!({
+            "id": "q_enrolled",
+            "config": {
+                "config_version": 2,
+                "id": "q_enrolled",
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Enrolled", "game_title": "G3", "game_publisher": "P"},
+                "task_config_v2": {"tasks": {"PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}}},
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            },
+            "user_status": {
+                "quest_id": "q_enrolled",
+                "enrolled_at": "2026-02-01T00:00:00Z"
+            }
+        }))
+        .unwrap();
+
+        let list = [q1.clone(), q2.clone()];
+        assert_eq!(
+            select_active_bar_quest(&list, &[], false, now, true, true).map(|q| q.id.as_str()),
+            Some("q_promo_2")
+        );
+        // Dismissing one quest sets promos_hidden so another promo doesn't immediately pop up.
+        assert!(
+            select_active_bar_quest(&list, &["q_promo_2".into()], true, now, true, true).is_none()
+        );
+        // Enrolled quests remain visible while promos_hidden is true unless individually dismissed.
+        let with_enrolled = [q1, q_enrolled];
+        assert_eq!(
+            select_active_bar_quest(&with_enrolled, &[], true, now, true, true)
+                .map(|q| q.id.as_str()),
+            Some("q_enrolled")
+        );
+        assert!(
+            select_active_bar_quest(&with_enrolled, &["q_enrolled".into()], true, now, true, true)
+                .is_none()
+        );
+
+        // Server-side dismissed_quest_content and DO_NOT_DISPLAY feature also hide quests.
+        let mut q_server_dismissed = q2.clone();
+        q_server_dismissed.user_status = Some(dc_state::quests::UserStatus {
+            quest_id: "q_promo_2".into(),
+            dismissed_quest_content: dc_state::quests::dismiss_flag::QUEST_BAR,
+            ..Default::default()
+        });
+        let mut q_hidden_feature = q2;
+        q_hidden_feature
+            .config
+            .features
+            .push(dc_state::quests::feature::DO_NOT_DISPLAY);
+        assert!(
+            select_active_bar_quest(
+                &[q_server_dismissed, q_hidden_feature],
+                &[],
+                false,
+                now,
+                true,
+                true
+            )
+            .is_none()
         );
     }
 }
