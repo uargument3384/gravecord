@@ -87,9 +87,9 @@ fn window_allowed() -> bool {
     if !gate() {
         return false;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let desktop = dc_overlay::platform::desktop_name();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let desktop: Option<String> = None;
     window_allowed_on(crate::storage::is_capture_run(), desktop.as_deref())
 }
@@ -264,7 +264,7 @@ pub(super) struct Overlay {
     opening: bool,
     /// Where the window is shown now, and with which lock state its styles were set.
     shown: Option<(Rect, bool)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     watcher: Option<dc_overlay::platform::Watcher>,
     demo: Option<Demo>,
     /// The overlay's own clock (ms), for its transitions, springs and notification timers.
@@ -351,7 +351,7 @@ impl Default for Overlay {
             hwnd: None,
             opening: false,
             shown: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             watcher: None,
             demo: None,
             clock: Instant::now(),
@@ -432,7 +432,18 @@ fn hwnd_of(window: &Window) -> Option<isize> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn hwnd_of(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(handle) => Some(isize::try_from(handle.window.get()).ok()?),
+        RawWindowHandle::Xlib(handle) => Some(isize::try_from(handle.window).ok()?),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hwnd_of(_: &Window) -> Option<isize> {
     None
 }
@@ -846,7 +857,7 @@ impl Root {
 
     /// The watcher runs while signed in, outside harness runs.
     fn overlay_watch(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if gate()
             && self.overlay.watcher.is_none()
             && !crate::storage::is_capture_run()
@@ -882,7 +893,7 @@ impl Root {
                 let first = self.overlay.shown.is_none();
                 self.overlay.shown = Some((rect, locked));
                 self.overlay.through = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if let Some(hwnd) = self.overlay.hwnd {
                     dc_overlay::platform::style(hwnd, locked);
                     if !dc_overlay::platform::place_checked(hwnd, rect) {
@@ -918,7 +929,7 @@ impl Root {
                 self.overlay.wheel = None;
                 self.overlay_close_context_menu();
                 if self.overlay.shown.take().is_some() {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if let Some(hwnd) = self.overlay.hwnd {
                         dc_overlay::platform::hide(hwnd);
                     }
@@ -1065,7 +1076,7 @@ impl Root {
         self.overlay_schedule_tick(cx);
         self.overlay_sync(cx);
         // Unlocked, the overlay takes the keyboard; locked, the game gets it back.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if !crate::storage::is_capture_run() {
             let to = if self.overlay.locked {
                 self.overlay.focused.map(|focused| focused.hwnd)
@@ -1145,7 +1156,7 @@ impl Root {
         let now = self.overlay_now();
         if now - self.overlay.last_check >= 250. {
             self.overlay.last_check = now;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(focused) = self.overlay.focused {
                 if !dc_overlay::platform::window_alive(focused.hwnd) {
                     tracing::info!("overlay: the game's window is gone");
@@ -1170,7 +1181,7 @@ impl Root {
                 return false;
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.overlay.locked
             && let Some(hwnd) = self.overlay.hwnd
             && let Some(((x, y), (width, height))) = dc_overlay::platform::cursor(hwnd)
@@ -3368,7 +3379,7 @@ mod tests {
         if !crate::storage::is_capture_run() {
             assert!(!gate());
             let mut overlay = Overlay::default();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             assert!(overlay.watcher.is_none());
             overlay.locked = false;
             assert!(!overlay.locked);
