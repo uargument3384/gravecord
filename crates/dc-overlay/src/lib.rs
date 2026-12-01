@@ -28,6 +28,9 @@ pub mod menus;
 pub mod notify;
 #[cfg(windows)]
 pub mod platform;
+#[cfg(target_os = "linux")]
+#[path = "platform_x11.rs"]
+pub mod platform;
 pub mod store;
 pub mod text_chat;
 pub mod video;
