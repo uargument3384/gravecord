@@ -1293,6 +1293,7 @@ mod tests {
                 claimed_at: claimed_at.map(str::to_owned),
                 ..UserStatus::default()
             }),
+            ..Quest::default()
         }
     }
 

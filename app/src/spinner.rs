@@ -408,11 +408,10 @@ fn sample_points(
             let row = ctts.get(8 + index * 8..)?;
             let samples = be32(row)? as usize;
             let value = be32(row.get(4..)?)?;
-            let offset = if version == 1 {
-                i64::from(value as i32)
-            } else {
-                i64::from(value)
-            };
+            // Treat version 0 ctts offsets as signed 32-bit as well; real-world encoders write
+            // negative two's-complement values in v0 boxes.
+            let _ = version;
+            let offset = i64::from(value as i32);
             let end = if tolerant {
                 at.checked_add(samples)?.min(count)
             } else {
@@ -693,5 +692,27 @@ mod cache_tests {
         settle_cache(&fresh, false, true, b"");
         assert!(!fresh.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_points_treats_v0_ctts_offsets_as_signed() {
+        let mut stts = Vec::new();
+        stts.extend_from_slice(&[0u8; 4]);
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&2u32.to_be_bytes());
+        stts.extend_from_slice(&200_000u32.to_be_bytes());
+
+        let mut ctts = Vec::new();
+        ctts.extend_from_slice(&[0u8; 4]); // version 0
+        ctts.extend_from_slice(&2u32.to_be_bytes());
+        ctts.extend_from_slice(&1u32.to_be_bytes());
+        ctts.extend_from_slice(&0xFFF9_E580u32.to_be_bytes()); // -400_000
+        ctts.extend_from_slice(&1u32.to_be_bytes());
+        ctts.extend_from_slice(&0u32.to_be_bytes());
+
+        let points = super::sample_points(&stts, Some(&ctts), 2, false).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].pts, -400_000);
+        assert_eq!(points[1].pts, 200_000);
     }
 }

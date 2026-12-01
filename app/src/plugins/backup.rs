@@ -88,12 +88,13 @@ pub(crate) fn import(state: &mut State, file: &Value) -> Result<Report, ImportEr
             continue;
         };
         let enabled = entry.get("enabled").and_then(Value::as_bool);
+        let favorite = entry.get("isFavorite").and_then(Value::as_bool);
         let settings: Map<String, Value> = entry
             .iter()
-            .filter(|(key, _)| key.as_str() != "enabled")
+            .filter(|(key, _)| !matches!(key.as_str(), "enabled" | "isFavorite"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        apply(state, &mut report, id, enabled, settings);
+        apply(state, &mut report, id, enabled, favorite, settings);
     }
     if file
         .get("quickCss")
@@ -144,7 +145,14 @@ fn import_ours(state: &mut State, file: &Value) -> Report {
     let mut report = Report::default();
     state.master = theirs.master;
     for (id, entry) in theirs.plugins {
-        apply(state, &mut report, &id, entry.enabled, entry.settings);
+        apply(
+            state,
+            &mut report,
+            &id,
+            entry.enabled,
+            Some(entry.favorite),
+            entry.settings,
+        );
     }
     report.ported.sort_unstable();
     report.kept.sort_unstable();
@@ -166,6 +174,7 @@ fn apply(
     report: &mut Report,
     id: &str,
     enabled: Option<bool>,
+    favorite: Option<bool>,
     settings: Map<String, Value>,
 ) {
     let settings: Map<String, Value> = settings
@@ -179,9 +188,14 @@ fn apply(
         } else {
             report.kept_off += 1;
         }
-        state
-            .plugins
-            .insert(id.to_owned(), Entry { enabled, settings });
+        state.plugins.insert(
+            id.to_owned(),
+            Entry {
+                enabled,
+                favorite: favorite.unwrap_or(false),
+                settings,
+            },
+        );
         return;
     };
     report.ported.push(def.id);
@@ -213,6 +227,9 @@ fn apply(
     let entry = state.plugins.entry(def.id.to_owned()).or_default();
     if enabled.is_some() {
         entry.enabled = enabled;
+    }
+    if let Some(favorite) = favorite {
+        entry.favorite = favorite;
     }
     entry.settings.extend(kept);
 }
@@ -366,5 +383,21 @@ mod tests {
         });
         import(&mut state, &both).unwrap();
         assert_eq!(state.value("PlatformIndicators", "profiles"), json!(true));
+    }
+
+    #[test]
+    fn equicord_is_favorite_imports_cleanly_without_leaking_into_settings() {
+        let mut state = State::default();
+        let backup = json!({
+            "plugins": {
+                "ClearURLs": { "enabled": true, "isFavorite": true },
+                "SomethingNew": { "enabled": false, "isFavorite": true }
+            }
+        });
+        import(&mut state, &backup).unwrap();
+        assert!(state.favorite("ClearURLs"));
+        assert!(!state.plugins["ClearURLs"].settings.contains_key("isFavorite"));
+        assert!(state.plugins["SomethingNew"].favorite);
+        assert!(!state.plugins["SomethingNew"].settings.contains_key("isFavorite"));
     }
 }

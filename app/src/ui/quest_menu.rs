@@ -33,11 +33,21 @@ impl QuestSurface {
     /// Wire `questContent` id for `POST /quests/{id}/dismissible-content/{c}/dismiss`.
     pub fn wire_id(self) -> u64 {
         match self {
-            Self::QuestHome => QUEST_HOME_DESKTOP,
-            Self::QuestBar => 2, // QUEST_BAR_V2
-            Self::ActivityPanel => 4,
-            Self::QuestEmbed => 9,
-            Self::VoiceHeader => 8, // QUEST_LIVE_STREAM
+            Self::QuestHome => quests::content::QUEST_HOME_DESKTOP,
+            Self::QuestBar => quests::content::QUEST_BAR_V2,
+            Self::ActivityPanel => quests::content::ACTIVITY_PANEL,
+            Self::QuestEmbed => quests::content::QUESTS_EMBED,
+            Self::VoiceHeader => quests::content::QUEST_LIVE_STREAM,
+        }
+    }
+
+    /// `DismissibleQuestContentFlags` bitmask set when dismissing this surface.
+    pub fn dismiss_flag(self) -> Option<u64> {
+        match self {
+            Self::QuestBar => Some(quests::dismiss_flag::QUEST_BAR),
+            Self::ActivityPanel => Some(quests::dismiss_flag::ACTIVITY_PANEL),
+            Self::VoiceHeader => Some(quests::dismiss_flag::QUEST_LIVE_STREAM),
+            Self::QuestHome | Self::QuestEmbed => None,
         }
     }
 
@@ -417,28 +427,38 @@ impl Root {
             cx.notify();
             return;
         }
-        let req = quests::claim_reward_request(quest_id, 0, QUEST_HOME_DESKTOP);
-        let _ = self
-            .requests
-            .send(to_net_request(format!("quests:claim:{quest_id}"), req));
-        // Open the Quest Completion / Reward modal (module 670092).
-        self.open_quest_reward_modal(quest_id, cx);
-        // Optimistically reflect claimed_at locally so the card updates cleanly in offline replay too.
-        if let Some(quest) = self
+        let (platform, metadata_sealed, traffic_metadata_sealed) = self
             .quests
             .store
             .quests
-            .iter_mut()
+            .iter()
             .find(|q| q.id == quest_id)
-        {
-            let status = quest
-                .user_status
-                .get_or_insert_with(|| dc_state::quests::UserStatus {
-                    quest_id: quest_id.to_owned(),
-                    ..Default::default()
-                });
-            status.claimed_at = Some(chrono::Utc::now().to_rfc3339());
-        }
+            .map(|q| {
+                (
+                    q.config.claim_platform(),
+                    q.metadata_sealed.clone(),
+                    q.traffic_metadata_sealed.clone(),
+                )
+            })
+            .unwrap_or((0, None, None));
+        let req = quests::claim_reward_request_with_metadata(
+            quest_id,
+            platform,
+            QUEST_HOME_DESKTOP,
+            metadata_sealed.as_deref(),
+            traffic_metadata_sealed.as_deref(),
+        );
+        self.quests
+            .pending_claims
+            .insert(quest_id.to_owned(), req.clone());
+        let _ = self
+            .requests
+            .send(to_net_request(format!("quests:claim:{quest_id}"), req));
+        // Show the Quest reward modal in Loading state until Discord confirms or challenges.
+        self.quest_reward_modal =
+            Some(super::quest_reward_modal::QuestRewardModalState::Loading {
+                quest_id: quest_id.to_owned(),
+            });
         cx.notify();
     }
 
@@ -449,7 +469,23 @@ impl Root {
         surface: QuestSurface,
         cx: &mut Context<Self>,
     ) {
-        let req = quests::enroll_request(quest_id, surface.wire_id());
+        let (metadata_sealed, traffic_metadata_sealed) = self
+            .quests
+            .store
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .map(|q| (q.metadata_sealed.clone(), q.traffic_metadata_sealed.clone()))
+            .unwrap_or((None, None));
+        let req = quests::enroll_request_with_metadata(
+            quest_id,
+            surface.wire_id(),
+            metadata_sealed.as_deref(),
+            traffic_metadata_sealed.as_deref(),
+        );
+        self.quests
+            .pending_enrolls
+            .insert(quest_id.to_owned(), req.clone());
         let _ = self
             .requests
             .send(to_net_request(format!("quests:enroll:{quest_id}"), req));
@@ -464,18 +500,59 @@ impl Root {
         surface: QuestSurface,
         cx: &mut Context<Self>,
     ) {
-        let req = quests::dismiss_content_request(quest_id, surface.wire_id());
+        let traffic_metadata_sealed = self
+            .quests
+            .store
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .and_then(|q| q.traffic_metadata_sealed.as_deref());
+        let req = quests::dismiss_content_request_with_metadata(
+            quest_id,
+            surface.wire_id(),
+            traffic_metadata_sealed,
+        );
         let _ = self
             .requests
             .send(to_net_request(format!("quests:dismiss:{quest_id}"), req));
-        if !self
-            .quests
-            .bar
-            .dismissed_ids
-            .iter()
-            .any(|id| id == quest_id)
+        if let Some(flag) = surface.dismiss_flag()
+            && let Some(quest) = self
+                .quests
+                .store
+                .quests
+                .iter_mut()
+                .find(|q| q.id == quest_id)
         {
-            self.quests.bar.dismissed_ids.push(quest_id.to_owned());
+            let status = quest
+                .user_status
+                .get_or_insert_with(|| dc_state::quests::UserStatus {
+                    quest_id: quest_id.to_owned(),
+                    ..Default::default()
+                });
+            status.dismissed_quest_content |= flag;
+        }
+        if surface == QuestSurface::QuestBar {
+            if !self
+                .quests
+                .bar
+                .dismissed_ids
+                .iter()
+                .any(|id| id == quest_id)
+            {
+                self.quests.bar.dismissed_ids.push(quest_id.to_owned());
+            }
+            self.quests.bar.save_dismissed();
+            self.quests.bar.promos_hidden = true;
+            self.quests.bar.expanded = false;
+            self.quests.bar.menu_open = false;
+        } else if surface == QuestSurface::ActivityPanel
+            && self
+                .quests
+                .activity_panel_card
+                .as_ref()
+                .is_some_and(|card| card.quest_id == quest_id)
+        {
+            self.quests.activity_panel_card = None;
         }
         self.quests.menus.menu = None;
         // Module 321538 (`en`): offer the "Not interested in this Quest?" dismiss survey (`798899`).
@@ -541,6 +618,7 @@ impl Root {
                    trailing_icon: Option<&'static str>| {
             div()
                 .id(id)
+                .group(id)
                 .w_full()
                 .px(px(8.))
                 .py(px(7.))
@@ -571,6 +649,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .line_height(px(15.))
                                 .text_color(color("--text-muted"))
+                                .group_hover(id, |s| s.text_color(color("--white")))
                                 .child(sub.to_owned())
                         })),
                 )
@@ -591,6 +670,7 @@ impl Root {
                     Some("open_external"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.quests.menus.menu = None;
                     if !play_link.is_empty() {
                         cx.open_url(&play_link);
@@ -610,6 +690,7 @@ impl Root {
                     Some("share_link"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.quests.menus.menu = None;
                     this.share_quest_link(&share_id, cx);
                 })),
@@ -632,6 +713,7 @@ impl Root {
                     Some("home_quests"),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.quests.menus.menu = None;
                     this.open_quests(cx);
                 })),
@@ -649,6 +731,7 @@ impl Root {
                     Some("circle_info"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.quests.menus.menu = None;
                     this.quests.menus.disclosure = Some(QuestDisclosureModal {
                         quest_id: disc_id.clone(),
@@ -671,6 +754,7 @@ impl Root {
                     None,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.dismiss_quest_surface(&hide_id, surface, cx);
                 })),
             );
@@ -1265,5 +1349,29 @@ mod tests {
         assert!(!console_help_copy(true).is_empty());
         assert!(!console_help_copy(false).is_empty());
         assert_eq!(console_error_copy(429), "You are being rate limited.");
+    }
+
+    #[test]
+    fn quest_surface_wire_ids_and_dismiss_flags_match_api() {
+        assert_eq!(QuestSurface::QuestHome.wire_id(), 11);
+        assert_eq!(QuestSurface::QuestBar.wire_id(), 10);
+        assert_eq!(QuestSurface::ActivityPanel.wire_id(), 4);
+        assert_eq!(QuestSurface::QuestEmbed.wire_id(), 3);
+        assert_eq!(QuestSurface::VoiceHeader.wire_id(), 5);
+
+        assert_eq!(
+            QuestSurface::QuestBar.dismiss_flag(),
+            Some(quests::dismiss_flag::QUEST_BAR)
+        );
+        assert_eq!(
+            QuestSurface::ActivityPanel.dismiss_flag(),
+            Some(quests::dismiss_flag::ACTIVITY_PANEL)
+        );
+        assert_eq!(
+            QuestSurface::VoiceHeader.dismiss_flag(),
+            Some(quests::dismiss_flag::QUEST_LIVE_STREAM)
+        );
+        assert_eq!(QuestSurface::QuestHome.dismiss_flag(), None);
+        assert_eq!(QuestSurface::QuestEmbed.dismiss_flag(), None);
     }
 }

@@ -24,6 +24,9 @@ zune-jpeg = "0.5"
 # MIT-SHM grabs and the XFixes pointer; libc carries the SysV shared-memory calls MIT-SHM needs.
 libc = "0.2"
 x11rb = { version = "0.13", features = ["randr", "shm", "xfixes"] }
+# System audio for a screen share (screen/audio.rs): the default sink's monitor over PulseAudio
+# (pipewire-pulse serves the same protocol).
+libpulse-binding = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"

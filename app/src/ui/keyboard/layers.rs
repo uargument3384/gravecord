@@ -531,6 +531,7 @@ impl Root {
     /// its own).
     fn settings_select_is_open(&self) -> bool {
         self.clips.open.is_some()
+            || self.plugin_filter_open()
             || self
                 .setting_choices
                 .iter()
@@ -539,6 +540,7 @@ impl Root {
 
     fn close_settings_selects(&mut self) {
         self.clips.open = None;
+        self.close_plugin_filter();
         let open: Vec<&'static str> = self
             .setting_choices
             .iter()

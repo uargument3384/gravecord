@@ -20,15 +20,20 @@ use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Keystroke, Window};
 /// Whether a key press with nothing focused starts typing in the composer (module 82038).
 pub(super) fn starts_typing(keystroke: &Keystroke) -> bool {
     let held = &keystroke.modifiers;
-    if held.control || held.platform || held.function {
+    let altgr = held.control && held.alt && keystroke.key_char.is_some();
+    if (held.control && !altgr) || held.platform || held.function {
         return false;
     }
     match keystroke.key.as_str() {
         "space" | "enter" | "backspace" | "delete" => true,
         // Tab from nowhere focuses the composer without typing anything.
         "tab" => !held.shift && !held.alt,
-        key if key.chars().count() == 1 => !held.alt || keystroke.key_char.is_some(),
-        _ => false,
+        key if key.chars().count() == 1 => !held.alt || altgr || keystroke.key_char.is_some(),
+        _ => (!held.alt || altgr)
+            && keystroke
+                .key_char
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && s.chars().any(|c| !c.is_control())),
     }
 }
 
@@ -46,7 +51,11 @@ pub(super) fn type_to_focus_allowed(
     if matches!(key, "enter" | "space") {
         return false;
     }
-    !keyboard_mode || (key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric()))
+    if !keyboard_mode {
+        return true;
+    }
+    let text = keystroke.key_char.as_deref().unwrap_or(key);
+    !text.is_empty() && text.chars().all(char::is_alphanumeric)
 }
 
 /// The text a press types: the platform's own character when it has one, else the key itself.
@@ -293,6 +302,8 @@ pub(in crate::ui) struct State {
     pub(super) explainer: super::explainer::Explainer,
     /// The focus stops of lists and controls, and the groups the arrow keys move in.
     pub(in crate::ui) stops: super::Stops,
+    /// Set when switching into a channel/DM so the composer receives focus on sync even for fast A -> B -> A switches.
+    pub(in crate::ui) pending_composer_focus: bool,
     /// The last text field that took focus, with what had focus before it: where focus goes back when the field's
     /// popout or dialog closes without giving it back itself.
     field_return: Option<(FocusHandle, Anchor)>,
@@ -445,6 +456,7 @@ impl Root {
             || self.guild_guide_open
             || self.channel_browser_open
             || self.screening_pending()
+            || self.is_lurking_current_guild()
             || self.member_view.is_some()
             || self.voice_view_open()
         {
@@ -534,10 +546,11 @@ impl Root {
             channel: self.channel,
         };
         let before = self.keys.seen;
+        let pending_composer = std::mem::take(&mut self.keys.pending_composer_focus);
         let anchor_before = self.keys.anchor.clone();
         let restore = self.keys.stack.observe(layers, &anchor_before);
         let mut target = restore;
-        if composer_returns(before, now) && self.composer_reachable() {
+        if (composer_returns(before, now) || pending_composer) && self.composer_reachable() {
             target = Some(Anchor::Composer);
         } else if layers == 0 && edit_starts(before, now) {
             target = Some(Anchor::Edit);
@@ -641,6 +654,16 @@ impl Root {
         }
         cx.on_next_frame(window, move |this, window, cx| {
             let still = window.focused(cx).as_ref() == Some(&focused);
+            if focused == this.composer.read(cx).focus_handle(cx)
+                && this.composer_reachable()
+                && this.layer_count() == 0
+            {
+                if !still {
+                    window.focus(&focused, cx);
+                }
+                window.refresh();
+                return;
+            }
             if !field_is_undrawn(still, this.focus.contains_focused(window, cx)) {
                 return;
             }
@@ -789,6 +812,8 @@ impl Root {
                 composer.insert(&text, cx);
             }
         });
+        cx.notify();
+        window.refresh();
         true
     }
 
@@ -1276,5 +1301,20 @@ mod tests {
         assert!(edit_starts(same_now, switched_now));
 
         assert!(!edit_starts(same_now, same_now));
+    }
+
+    #[test]
+    fn starts_typing_and_focus_allow_unicode_turkish_and_windows_altgr() {
+        let mut turkish = Keystroke::parse("ğ").unwrap();
+        turkish.key_char = Some("ğ".to_owned());
+        assert!(starts_typing(&turkish));
+        assert!(type_to_focus_allowed(&turkish, true, true));
+
+        let mut altgr = Keystroke::parse("ctrl-alt-q").unwrap();
+        altgr.key_char = Some("@".to_owned());
+        assert!(starts_typing(&altgr));
+
+        let ctrl_only = Keystroke::parse("ctrl-a").unwrap();
+        assert!(!starts_typing(&ctrl_only));
     }
 }

@@ -247,18 +247,20 @@ impl Root {
             .get(&message.author.id)
             .map(|user| super::super::avatar_source(user).1);
         let focused = self.notification_focused;
-        self.plugin_notify(
-            Notification {
-                title: format!("{author_name} {place}"),
-                body,
-                icon,
-                action: Action::JumpTo(message.channel_id, message.id),
-            },
-            focused,
-            cx,
-        );
+        if !self.overlay_handles_text_notifications() {
+            self.plugin_notify(
+                Notification {
+                    title: format!("{author_name} {place}"),
+                    body,
+                    icon,
+                    action: Action::JumpTo(message.channel_id, message.id),
+                },
+                focused,
+                cx,
+            );
+        }
         if settings.sound {
-            crate::sounds::play_with("message1", 0.4, dc_voice::sound::Output::Default);
+            self.notification_sound_for_message(Some(message.id), "message1", cx);
         }
     }
 

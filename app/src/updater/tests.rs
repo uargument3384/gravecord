@@ -59,6 +59,16 @@ fn hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The staged download's file name for a version, on this platform.
+fn staged_name(v: &str) -> String {
+    final_name(&version(v))
+}
+
+/// The staged download's partial file for a version, in `dir`.
+fn staged_part(dir: &Path, v: &str) -> PathBuf {
+    dir.join(staged_name(v)).with_extension(PART_SUFFIX)
+}
+
 /// A release as GitHub's REST API answers it: the version as its tag, the setup as its one asset with the digest GitHub
 /// computes on upload.
 fn release_json(version: &str, url: &str, size: &str, hash: &str) -> String {
@@ -671,8 +681,8 @@ async fn download_and_verification_end_to_end_without_running_anything() {
         *last.lock().unwrap(),
         (data.len() as u64, data.len() as u64)
     );
-    assert!(path.ends_with("gravecord-setup-0.5.0.exe"));
-    assert!(!path.with_extension("exe.part").exists());
+    assert!(path.ends_with(staged_name("0.5.0")));
+    assert!(!path.with_extension(PART_SUFFIX).exists());
     verify_file(&path, manifest.size, &manifest.sha256).unwrap();
     // A second call finds the verified file and does not ask the server again.
     let before = server.requests().len();
@@ -703,11 +713,7 @@ async fn an_interrupted_download_resumes_with_a_range_request() {
     let client = client_for(&feed);
     let manifest = offered(&client, &feed).await;
     let dir = Scratch::new("resume");
-    std::fs::write(
-        dir.0.join("gravecord-setup-0.5.0.exe.part"),
-        &data[..40_000],
-    )
-    .unwrap();
+    std::fs::write(staged_part(&dir.0, "0.5.0"), &data[..40_000]).unwrap();
     let path = download(&client, &manifest, &dir.0, &|_, _| {})
         .await
         .unwrap();
@@ -731,11 +737,7 @@ async fn a_server_that_ignores_the_range_restarts_the_file() {
     let client = client_for(&feed);
     let manifest = offered(&client, &feed).await;
     let dir = Scratch::new("norange");
-    std::fs::write(
-        dir.0.join("gravecord-setup-0.5.0.exe.part"),
-        &data[..10_000],
-    )
-    .unwrap();
+    std::fs::write(staged_part(&dir.0, "0.5.0"), &data[..10_000]).unwrap();
     let path = download(&client, &manifest, &dir.0, &|_, _| {})
         .await
         .unwrap();
@@ -1041,9 +1043,9 @@ async fn a_truncated_download_keeps_its_part_and_the_next_try_resumes_it() {
             .await
             .is_err()
     );
-    let part = dir.0.join("gravecord-setup-0.5.0.exe.part");
+    let part = staged_part(&dir.0, "0.5.0");
     assert_eq!(std::fs::read(&part).unwrap(), data[..50_000]);
-    assert!(!dir.0.join("gravecord-setup-0.5.0.exe").exists());
+    assert!(!dir.0.join(staged_name("0.5.0")).exists());
     // The app closed mid-download and started again: the same file, asked from where it stopped.
     let whole = Server::start(HashMap::from([
         ("/update.json", Route::Body(json.into_bytes())),
@@ -1065,6 +1067,7 @@ async fn a_truncated_download_keeps_its_part_and_the_next_try_resumes_it() {
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "linux"))]
 async fn a_setup_with_the_right_digest_but_a_bad_signature_is_deleted_and_never_ready() {
     let key = test_key();
     let public = key.verifying_key().to_bytes();
@@ -1118,6 +1121,7 @@ async fn a_setup_with_the_right_digest_but_a_bad_signature_is_deleted_and_never_
 // ---- a staged update ----
 
 /// A verified setup for `version` already in `dir`, as a finished download leaves it.
+#[cfg(not(target_os = "linux"))]
 fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Ready {
     let setup = signed_setup(format!("setup {version}").as_bytes(), version, key);
     let version = self::version(version);
@@ -1146,6 +1150,7 @@ fn files_in(dir: &Path) -> Vec<String> {
 }
 
 /// Serves `setup` as the feed's release `version`.
+#[cfg(not(target_os = "linux"))]
 fn serve_release(version: &str, setup: Vec<u8>) -> Server {
     let json = feed_json(version, "gravecord-setup.exe", &setup);
     Server::start(HashMap::from([
@@ -1154,6 +1159,7 @@ fn serve_release(version: &str, setup: Vec<u8>) -> Server {
     ]))
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn refresh_against(
     server: &Server,
     dir: &Path,
@@ -1185,6 +1191,7 @@ async fn refresh_against(
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "linux"))]
 async fn a_staged_older_version_is_replaced_when_the_feed_has_a_newer_one() {
     let key = test_key();
     let dir = Scratch::new("replace");
@@ -1236,6 +1243,7 @@ fn channel_switch_during_an_in_flight_check_queues_an_immediate_recheck() {
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "linux"))]
 async fn an_equal_or_older_feed_version_leaves_the_staged_one_alone() {
     let key = test_key();
     for offered in ["0.5.0", "0.4.5"] {
@@ -1262,6 +1270,7 @@ async fn an_equal_or_older_feed_version_leaves_the_staged_one_alone() {
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "linux"))]
 async fn a_newer_setup_that_fails_verification_costs_the_staged_one_nothing() {
     let key = test_key();
     let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
@@ -1311,4 +1320,109 @@ fn a_staged_version_raises_the_bar_for_what_a_check_accepts() {
         None,
         &version("0.0.0-nightly.202611171900")
     ));
+}
+
+// ---- the Linux tarball flow ----
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_platform_parse_takes_the_tarball_asset_not_the_setup() {
+    let data = b"tarball bytes";
+    let hash = hex(&digest(data));
+    let json = format!(
+        r#"{{"tag_name":"v0.5.0","name":"0.5.0","draft":false,"prerelease":false,"assets":[{{"name":"gravecord-setup.exe","browser_download_url":"https://example.com/setup.exe","size":{size},"digest":"sha256:{hash}"}},{{"name":"gravecord-0.5.0-x86_64-linux.tar.xz","browser_download_url":"https://example.com/gravecord-0.5.0-x86_64-linux.tar.xz","size":{size},"digest":"sha256:{hash}"}}]}}"#,
+        size = data.len(),
+    );
+    let manifest = Manifest::parse_platform(json.as_bytes(), &feed(), Policy::STRICT).unwrap();
+    assert_eq!(manifest.version, version("0.5.0"));
+    assert!(
+        manifest
+            .url
+            .path()
+            .ends_with("gravecord-0.5.0-x86_64-linux.tar.xz")
+    );
+    // The setup-only parse of the same release still takes the setup.
+    let manifest = Manifest::parse(json.as_bytes(), &feed(), Policy::STRICT).unwrap();
+    assert!(manifest.url.path().ends_with("setup.exe"));
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tree(
+    dir: &Path,
+    binary: &[u8],
+    version: &str,
+    key: &ed25519_dalek::SigningKey,
+) -> PathBuf {
+    use ed25519_dalek::Signer;
+    let root = dir.join(format!("gravecord-{version}-x86_64-linux"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("gravecord"), binary).unwrap();
+    let manifest = serde_json::json!({
+        "format": 1,
+        "version": version,
+        "channel": "stable",
+        "package": { "name": "gravecord", "size": binary.len(), "sha256": hex(&digest(binary)) },
+    });
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(root.join("update.manifest"), &manifest).unwrap();
+    std::fs::write(
+        root.join("update.manifest.sig"),
+        key.sign(&manifest).to_bytes(),
+    )
+    .unwrap();
+    root
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_tree_verifies_and_tampering_is_refused() {
+    let key = test_key();
+    let public = key.verifying_key().to_bytes();
+    let dir = Scratch::new("linuxtree");
+    let root = linux_tree(&dir.0, b"the binary", "0.5.0", &key);
+    verify_linux_tree(&root, &version("0.5.0"), &public).unwrap();
+    // Another version than the manifest names.
+    assert!(verify_linux_tree(&root, &version("0.6.0"), &public).is_err());
+    // A replaced binary.
+    std::fs::write(root.join("gravecord"), b"another binary").unwrap();
+    assert!(verify_linux_tree(&root, &version("0.5.0"), &public).is_err());
+    // Another key's signature.
+    let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let dir2 = Scratch::new("linuxtree2");
+    let root2 = linux_tree(&dir2.0, b"the binary", "0.5.0", &other);
+    assert!(verify_linux_tree(&root2, &version("0.5.0"), &public).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_apply_writes_its_helper_and_runs_it_with_the_install_folder() {
+    let data = b"tarball bytes";
+    let dir = Scratch::new("linuxapply");
+    let path = dir.0.join(staged_name("0.5.0"));
+    std::fs::write(&path, data).unwrap();
+    let ready = Ready {
+        manifest: Manifest {
+            version: version("0.5.0"),
+            url: Url::parse("https://example.com/gravecord-0.5.0-x86_64-linux.tar.xz").unwrap(),
+            size: data.len() as u64,
+            sha256: digest(data),
+            prerelease: false,
+        },
+        path,
+    };
+    let install = dir.0.join("install");
+    let mut ran = Vec::new();
+    apply_linux_with(&ready, &install, false, |path, args| {
+        ran.push((path.to_owned(), args.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert!(ran[0].0.ends_with("apply-update.sh"));
+    assert_eq!(ran[0].1.len(), 4);
+    assert_eq!(ran[0].1[1], install.as_os_str());
+    let script = std::fs::read_to_string(&ran[0].0).unwrap();
+    assert!(script.contains("tar -xJf"));
+    // A capture run never applies.
+    assert!(apply_linux_with(&ready, &install, true, |_, _| Ok(())).is_err());
 }

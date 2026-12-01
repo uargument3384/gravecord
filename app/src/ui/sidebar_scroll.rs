@@ -50,6 +50,14 @@ impl SidebarScrollbar {
     }
 
     pub fn bar(&self) -> impl IntoElement {
+        self.build_bar(None)
+    }
+
+    pub fn bar_notifying(&self, root: gpui::WeakEntity<super::Root>) -> impl IntoElement {
+        self.build_bar(Some(root))
+    }
+
+    fn build_bar(&self, notify: Option<gpui::WeakEntity<super::Root>>) -> impl IntoElement {
         let handle = self.handle.clone();
         let grab = self.grab.clone();
         canvas(
@@ -84,7 +92,8 @@ impl SidebarScrollbar {
                 }
                 let scroll = |y: f32| point(px(0.), px(-y));
                 let top = bounds.top();
-                let (down_grab, down_handle) = (grab.clone(), handle.clone());
+                let (down_grab, down_handle, down_notify) =
+                    (grab.clone(), handle.clone(), notify.clone());
                 window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
@@ -99,11 +108,15 @@ impl SidebarScrollbar {
                         };
                         down_grab.set(Some(offset));
                         down_handle.set_offset(scroll(thumb.offset(y, offset)));
+                        if let Some(root) = &down_notify {
+                            let _ = root.update(cx, |_, cx| cx.notify());
+                        }
                         cx.stop_propagation();
                         window.refresh();
                     }
                 });
-                let (move_grab, move_handle) = (grab.clone(), handle.clone());
+                let (move_grab, move_handle, move_notify) =
+                    (grab.clone(), handle.clone(), notify.clone());
                 window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
@@ -113,6 +126,9 @@ impl SidebarScrollbar {
                             move_handle.set_offset(scroll(
                                 thumb.offset(f32::from(event.position.y - top), offset),
                             ));
+                            if let Some(root) = &move_notify {
+                                let _ = root.update(cx, |_, cx| cx.notify());
+                            }
                             cx.stop_propagation();
                         } else {
                             move_grab.set(None);

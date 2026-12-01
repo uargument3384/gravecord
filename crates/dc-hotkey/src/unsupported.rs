@@ -39,3 +39,7 @@ pub fn watch_mouse(
 impl MouseTap {
     pub fn stop(self) {}
 }
+
+pub fn raw_mouse_active() -> bool {
+    false
+}

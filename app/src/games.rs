@@ -567,13 +567,69 @@ pub(crate) fn parse_and_cache_cdn(
     Some(games)
 }
 
-fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
-    let Ok(processes) = dc_detect::running_processes() else {
-        return GameScan::default();
-    };
-    let windows = dc_detect::visible_window_pids();
-    let scan = lists.scan_with_index(&processes, dc_detect::matcher::WINDOWS, index);
-    let candidates = lists.candidates(&processes, &windows, &scan, dc_detect::matcher::WINDOWS);
+fn normalize_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn append_steam_detected_games(
+    lists: &Detectables,
+    index: &dc_detect::Index,
+    games: &mut Vec<Detected>,
+    steam_app_ids: &[u32],
+    window_titles: &std::collections::HashMap<u32, String>,
+) {
+    for &app_id in steam_app_ids {
+        let Some(game) = index.match_steam_app_id(app_id, lists) else {
+            continue;
+        };
+        if lists.non_games.iter().any(|ng| ng.id == game.id) {
+            continue;
+        }
+        if games.iter().any(|existing| {
+            existing.id.as_deref() == Some(game.id.as_str())
+                || existing.name.eq_ignore_ascii_case(&game.name)
+        }) {
+            continue;
+        }
+        let game_norm = normalize_title(&game.name);
+        let matched_pid = if game_norm.len() >= 4 {
+            window_titles.iter().find_map(|(pid, title)| {
+                let title_norm = normalize_title(title);
+                (!title_norm.is_empty()
+                    && (title_norm == game_norm
+                        || (game_norm.len() >= 5 && title_norm.contains(&game_norm))))
+                .then_some(*pid)
+            })
+        } else {
+            None
+        };
+        let pid = matched_pid.unwrap_or(0x8000_0000 | (app_id & 0x7FFF_FFFF));
+        games.push(Detected {
+            pid,
+            exe_path: format!("steam://rungameid/{app_id}"),
+            exe_name: format!("steam_app_{app_id}"),
+            id: Some(game.id.clone()),
+            name: game.name.clone(),
+            is_launcher: false,
+            elevated: false,
+        });
+    }
+}
+
+fn scan_with_inputs(
+    lists: &Detectables,
+    index: &dc_detect::Index,
+    processes: &[dc_detect::Process],
+    windows: &std::collections::HashSet<u32>,
+    steam_app_ids: &[u32],
+    window_titles: &std::collections::HashMap<u32, String>,
+    foreground: Option<u32>,
+) -> GameScan {
+    let scan = lists.scan_with_index(processes, dc_detect::matcher::WINDOWS, index);
+    let candidates = lists.candidates(processes, windows, &scan, dc_detect::matcher::WINDOWS);
     let streamer_tools = scan
         .observed
         .iter()
@@ -587,7 +643,8 @@ fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
         })
         .count();
     let mut games = scan.games;
-    dc_detect::matcher::keep_windowed(&mut games, &windows);
+    dc_detect::matcher::keep_windowed(&mut games, windows);
+    append_steam_detected_games(lists, index, &mut games, steam_app_ids, window_titles);
     let spotify_running = scan.observed.iter().any(|(app, _)| app.name == "Spotify");
     // Prefer real game executables over launchers in visible-game selection.
     games.sort_by_key(|game| game.is_launcher);
@@ -596,8 +653,26 @@ fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
         streamer_tools,
         games,
         candidates,
-        foreground: dc_detect::foreground_pid(),
+        foreground,
     }
+}
+
+fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
+    let Ok(processes) = dc_detect::running_processes() else {
+        return GameScan::default();
+    };
+    let windows = dc_detect::visible_window_pids();
+    let steam_app_ids = dc_detect::steam_running_app_ids();
+    let window_titles = dc_detect::window_titles_by_pid();
+    scan_with_inputs(
+        lists,
+        index,
+        &processes,
+        &windows,
+        &steam_app_ids,
+        &window_titles,
+        dc_detect::foreground_pid(),
+    )
 }
 
 /// `SelfPresenceStore`'s filter for the activities (module 894768 `V`, `kv` in module 674378): nothing is shared
@@ -1122,5 +1197,48 @@ mod tests {
         let list = shared_local_activities(&local, None, Some(other), true, "online");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["name"], "P.T. Silent Hills");
+    }
+
+    #[test]
+    fn steam_running_app_id_detects_steam_only_game_and_populates_presence() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1547094342005686332",
+                    "name": "Halloween: The Game",
+                    "executables": [],
+                    "third_party_skus": [{"distributor": "steam", "id": "3219630"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let titles = std::collections::HashMap::from([(4242_u32, "Halloween: The Game".to_owned())]);
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &[],
+            &std::collections::HashSet::from([4242]),
+            &[3219630],
+            &titles,
+            Some(4242),
+        );
+        assert_eq!(scan.games.len(), 1);
+        assert_eq!(scan.games[0].pid, 4242);
+        assert_eq!(scan.games[0].id.as_deref(), Some("1547094342005686332"));
+        assert_eq!(scan.games[0].name, "Halloween: The Game");
+
+        let activity = json!({
+            "type": 0,
+            "name": scan.games[0].name,
+            "application_id": scan.games[0].id,
+            "timestamps": {"start": 1000}
+        });
+        let local = dc_state::local_activity::LocalActivityStore::default();
+        let out = shared_local_activities(&local, None, Some(activity), true, "online");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["application_id"], "1547094342005686332");
     }
 }

@@ -15,6 +15,15 @@
 //! staged the hourly check goes on: a version newer than the staged one is downloaded and verified beside it, replaces
 //! it, and the old file is deleted. The staged setup stays installable throughout.
 //!
+//! On Linux the same flow takes the release's `gravecord-<version>-x86_64-linux.tar.xz` asset instead. The signed
+//! manifest cannot be appended to an archive, so `cargo xtask package-linux` puts it inside, as `update.manifest`
+//! with its detached signature `update.manifest.sig`, naming the size and plain SHA-256 of the `gravecord` binary
+//! the archive carries; `verify_linux_package` checks that signature and that binary before the archive may apply.
+//! Applying runs a small shell helper that waits for this process to exit, unpacks the archive over the install
+//! folder and starts the new binary. Only the tarball install carries the `install.manifest` marker this needs:
+//! a `.deb` install belongs to the package manager and an AppImage is a single read-only file, so neither is
+//! offered updates.
+//!
 //! Safety rules, each with a test: HTTPS only; the setup URL and every redirect stay on the feed's host (a GitHub feed
 //! may also use GitHub's download host); the hash is mandatory; a version that is not newer is ignored (after a
 //! channel switch, any other version is taken, since a nightly sorts below its stable release); a missing feed
@@ -315,12 +324,40 @@ fn decode_hash(text: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// The release asset this platform updates from, for the version the release names: the Windows setup, or on
+/// Linux the tarball `cargo xtask package-linux` lays out (its name carries the version).
+fn platform_asset_name(version: &Version) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format!("gravecord-{version}-x86_64-linux.tar.xz")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = version;
+        SETUP_ASSET.to_owned()
+    }
+}
+
 impl Manifest {
     /// Parses a release. `feed` is where it came from: a relative address resolves against it, and the setup file must
     /// be on the feed's host (GitHub's file host for the API). The version is the tag (`v0.2.0`), or the release's name
     /// for the rolling `nightly` tag. A draft is refused; nothing here is trusted beyond choosing what to download: the
     /// file is checked against its digest and then against the signature it carries (`verify_signed`).
     pub fn parse(bytes: &[u8], feed: &Url, policy: Policy) -> Result<Self> {
+        Self::parse_named(bytes, feed, policy, &|_| SETUP_ASSET.to_owned())
+    }
+
+    /// [`Self::parse`] taking this platform's asset ([`platform_asset_name`]).
+    pub fn parse_platform(bytes: &[u8], feed: &Url, policy: Policy) -> Result<Self> {
+        Self::parse_named(bytes, feed, policy, &platform_asset_name)
+    }
+
+    fn parse_named(
+        bytes: &[u8],
+        feed: &Url,
+        policy: Policy,
+        name_for: &dyn Fn(&Version) -> String,
+    ) -> Result<Self> {
         let raw: serde_json::Value =
             serde_json::from_slice(bytes).context("the release answer is not valid")?;
         if !raw.is_object() {
@@ -339,11 +376,12 @@ impl Manifest {
                     .and_then(|name| Version::parse(name).ok())
             })
             .context("the release names no version")?;
+        let wanted = name_for(&version);
         let asset = raw["assets"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|asset| asset["name"].as_str() == Some(SETUP_ASSET))
+            .find(|asset| asset["name"].as_str() == Some(wanted.as_str()))
             .context("the release has no setup file")?;
         let text = |key: &str| {
             asset
@@ -464,6 +502,27 @@ pub async fn check_offer(
     policy: Policy,
     accept: &(dyn Fn(&Version) -> bool + Sync),
 ) -> Result<Check> {
+    check_offer_named(client, feed, policy, accept, false).await
+}
+
+/// [`check_offer`] reading this platform's asset from the release ([`Manifest::parse_platform`]): what the
+/// running updater uses, so a Linux install is offered the tarball and never the Windows setup.
+pub async fn check_offer_platform(
+    client: &reqwest::Client,
+    feed: &Url,
+    policy: Policy,
+    accept: &(dyn Fn(&Version) -> bool + Sync),
+) -> Result<Check> {
+    check_offer_named(client, feed, policy, accept, true).await
+}
+
+async fn check_offer_named(
+    client: &reqwest::Client,
+    feed: &Url,
+    policy: Policy,
+    accept: &(dyn Fn(&Version) -> bool + Sync),
+    platform: bool,
+) -> Result<Check> {
     // GitHub answers an unchanged release with 304, which does not count against the 60 requests an hour an address
     // may make without signing in.
     let cached = LAST_FEED
@@ -502,7 +561,11 @@ pub async fn check_offer(
         }
         body
     };
-    let manifest = Manifest::parse(&body, feed, policy)?;
+    let manifest = if platform {
+        Manifest::parse_platform(&body, feed, policy)?
+    } else {
+        Manifest::parse(&body, feed, policy)?
+    };
     Ok(if accept(&manifest.version) {
         Check::Available(manifest)
     } else {
@@ -533,9 +596,24 @@ pub fn verify_file(path: &Path, size: u64, sha256: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
+/// The staged download's local name: the Windows setup's, or on Linux the tarball's own name.
 fn final_name(version: &Version) -> String {
-    format!("gravecord-setup-{version}.exe")
+    #[cfg(target_os = "linux")]
+    {
+        platform_asset_name(version)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!("gravecord-setup-{version}.exe")
+    }
 }
+
+/// The partial download's extension, after the staged name's own: `…exe.part`, or `…xz.part` on Linux.
+const PART_SUFFIX: &str = if cfg!(target_os = "linux") {
+    "xz.part"
+} else {
+    "exe.part"
+};
 
 /// Downloads the setup file into `dir`, verified. A file left by an earlier run is reused when it verifies. An
 /// interrupted download is kept as `<name>.part` and resumed with a range request; when the server does not honour it,
@@ -554,7 +632,7 @@ pub async fn download(
         }
         let _ = std::fs::remove_file(&done);
     }
-    let part = done.with_extension("exe.part");
+    let part = done.with_extension(PART_SUFFIX);
     for attempt in 0..2 {
         match fetch_into(client, manifest, &part, progress).await {
             Ok(()) => break,
@@ -915,6 +993,7 @@ pub fn configured_feed() -> Result<Url> {
 
 /// The title bar button was clicked while "Update Ready!" showed: starts the verified setup file. The caller quits
 /// the app afterwards; the setup waits for it to close and starts the new one (`--launch`).
+#[cfg(not(target_os = "linux"))]
 pub fn quit_and_install() -> Result<()> {
     let ready = READY
         .lock()
@@ -931,15 +1010,77 @@ pub fn quit_and_install() -> Result<()> {
     )
 }
 
+/// The title bar button was clicked while "Update Ready!" showed: starts the apply helper for the verified
+/// tarball. The caller quits the app afterwards; the helper waits for it to close, unpacks the tarball over
+/// the install folder and starts the new binary.
+#[cfg(target_os = "linux")]
+pub fn quit_and_install() -> Result<()> {
+    let ready = READY
+        .lock()
+        .ok()
+        .and_then(|ready| ready.clone())
+        .context("no update is ready")?;
+    let exe = std::env::current_exe()?;
+    let dir = installed_dir(&exe).context("this copy of gravecord is not installed")?;
+    apply_linux_with(&ready, &dir, crate::storage::is_capture_run(), spawn_detached)
+}
+
+/// The Linux apply helper: waits for `pid` to exit, unpacks the tarball over the install folder and starts
+/// the new binary there.
+#[cfg(target_os = "linux")]
+const APPLY_SCRIPT: &str = r#"#!/bin/sh
+# $1 tarball, $2 install folder, $3 pid to wait for, $4 binary to start.
+set -e
+while kill -0 "$3" 2>/dev/null; do sleep 0.2; done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+tar -xJf "$1" -C "$tmp"
+folder=$(echo "$tmp"/*/)
+cp -a "$folder." "$2/"
+nohup "$4" >/dev/null 2>&1 &
+"#;
+
+/// Writes the apply helper beside the staged tarball and starts it, after checking the tarball once more.
+/// Refused in a capture run. `run` starts the process; the tests give it a recorder so nothing is executed.
+#[cfg(target_os = "linux")]
+pub fn apply_linux_with(
+    ready: &Ready,
+    install_dir: &Path,
+    capture: bool,
+    run: impl FnOnce(&Path, &[OsString]) -> std::io::Result<()>,
+) -> Result<()> {
+    if capture {
+        bail!("updates are never applied from a capture run");
+    }
+    verify_file(&ready.path, ready.manifest.size, &ready.manifest.sha256)?;
+    let script = ready
+        .path
+        .parent()
+        .context("the staged update has no folder")?
+        .join("apply-update.sh");
+    std::fs::write(&script, APPLY_SCRIPT).context("could not write the apply helper")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let args: Vec<OsString> = vec![
+        ready.path.as_os_str().to_owned(),
+        install_dir.as_os_str().to_owned(),
+        std::process::id().to_string().into(),
+        install_dir.join("gravecord").as_os_str().to_owned(),
+    ];
+    run(&script, &args).context("could not start the apply helper")
+}
+
 /// Starts the background updater, once, and lets it reach the window of the current session. Does nothing in a
 /// capture run.
 pub fn attach(sender: UnboundedSender<Update>) {
     if crate::storage::is_capture_run() {
         return;
     }
-    // The releases carry a Windows setup only: elsewhere the app is updated by replacing its archive or package, and
-    // nothing is checked or downloaded.
-    if !cfg!(windows) {
+    // Platforms without an applying updater (anything but Windows and Linux) are updated by replacing their
+    // archive or package by hand, and nothing is checked or downloaded.
+    if !cfg!(any(windows, target_os = "linux")) {
         let _ = sender;
         set_status(|status| status.not_installed = true);
         return;
@@ -1110,7 +1251,7 @@ async fn refresh(
 ) -> Result<Option<Ready>> {
     let staged_version = staged.map(|ready| &ready.manifest.version);
     let accept = |offered: &Version| offer_rule(current, channel, staged_version, offered);
-    let found = check_offer(source.client, source.feed, source.policy, &accept).await?;
+    let found = check_offer_platform(source.client, source.feed, source.policy, &accept).await?;
     tracing::debug!(
         channel = channel.key(),
         current = %current,
@@ -1134,7 +1275,7 @@ async fn refresh(
         return Ok(None);
     };
     let wanted = source.dir.join(final_name(&manifest.version));
-    keep.extend([wanted.clone(), wanted.with_extension("exe.part")]);
+    keep.extend([wanted.clone(), wanted.with_extension(PART_SUFFIX)]);
     sweep(source.dir, &keep);
     begin(&manifest);
     let path = fetch_verified(
@@ -1160,11 +1301,115 @@ pub async fn fetch_verified(
     progress: &dyn Fn(u64, u64),
 ) -> Result<PathBuf> {
     let path = download(client, manifest, dir, progress).await?;
-    if let Err(error) = verify_signed(&path, &manifest.version, public_key) {
+    let verified = verify_downloaded(&path, &manifest.version, public_key);
+    if let Err(error) = verified {
         let _ = std::fs::remove_file(&path);
         return Err(error);
     }
     Ok(path)
+}
+
+/// The signature check a downloaded file must pass before it may apply: the setup's appended signed manifest
+/// on Windows; on Linux the tarball's inner signed manifest naming its binary ([`verify_linux_package`]).
+#[cfg(not(target_os = "linux"))]
+fn verify_downloaded(path: &Path, version: &Version, public_key: &[u8; 32]) -> Result<()> {
+    verify_signed(path, version, public_key)
+}
+
+/// The signature check a downloaded file must pass before it may apply: the tarball's inner signed manifest
+/// naming its binary ([`verify_linux_package`]).
+#[cfg(target_os = "linux")]
+fn verify_downloaded(path: &Path, version: &Version, public_key: &[u8; 32]) -> Result<()> {
+    verify_linux_package(path, version, public_key)
+}
+
+/// Checks the update manifest inside a Linux tarball: `cargo xtask package-linux` signs the manifest that
+/// names the version and the size and plain SHA-256 of the `gravecord` binary in the archive, and puts it
+/// beside that binary as `update.manifest` with the detached signature in `update.manifest.sig`. The archive
+/// is unpacked to a scratch folder for the check and the folder is removed afterwards; a tarball whose
+/// signature fails, whose manifest names another version, or whose binary does not match is refused, the
+/// same discipline as [`verify_signed`] for the setup.
+#[cfg(target_os = "linux")]
+pub fn verify_linux_package(path: &Path, version: &Version, public_key: &[u8; 32]) -> Result<()> {
+    let scratch = path.with_extension("verify");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch)?;
+    let result = unpack(path, &scratch).and_then(|()| {
+        let root = single_folder(&scratch)?;
+        verify_linux_tree(&root, version, public_key)
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// Unpacks a `.tar.xz` into `dir` with the system tar, as the apply helper also does.
+#[cfg(target_os = "linux")]
+fn unpack(archive: &Path, dir: &Path) -> Result<()> {
+    let status = std::process::Command::new("tar")
+        .arg("-xJf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dir)
+        .status()
+        .context("could not run tar")?;
+    if !status.success() {
+        bail!("tar could not unpack the update");
+    }
+    Ok(())
+}
+
+/// The one folder an unpacked tarball holds (`gravecord-<version>-x86_64-linux`).
+#[cfg(target_os = "linux")]
+fn single_folder(dir: &Path) -> Result<PathBuf> {
+    let mut folders = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir());
+    let root = folders.next().context("the update holds no folder")?;
+    if folders.next().is_some() {
+        bail!("the update holds more than one folder");
+    }
+    Ok(root)
+}
+
+/// [`verify_linux_package`] on an already unpacked folder: the signature over `update.manifest`, then that
+/// the manifest names `version` and the `gravecord` binary beside it (its size and SHA-256).
+#[cfg(target_os = "linux")]
+pub fn verify_linux_tree(root: &Path, version: &Version, public_key: &[u8; 32]) -> Result<()> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let manifest = std::fs::read(root.join("update.manifest"))
+        .context("the update carries no signed manifest")?;
+    let signature = std::fs::read(root.join("update.manifest.sig"))
+        .context("the update carries no manifest signature")?;
+    let signature: [u8; 64] = signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the manifest signature is not 64 bytes"))?;
+    let key = VerifyingKey::from_bytes(public_key).context("the release key is not valid")?;
+    key.verify(&manifest, &Signature::from_bytes(&signature))
+        .map_err(|_| {
+            anyhow::anyhow!("the update's manifest is not signed with the release key")
+        })?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest).context("the signed update manifest is not valid")?;
+    if manifest["format"].as_u64() != Some(1) {
+        bail!("the signed update manifest has an unknown format");
+    }
+    let named = manifest["version"]
+        .as_str()
+        .and_then(|text| Version::parse(text).ok())
+        .context("the signed update manifest names no version")?;
+    if &named != version {
+        bail!("the update is version {named}, not the {version} the release names");
+    }
+    let package = &manifest["package"];
+    let size = package["size"]
+        .as_u64()
+        .context("the signed update manifest names no package size")?;
+    let sha256 = decode_hash(package["sha256"].as_str().unwrap_or_default())?;
+    verify_file(&root.join("gravecord"), size, &sha256)
+        .context("the update's binary does not match its signed manifest")?;
+    Ok(())
 }
 
 /// Checks the update manifest a setup carries after its payload (`dc_release`), written and signed by

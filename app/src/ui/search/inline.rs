@@ -398,7 +398,12 @@ impl Root {
                 row("search-current-query".into())
                     .child(icon("search", 18., "--text-subtle"))
                     .child(dc_intl::t!("WoiGrV", suggestion = text.trim()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.run_search(query.clone(), cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_search(query.clone(), cx);
+                        if this.search.as_ref().is_some_and(|search| !search.focused) {
+                            window.focus(&this.focus, cx);
+                        }
+                    }))
                     .into_any_element(),
             );
             if !self.search_all_dms() {
@@ -428,6 +433,9 @@ impl Root {
                             });
                         }
                         this.run_search(query, cx);
+                        if this.search.as_ref().is_some_and(|search| !search.focused) {
+                            window.focus(&this.focus, cx);
+                        }
                     }
                 }))
                 .into_any_element()

@@ -17,6 +17,8 @@ pub(crate) struct State {
 pub(crate) struct Entry {
     /// `None` until the switch is used or imported: the definition's default applies.
     pub enabled: Option<bool>,
+    /// Whether the user starred this plugin as a favorite.
+    pub favorite: bool,
     /// As stored, valid or not; [`State::value`] checks a value against its setting when read.
     pub settings: Map<String, Value>,
 }
@@ -56,6 +58,18 @@ impl State {
 
     pub(crate) fn set_enabled(&mut self, id: &str, on: bool) {
         self.plugins.entry(id.to_owned()).or_default().enabled = Some(on);
+    }
+
+    /// Whether the plugin is starred as a favorite.
+    pub(crate) fn favorite(&self, id: &str) -> bool {
+        if def(id).is_none() {
+            return false;
+        }
+        self.plugins.get(id).is_some_and(|entry| entry.favorite)
+    }
+
+    pub(crate) fn set_favorite(&mut self, id: &str, on: bool) {
+        self.plugins.entry(id.to_owned()).or_default().favorite = on;
     }
 
     /// The setting's stored value if it is valid for the setting, else its default; `Null` for an unknown setting.
@@ -102,6 +116,10 @@ impl State {
                     .map(|(id, entry)| {
                         let entry = Entry {
                             enabled: entry.get("enabled").and_then(Value::as_bool),
+                            favorite: entry
+                                .get("favorite")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                             settings: entry
                                 .get("settings")
                                 .and_then(Value::as_object)
@@ -124,6 +142,9 @@ impl State {
                 let mut object = Map::new();
                 if let Some(enabled) = entry.enabled {
                     object.insert("enabled".to_owned(), Value::Bool(enabled));
+                }
+                if entry.favorite {
+                    object.insert("favorite".to_owned(), Value::Bool(true));
                 }
                 if !entry.settings.is_empty() {
                     object.insert("settings".to_owned(), Value::Object(entry.settings.clone()));
@@ -186,6 +207,7 @@ mod tests {
             "NotPortedYet".to_owned(),
             Entry {
                 enabled: Some(true),
+                favorite: false,
                 settings: json!({ "anything": [1, 2] }).as_object().unwrap().clone(),
             },
         );
@@ -212,5 +234,21 @@ mod tests {
             loaded.value("ShowHiddenChannels", "showMode"),
             Value::Null
         );
+    }
+
+    #[test]
+    fn favorites_round_trip_through_json() {
+        let mut state = State::default();
+        assert!(!state.favorite("ClearURLs"));
+        assert!(!state.favorite("NoSuchPlugin"));
+        state.set_favorite("ClearURLs", true);
+        assert!(state.favorite("ClearURLs"));
+        let serialized = state.to_value();
+        assert_eq!(serialized["plugins"]["ClearURLs"]["favorite"], json!(true));
+        let reloaded = State::from_value(&serialized);
+        assert!(reloaded.favorite("ClearURLs"));
+        let mut plain = State::default();
+        plain.set_enabled("ClearURLs", true);
+        assert!(plain.to_value()["plugins"]["ClearURLs"].get("favorite").is_none());
     }
 }

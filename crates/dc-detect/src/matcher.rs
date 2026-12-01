@@ -21,6 +21,13 @@ pub struct Executable {
     pub arguments: Option<String>,
 }
 
+/// Third-party storefront reference (`third_party_skus` in `GET /games/detectable`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThirdPartySku {
+    pub distributor: String,
+    pub id: String,
+}
+
 /// An entry of `GET /games/detectable` (or of the non-games list, which has the same shape).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectableGame {
@@ -28,6 +35,7 @@ pub struct DetectableGame {
     pub name: String,
     pub executables: Vec<Executable>,
     pub aliases: Vec<String>,
+    pub third_party_skus: Vec<ThirdPartySku>,
 }
 
 impl DetectableGame {
@@ -63,11 +71,35 @@ impl DetectableGame {
             .flatten()
             .filter_map(|alias| alias.as_str().map(str::to_owned))
             .collect();
+        let third_party_skus = value["third_party_skus"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let distributor = entry["distributor"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_ascii_lowercase();
+                let sku_id = entry["id"]
+                    .as_str()
+                    .or_else(|| entry["sku"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| entry["id"].as_u64().map(|v| v.to_string()))?;
+                Some(ThirdPartySku {
+                    distributor,
+                    id: sku_id,
+                })
+            })
+            .collect();
         Some(Self {
             id,
             name,
             executables,
             aliases,
+            third_party_skus,
         })
     }
 
@@ -502,14 +534,23 @@ fn is_system_path(path: &str) -> bool {
 pub struct Index {
     by_file: HashMap<String, Vec<(bool, usize)>>,
     launchers: HashSet<String>,
+    by_steam_app_id: HashMap<String, usize>,
 }
 
 impl Index {
     pub fn build(lists: &Detectables, os: &str) -> Self {
         let mut by_file: HashMap<String, Vec<(bool, usize)>> = HashMap::new();
         let mut launchers = HashSet::new();
+        let mut by_steam_app_id = HashMap::new();
         for (non_game, games) in [(false, &lists.games), (true, &lists.non_games)] {
             for (position, game) in games.iter().enumerate() {
+                if !non_game {
+                    for sku in &game.third_party_skus {
+                        if sku.distributor == "steam" && !sku.id.is_empty() {
+                            by_steam_app_id.entry(sku.id.clone()).or_insert(position);
+                        }
+                    }
+                }
                 for executable in game.executables.iter().filter(|e| e.os == os) {
                     if !non_game && executable.is_launcher {
                         launchers.insert(executable.name.clone());
@@ -525,7 +566,20 @@ impl Index {
                 }
             }
         }
-        Self { by_file, launchers }
+        Self {
+            by_file,
+            launchers,
+            by_steam_app_id,
+        }
+    }
+
+    pub fn match_steam_app_id<'a>(
+        &self,
+        app_id: u32,
+        lists: &'a Detectables,
+    ) -> Option<&'a DetectableGame> {
+        let idx = self.by_steam_app_id.get(&app_id.to_string()).copied()?;
+        lists.games.get(idx)
     }
 }
 
@@ -806,5 +860,29 @@ mod tests {
 
         // Blocklist normalization matches forward-slash paths.
         assert!(list.should_block(None, r"C:\Games\CrashReport\dump.exe", WINDOWS));
+    }
+
+    #[test]
+    fn steam_only_game_without_executables_matches_by_steam_app_id() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1547094342005686332",
+                    "name": "Halloween: The Game",
+                    "executables": [],
+                    "third_party_skus": [{"distributor": "steam", "id": "3219630"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = Index::build(&lists, WINDOWS);
+        let matched = index
+            .match_steam_app_id(3219630, &lists)
+            .expect("Steam app id resolves detectable game");
+        assert_eq!(matched.id, "1547094342005686332");
+        assert_eq!(matched.name, "Halloween: The Game");
+        assert!(index.match_steam_app_id(999999, &lists).is_none());
     }
 }

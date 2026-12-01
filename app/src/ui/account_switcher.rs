@@ -112,6 +112,46 @@ impl Accounts {
     pub(super) fn remove(&mut self, id: u64) {
         self.users.retain(|account| account.id != id);
     }
+
+    /// Updates cached switcher rows when fresher user metadata is present in `users`.
+    pub(super) fn sync_known_users(
+        &mut self,
+        users: &std::collections::HashMap<dc_state::Id, User>,
+    ) -> bool {
+        let mut changed = false;
+        for account in &mut self.users {
+            if let Some(known) = users.get(&account.id)
+                && (account.username != known.username
+                    || account.avatar != known.avatar
+                    || account.discriminator != known.discriminator)
+            {
+                account.username = known.username.clone();
+                account.avatar = known.avatar.clone();
+                account.discriminator = known.discriminator.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn account_user_from(account: &Account, current: Option<&User>, known: Option<&User>) -> User {
+    if let Some(current) = current
+        && current.id == account.id
+    {
+        return current.clone();
+    }
+    if let Some(known) = known {
+        return known.clone();
+    }
+    account.user()
+}
+
+fn fallback_default_avatar_source(user: &User) -> Option<(String, String)> {
+    user.avatar.as_ref()?;
+    let mut fallback = user.clone();
+    fallback.avatar = None;
+    Some(avatar_source(&fallback))
 }
 
 /// The open dialogs of the switcher.
@@ -137,6 +177,58 @@ pub(super) struct AddAccount {
 }
 
 impl Root {
+    fn account_user(&self, account: &Account) -> User {
+        account_user_from(
+            account,
+            self.stores.current_user.as_ref(),
+            self.stores.users.get(&account.id),
+        )
+    }
+
+    fn prefetch_account_avatars(&mut self) {
+        let pending: Vec<(String, String)> = self
+            .account_switcher
+            .accounts
+            .users
+            .iter()
+            .flat_map(|account| {
+                let user = self.account_user(account);
+                let (key, url) = avatar_source(&user);
+                let mut list = Vec::new();
+                if !self.images.contains_key(&key) && !self.requested.contains(&key) {
+                    list.push((key.clone(), url));
+                }
+                if self.image_has_failed(&key)
+                    && let Some((fb_key, fb_url)) = fallback_default_avatar_source(&user)
+                    && !self.images.contains_key(&fb_key)
+                    && !self.requested.contains(&fb_key)
+                {
+                    list.push((fb_key, fb_url));
+                }
+                list
+            })
+            .collect();
+        for (key, url) in pending {
+            self.request_image(key, url);
+        }
+    }
+
+    pub(super) fn want_account_avatars(&self, cx: &mut Context<Self>) {
+        for account in &self.account_switcher.accounts.users {
+            let user = self.account_user(account);
+            let (key, url) = avatar_source(&user);
+            if !self.images.contains_key(&key) {
+                self.want_image(key.clone(), url, cx);
+                if self.image_has_failed(&key)
+                    && let Some((fb_key, fb_url)) = fallback_default_avatar_source(&user)
+                    && !self.images.contains_key(&fb_key)
+                {
+                    self.want_image(fb_key, fb_url, cx);
+                }
+            }
+        }
+    }
+
     /// Once a frame: the account list is read, and the signed in user is entered into it.
     pub(super) fn accounts_frame(&mut self, cx: &mut Context<Self>) {
         if !self.account_switcher.loaded {
@@ -145,7 +237,15 @@ impl Root {
                 self.account_switcher.accounts = Accounts::from_json(&value);
             }
         }
+        if self
+            .account_switcher
+            .accounts
+            .sync_known_users(&self.stores.users)
+        {
+            crate::storage::set(STORAGE_KEY, self.account_switcher.accounts.to_json());
+        }
         let Some(user) = self.stores.current_user.clone() else {
+            self.prefetch_account_avatars();
             return;
         };
         if self.account_switcher.accounts.users.iter().any(|account| {
@@ -155,10 +255,12 @@ impl Root {
                 && account.status == 2
         }) && self.account_switcher.announced == Some(user.id)
         {
+            self.prefetch_account_avatars();
             return;
         }
         let dropped = self.account_switcher.accounts.seen(&user);
         crate::storage::set(STORAGE_KEY, self.account_switcher.accounts.to_json());
+        self.prefetch_account_avatars();
         if self.account_switcher.announced != Some(user.id) {
             self.account_switcher.announced = Some(user.id);
             cx.emit(super::logout::RootEvent::AccountSeen(user.id));
@@ -197,9 +299,25 @@ impl Root {
         cx.notify();
     }
 
-    /// The avatar of an account in a row: the picture when it is loaded, else the plain blurple disc.
-    fn account_avatar(&self, account: &Account, size: f32) -> AnyElement {
-        let picture = self.images.get(&avatar_source(&account.user()).0).cloned();
+    /// The avatar of an account in a row: the picture when it is loaded, else the default avatar if the custom one
+    /// failed, or the plain blurple disc while loading.
+    fn account_avatar(&self, account: &Account, size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let user = self.account_user(account);
+        let (key, url) = avatar_source(&user);
+        let mut picture = self.images.get(&key).cloned();
+        if picture.is_none() {
+            if !self.requested.contains(&key) {
+                self.want_image(key.clone(), url, cx);
+            }
+            if self.image_has_failed(&key)
+                && let Some((fb_key, fb_url)) = fallback_default_avatar_source(&user)
+            {
+                picture = self.images.get(&fb_key).cloned();
+                if picture.is_none() && !self.requested.contains(&fb_key) {
+                    self.want_image(fb_key, fb_url, cx);
+                }
+            }
+        }
         div()
             .size(px(size))
             .flex_none()
@@ -236,7 +354,7 @@ impl Root {
                             .bg(color("--interactive-background-hover"))
                             .rounded(px(4.))
                     })
-                    .child(self.account_avatar(account, 24.))
+                    .child(self.account_avatar(account, 24., cx))
                     .child({
                         let hide_private = self.streamer_hides_personal();
                         let (shown, concealed) = match super::settings::streamer::concealed_tag(
@@ -371,7 +489,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(self.account_avatar(account, 40.))
+                    .child(self.account_avatar(account, 40., cx))
                     .child(
                         div()
                             .flex_1()
@@ -880,5 +998,58 @@ mod tests {
         accounts.remove(2);
         let ids: Vec<u64> = accounts.users.iter().map(|a| a.id).collect();
         assert_eq!(ids, [1, 3]);
+    }
+
+    #[test]
+    fn account_user_prefers_live_user_over_stale_stored_avatar() {
+        let mut stale = user(42, "oldname");
+        stale.avatar = Some("oldhash".into());
+        let mut accounts = Accounts::default();
+        accounts.seen(&stale);
+
+        let mut known = user(42, "newname");
+        known.avatar = Some("newhash".into());
+        let resolved = account_user_from(&accounts.users[0], None, Some(&known));
+        assert_eq!(resolved.username, "newname");
+        assert_eq!(resolved.avatar.as_deref(), Some("newhash"));
+
+        let mut current = user(42, "activename");
+        current.avatar = Some("activehash".into());
+        let resolved_current =
+            account_user_from(&accounts.users[0], Some(&current), Some(&known));
+        assert_eq!(resolved_current.username, "activename");
+        assert_eq!(resolved_current.avatar.as_deref(), Some("activehash"));
+    }
+
+    #[test]
+    fn sync_known_users_updates_avatar_and_username_in_place() {
+        let mut stale = user(77, "oldname");
+        stale.avatar = Some("oldhash".into());
+        let mut accounts = Accounts::default();
+        accounts.seen(&stale);
+
+        let mut known = user(77, "freshname");
+        known.avatar = Some("freshhash".into());
+        known.discriminator = "1234".into();
+        let mut map = std::collections::HashMap::new();
+        map.insert(77u64, known);
+
+        assert!(accounts.sync_known_users(&map));
+        assert_eq!(accounts.users[0].username, "freshname");
+        assert_eq!(accounts.users[0].avatar.as_deref(), Some("freshhash"));
+        assert_eq!(accounts.users[0].discriminator, "1234");
+        assert!(!accounts.sync_known_users(&map));
+    }
+
+    #[test]
+    fn avatar_source_fallback_uses_default_avatar_when_custom_hash_fails() {
+        let mut u = user(99, "saintzep");
+        u.avatar = Some("broken_hash".into());
+        let (fb_key, fb_url) = fallback_default_avatar_source(&u).expect("has custom hash");
+        assert!(fb_key.starts_with("avatar:default:"));
+        assert!(fb_url.starts_with("https://cdn.discordapp.com/embed/avatars/"));
+
+        let no_avatar = user(100, "plain");
+        assert!(fallback_default_avatar_source(&no_avatar).is_none());
     }
 }

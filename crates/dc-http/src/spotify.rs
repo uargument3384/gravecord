@@ -65,7 +65,7 @@ pub struct LinkedAccount {
 pub async fn connected_accounts(discord: &Client) -> Result<Vec<LinkedAccount>, Error> {
     tokio::time::timeout(TIMEOUT, async {
         let response = discord
-            .send(&Method::GET, "/users/@me/connections", None, None)
+            .send(&Method::GET, "/users/@me/connections", None, None, None)
             .await
             .map_err(|_| Error::Transport)?;
         let status = response.status();
@@ -247,7 +247,7 @@ impl Spotify {
         let discord = self.discord.clone();
         let token = tokio::time::timeout(TIMEOUT, async move {
             let response = discord
-                .send(&Method::GET, &route, None, None)
+                .send(&Method::GET, &route, None, None, None)
                 .await
                 .map_err(|_| Error::Transport)?;
             let status = response.status();

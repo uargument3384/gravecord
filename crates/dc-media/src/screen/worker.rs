@@ -143,7 +143,7 @@ impl Worker {
             };
             let own = std::process::id();
             let started = match soundshare_target(pid, own) {
-                Some(pid) => AudioCapture::start_process(pid, audio),
+                Some(pid) => start_process_capture(pid, audio),
                 None => AudioCapture::start(audio),
             };
             match started {
@@ -255,6 +255,27 @@ impl Drop for Worker {
 /// for a display (pid 1 in the official client) everything but this process tree. `None` means the whole machine.
 fn soundshare_target(window_pid: Option<u32>, own: u32) -> Option<u32> {
     window_pid.filter(|&pid| pid > 1 && pid != own)
+}
+
+/// Starts the capture for a window share's sound. Linux has no per-process loopback, so there a window share
+/// takes the whole system's audio instead of just the window's — the source picker warns about this on its
+/// Applications tab. (Clips keep the strict per-process API and stay silent on Linux.)
+#[cfg(target_os = "linux")]
+fn start_process_capture(
+    _pid: u32,
+    audio: impl FnMut(AudioChunk) + Send + 'static,
+) -> Result<AudioCapture> {
+    AudioCapture::start(audio)
+}
+
+/// Starts the capture for a window share's sound: only the window's process tree, where the platform has
+/// per-process loopback.
+#[cfg(not(target_os = "linux"))]
+fn start_process_capture(
+    pid: u32,
+    audio: impl FnMut(AudioChunk) + Send + 'static,
+) -> Result<AudioCapture> {
+    AudioCapture::start_process(pid, audio)
 }
 
 fn micros(origin: Instant) -> u64 {

@@ -4,7 +4,11 @@
 //! `--appimage` also lays out an AppDir next to it and, when `appimagetool` is on `PATH`, makes the AppImage from it.
 //!
 //! The source checks are the Windows package's: a clean tree on `integration` or `main`, or `--allow-dirty` for a
-//! local test package, stamped dirty. Nothing is signed: the Linux build has no updater, so nothing reads a manifest.
+//! local test package, stamped dirty. The folder is an install the Linux updater can apply to: it carries an
+//! `install.manifest` in the Windows record's format, and an update manifest signed with the release key (the
+//! Windows package's key discipline, `package::signing_key`) as `update.manifest` with its detached signature
+//! `update.manifest.sig`, naming the size and SHA-256 of the binary. The AppDir copies neither: an AppImage is
+//! a single read-only file and is never offered an update.
 //! `GRAVECORD_DIST_DIR` and `GRAVECORD_PACKAGE_SKIP_BUILD` work as they do there.
 
 use crate::package;
@@ -75,8 +79,10 @@ fn make_executable(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Lays out the archive's folder: `<dir>/gravecord`, `<dir>/app/assets`, the icon, the desktop entry, the script.
-fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path) -> Result<()> {
+/// Lays out the archive's folder: `<dir>/gravecord`, `<dir>/app/assets`, the icon, the desktop entry, the script,
+/// and the install record (`install.manifest`, the Windows record's format: a `version` line, then a `file` line
+/// per file, the update manifest and its signature included — they are written right after staging).
+fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, version: &str) -> Result<()> {
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
     }
@@ -88,6 +94,58 @@ fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path) -> Result<()> {
     std::fs::write(dir.join("gravecord.desktop"), desktop_entry(NAME, NAME))?;
     std::fs::write(dir.join("install.sh"), INSTALL_SCRIPT)?;
     make_executable(&dir.join("install.sh"))?;
+    let mut files: Vec<String> = Vec::new();
+    collect_files(dir, dir, &mut files)?;
+    files.push("install.manifest".into());
+    files.push("update.manifest".into());
+    files.push("update.manifest.sig".into());
+    files.sort();
+    let mut record = format!("version {version}\n");
+    for file in files {
+        record.push_str(&format!("file {file}\n"));
+    }
+    std::fs::write(dir.join("install.manifest"), record)?;
+    Ok(())
+}
+
+/// Every file under `dir`, as paths relative to `root` with `/` separators.
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    for item in std::fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        if path.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if let Ok(relative) = path.strip_prefix(root) {
+            out.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+/// Signs the staged folder's update manifest: the JSON the Linux updater reads (`app/src/updater.rs`,
+/// `verify_linux_tree`) — format 1, the version, and the size and plain SHA-256 of the `gravecord` binary —
+/// written as `update.manifest` with the Ed25519 signature over it in `update.manifest.sig`.
+fn sign_update_manifest(
+    staged: &Path,
+    version: &str,
+    key: &ed25519_dalek::SigningKey,
+) -> Result<()> {
+    use ed25519_dalek::Signer;
+    use sha2::Digest;
+    let binary = std::fs::read(staged.join(NAME))?;
+    let manifest = serde_json::json!({
+        "format": 1,
+        "version": version,
+        "channel": "stable",
+        "package": {
+            "name": NAME,
+            "size": binary.len(),
+            "sha256": package::hex(&sha2::Sha256::digest(&binary)),
+        },
+    });
+    let manifest = serde_json::to_vec(&manifest)?;
+    std::fs::write(staged.join("update.manifest"), &manifest)?;
+    std::fs::write(staged.join("update.manifest.sig"), key.sign(&manifest).to_bytes())?;
     Ok(())
 }
 
@@ -131,6 +189,10 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     }
     let dirty = package::verdict(&source, allow_dirty)? || skip_build;
     let version = package::app_version(repo)?;
+    // The release key, before the build: the app is compiled with the public half (`ensure_key_source`
+    // rewrites `app/src/release_key.rs` when the key is new — commit it with this build).
+    let key = package::signing_key(&package::keys_dir()?)?;
+    package::ensure_key_source(repo, &key)?;
     if !skip_build {
         build(repo, &source.commit, dirty)?;
     }
@@ -144,7 +206,8 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
 
     let folder = format!("gravecord-{version}-x86_64-linux");
     let staged = dist.join(&folder);
-    stage(&staged, &binary, &assets, &icon)?;
+    stage(&staged, &binary, &assets, &icon, &version)?;
+    sign_update_manifest(&staged, &version, &key)?;
     let archive: PathBuf = dist.join(format!("{folder}.tar.gz"));
     let status = Command::new("tar")
         .current_dir(&dist)
@@ -215,6 +278,7 @@ mod tests {
             &input.join("bin"),
             &input.join("assets"),
             &input.join("icon.png"),
+            "9.9.9",
         )
         .unwrap();
         assert!(out.join("gravecord").is_file());
@@ -222,6 +286,11 @@ mod tests {
         assert!(out.join("gravecord.png").is_file());
         assert!(out.join("gravecord.desktop").is_file());
         assert!(out.join("install.sh").is_file());
+        let record = std::fs::read_to_string(out.join("install.manifest")).unwrap();
+        assert!(record.starts_with("version 9.9.9\n"));
+        assert!(record.contains("file gravecord\n"));
+        assert!(record.contains("file app/assets/icons/a.svg\n"));
+        assert!(record.contains("file update.manifest.sig\n"));
         let appdir = root.join("AppDir");
         stage_appdir(&appdir, &out).unwrap();
         assert!(appdir.join("AppRun").is_file());

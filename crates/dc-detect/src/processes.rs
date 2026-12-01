@@ -5,7 +5,7 @@
 //! with limited-information access), so `obs/obs.exe` style entries and the registered games page's path hover can
 //! work. Processes that refuse the query keep their image name. Yapfast has no process scanner.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Bounds the work and memory a hostile process table can force (the bound Serein uses).
 pub const MAX_PROCESSES: usize = 4096;
@@ -59,10 +59,20 @@ pub fn is_current_process_elevated() -> bool {
     native::is_current_process_elevated()
 }
 
+/// Steam App IDs currently running on Windows according to Valve's registry state.
+pub fn steam_running_app_ids() -> Vec<u32> {
+    native::steam_running_app_ids()
+}
+
+/// Non-empty visible top-level window titles keyed by owning PID.
+pub fn window_titles_by_pid() -> HashMap<u32, String> {
+    native::window_titles_by_pid()
+}
+
 #[cfg(windows)]
 mod native {
     use super::{MAX_PROCESSES, Process};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -136,19 +146,100 @@ mod native {
         }
     }
 
+    fn nt_device_to_drive_path(nt_path: &str) -> String {
+        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+        for letter in b'A'..=b'Z' {
+            let drive = [u16::from(letter), u16::from(b':'), 0];
+            let mut target = [0u16; 260];
+            // SAFETY: null-terminated 3-char drive device string and writable 260-u16 buffer.
+            let len = unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+            if len > 0 {
+                let prefix = wide(&target[..len as usize]);
+                if !prefix.is_empty()
+                    && let Some(rest) = nt_path.strip_prefix(&prefix)
+                {
+                    return format!("{}:{rest}", letter as char);
+                }
+            }
+        }
+        nt_path.to_owned()
+    }
+
+    fn nt_process_image_path(pid: u32) -> Option<String> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        #[repr(C)]
+        struct SystemProcessIdInformation {
+            process_id: usize,
+            image_name: UnicodeString,
+        }
+        type NtQuerySystemInformationFn = unsafe extern "system" fn(
+            u32,
+            *mut core::ffi::c_void,
+            u32,
+            *mut u32,
+        ) -> i32;
+        static FN: std::sync::OnceLock<Option<NtQuerySystemInformationFn>> =
+            std::sync::OnceLock::new();
+        let query = (*FN.get_or_init(|| {
+            // SAFETY: querying ntdll export address by null-terminated ANSI name.
+            unsafe {
+                let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+                let module = GetModuleHandleW(name.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast());
+                proc.map(|p| std::mem::transmute::<_, NtQuerySystemInformationFn>(p))
+            }
+        }))?;
+        let mut buffer = [0u16; 1024];
+        let mut info = SystemProcessIdInformation {
+            process_id: pid as usize,
+            image_name: UnicodeString {
+                length: 0,
+                maximum_length: (buffer.len() * std::mem::size_of::<u16>()) as u16,
+                buffer: buffer.as_mut_ptr(),
+            },
+        };
+        const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+        // SAFETY: valid initialized SystemProcessIdInformation pointing into stack buffer.
+        let status = unsafe {
+            query(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                (&mut info as *mut SystemProcessIdInformation).cast(),
+                std::mem::size_of::<SystemProcessIdInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status < 0 || info.image_name.length == 0 {
+            return None;
+        }
+        let units = (usize::from(info.image_name.length) / 2).min(buffer.len());
+        let raw = String::from_utf16_lossy(&buffer[..units]);
+        Some(nt_device_to_drive_path(&raw))
+    }
+
     fn image_path(pid: u32) -> Option<String> {
         // SAFETY: the handle is checked, used for one query and closed.
-        unsafe {
+        let direct = unsafe {
             let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return None;
+                None
+            } else {
+                let mut buffer = [0u16; 1024];
+                let mut length = buffer.len() as u32;
+                let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+                CloseHandle(handle);
+                (ok != 0 && length > 0).then(|| wide(&buffer[..length as usize]))
             }
-            let mut buffer = [0u16; 1024];
-            let mut length = buffer.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
-            CloseHandle(handle);
-            (ok != 0 && length > 0).then(|| wide(&buffer[..length as usize]))
-        }
+        };
+        direct.or_else(|| nt_process_image_path(pid))
     }
 
     pub fn running_processes() -> std::io::Result<Vec<Process>> {
@@ -333,6 +424,135 @@ mod native {
             Some(Duration::from_nanos(age_100ns.saturating_mul(100)))
         }
     }
+
+    fn reg_read_u32(hkey: windows_sys::Win32::System::Registry::HKEY, value_name: &[u16]) -> Option<u32> {
+        use windows_sys::Win32::System::Registry::{REG_DWORD, RegQueryValueExW};
+        let mut kind = 0u32;
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: valid open HKEY and aligned u32 output buffer.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                (&mut data as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (status == 0 && kind == REG_DWORD && size == 4).then_some(data)
+    }
+
+    pub fn steam_running_app_ids() -> Vec<u32> {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, RegCloseKey, RegEnumKeyExW,
+            RegOpenKeyExW,
+        };
+        let mut ids = Vec::new();
+        let mut push_id = |id: u32| {
+            if id != 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        };
+        // SAFETY: read-only HKCU Steam keys opened and closed promptly.
+        unsafe {
+            let steam_subkey: Vec<u16> = "Software\\Valve\\Steam\0".encode_utf16().collect();
+            let mut steam_key = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                steam_subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut steam_key,
+            ) == 0
+            {
+                let val_name: Vec<u16> = "RunningAppID\0".encode_utf16().collect();
+                if let Some(app_id) = reg_read_u32(steam_key, &val_name) {
+                    push_id(app_id);
+                }
+                let _ = RegCloseKey(steam_key);
+            }
+
+            let apps_subkey: Vec<u16> = "Software\\Valve\\Steam\\Apps\0".encode_utf16().collect();
+            let mut apps_key = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                apps_subkey.as_ptr(),
+                0,
+                KEY_READ | KEY_ENUMERATE_SUB_KEYS,
+                &mut apps_key,
+            ) == 0
+            {
+                let running_val: Vec<u16> = "Running\0".encode_utf16().collect();
+                let mut index = 0u32;
+                loop {
+                    let mut name_buf = [0u16; 64];
+                    let mut name_len = name_buf.len() as u32;
+                    let status = RegEnumKeyExW(
+                        apps_key,
+                        index,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    if status != 0 {
+                        break;
+                    }
+                    index += 1;
+                    let sub_name = wide(&name_buf[..name_len as usize]);
+                    let Ok(app_id) = sub_name.parse::<u32>() else {
+                        continue;
+                    };
+                    let mut sub_z: Vec<u16> = name_buf[..name_len as usize].to_vec();
+                    sub_z.push(0);
+                    let mut app_key = std::ptr::null_mut();
+                    if RegOpenKeyExW(apps_key, sub_z.as_ptr(), 0, KEY_READ, &mut app_key) == 0 {
+                        if reg_read_u32(app_key, &running_val) == Some(1) {
+                            push_id(app_id);
+                        }
+                        let _ = RegCloseKey(app_key);
+                    }
+                }
+                let _ = RegCloseKey(apps_key);
+            }
+        }
+        ids
+    }
+
+    unsafe extern "system" fn each_window_title(
+        window: *mut core::ffi::c_void,
+        param: isize,
+    ) -> i32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+        // SAFETY: `param` points to `&mut HashMap<u32, String>` passed to `EnumWindows`.
+        unsafe {
+            let titles = &mut *(param as *mut HashMap<u32, String>);
+            if let Some((pid, _, true)) = window_info(window) {
+                let mut buf = [0u16; 256];
+                let len = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
+                if len > 0 {
+                    let title = wide(&buf[..len as usize]);
+                    if !title.trim().is_empty() {
+                        titles.entry(pid).or_insert(title);
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    pub fn window_titles_by_pid() -> HashMap<u32, String> {
+        let mut titles = HashMap::new();
+        // SAFETY: callback reads visible windows into `titles` for the duration of `EnumWindows`.
+        unsafe {
+            EnumWindows(Some(each_window_title), (&mut titles as *mut HashMap<u32, String>) as isize);
+        }
+        titles
+    }
 }
 
 /// Linux: the process table is `/proc`. A process's image is where its `exe` link points (a kernel thread or another
@@ -341,7 +561,7 @@ mod native {
 #[cfg(target_os = "linux")]
 mod native {
     use super::{MAX_PROCESSES, Process};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
     pub fn running_processes() -> std::io::Result<Vec<Process>> {
@@ -419,12 +639,20 @@ mod native {
     pub fn is_current_process_elevated() -> bool {
         false
     }
+
+    pub fn steam_running_app_ids() -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn window_titles_by_pid() -> HashMap<u32, String> {
+        HashMap::new()
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod native {
     use super::Process;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     pub fn running_processes() -> std::io::Result<Vec<Process>> {
         Ok(Vec::new())
@@ -452,6 +680,14 @@ mod native {
 
     pub fn is_current_process_elevated() -> bool {
         false
+    }
+
+    pub fn steam_running_app_ids() -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn window_titles_by_pid() -> HashMap<u32, String> {
+        HashMap::new()
     }
 }
 

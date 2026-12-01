@@ -81,6 +81,8 @@ pub(super) fn streamer_mode_notice_shown(enabled: bool, dismissed: bool) -> bool
 pub(super) enum Notice {
     /// `VOICE_DISABLED`: the voice call was taken over by another session of this account; (guild, channel).
     VoiceDisabled(Id, Id),
+    /// Discover server preview mode (`isLurking`): Back to Discover + preview notice + Join server button.
+    LurkingGuild(Id),
     /// `STREAMER_MODE` (module 596339): purple banner while Streamer Mode is enabled with "Disable" and dismiss.
     StreamerMode,
     /// `PREMIUM_UNCANCEL`: a canceled Nitro subscription ending within 7 days (modules 596339 & 174705).
@@ -129,6 +131,11 @@ impl Root {
     pub(super) fn shown_notice(&self) -> Option<Notice> {
         if let Some(notice) = self.vv.notices.shown() {
             return Some(notice);
+        }
+        if let Some(guild) = self.guild
+            && self.is_lurking_guild(guild)
+        {
+            return Some(Notice::LurkingGuild(guild));
         }
         if streamer_mode_notice_shown(self.streamer_mode_enabled(), self.vv.notices.streamer_dismissed)
         {
@@ -206,6 +213,7 @@ impl Root {
         }
         let (guild, channel) = match self.shown_notice()? {
             Notice::VoiceDisabled(guild, channel) => (guild, channel),
+            Notice::LurkingGuild(guild) => return Some(self.lurking_guild_bar(guild, cx)),
             Notice::StreamerMode => return Some(self.streamer_mode_bar(cx)),
             Notice::PremiumUncancel(days_left, tier) => {
                 return Some(self.premium_uncancel_bar(days_left, tier, cx));
@@ -281,6 +289,91 @@ impl Root {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn lurking_guild_bar(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
+        let name = self
+            .stores
+            .guild(guild)
+            .map(|g| g.name.as_str())
+            .unwrap_or("Server");
+        let join_label = dc_intl::format("uHN7ny", &[("guild", dc_intl::Arg::Str(name.into()))]);
+        let submitting = self
+            .lurker_popout
+            .as_ref()
+            .is_some_and(|p| p.guild_id == guild && p.submitting);
+        div()
+            .id("lurker-preview-notice")
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(36.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .bg(color("--background-brand"))
+            .border_t_1()
+            .border_l_1()
+            .border_color(color("--app-frame-border"))
+            .rounded_tl(px(8.))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--white"))
+            .child(
+                div()
+                    .id("lurker-notice-back")
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(color("--white"))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(gpui::rgba(0xffffff1a)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.leave_lurked_guild_to_discover(cx);
+                    }))
+                    .child(dc_intl::t("13/7kX")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .justify_center()
+                    .truncate()
+                    .child(dc_intl::t("N/y2WE")),
+            )
+            .child(
+                div()
+                    .id("lurker-notice-join")
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(color("--white"))
+                    .rounded(px(3.))
+                    .when(!submitting, |btn| {
+                        btn.cursor_pointer()
+                            .hover(|style| style.bg(gpui::rgba(0xffffff1a)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this
+                                    .requests
+                                    .send(super::blocked::join_lurked_guild_request(guild));
+                                cx.notify();
+                            }))
+                    })
+                    .when(submitting, |btn| btn.opacity(0.6))
+                    .child(join_label),
+            )
+            .into_any_element()
     }
 
     fn streamer_mode_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -644,5 +737,18 @@ mod tests {
         assert!(!streamer_mode_notice_shown(false, false));
         assert!(!dc_intl::t("iEgBXp").is_empty());
         assert_eq!(dc_intl::t("R9GHya"), "Disable");
+    }
+
+    #[test]
+    fn lurking_guild_preview_notice_intl_keys() {
+        assert_eq!(dc_intl::t("13/7kX"), "Back");
+        assert_eq!(
+            dc_intl::t("N/y2WE"),
+            "You are currently in preview mode. Join this server to start chatting!"
+        );
+        assert_eq!(
+            dc_intl::format("uHN7ny", &[("guild", dc_intl::Arg::Str("Rust".into()))]),
+            "Join Rust"
+        );
     }
 }

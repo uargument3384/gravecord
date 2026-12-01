@@ -479,7 +479,9 @@ impl Root {
 /// Which regions are cached views. All regions are cached by default so animations inside one area (such as
 /// sidebar nameplates or composer cursor blinks) reuse the other areas' previous frames. The capture build can
 /// override them (`GRAVECORD_REGIONS=0` turns all off, `all` or a comma-separated list enables specific regions).
-const CACHED: [bool; KINDS] = [true; KINDS];
+// Keep `Kind::Composer` (index 6) uncached so focus/caret and platform input handler registration never
+// serve stale paints after rapid DM/channel switches.
+const CACHED: [bool; KINDS] = [true, true, true, true, true, true, false, true, true];
 
 fn enabled(kind: Kind) -> bool {
     #[cfg(feature = "capture")]

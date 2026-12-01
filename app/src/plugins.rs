@@ -42,6 +42,7 @@ pub(crate) mod sed_enhanced;
 pub(crate) mod split_large_messages;
 mod state;
 pub(crate) mod streaks;
+mod tags;
 pub(crate) mod text_replace;
 pub(crate) mod translate_plus;
 pub(crate) mod voice_message_transcriber;
@@ -165,10 +166,11 @@ pub(crate) mod xs_overlay;
 
 pub(crate) use backup::{Report, export, import};
 pub(crate) use registry::{
-    DEFS, Def, IDLE_SETTINGS, Kind, ListField, ListFieldKind, SHOWN_WHEN, Setting, def,
+    DEFS, Def, IDLE_SETTINGS, Kind, ListField, ListFieldKind, Origin, SHOWN_WHEN, Setting, def,
     default_list_row,
 };
 pub(crate) use state::State;
+pub(crate) use tags::{PluginTag, tags_for};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

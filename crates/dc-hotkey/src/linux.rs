@@ -552,6 +552,14 @@ pub struct MouseTap {
     stopped: bool,
 }
 
+/// Whether the raw mouse listener is live: the XInput2 service is running, so button transitions
+/// (including the navigation buttons GPUI can miss) reach the taps `watch_mouse` registered. The
+/// listener is passive — it never swallows a button — so unlike the Windows hook this only reports
+/// liveness, which is all the recorder's `raw_handled` check asks.
+pub fn raw_mouse_active() -> bool {
+    lock(&SERVICE).is_some()
+}
+
 /// Starts listening for global mouse buttons, for recording a keybind while another window has the focus.
 pub fn watch_mouse(
     on_button: impl Fn(u32, bool) + Send + Sync + 'static,

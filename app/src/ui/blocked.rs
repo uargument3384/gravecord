@@ -663,6 +663,74 @@ pub(crate) fn join_lurked_guild_request(guild_id: Id) -> crate::net::Request {
 }
 
 impl Root {
+    pub(super) fn open_lurker_popout(
+        &mut self,
+        guild_id: Id,
+        kind: LurkerPopoutKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.lurker_popout = Some(LurkerPopout {
+            guild_id,
+            kind,
+            submitting: false,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn lurker_composer(&self, guild_id: Id, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .relative()
+            .flex_none()
+            .mt(px(-16.))
+            .px(px(8.))
+            .pb(px(8.))
+            .child(
+                div()
+                    .id("lurker-composer-preview")
+                    .parity_with_border("lurker-composer", 1.)
+                    .min_h(px(58.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-base-low"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color("--background-mod-subtle")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_lurker_popout(guild_id, LurkerPopoutKind::Chat, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .text_color(color("--text-muted"))
+                            .child(dc_intl::t("N/y2WE")),
+                    )
+                    .child(
+                        div()
+                            .h(px(32.))
+                            .px(px(12.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(color("--control-primary-background-default"))
+                            .flex()
+                            .items_center()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--white"))
+                            .child(dc_intl::t("9VLmlZ")),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Module 698405 (`.container_Kou47m`): 64x64 illustration + content column (`max-w: 320px`)
     /// with heading (`Xiwf1Q` / `GXvlU9`), body (`d7b1p6`), primary `"Join this server"` (`9VLmlZ`)
     /// and blank `"I'm not ready yet"` (`2m+Sqk`) buttons.
@@ -764,7 +832,6 @@ impl Root {
                                                                         guild_id,
                                                                     ),
                                                                 );
-                                                                this.lurker_popout = None;
                                                                 cx.notify();
                                                             },
                                                         ))

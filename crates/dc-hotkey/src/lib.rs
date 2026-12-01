@@ -18,8 +18,8 @@ pub use matcher::{
     GAMEPAD_BUTTON, KEYBOARD_KEY, KEYBOARD_MODIFIER_KEY, MOUSE_BUTTON, Matcher, Part,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{Hook, MouseTap, start, watch_mouse};
+pub use linux::{Hook, MouseTap, raw_mouse_active, start, watch_mouse};
 #[cfg(all(not(windows), not(target_os = "linux")))]
-pub use unsupported::{Hook, MouseTap, start, watch_mouse};
+pub use unsupported::{Hook, MouseTap, raw_mouse_active, start, watch_mouse};
 #[cfg(windows)]
-pub use windows::{Hook, MouseTap, start, watch_mouse};
+pub use windows::{Hook, MouseTap, raw_mouse_active, start, watch_mouse};

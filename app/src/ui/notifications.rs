@@ -264,13 +264,21 @@ impl Root {
         );
         // Not in the pinned client: OnePingPerDM's one sound per unread DM (`plugin_hooks.rs`).
         let decision = super::plugin_hooks::one_ping_per_dm(&self.stores, message, decision);
+        let overlay_handles = self.overlay_handles_text_notifications();
+        let msg_id = message["id"].as_str().and_then(|id| id.parse::<Id>().ok());
+        let (deliver_desktop, deliver_flash) = Self::should_deliver_desktop(
+            decision.desktop,
+            decision.flash,
+            self.notification_focused,
+            overlay_handles,
+        );
         // Not in the pinned client: PingNotifications (`plugin_hooks/ping_notifications.rs`).
         self.ping_notifications_dispatch(message, decision.desktop, cx);
         self.toast_notifications_on_message(message, cx);
         if let Some(sound) = decision.sound {
-            self.notification_sound(sound, cx);
+            self.notification_sound_for_message(msg_id, sound, cx);
         }
-        if decision.flash && !self.notification_focused {
+        if deliver_flash {
             self.notification_runtime.flash(true);
         }
         if let Some(channel) = message["channel_id"]
@@ -341,6 +349,9 @@ impl Root {
         self.overlay_text_notice(channel, &author, title.clone(), body.clone(), cx);
         // Not in the pinned client: XSOverlay VR notifications (`plugin_hooks/xs_overlay.rs`).
         self.xs_overlay_on_message(message, channel, &author, &title, &body, cx);
+        if !deliver_desktop {
+            return;
+        }
         // Module 534765 passes the author's avatar with `isUserAvatar`, and module 119622 waits for it before it shows
         // the notification: the server avatar first, then the account's, then the default one.
         let guild = self
@@ -428,6 +439,38 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    fn should_deliver_desktop(
+        decision_desktop: bool,
+        decision_flash: bool,
+        window_focused: bool,
+        overlay_handles: bool,
+    ) -> (bool, bool) {
+        (
+            decision_desktop && !overlay_handles,
+            decision_flash && !window_focused && !overlay_handles,
+        )
+    }
+
+    pub(in crate::ui) fn overlay_handles_text_notifications(&self) -> bool {
+        self.overlay.shown.is_some()
+            && !self.overlay_notification_disabled(dc_overlay::store::TEXT_CHAT)
+    }
+
+    pub(in crate::ui) fn notification_sound_for_message(
+        &mut self,
+        message_id: Option<Id>,
+        sound: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if message_id.is_some() && self.last_sound_message_id == message_id {
+            return;
+        }
+        if let Some(id) = message_id {
+            self.last_sound_message_id = Some(id);
+        }
+        self.notification_sound(sound, cx);
     }
 
     fn notification_sound(&mut self, sound: &'static str, cx: &mut Context<Self>) {
@@ -572,5 +615,14 @@ mod tests {
         assert_eq!(icon.get_pixel(10, 10)[3], 255);
         assert_eq!(icon.get_pixel(0, 0)[3], 0);
         assert_eq!(icon.get_pixel(10, 10)[0], 10);
+    }
+
+    #[test]
+    fn overlay_suppresses_duplicate_desktop_toast_and_flash() {
+        assert_eq!(Root::should_deliver_desktop(true, true, false, false), (true, true));
+        assert_eq!(Root::should_deliver_desktop(true, true, true, false), (true, false));
+        assert_eq!(Root::should_deliver_desktop(true, true, false, true), (false, false));
+        assert_eq!(Root::should_deliver_desktop(false, true, false, false), (false, true));
+        assert_eq!(Root::should_deliver_desktop(false, true, false, true), (false, false));
     }
 }

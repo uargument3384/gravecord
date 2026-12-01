@@ -286,8 +286,19 @@ impl Root {
         });
         self.discover.servers.lurked = keep;
         for guild in leave {
+            self.stores.lurking_guilds.remove(&guild);
             let _ = self.requests.send(stop_lurking_request(guild));
         }
+    }
+
+    pub(in crate::ui) fn leave_lurked_guild_to_discover(&mut self, cx: &mut Context<Self>) {
+        if let Some(guild) = self.guild {
+            self.discover.servers.lurked.retain(|id| *id != guild);
+            self.stores.lurking_guilds.remove(&guild);
+            let _ = self.requests.send(stop_lurking_request(guild));
+        }
+        self.lurker_popout = None;
+        self.open_discover(super::Place::Servers, cx);
     }
 
     pub(super) fn servers_lurked(&mut self, id: &str, key: &str) {
@@ -300,6 +311,7 @@ impl Root {
         self.fetched.remove(key);
         if body["ok"] == true {
             self.discover.awaiting_guild = Some(id);
+            self.stores.mark_guild_lurking(id);
             if !self.discover.servers.lurked.contains(&id) {
                 self.discover.servers.lurked.push(id);
             }

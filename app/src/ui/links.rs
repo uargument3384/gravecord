@@ -519,6 +519,7 @@ impl Root {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(color("--text-muted"))

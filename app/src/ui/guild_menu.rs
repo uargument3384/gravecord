@@ -597,35 +597,41 @@ pub(super) fn leave_request(guild: Id) -> Request {
     }
 }
 
+fn leave_modal_copy(name: &str, is_hub: bool) -> (String, gpui::StyledText, &'static str, &'static str) {
+    let args = [("name", dc_intl::Arg::Str(name.into()))];
+    let title = dc_intl::format("1GX6P/", &args);
+    let subtitle = crate::ui::bold_message(
+        if is_hub { "ZHTXVD" } else { "ZEXC0r" },
+        &args,
+        FontWeight(600.),
+    );
+    let cancel = dc_intl::t("4gTnU0");
+    let confirm = dc_intl::t(if is_hub { "Dv8gFT" } else { "J2TBi3" });
+    (title, subtitle, cancel, confirm)
+}
+
 impl Root {
-    /// The confirm dialog (`ZEXC0r`): the name in bold, and the way back is Cancel.
+    /// The confirm dialog (`ZEXC0r` / `ZHTXVD`): single wrapped inline text with bold server name.
     pub(super) fn leave_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let guild = self.leave_guild?;
-        let name = self
-            .stores
-            .guilds
-            .iter()
-            .find(|known| known.id == guild)
-            .map(|known| known.name.clone())?;
-        let subtitle = div()
-            .child("Are you sure you want to leave ")
-            .child(div().font_weight(FontWeight(600.)).child(name.clone()))
-            .child("? You won't be able to rejoin this server unless you are re-invited.");
+        let known = self.stores.guilds.iter().find(|known| known.id == guild)?;
+        let is_hub = known.features.iter().any(|feature| feature == "HUB");
+        let (title, subtitle, cancel, confirm) = leave_modal_copy(&known.name, is_hub);
         let spec = super::modal::Spec {
             id: "leave-server",
-            title: format!("Leave '{name}'").into(),
-            subtitle: Some(subtitle.into_any_element()),
+            title: title.into(),
+            subtitle: Some(div().w_full().child(subtitle).into_any_element()),
             body: None,
             buttons: vec![
                 super::modal::button(
                     "leave-cancel",
-                    "Cancel",
+                    cancel,
                     super::modal::Tone::Secondary,
                     |this, _, _| this.leave_guild = None,
                 ),
                 super::modal::button(
                     "leave-confirm",
-                    "Leave Server",
+                    confirm,
                     super::modal::Tone::Critical,
                     move |this, _, _| {
                         let _ = this.requests.send(leave_request(guild));
@@ -658,5 +664,19 @@ mod leave_tests {
             }
             _ => panic!("not a REST request"),
         }
+    }
+
+    #[test]
+    fn leave_modal_copy_formats_single_inline_sentence_without_stacked_breaks() {
+        let (title, _, cancel, confirm) = leave_modal_copy("MINECRAFT", false);
+        assert_eq!(title, "Leave 'MINECRAFT'");
+        assert_eq!(cancel, "Cancel");
+        assert_eq!(confirm, "Leave Server");
+        let rendered = dc_intl::format("ZEXC0r", &[("name", dc_intl::Arg::Str("MINECRAFT".into()))]);
+        assert!(!rendered.contains('\n'));
+        assert!(rendered.contains("MINECRAFT?"));
+
+        let (_, _, _, hub_confirm) = leave_modal_copy("Campus", true);
+        assert_eq!(hub_confirm, "Leave Hub");
     }
 }
