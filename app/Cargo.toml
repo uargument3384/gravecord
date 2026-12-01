@@ -90,6 +90,11 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Noti
 gpui_platform = { path = "../vendor/zed/crates/gpui_platform", features = ["x11", "wayland"] }
 # Desktop notifications over D-Bus (notifications/linux.rs), as gpui_linux sends its own.
 notify-rust = "4"
+# The system tray (tray/linux.rs): a StatusNotifierItem on the session bus, menus included.
+ksni = { version = "0.3", features = ["blocking"] }
+# The tray's activate raises the X11 window; the handle type is shared with the Windows tray.
+raw-window-handle = "0.6"
+x11rb = "0.13"
 
 [build-dependencies]
 embed-resource = "3"
