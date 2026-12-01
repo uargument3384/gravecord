@@ -1,5 +1,5 @@
-//! No system-wide keybinds here: [`start`] refuses, and the caller keeps its in-window keybinds. A Linux hook needs the
-//! X server's raw input events (XInput2) or the desktop portal's GlobalShortcuts on Wayland.
+//! No system-wide keybinds here: [`start`] refuses, and the caller keeps its in-window keybinds. Windows has the
+//! hooks in `windows.rs` and Linux (X11) the XInput2 listener in `linux.rs`; this stub serves the rest.
 
 use crate::Part;
 
