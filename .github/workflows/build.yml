@@ -27,13 +27,19 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "LIBCLANG_PATH=$(ls -d /usr/lib/llvm-*/lib | head -1)" >> "$GITHUB_ENV"
 
-      - name: Cache cargo downloads
-        uses: actions/cache@v4
+      # restore/save split with if: always() on the save: a failed build still refreshes the
+      # download cache, so the next run does not re-download the world. The run-id suffix keeps
+      # every save under a fresh key (saving an existing key is an error); restores fall back
+      # to the newest entry with the same prefix.
+      - name: Restore cargo download cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ runner.os }}-v1
+          key: cargo-${{ runner.os }}-v1-${{ github.run_id }}
+          restore-keys: |
+            cargo-${{ runner.os }}-v1-
 
       - name: Vendor zed at the pinned commit and apply the gpui patch
         run: |
@@ -66,3 +72,12 @@ jobs:
           name: gravecord-linux
           path: gravecord-dist/linux/
           if-no-files-found: error
+
+      - name: Save cargo download cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-v1-${{ github.run_id }}
