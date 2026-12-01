@@ -1,0 +1,65 @@
+name: build-linux
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out this fork
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang libclang-dev cmake nasm pkg-config mold \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libx11-xcb-dev libvulkan-dev libasound2-dev \
+            libdbus-1-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libglib2.0-dev libspeechd-dev libzstd-dev
+
+      - name: Install Rust 1.98.1
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$(ls -d /usr/lib/llvm-*/lib | head -1)" >> "$GITHUB_ENV"
+
+      - name: Cache cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-v1
+
+      - name: Vendor zed at the pinned commit and apply the gpui patch
+        run: |
+          mkdir -p vendor/zed
+          cd vendor/zed
+          git init -q
+          git remote add origin https://github.com/zed-industries/zed.git
+          git fetch -q --depth 1 origin b5cd310b3b54dfc659fcc06453e6358843dfe216
+          git checkout -q FETCH_HEAD
+          git apply ../../patches/gpui.patch
+
+      - name: Build gravecord (release)
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo build --release -p gravecord
+
+      - name: Package the Linux tarball
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+        run: cargo xtask package-linux
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: gravecord-linux
+          path: gravecord-dist/linux/
+          if-no-files-found: error
