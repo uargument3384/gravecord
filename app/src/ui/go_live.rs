@@ -1530,9 +1530,9 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-muted"))
-                            .child(dc_intl::tr(
+                            .child(
                                 "On Linux, sharing a window also shares all system audio, not just that window's.",
-                            )),
+                            ),
                     )
                 },
             )

@@ -284,14 +284,14 @@ pub(in crate::ui) struct App {
 /// Maps Discord OAuth2 scopes to human-readable permission descriptions (`X.rY` in module 361328).
 pub(super) fn scope_description(scope: &str) -> String {
     match scope {
-        "identify" => "Access your username, avatar, and banner".to_owned(),
-        "email" => "Access your email address".to_owned(),
+        "identify" => dc_intl::tr("Access your username, avatar, and banner").to_owned(),
+        "email" => dc_intl::tr("Access your email address").to_owned(),
         "connections" => "Access third-party connections".to_owned(),
-        "guilds" => "Know what servers you're in".to_owned(),
-        "guilds.join" => "Join servers for you".to_owned(),
+        "guilds" => dc_intl::tr("Know what servers you're in").to_owned(),
+        "guilds.join" => dc_intl::tr("Join servers for you").to_owned(),
         "guilds.members.read" => "Read your server member info".to_owned(),
         "gdm.join" => "Add you to a group DM".to_owned(),
-        "bot" => "Add a bot to a server".to_owned(),
+        "bot" => dc_intl::tr("Add a bot to a server").to_owned(),
         "webhook.incoming" => "Create a webhook in a server".to_owned(),
         "applications.commands" => "Create commands in a server".to_owned(),
         "applications.commands.permissions.update" => {

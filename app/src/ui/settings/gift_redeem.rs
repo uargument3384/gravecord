@@ -876,7 +876,7 @@ impl Root {
             let secondary_label = if in_shop {
                 dc_intl::t("1/c+BN")
             } else {
-                "View in Shop"
+                dc_intl::tr("View in Shop")
             };
             buttons.insert(
                 0,

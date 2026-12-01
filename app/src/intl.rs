@@ -446,6 +446,68 @@ mod guard {
             "Translate",
             "a plugin's own label, not translated by the original",
         ),
+        // The saved-message and link rows carry their labels as data; the menu's label
+        // function draws them through `tr` (plugin actions aside).
+        (
+            "ui/menu.rs",
+            "Copy Image",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Save Image",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Save File",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Copy Image Link",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Open Image Link",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Copy Media Link",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Open Media Link",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Copy Link",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Open Link",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Copy Email Address",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Copy Phone Number",
+            "lookup key, shown through tr",
+        ),
+        (
+            "ui/menu.rs",
+            "Send Text Message",
+            "lookup key, shown through tr",
+        ),
         // Not in the pinned client: MoreUserTags's BOT tag replacement, English in the original.
         (
             "ui/message_header.rs",

@@ -502,7 +502,7 @@ impl Root {
             .then(|| self.unlock_with_nitro("icon-unlock", cx));
         let previewing = app_icon_preview_index().is_some();
         let preview_label = if previewing {
-            "Exit Preview"
+            dc_intl::tr("Exit Preview")
         } else {
             dc_intl::tr("Preview Icon")
         };
