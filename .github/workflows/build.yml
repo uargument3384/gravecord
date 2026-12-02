@@ -2,6 +2,11 @@ name: build-linux
 
 on:
   workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Release label override (e.g. 0.3.2.2). Blank = the crate version."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -145,6 +150,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd gravecord-dist/linux
+          LABEL="${{ inputs.version_label }}"
+          if [ -n "$LABEL" ]; then
+            mv "gravecord-$VERSION-x86_64-linux.tar.xz" "gravecord-$LABEL-x86_64-linux.tar.xz"
+            mv "gravecord_${VERSION}_amd64.deb" "gravecord_${LABEL}_amd64.deb"
+            mv "gravecord-$VERSION-x86_64.AppImage" "gravecord-$LABEL-x86_64.AppImage"
+            VERSION="$LABEL"
+          fi
           TAG="v$VERSION"
           ASSETS="gravecord-$VERSION-x86_64-linux.tar.xz gravecord_${VERSION}_amd64.deb gravecord-$VERSION-x86_64.AppImage"
           if gh release view "$TAG" > /dev/null 2>&1; then
