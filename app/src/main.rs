@@ -136,6 +136,16 @@ fn find_assets() -> Option<PathBuf> {
     )
 }
 
+/// The window's icon on Linux: gpui sets `_NET_WM_ICON` only when `WindowOptions.icon`
+/// is given, and without one the taskbar shows a fallback instead of gravecord's. The
+/// icon is the branding PNG the packages ship, read from the assets beside the exe.
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let path = find_assets()?.join("branding/gravecord/app/gravecord_256.png");
+    image::open(path)
+        .ok()
+        .map(|image| std::sync::Arc::new(image.into_rgba8()))
+}
+
 /// A message box that names a problem the user cannot otherwise see (the release build has no console).
 #[cfg(windows)]
 pub(crate) fn native_message(title: &str, text: &str) {
@@ -581,6 +591,18 @@ fn run() -> Result<()> {
                         // window manager does not add a second frame around it (gpui defaults to server).
                         window_decorations: if cfg!(target_os = "linux") {
                             Some(WindowDecorations::Client)
+                        } else {
+                            None
+                        },
+                        // On Linux the desktop matches the window to the installed gravecord.desktop
+                        // by app id, and the taskbar icon comes from the window icon below.
+                        app_id: if cfg!(target_os = "linux") {
+                            Some("gravecord".to_owned())
+                        } else {
+                            None
+                        },
+                        icon: if cfg!(target_os = "linux") {
+                            window_icon()
                         } else {
                             None
                         },
