@@ -16473,6 +16473,16 @@ fn window_controls() -> impl IntoElement {
             // gpui answers with the first control area under the pointer: the drag area behind must not count.
             .occlude()
             .window_control_area(area)
+            // The X11 backend drops the control-area hit-test callback, so there the buttons
+            // carry their own click and drive the platform window directly.
+            .when(cfg!(target_os = "linux"), |button| {
+                button.on_click(move |_, window, _| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => window.remove_window(),
+                    _ => {}
+                })
+            })
             .hover(|style| style.bg(color(hover_background)))
             .when(!close, |button| {
                 button.active(|style| style.bg(color("--interactive-background-active")))

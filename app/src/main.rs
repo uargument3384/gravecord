@@ -64,7 +64,7 @@ use dc_proto::identity::Identity;
 use dc_proto::secrets::Token;
 use gpui::{
     App, AssetSource, Bounds, SharedString, TextRenderingMode, TitlebarOptions, WindowBounds,
-    WindowOptions, prelude::*, px, size,
+    WindowDecorations, WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
 use std::borrow::Cow;
@@ -577,6 +577,13 @@ fn run() -> Result<()> {
                             appears_transparent: true,
                             ..Default::default()
                         }),
+                        // The title bar is the app's own; on Linux ask for client decorations so the
+                        // window manager does not add a second frame around it (gpui defaults to server).
+                        window_decorations: if cfg!(target_os = "linux") {
+                            Some(WindowDecorations::Client)
+                        } else {
+                            None
+                        },
                         // No window and no flash when started to the tray; no focus theft when started by Windows.
                         show: !hidden,
                         focus: !hidden && !flags.inactive,

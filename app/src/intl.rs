@@ -63,7 +63,13 @@ pub fn remember(code: &'static str) {
 /// `--font-primary` after "gg sans", per locale (`952007.*.css`: `:root` and the `:root:lang(...)` overrides). The
 /// generic `sans-serif` is left out; what no family covers goes to the system fallback, as in Chromium.
 fn primary_stack(code: &str) -> &'static [&'static str] {
-    const DEFAULT: &[&str] = &["Noto Sans", "Helvetica Neue", "Helvetica", "Arial"];
+    const DEFAULT: &[&str] = &[
+        "Noto Sans",
+        "Helvetica Neue",
+        "Helvetica",
+        "Arial",
+        "Noto Sans CJK JP",
+    ];
     match code {
         "ko" => &[
             "Apple SD Gothic Neo",
@@ -80,6 +86,8 @@ fn primary_stack(code: &str) -> &'static [&'static str] {
             "Arial",
         ],
         "ja" => &[
+            "Noto Sans CJK JP",
+            "Noto Sans JP",
             "Hiragino Sans",
             "ヒラギノ角ゴ ProN W3",
             "Hiragino Kaku Gothic ProN",
