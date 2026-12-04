@@ -349,10 +349,12 @@ fn ready_in(dir: &Path, data: &[u8]) -> Ready {
     Ready {
         manifest: Manifest {
             version: version("9.9.9"),
+            name: SETUP_ASSET.to_owned(),
             url: Url::parse("https://example.com/setup.exe").unwrap(),
             size: data.len() as u64,
             sha256: digest(data),
             prerelease: false,
+            appimage: None,
         },
         path,
     }
@@ -578,7 +580,7 @@ async fn offered(client: &reqwest::Client, feed: &Url) -> Manifest {
     .await
     .unwrap()
     {
-        Check::Available(manifest) => manifest,
+        Check::Available(manifest) => *manifest,
         Check::NoUpdate => panic!("an update is offered"),
     }
 }
@@ -910,7 +912,7 @@ async fn a_nightly_feed_is_offered_and_downloaded_end_to_end() {
     let current = version("0.0.0-nightly.202611171830");
     let accept = |offered: &Version| is_offer(&current, offered, Channel::Nightly);
     let Check::Available(manifest) =
-        check_offer(&client, &feed, Policy::loopback_for_tests(), &accept)
+        check_offer(&client, &feed, Policy::loopback_for_tests(), Asset::Setup, &accept)
             .await
             .unwrap()
     else {
@@ -932,7 +934,7 @@ async fn a_nightly_feed_is_offered_and_downloaded_end_to_end() {
     let same = version("0.0.0-nightly.202611172045");
     let again = |offered: &Version| is_offer(&same, offered, Channel::Nightly);
     assert_eq!(
-        check_offer(&client, &feed, Policy::loopback_for_tests(), &again)
+        check_offer(&client, &feed, Policy::loopback_for_tests(), Asset::Setup, &again)
             .await
             .unwrap(),
         Check::NoUpdate
@@ -1130,10 +1132,12 @@ fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Read
     Ready {
         manifest: Manifest {
             version,
+            name: SETUP_ASSET.to_owned(),
             url: Url::parse("https://example.com/setup.exe").unwrap(),
             size: setup.len() as u64,
             sha256: digest(&setup),
             prerelease: false,
+            appimage: None,
         },
         path,
     }
@@ -1176,6 +1180,8 @@ async fn refresh_against(
         policy: Policy::loopback_for_tests(),
         public_key: &public,
         dir,
+        kind: Asset::Setup,
+        running: None,
     };
     refresh(
         &source,
@@ -1403,10 +1409,12 @@ fn the_linux_apply_writes_its_helper_and_runs_it_with_the_install_folder() {
     let ready = Ready {
         manifest: Manifest {
             version: version("0.5.0"),
+            name: "gravecord-0.5.0-x86_64-linux.tar.xz".to_owned(),
             url: Url::parse("https://example.com/gravecord-0.5.0-x86_64-linux.tar.xz").unwrap(),
             size: data.len() as u64,
             sha256: digest(data),
             prerelease: false,
+            appimage: None,
         },
         path,
     };
@@ -1425,4 +1433,190 @@ fn the_linux_apply_writes_its_helper_and_runs_it_with_the_install_folder() {
     assert!(script.contains("tar -xJf"));
     // A capture run never applies.
     assert!(apply_linux_with(&ready, &install, true, |_, _| Ok(())).is_err());
+}
+
+// ---- the AppImage ----
+
+const APPIMAGE: &str = "gravecord-0.6.0-x86_64.AppImage";
+
+/// An AppImage release as GitHub answers it: the AppImage with its digest, its control file and its signed manifest.
+fn appimage_release_json(version: &str, image: &[u8], base: &Url) -> String {
+    let asset = |name: &str, size: usize| {
+        format!(
+            r#"{{"name":"{name}","browser_download_url":"{}","size":{size},"digest":"sha256:{}"}}"#,
+            base.join(name).unwrap(),
+            hex(&digest(image))
+        )
+    };
+    format!(
+        r#"{{"tag_name":"v{version}","name":"{version}","draft":false,"prerelease":false,"assets":[{},{},{},{}]}}"#,
+        asset(SETUP_ASSET, 1),
+        asset(APPIMAGE, image.len()),
+        asset(&format!("{APPIMAGE}.zsync"), 1),
+        asset(&format!("{APPIMAGE}.manifest"), 1)
+    )
+}
+
+/// The signed manifest `cargo xtask package-linux --appimage` writes.
+fn appimage_manifest(version: &str, name: &str, image: &[u8], key: &ed25519_dalek::SigningKey) -> Vec<u8> {
+    use ed25519_dalek::Signer;
+    let manifest = serde_json::json!({
+        "format": 1,
+        "version": version,
+        "channel": "stable",
+        "package": {"name": name, "size": image.len(), "sha256": hex(&digest(image))},
+    })
+    .to_string();
+    let signature: String = key
+        .sign(manifest.as_bytes())
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({"manifest": manifest, "signature": signature})).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn control_file(image: &[u8]) -> Vec<u8> {
+    let control = zsync_rs::ControlFile::generate(
+        &mut std::io::Cursor::new(image),
+        APPIMAGE,
+        APPIMAGE,
+        Some(2048),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    control.write(&mut out).unwrap();
+    out
+}
+
+fn appimage_bytes(seed: u8) -> Vec<u8> {
+    (0..64 * 1024).map(|index| (index as u8).wrapping_mul(31) ^ seed).collect()
+}
+
+#[test]
+fn an_appimage_release_names_its_appimage_control_file_and_signed_manifest() {
+    let base = Url::parse("https://github.com/o/r/releases/download/v0.6.0/").unwrap();
+    let image = appimage_bytes(1);
+    let json = appimage_release_json("0.6.0", &image, &base);
+    let feed = Url::parse("https://api.github.com/repos/o/r/releases/latest").unwrap();
+    let manifest = Manifest::parse_for(json.as_bytes(), &feed, Policy::STRICT, Asset::AppImage).unwrap();
+    assert_eq!(manifest.name, APPIMAGE);
+    assert_eq!(manifest.size, image.len() as u64);
+    let assets = manifest.appimage.unwrap();
+    assert!(assets.zsync.as_str().ends_with(".AppImage.zsync"));
+    assert!(assets.manifest.as_str().ends_with(".AppImage.manifest"));
+    // The setup is what a Windows copy takes from the same release.
+    assert_eq!(Manifest::parse(json.as_bytes(), &feed, Policy::STRICT).unwrap().name, SETUP_ASSET);
+    // Without its signed manifest an AppImage release is no update.
+    let unsigned = json.replace(&format!("{APPIMAGE}.manifest"), "other.txt");
+    assert!(Manifest::parse_for(unsigned.as_bytes(), &feed, Policy::STRICT, Asset::AppImage).is_err());
+}
+
+#[test]
+fn only_an_appimage_manifest_signed_for_this_release_passes() {
+    let key = test_key();
+    let public = key.verifying_key().to_bytes();
+    let image = appimage_bytes(2);
+    let base = Url::parse("https://github.com/o/r/releases/download/v0.6.0/").unwrap();
+    let feed = Url::parse("https://api.github.com/repos/o/r/releases/latest").unwrap();
+    let release = Manifest::parse_for(
+        appimage_release_json("0.6.0", &image, &base).as_bytes(),
+        &feed,
+        Policy::STRICT,
+        Asset::AppImage,
+    )
+    .unwrap();
+    let good = appimage_manifest("0.6.0", APPIMAGE, &image, &key);
+    assert_eq!(verify_appimage_manifest(&good, &release, &public).unwrap(), digest(&image));
+    let other_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    for (bad, why) in [
+        (appimage_manifest("0.6.0", APPIMAGE, &image, &other_key), "another key"),
+        (appimage_manifest("0.5.0", APPIMAGE, &image, &key), "another version"),
+        (appimage_manifest("0.6.0", "evil.AppImage", &image, &key), "another name"),
+        (appimage_manifest("0.6.0", APPIMAGE, &appimage_bytes(3), &key), "other bytes"),
+        (b"{}".to_vec(), "no manifest"),
+    ] {
+        assert!(verify_appimage_manifest(&bad, &release, &public).is_err(), "{why}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_appimage_update_is_assembled_from_the_running_file_and_verified() {
+    let key = test_key();
+    let public = key.verifying_key().to_bytes();
+    let dir = Scratch::new("appimage");
+    let image = appimage_bytes(4);
+    // The running file already holds every block, so nothing needs a range request.
+    let running = dir.0.join("running.AppImage");
+    std::fs::write(&running, &image).unwrap();
+    let staging = dir.0.join("update");
+    let serve = |manifest: Vec<u8>| {
+        let server = Server::start(HashMap::from([
+            ("/update.json", Route::Body(Vec::new())),
+            ("/gravecord-0.6.0-x86_64.AppImage.zsync", Route::Body(control_file(&image))),
+            ("/gravecord-0.6.0-x86_64.AppImage.manifest", Route::Body(manifest)),
+        ]));
+        let release = Manifest::parse_for(
+            appimage_release_json("0.6.0", &image, &server.url("/")).as_bytes(),
+            &server.url("/update.json"),
+            Policy::loopback_for_tests(),
+            Asset::AppImage,
+        )
+        .unwrap();
+        (server, release)
+    };
+    let (server, release) = serve(appimage_manifest("0.6.0", APPIMAGE, &image, &key));
+    let client = client_for(&server.url("/update.json"));
+    let path = fetch_appimage(&client, &release, &staging, &public, &running, &|_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), image);
+    std::fs::remove_file(&path).unwrap();
+    // A manifest signed by another key stops it before anything is assembled.
+    let other_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let (server, release) = serve(appimage_manifest("0.6.0", APPIMAGE, &image, &other_key));
+    let client = client_for(&server.url("/update.json"));
+    assert!(
+        fetch_appimage(&client, &release, &staging, &public, &running, &|_, _| {})
+            .await
+            .is_err()
+    );
+    assert!(!staging.join(APPIMAGE).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_appimage_is_replaced_whole_and_started_again_but_never_from_a_capture_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("replace-appimage");
+    let target = dir.0.join("gravecord.AppImage");
+    std::fs::write(&target, b"old").unwrap();
+    let staged = dir.0.join("staged");
+    std::fs::write(&staged, b"new image").unwrap();
+    let ready = Ready {
+        manifest: Manifest {
+            version: version("0.6.0"),
+            name: APPIMAGE.to_owned(),
+            url: Url::parse("https://example.com/a").unwrap(),
+            size: 9,
+            sha256: digest(b"new image"),
+            prerelease: false,
+            appimage: None,
+        },
+        path: staged.clone(),
+    };
+    assert!(replace_appimage(&ready, &target, true, |_| Ok(())).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    let started = Mutex::new(None);
+    replace_appimage(&ready, &target, false, |path| {
+        *started.lock().unwrap() = Some(path.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new image");
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(started.lock().unwrap().as_deref(), Some(target.as_path()));
+    assert!(!staged.exists(), "the staged copy is gone once placed");
 }
