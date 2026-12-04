@@ -391,13 +391,20 @@ pub fn preload() {
 
 /// Every locale the loaders know, en-US first.
 pub fn locales() -> impl Iterator<Item = &'static str> {
-    let mut seen: Vec<&'static str> = vec![DEFAULT_LOCALE];
-    for (locale, _, _) in chunks::CHUNKS {
-        if !seen.contains(locale) {
-            seen.push(locale);
-        }
-    }
-    seen.into_iter()
+    // Listed once: the interface asks for its locale every frame.
+    static LOCALES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    LOCALES
+        .get_or_init(|| {
+            let mut seen: Vec<&'static str> = vec![DEFAULT_LOCALE];
+            for (locale, _, _) in chunks::CHUNKS {
+                if !seen.contains(locale) {
+                    seen.push(locale);
+                }
+            }
+            seen
+        })
+        .iter()
+        .copied()
 }
 
 fn known(code: &str) -> Option<&'static str> {
@@ -455,6 +462,9 @@ fn current() -> (&'static str, Option<&'static Catalog>) {
 
 /// `intl.setLocale`: a locale the loader does not know falls back to en-US. True when the locale changed.
 pub fn set_locale(code: &str) -> bool {
+    if state().read().is_ok_and(|state| state.locale == code) {
+        return false;
+    }
     let code = known(code).unwrap_or(DEFAULT_LOCALE);
     let catalog = installed()
         .read()
@@ -502,6 +512,16 @@ pub fn install(code: &str, jsons: &[&str]) -> Result<(), String> {
 /// `MessageLoader.get`: the locale's message, else en-US's, else none.
 fn message(key: &str) -> Option<(&'static str, &'static Message)> {
     let (locale, catalog) = current();
+    message_in(locale, catalog, key)
+}
+
+/// [`message`] for a given locale and its catalog. A key the locale's catalog lacks (one of `en-US.newer.json`, which
+/// only en-US has) resolves to the en-US message.
+fn message_in(
+    locale: &'static str,
+    catalog: Option<&'static Catalog>,
+    key: &str,
+) -> Option<(&'static str, &'static Message)> {
     if let Some(found) = catalog.and_then(|catalog| catalog.get(key)) {
         return Some((locale, found));
     }
@@ -615,6 +635,27 @@ pub fn number(value: f64) -> String {
     locale_data::formatters(locale()).number(value, None)
 }
 
+/// CSS `text-transform: uppercase` in the current locale. The root element's `lang` is the locale (module 446269
+/// hands `locale` to the root element context), and Chromium upper-cases a Turkish or Azerbaijani `i` to `İ`.
+pub fn uppercase(text: &str) -> String {
+    uppercase_in(locale(), text)
+}
+
+/// [`uppercase`] in a given locale.
+pub fn uppercase_in(code: &str, text: &str) -> String {
+    let language = code.split('-').next().unwrap_or(code);
+    if matches!(language, "tr" | "az") {
+        text.chars()
+            .map(|ch| match ch {
+                'i' => "İ".to_owned(),
+                other => other.to_uppercase().collect(),
+            })
+            .collect()
+    } else {
+        text.to_uppercase()
+    }
+}
+
 /// A literal message of an installed locale's own catalog, whatever the current locale (none when the locale is not
 /// installed or lacks the key).
 pub fn t_in(code: &str, key: &str) -> Option<&'static str> {
@@ -630,6 +671,45 @@ pub fn has_key(key: &str) -> bool {
 /// The en-US text of a key, when it is literal text.
 pub fn en_us_text(key: &str) -> Option<&'static str> {
     en_us().get(key).and_then(|message| message.text.as_deref())
+}
+
+/// The placeholder [`template_key`] reads in a skeleton: one or more values in a row.
+pub const TEMPLATE_HOLE: char = '\u{0}';
+
+/// A message's literal words with each run of values (arguments, numbers, dates, selects, plurals) as one
+/// [`TEMPLATE_HOLE`]; tags keep their children's words.
+fn skeleton(nodes: &[Node], out: &mut String) {
+    for node in nodes {
+        match node {
+            Node::Text(text) => out.push_str(text),
+            Node::Tag { children, .. } => skeleton(children, out),
+            _ => {
+                if !out.ends_with(TEMPLATE_HOLE) {
+                    out.push(TEMPLATE_HOLE);
+                }
+            }
+        }
+    }
+}
+
+/// The first key, in catalog order, of the en-US message that takes values and reads as `skeleton_text` around them
+/// (each run of values a [`TEMPLATE_HOLE`]). A text composed in code from such a skeleton is that message in English
+/// only.
+pub fn template_key(skeleton_text: &str) -> Option<&'static str> {
+    static TEMPLATES: OnceLock<std::collections::HashMap<String, &'static str>> = OnceLock::new();
+    let templates = TEMPLATES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        en_us().each_message(|key, message| {
+            let mut text = String::new();
+            skeleton(&message.nodes, &mut text);
+            if text.contains(TEMPLATE_HOLE) && !map.contains_key(&text) {
+                let key: &'static str = Box::leak(key.to_owned().into_boxed_str());
+                map.insert(text, key);
+            }
+        });
+        map
+    });
+    templates.get(skeleton_text).copied()
 }
 
 /// The keys of the literal en-US messages whose text is `text`, in catalog order.
