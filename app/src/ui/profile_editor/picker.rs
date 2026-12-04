@@ -7,6 +7,7 @@ use super::{Kind, Mode, Open, text};
 use crate::parity::Parity;
 use crate::ui::modal::{self, Tone};
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color, icon};
 use dc_state::User;
 use gpui::{
@@ -187,8 +188,10 @@ impl Root {
             _ => 83.328,
         };
         let mut art = Vec::new();
-        for url in &entry.art {
-            art.extend(self.picker_image(url));
+        if kind != Kind::Decoration {
+            for url in &entry.art {
+                art.extend(self.picker_image(url));
+            }
         }
         let wide = kind == Kind::Nameplate;
         // A frame tile holds module 665411's preview (`role: img`, "Profile Frame Preview: {label}"); a nameplate
@@ -202,6 +205,8 @@ impl Root {
             }),
             _ => None,
         };
+        let hover_key = format!("picker-deco-{sku}");
+        let hovered = kind == Kind::Decoration && self.avatar_hovered(&hover_key);
         let mut tile = div()
             .id(SharedString::from(format!("picker-item-{sku}")))
             .when_some(label, |tile, label| tile.aria_label(label))
@@ -210,7 +215,13 @@ impl Root {
             .w(px(if wide { 224. } else { width }))
             .h(px(if wide { 42. } else { 80. }))
             .rounded(px(if wide { 8. } else { 4. }))
-            .when(!wide, |this| this.bg(color("--background-base-lowest")))
+            .when(!wide, |this| this.bg(solid("--background-base-lowest")))
+            .when(kind == Kind::Decoration, |this| {
+                this.flex()
+                    .items_center()
+                    .justify_center()
+                    .on_hover(self.avatar_hover(hover_key.clone(), cx))
+            })
             .when(selected, |this| {
                 this.border_2().border_color(color("--border-focus"))
             })
@@ -225,6 +236,76 @@ impl Root {
                 }
                 cx.notify();
             }));
+        if kind == Kind::Decoration {
+            let deco = dc_state::collectibles::AvatarDecoration {
+                sku_id: sku,
+                asset: None,
+                expires_at: None,
+            };
+            let prioritize = !entry.locked || selected || hovered;
+            let static_img = if prioritize {
+                self.decoration_static_image_sync(&deco, 80)
+            } else {
+                self.picker_image(&deco.static_url())
+            };
+            let want_anim = crate::ui::member_avatars::should_animate_decoration(
+                crate::ui::motion::window_active(),
+                hovered,
+                crate::ui::motion::reduced(),
+                true,
+                crate::ui::plugin_hooks::always_animate(
+                    crate::ui::plugin_hooks::AnimatePart::Icons,
+                ),
+            );
+            let anim_img = want_anim
+                .then(|| self.decoration_animated_image_sync(&deco, 80, true))
+                .flatten();
+            let tile_key = format!("picker-tile-deco:{sku}");
+            let anim_ready = want_anim
+                && anim_img.is_some()
+                && self.gif_tiles.borrow().has_frame(&tile_key);
+            let anim_layer = if want_anim
+                && let Some(anim) = anim_img
+            {
+                let scale = self.ui_scale.get();
+                let pixels = (64. * scale).ceil() as u32;
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(if anim_ready { 1. } else { 0.004 })
+                        .child(self.media_tile_weak(
+                            &tile_key,
+                            anim,
+                            crate::ui::gif_tiles::TileLook {
+                                pixels: (pixels, pixels),
+                                radius: 0.,
+                                cover: true,
+                                post: None,
+                                wanted: true,
+                            },
+                        )),
+                )
+            } else {
+                None
+            };
+            let static_layer = (!anim_ready).then_some(static_img).flatten().map(|image| {
+                img(image)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+            });
+            tile = tile.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(64.))
+                    .children(static_layer)
+                    .children(anim_layer),
+            );
+        }
         // `presetEffectBackground_bYuL-p`: the profile mock the effect or frame art is drawn over.
         let mock = matches!(kind, Kind::Effect | Kind::Frame)
             .then(|| self.picker_image(PRESET_BACKGROUND))
@@ -323,7 +404,7 @@ impl Root {
             .h(px(80.))
             .flex_none()
             .rounded(px(4.))
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .when(selected, |this| {
                 this.border_2().border_color(color("--border-focus"))
             })
@@ -534,7 +615,7 @@ impl Root {
             .w(px(width))
             .h(px(height))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .border_1()
             .border_color(color("--border-subtle"))
             .flex()
@@ -790,7 +871,7 @@ impl Root {
                     .h(px(190.))
                     .flex_none()
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -810,55 +891,46 @@ impl Root {
                         expires_at: None,
                     })
                 });
-                if let Some(decoration) = user.avatar_decoration.as_deref() {
-                    self.request_image(
-                        format!("avatar-decoration:{}", decoration.sku_id),
-                        decoration.static_url(),
-                    );
+                if let Some(decoration) = user.avatar_decoration.clone() {
+                    let side = crate::ui::cdn::side_for(144., self.ui_scale.get());
+                    self.decoration_static_image_sync(decoration.as_ref(), side);
+                    self.decoration_animated_image_sync(decoration.as_ref(), side, true);
                 }
-                let avatar = self.profile_editor_avatar_image(&user);
-                let deco = user.avatar_decoration.as_deref().and_then(|d| {
-                    self.images
-                        .get(&format!("avatar-decoration:{}", d.sku_id))
-                        .cloned()
-                });
-                let draw = move |size: f32, status: bool| {
-                    div()
-                        .relative()
-                        .size(px(size))
-                        .flex_none()
-                        .child(
-                            div()
-                                .size(px(size))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .children(
-                                    avatar
-                                        .clone()
-                                        .map(|image| img(image).size(px(size)).rounded_full()),
-                                ),
-                        )
-                        .children(deco.clone().map(|image| {
-                            div()
-                                .absolute()
-                                .left(px(-size * 0.1))
-                                .top(px(-size * 0.1))
-                                .child(img(image).size(px(size * 1.2)))
-                        }))
-                        .when(status, |this| {
-                            // Do Not Disturb badge of the small previews.
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .right(px(-4.))
-                                    .bottom(px(-4.))
-                                    .size(px(14.))
-                                    .rounded_full()
-                                    .bg(color("--status-danger"))
-                                    .border_2()
-                                    .border_color(color("--background-base-lowest")),
-                            )
-                        })
+                let (open_guild, custom_avatar, status) = {
+                    let open = self.profile_editor.as_ref();
+                    let open_guild = open.and_then(|open| open.guild);
+                    let has_custom = open.is_some_and(|open| {
+                        open.avatar_image.is_some() || matches!(open.pending.avatar, Some(None))
+                    });
+                    let custom = has_custom
+                        .then(|| self.profile_editor_avatar_image(&user))
+                        .flatten();
+                    (open_guild, custom, self.stores.status.clone())
+                };
+                let mut draw = |size: crate::ui::member_avatars::Size,
+                            show_status: bool,
+                            tile_scope: &'static str| {
+                    self.decorated_avatar_custom(
+                        &user,
+                        crate::ui::member_avatars::AvatarOptions {
+                            guild: open_guild,
+                            status: if show_status {
+                                &status
+                            } else {
+                                crate::ui::member_avatars::HIDDEN_STATUS
+                            },
+                            size,
+                            probe: false,
+                            hovered: true,
+                            only_animate_decoration_on_hover: false,
+                            typing: false,
+                            avatar_override: custom_avatar.clone(),
+                            decoration_override: Some(user.avatar_decoration.as_deref()),
+                            speaking_ring: None,
+                            tile_scope,
+                        },
+                        cx,
+                    )
                 };
                 div()
                     .ml(px(7.))
@@ -870,27 +942,47 @@ impl Root {
                             .w(px(208.))
                             .h(px(208.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(draw(120., false)),
+                            .child(draw(
+                                crate::ui::member_avatars::Size::Modal,
+                                false,
+                                "picker-120",
+                            )),
                     )
                     .child(
                         div()
                             .w(px(56.))
                             .h(px(208.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
                             .gap(px(16.))
-                            .child(draw(40., false))
-                            .child(draw(32., false))
-                            .child(draw(40., true))
-                            .child(draw(32., true)),
+                            .child(draw(
+                                crate::ui::member_avatars::Size::Chat,
+                                false,
+                                "picker-40",
+                            ))
+                            .child(draw(
+                                crate::ui::member_avatars::Size::Member,
+                                false,
+                                "picker-32",
+                            ))
+                            .child(draw(
+                                crate::ui::member_avatars::Size::Chat,
+                                true,
+                                "picker-40-st",
+                            ))
+                            .child(draw(
+                                crate::ui::member_avatars::Size::Member,
+                                true,
+                                "picker-32-st",
+                            )),
                     )
                     .into_any_element()
             }
@@ -932,7 +1024,7 @@ impl Root {
                     .overflow_hidden()
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .child(div().h(px(105.)).bg(rgba(0x5c64f4ff)))
                     .child(
                         div()
@@ -941,7 +1033,7 @@ impl Root {
                             .top(px(55.))
                             .size(px(92.))
                             .rounded_full()
-                            .bg(color("--background-base-low"))
+                            .bg(solid("--background-base-low"))
                             .p(px(6.))
                             .child(
                                 div()
@@ -1134,7 +1226,16 @@ impl Root {
                 open.pending.nameplate = (choice != saved).then_some(choice);
             }
             Kind::Decoration => {
-                let saved = me.avatar_decoration.as_deref().map(|d| d.sku_id);
+                let saved = open
+                    .guild
+                    .and_then(|guild_id| {
+                        self.stores
+                            .members
+                            .get(guild_id, me.id)
+                            .and_then(|member| member.avatar_decoration.as_ref())
+                    })
+                    .or(me.avatar_decoration.as_deref())
+                    .map(|d| d.sku_id);
                 open.pending.avatar_decoration = (choice != saved).then_some(choice);
             }
             Kind::Effect => {

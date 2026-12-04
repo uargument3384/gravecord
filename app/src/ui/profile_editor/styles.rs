@@ -7,6 +7,7 @@ use super::{Mode, text};
 use crate::parity::Parity;
 use crate::ui::modal::{self, Tone};
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color, icon, name_styles};
 use dc_state::User;
 use dc_state::display_name_styles::{DisplayNameStyles, Effect};
@@ -551,7 +552,7 @@ impl Root {
             .h(px(modal_h))
             .rounded(px(12.))
             .overflow_hidden()
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .flex()
             .flex_col()
             .child(
@@ -803,7 +804,7 @@ impl Root {
                         .size_full()
                         .rounded(px(6.))
                         .overflow_hidden()
-                        .bg(color("--background-surface-high"))
+                        .bg(solid("--background-surface-high"))
                         .when(nitro, |this| {
                             // The dark theme body: the gradient under the `#00000099` profile overlay.
                             let shade = |rgb: u32| {
@@ -841,7 +842,7 @@ impl Root {
                                 .top(px(113.))
                                 .size(px(24.))
                                 .rounded_full()
-                                .bg(color("--background-surface-high"))
+                                .bg(solid("--background-surface-high"))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -884,7 +885,7 @@ impl Root {
             .w(px(320.))
             .h(px(86.))
             .rounded(px(8.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .pl(px(20.))
             .pt(px(20.))
             .flex()
@@ -943,7 +944,7 @@ impl Root {
                 .justify_center()
                 .cursor_pointer()
                 .when(light == is_light, |this| {
-                    this.bg(color("--background-surface-high"))
+                    this.bg(solid("--background-surface-high"))
                 })
                 .child(gpui::svg().path(glyph).size(px(16.)).text_color(color(
                     if light == is_light {
@@ -969,7 +970,7 @@ impl Root {
             .h_full()
             .flex_none()
             .rounded_tr(px(12.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .overflow_hidden()
             .pl(px(12.))
             .pt(px(12.))
@@ -1008,7 +1009,7 @@ impl Root {
                             .flex()
                             .gap(px(4.))
                             .rounded(px(12.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .child(toggle("styles-dark", "icons/profile_editor_moon.svg", false))
                             .child(toggle("styles-light", "icons/profile_editor_sun.svg", true)),
                     ),

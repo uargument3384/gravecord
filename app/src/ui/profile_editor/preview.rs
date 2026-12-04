@@ -148,8 +148,19 @@ impl Root {
         let inner_tr = (stage_tr - 1.).max(0.);
         let inner_br = (stage_br - 1.).max(0.);
         let inner_bl = (stage_bl - 1.).max(0.);
+        let side_border = if geometry.content_border > 0. { 1. } else { 0. };
+        let edge_border = if geometry.tall { 1. } else { 0. };
         let mut stage = div()
-            .parity("profile-editor-stage")
+            // Measured over the borders this element draws itself.
+            .probe(
+                "profile-editor-stage",
+                [
+                    edge_border,
+                    side_border,
+                    edge_border,
+                    if full_stage { side_border } else { 0. },
+                ],
+            )
             .relative()
             .flex_1()
             .min_w(px(0.))
@@ -317,19 +328,15 @@ impl Root {
             self.profile_editor_tag_pill(user, &palette, cx)
         };
         let open = self.profile_editor.as_ref().expect("editor is open");
+        let open_guild = open.guild;
         let geometry = open.geometry;
         let premium = self.profile_editor_premium();
-        let guild_upsell = super::servers::guild_upsell_opens(open.guild, premium);
+        let guild_upsell = super::servers::guild_upsell_opens(open_guild, premium);
         let banner = super::panel::banner_color(open, user);
-        let avatar_image = self.profile_editor_avatar_image(user);
-        let decoration = user
-            .avatar_decoration
-            .as_deref()
-            .and_then(|decoration| {
-                self.images
-                    .get(&format!("avatar-decoration:{}", decoration.sku_id))
-            })
-            .cloned();
+        let custom_avatar = (open.avatar_image.is_some()
+            || matches!(open.pending.avatar, Some(None)))
+        .then(|| self.profile_editor_avatar_image(user))
+        .flatten();
         let effect = open
             .pending
             .profile_effect
@@ -346,10 +353,15 @@ impl Root {
         let width = geometry.profile_width;
         let pad = geometry.card_padding();
         let avatar_size = geometry.avatar_size();
-        let ring = avatar_size + 18.;
-        let avatar_left = geometry.avatar_left() - 9.;
-        // The status bubble starts 172px in on the full card (11px past the avatar's ring) and moves with it.
-        let bubble_left = avatar_left + ring + 11.;
+        // Module 859161 & 778712: banner cutout ring is `avatar_size + 2 * stroke` (`stroke = 8` for both 96px and 120px).
+        let stroke = 8.;
+        let ring = avatar_size + stroke * 2.;
+        let avatar_x = geometry.avatar_left();
+        let avatar_y = 140. - avatar_size / 2.;
+        let ring_left = avatar_x - stroke;
+        let ring_top = avatar_y - stroke;
+        // The status bubble starts 172px in on the full card (12px past the avatar's 136px ring) and moves with it.
+        let bubble_left = ring_left + ring + 12.;
         // The ring and the status cut-out take the card's colour, the theme's composited top colour on a themed profile.
         let card_fill = |this: Div| match palette.theme.as_ref() {
             Some(theme) => this.bg(blend(theme.primary, theme.overlay)),
@@ -423,69 +435,41 @@ impl Root {
                     this.profile_editor_open_guild_upsell(cx);
                 }
             }));
-        let dot = avatar_size * 32. / 120.;
-        let avatar = card_fill(
+        let avatar_ring = card_fill(
             div()
                 .absolute()
-                .left(px(avatar_left))
-                .top(px(71. + 120. - avatar_size))
+                .left(px(ring_left))
+                .top(px(ring_top))
                 .size(px(ring))
                 .rounded_full(),
-        )
-        .p(px(9.))
-        .child(
-            div()
-                .relative()
-                .size(px(avatar_size))
-                .rounded_full()
-                .child(
-                    div()
-                        .size(px(avatar_size))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .children(
-                            avatar_image
-                                .map(|image| img(image).size(px(avatar_size)).rounded_full()),
-                        ),
-                )
-                .child(
-                    card_fill(
-                        div()
-                            .absolute()
-                            .left(px(avatar_size - dot))
-                            .top(px(avatar_size - dot))
-                            .size(px(dot))
-                            .rounded_full(),
-                    )
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(dot * 0.75))
-                            .rounded_full()
-                            .bg(color("--status-danger"))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w(px(dot * 0.375))
-                                    .h(px(4.))
-                                    .rounded(px(2.))
-                                    .bg(rgba(0xffffffff)),
-                            ),
-                    ),
-                )
-                .children(decoration.map(|image| {
-                    let side = avatar_size * 1.2;
-                    div()
-                        .absolute()
-                        .left(px(-(side - avatar_size) / 2.))
-                        .top(px(-(side - avatar_size) / 2.))
-                        .child(img(image).size(px(side)))
-                })),
         );
+        let avatar_kind = if avatar_size <= 96. {
+            crate::ui::member_avatars::Size::ModalCompact
+        } else {
+            crate::ui::member_avatars::Size::Modal
+        };
+        let avatar = div()
+            .absolute()
+            .left(px(avatar_x))
+            .top(px(avatar_y))
+            .size(px(avatar_size))
+            .child(self.decorated_avatar_custom(
+                user,
+                crate::ui::member_avatars::AvatarOptions {
+                    guild: open_guild,
+                    status: &self.stores.status,
+                    size: avatar_kind,
+                    probe: false,
+                    hovered: true,
+                    only_animate_decoration_on_hover: false,
+                    typing: false,
+                    avatar_override: custom_avatar,
+                    decoration_override: Some(user.avatar_decoration.as_deref()),
+                    speaking_ring: None,
+                    tile_scope: "pedit-preview",
+                },
+                cx,
+            ));
         // `E` of module 641318 + module 531835 (`overlay_zNeEEq`, `overlayIcon_zNeEEq`): on a server profile without
         // Nitro the avatar is a button for `onUpsellClick` (module 63473) and reveals a circular `--opacity-black-40`
         // veil with the 20px white NitroWheel on hover.
@@ -497,8 +481,8 @@ impl Root {
                 .child(
                     div()
                         .absolute()
-                        .left(px(9.))
-                        .top(px(9.))
+                        .left_0()
+                        .top_0()
                         .size(px(avatar_size))
                         .rounded_full()
                         .bg(color("--opacity-black-40"))
@@ -527,8 +511,8 @@ impl Root {
                 .child(
                     div()
                         .absolute()
-                        .left(px(9.))
-                        .top(px(9.))
+                        .left_0()
+                        .top_0()
                         .size(px(avatar_size))
                         .rounded_full()
                         .bg(color("--opacity-black-40"))
@@ -559,7 +543,7 @@ impl Root {
                             gpui::deferred(
                                 gpui::anchored()
                                     .anchor(gpui::Anchor::TopLeft)
-                                    .offset(gpui::point(px(ring + 8.), px(0.)))
+                                    .offset(gpui::point(px(avatar_size + stroke + 8.), px(-stroke)))
                                     .snap_to_window_with_margin(px(8.))
                                     .child(
                                         div()
@@ -1001,7 +985,7 @@ impl Root {
         // `profile_s3DB6Y`: rounded at the top only, from the column's padding to the editor's bottom edge,
         // with `box-shadow: var(--shadow-medium)` and `outline: 1px solid var(--border-muted)`.
         let mut card = div()
-            .parity("profile-editor-card")
+            .parity_with_border("profile-editor-card", 1.)
             .id("profile-editor-card")
             .relative()
             .w(px(width))
@@ -1025,6 +1009,7 @@ impl Root {
                     .h(px(220.))
                     .flex_none()
                     .child(banner_fill)
+                    .child(avatar_ring)
                     .child(avatar)
                     .child(thought_dot(bubble_left, 121., 8., &palette))
                     .child(thought_dot(bubble_left + 16., 131., 14., &palette))

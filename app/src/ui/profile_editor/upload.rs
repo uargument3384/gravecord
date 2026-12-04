@@ -234,7 +234,14 @@ impl Root {
     pub(super) fn profile_editor_decoration_affordance(&self) -> Option<bool> {
         let open = self.profile_editor.as_ref()?;
         let me = self.stores.current_user.as_ref()?;
-        let has_saved = me.avatar_decoration.is_some();
+        let has_guild_saved = open.guild.is_some_and(|guild_id| {
+            self.stores
+                .members
+                .get(guild_id, me.id)
+                .and_then(|member| member.avatar_decoration.as_ref())
+                .is_some()
+        });
+        let has_saved = me.avatar_decoration.is_some() || has_guild_saved;
         let shown = match open.pending.avatar_decoration.as_ref() {
             Some(Some(_)) => true,
             Some(None) => false,
@@ -246,11 +253,20 @@ impl Root {
 
     /// Removes or resets the avatar decoration on the open profile (module 999618).
     pub(super) fn profile_editor_drop_decoration(&mut self, cx: &mut Context<Self>) {
-        let has_saved = self
-            .stores
-            .current_user
-            .as_ref()
-            .is_some_and(|me| me.avatar_decoration.is_some());
+        let has_saved = self.stores.current_user.as_ref().is_some_and(|me| {
+            let guild_saved = self
+                .profile_editor
+                .as_ref()
+                .and_then(|open| open.guild)
+                .is_some_and(|guild_id| {
+                    self.stores
+                        .members
+                        .get(guild_id, me.id)
+                        .and_then(|member| member.avatar_decoration.as_ref())
+                        .is_some()
+                });
+            me.avatar_decoration.is_some() || guild_saved
+        });
         if let Some(open) = self.profile_editor.as_mut() {
             open.pending.avatar_decoration = if has_saved { Some(None) } else { None };
         }

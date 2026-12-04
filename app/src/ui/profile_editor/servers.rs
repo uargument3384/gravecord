@@ -5,6 +5,7 @@
 
 use super::{label, text};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color, icon};
 use dc_state::Id;
 use gpui::{
@@ -173,7 +174,7 @@ impl Root {
                             .size(px(24.))
                             .rounded(px(4.))
                             .overflow_hidden()
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -441,7 +442,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .flex()
                             .flex_col()
                             .items_center()

@@ -6,6 +6,7 @@
 use super::text;
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color};
 use gpui::{
     AnyElement, Bounds, Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -280,8 +281,11 @@ impl Root {
                     .id(gpui::SharedString::from(format!(
                         "colour-suggested-{index}"
                     )))
-                    .size(px(36.))
+                    // `suggestedColor_BorJ2C`: 32px inside a 1px `--primary-400` border.
+                    .size(px(34.))
                     .rounded(px(4.))
+                    .border_1()
+                    .border_color(color("--primary-400"))
                     .bg(rgba((value << 8) | 0xff))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -292,13 +296,14 @@ impl Root {
         let _ = rgb;
         Some(
             div()
-                .parity("profile-editor-colour-popout")
+                .parity_with_border("profile-editor-colour-popout", 1.)
                 .id("profile-editor-colour-popout")
                 .occlude()
                 .absolute()
                 .left(px(left))
                 .top(px(top))
-                .w(px(256.))
+                // `customColorPicker_BorJ2C`: 220px of content, 16px padding and a 1px border on each side.
+                .w(px(254.))
                 .p(px(16.))
                 .border_1()
                 .border_color(color("--border-subtle"))
@@ -308,19 +313,34 @@ impl Root {
                 // GAP: the role popout's inner spacing is the profile capture's; it has no DOM capture of its own.
                 .when(role, |this| {
                     this.rounded(px(4.))
-                        .bg(color("--background-base-low"))
+                        .bg(solid("--background-base-low"))
                         .gap(px(16.))
                 })
                 .when(!role, |this| {
                     this.rounded(px(8.))
-                        .bg(color("--background-surface-high"))
-                        .gap(px(12.))
+                        .bg(solid("--background-surface-high"))
+                        .gap(px(16.))
                 })
-                .child(saturation_box)
-                .child(div().mt(px(-4.)).child(hue_bar(cx, slider, hue)))
+                // The profile capture: `wrapper_aD5zqo` 174px tall, the 150px box with the 8px hue bar 8px under it,
+                // then the field and the swatches 16px apart.
+                .child(if role {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .child(saturation_box)
+                        .child(div().mt(px(-4.)).child(hue_bar(cx, slider, hue)))
+                } else {
+                    div()
+                        .h(px(174.))
+                        .flex()
+                        .flex_col()
+                        .child(saturation_box)
+                        .child(div().mt(px(8.)).child(hue_bar(cx, slider, hue)))
+                })
                 .child(
                     div()
-                        .mt(px(12.))
+                        .when(role, |this| this.mt(px(12.)))
                         .h(px(40.))
                         .px(px(8.))
                         .rounded(px(8.))
@@ -342,7 +362,15 @@ impl Root {
                         }),
                 )
                 .when(!role, |this| {
-                    this.child(div().mt(px(4.)).flex().gap(px(8.)).children(swatches))
+                    // `suggestedColors_BorJ2C`: wrapped, centred, 12px apart.
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(12.))
+                            .children(swatches),
+                    )
                 })
                 .into_any_element(),
         )
