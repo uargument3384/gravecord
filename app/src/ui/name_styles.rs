@@ -19,14 +19,14 @@ use dc_state::display_name_styles::{
     DisplayNameStyles, Effect, Font as NameFont, FontFace, Palette, Rgb, adjusted_colors,
 };
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, Font,
+    AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, EntityId, Font,
     FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, LayoutId, ParentElement as _, Pixels, RenderImage, ShapedLine, SharedString, Size,
     Style, Styled as _, TextAlign, TextOverflow, TextRun, Window, point, px, size,
 };
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -808,6 +808,7 @@ impl IntoElement for StyledName {
                 display: self.display,
                 opacity: self.opacity,
                 light: self.light,
+                owner_view: super::motion::current_view(),
                 plan: Rc::default(),
             }
             .into_any_element(),
@@ -823,7 +824,55 @@ struct NameText {
     display: Display,
     opacity: f32,
     light: bool,
+    owner_view: Option<EntityId>,
     plan: Rc<RefCell<Option<Plan>>>,
+}
+
+const TICK_INTERVAL: Duration = Duration::from_millis(33);
+
+thread_local! {
+    static ANIMATED_VIEWS: RefCell<HashSet<Option<EntityId>>> = RefCell::new(HashSet::new());
+    static TICK_ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn wake_animated_views(cx: &mut App) {
+    TICK_ARMED.set(false);
+    let views: Vec<Option<EntityId>> =
+        ANIMATED_VIEWS.with(|views| views.borrow_mut().drain().collect());
+    if views.is_empty() {
+        return;
+    }
+    if views.contains(&None) {
+        super::regions::notify_root(cx);
+        return;
+    }
+    let ids: Vec<EntityId> = views.into_iter().flatten().collect();
+    super::regions::wake_views(cx, &ids);
+}
+
+fn schedule_name_style_tick(owner: Option<EntityId>, cx: &mut App) {
+    ANIMATED_VIEWS.with(|views| {
+        views.borrow_mut().insert(owner);
+    });
+    if TICK_ARMED.replace(true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TICK_INTERVAL).await;
+        cx.update(wake_animated_views);
+    })
+    .detach();
+}
+
+fn should_animate_window(
+    shown: Shown,
+    effect_animates: bool,
+    window_active: bool,
+    frozen: bool,
+) -> bool {
+    matches!(shown, Shown::Animated | Shown::AnimatedOnce)
+        && effect_animates
+        && (window_active || frozen || cfg!(feature = "capture"))
 }
 
 impl IntoElement for NameText {
@@ -1073,8 +1122,12 @@ impl Element for NameText {
             let snapped_y = (want_y * scale).round() / scale;
             spec.shift_x = want_x - snapped_x;
             let key = fingerprint(&spec, &self.text, &face.family);
-            let wants_animation =
-                matches!(shown, Shown::Animated | Shown::AnimatedOnce) && raster::animates(effect);
+            let wants_animation = should_animate_window(
+                shown,
+                raster::animates(effect),
+                window.is_window_active(),
+                frozen_time().is_some(),
+            );
             let held = frozen_time().filter(|&seconds| {
                 raster::animates(effect)
                     && (shown == Shown::Animated
@@ -1121,7 +1174,11 @@ impl Element for NameText {
                 let _ = window.paint_image(target, target, Corners::default(), picked, at, false);
                 drawn = true;
                 if keep_ticking {
-                    window.request_animation_frame();
+                    if cfg!(feature = "capture") {
+                        window.request_animation_frame();
+                    } else {
+                        schedule_name_style_tick(self.owner_view, cx);
+                    }
                 }
             }
         }
@@ -1254,10 +1311,9 @@ impl super::Root {
     }
 }
 
-/// The rasters of styled names the cache holds, for the perf harness.
-#[cfg(feature = "capture")]
-pub(super) fn perf_size() -> crate::perf::Size {
-    let mut size = crate::perf::Size::default();
+/// The rasters of styled names the cache holds, for the memory report and the perf harness.
+pub(super) fn perf_size() -> crate::mem_size::Size {
+    let mut size = crate::mem_size::Size::default();
     if let Ok(images) = image_cache().lock() {
         for entry in images.values() {
             size.add(
@@ -1265,7 +1321,7 @@ pub(super) fn perf_size() -> crate::perf::Size {
                 entry
                     .image
                     .as_ref()
-                    .map_or(0, |image| crate::perf::render_bytes(image)),
+                    .map_or(0, |image| crate::mem_size::render_bytes(image)),
             );
         }
     }
@@ -1296,6 +1352,7 @@ mod tests {
             display,
             opacity: 1.,
             light: false,
+            owner_view: None,
             plan: Rc::default(),
         };
         assert_eq!(name(Display::Font).shown_with(true, false), Shown::Plain);
@@ -1383,6 +1440,7 @@ mod tests {
             display: Display::Animated,
             opacity: 1.,
             light: false,
+            owner_view: None,
             plan: Rc::default(),
         };
         let t0 = Instant::now();
@@ -1430,5 +1488,20 @@ mod tests {
 
         // Returning to `Plain` clears state completely.
         assert!(next_animation_state(Some(restarted), Shown::Plain, cycle, t_rehover).is_none());
+    }
+
+    #[test]
+    fn unfocused_window_pauses_name_style_animation() {
+        assert!(!should_animate_window(Shown::Animated, true, false, false));
+        assert!(!should_animate_window(
+            Shown::AnimatedOnce,
+            true,
+            false,
+            false
+        ));
+        assert!(should_animate_window(Shown::Animated, true, true, false));
+        assert!(should_animate_window(Shown::Animated, true, false, true));
+        assert!(!should_animate_window(Shown::Resting, true, true, false));
+        assert!(!should_animate_window(Shown::Animated, false, true, false));
     }
 }

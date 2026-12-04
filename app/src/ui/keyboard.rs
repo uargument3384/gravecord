@@ -90,6 +90,8 @@ pub(super) enum Action {
     OpenSettings,
     /// Desktop menu "Toggle Full Screen" (`F11`).
     ToggleFullscreen,
+    /// Desktop menu "Reload" (`Ctrl+R`).
+    Reload,
 }
 
 /// The official guard some actions start with: `hasLayers()` (module 186111) returns without doing anything while a
@@ -537,6 +539,13 @@ pub(super) const TABLE: &[Entry] = &[
         Open,
         "desktop menu",
     ))),
+    layer_too(always(entry(
+        A::Reload,
+        "MENU_RELOAD",
+        &["ctrl+r"],
+        Open,
+        "desktop menu",
+    ))),
 ];
 
 /// A parsed bind: its modifiers and the key it needs.
@@ -845,6 +854,15 @@ mod tests {
         );
         assert!(lookup(&stroke("ctrl-down")).is_none());
         assert!(lookup(&stroke("shift-tab")).is_none());
+    }
+
+    #[test]
+    fn ctrl_r_is_the_desktop_menu_reload() {
+        let hit = lookup(&stroke("ctrl-r")).unwrap();
+        assert_eq!(hit.entry.action, Action::Reload);
+        assert!(hit.entry.under_modal && hit.entry.in_layers);
+        assert!(lookup(&stroke("ctrl-shift-r")).is_none());
+        assert!(lookup(&stroke("r")).is_none());
     }
 
     #[test]

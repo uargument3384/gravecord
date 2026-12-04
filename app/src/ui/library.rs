@@ -196,7 +196,8 @@ fn app_button_disabled_reason(entry: &Value, state: AppButtonState) -> Option<St
             )
         }),
         AppButtonState::UnsupportedOs => {
-            let os = dc_intl::t("0/xHFO");
+            // The system this copy runs on: "Windows", or "Linux".
+            let os = dc_intl::t(if cfg!(windows) { "0/xHFO" } else { "tcawo3" });
             Some(dc_intl::format(
                 "LBm0A4",
                 &[(
@@ -542,6 +543,7 @@ impl Root {
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
+        self.clear_navigation_overlays();
         self.stop_lurking_elsewhere();
         self.library.open = true;
         self.library.tab = tab;

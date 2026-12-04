@@ -226,7 +226,9 @@ impl Root {
             self.inbox = Some(InboxTab::default());
             self.request_unreads();
             self.request_image("inbox:join".to_owned(), JOIN_ARROW.to_owned());
-            self.request_saved();
+            if !self.saved_unavailable() {
+                self.request_saved();
+            }
             self.request_image("inbox:bookmarks".to_owned(), BOOKMARKS_PICTURE.to_owned());
             self.request_image("inbox:scheduled".to_owned(), SCHEDULED_PICTURE.to_owned());
             self.request_image("inbox:wumpus".to_owned(), WUMPUS_AVATAR.to_owned());
@@ -374,15 +376,9 @@ impl Root {
             .p(px(8.))
             .rounded(px(8.))
             .border_1()
-            .border_color(color("--border-subtle"))
+            .border_color(color(super::settings::client_theme::menu_border()))
             .bg(color("--background-surface-higher"))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: gpui::point(px(0.), px(12.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(vec![super::shadow_high()])
             .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                 let on_button = this
                     .tip_anchors
@@ -921,13 +917,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-highest"))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: gpui::point(px(0.), px(12.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(vec![super::shadow_high()])
             .children(rows.into_iter().map(|(name, label, lit)| {
                 div()
                     .h(px(30.))
@@ -1070,7 +1060,7 @@ impl Root {
                                         div()
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child("Wumpus"),
+                                            .child(dc_intl::tr("Wumpus")),
                                     )
                                     .child(
                                         div()
@@ -1185,7 +1175,7 @@ impl Root {
             .mb(px(16.))
             .p(px(16.))
             .rounded(px(8.))
-            .bg(color("--background-base-lowest"))
+            .bg(super::settings::client_theme::solid("--background-base-lowest"))
             .flex()
             .gap(px(16.))
             .child(
@@ -1897,7 +1887,9 @@ impl Root {
             .overflow_hidden()
             // `container_uTMZTY`: `--background-surface-high`, and its edge is `--shadow-border`, a 1px ring outside
             // the 560px box, with `--shadow-high` under it.
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .shadow(vec![super::shadow_border(), super::shadow_high()])
             .flex()
             .flex_col()

@@ -74,7 +74,7 @@ fn duration_text(seconds: i64, padded: bool) -> String {
         format!("{minutes}:{seconds:02}")
     }
 }
-fn elapsed(activity: &Value, now: i64) -> Option<String> {
+pub(super) fn elapsed(activity: &Value, now: i64) -> Option<String> {
     let start =
         millis(&activity["timestamps"]["start"]).or_else(|| millis(&activity["created_at"]))?;
     let end = millis(&activity["timestamps"]["end"]);
@@ -421,23 +421,137 @@ impl Root {
             None
         }
     }
+}
+
+const LIVE_BATCH_CHUNK: usize = 20;
+
+pub(super) fn batch_query_route(base: &str, param: &str, ids: &[String]) -> String {
+    let mut route = String::from(base);
+    for (idx, id) in ids.iter().enumerate() {
+        route.push(if idx == 0 { '?' } else { '&' });
+        route.push_str(param);
+        route.push('=');
+        route.push_str(id);
+    }
+    route
+}
+
+pub(super) fn unpack_batch_by_id(requested: &[String], body: &Value) -> Vec<(String, Value)> {
+    let mut by_id: std::collections::HashMap<String, &Value> = std::collections::HashMap::new();
+    for item in body.as_array().into_iter().flatten() {
+        if let Some(id) = item["id"].as_str() {
+            by_id.insert(id.to_owned(), item);
+        } else if let Some(id) = item["id"].as_u64() {
+            by_id.insert(id.to_string(), item);
+        }
+    }
+    requested
+        .iter()
+        .map(|id| {
+            let value = by_id
+                .get(id)
+                .map_or_else(|| Value::Array(Vec::new()), |item| serde_json::json!([(*item).clone()]));
+            (id.clone(), value)
+        })
+        .collect()
+}
+
+impl Root {
+    /// Requests game records (`GET /games?game_ids=...`) in batches of up to 20, deduplicating IDs and
+    /// respecting retry backoff for failed lookups.
+    pub(super) fn request_game_records_batch(&mut self, ids: &[String]) {
+        let mut missing_games = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for app in ids {
+            if app.parse::<u64>().is_err() || !seen.insert(app.as_str()) {
+                continue;
+            }
+            let key = format!("game-profile:{app}");
+            self.retry_failed_fetch(&key);
+            if !self.fetched.contains_key(&key) && self.requested.insert(key) {
+                missing_games.push(app.clone());
+            }
+        }
+        for chunk in missing_games.chunks(LIVE_BATCH_CHUNK) {
+            self.batch_seq = self.batch_seq.wrapping_add(1);
+            let key = format!("game-profile-batch:{}", self.batch_seq);
+            let route = batch_query_route("/games", "game_ids", chunk);
+            self.batch_game_ids.insert(key.clone(), chunk.to_vec());
+            let _ = self.requests.send(Request::Fetch { key, route });
+        }
+    }
+
+    /// Requests public application records (`GET /applications/public?application_ids=...`) in batches of up to
+    /// 20, populating `presence-app:{id}` placeholders and triggering `app-icon:{id}` downloads on completion.
+    pub(super) fn request_presence_apps_batch(&mut self, ids: &[String]) {
+        let mut missing_apps = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for app in ids {
+            if app.parse::<u64>().is_err() || !seen.insert(app.as_str()) {
+                continue;
+            }
+            let key = format!("presence-app:{app}");
+            if self.retry_failed_fetch(&key) {
+                self.fetched.remove(&key);
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.fetched.entry(key) {
+                entry.insert(Value::Null);
+                missing_apps.push(app.clone());
+            }
+        }
+        for chunk in missing_apps.chunks(LIVE_BATCH_CHUNK) {
+            self.batch_seq = self.batch_seq.wrapping_add(1);
+            let key = format!("presence-app-batch:{}", self.batch_seq);
+            let route = batch_query_route("/applications/public", "application_ids", chunk);
+            self.batch_app_ids.insert(key.clone(), chunk.to_vec());
+            let _ = self.requests.send(Request::Fetch { key, route });
+        }
+    }
 
     pub(super) fn prepare_live_activities(&mut self, cx: &mut Context<Self>) {
         self.spotify_render_lifecycle();
-        let activities: Vec<Value> = self
-            .live_users()
-            .into_iter()
-            .filter(|user| !self.is_blocked(*user) && !self.stores.is_ignored(*user))
-            .filter_map(|user| self.stores.presence.get(user, self.guild))
-            .flat_map(|presence| presence.visible_activities().into_iter().cloned())
-            .collect();
-        // A game's record tells whether its card's menu offers View Game Profile and storefront links.
-        for activity in &activities {
-            if let Some(app) = activity["application_id"].as_str() {
-                self.request_game_record(app);
+        let mut has_spotify = false;
+        let mut images: Vec<(String, String)> = Vec::new();
+        let mut app_ids: Vec<String> = Vec::new();
+        let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for user in self.live_users() {
+            if self.is_blocked(user) || self.stores.is_ignored(user) {
+                continue;
+            }
+            let Some(presence) = self.stores.presence.get(user, self.guild) else {
+                continue;
+            };
+            for activity in presence.visible_activities() {
+                if dc_state::now_playing::is_spotify(activity) {
+                    has_spotify = true;
+                }
+                if let Some(platform) = platform_presence::provider(activity) {
+                    images.push((
+                        platform_presence::asset_key(platform.white_svg),
+                        platform_presence::asset_url(platform.white_svg),
+                    ));
+                }
+                if let Some(file) = platform_presence::fallback_art(activity, false) {
+                    images.push((
+                        platform_presence::asset_key(file),
+                        platform_presence::asset_url(file),
+                    ));
+                }
+                for key in ["large_image", "small_image"] {
+                    if let Some(url) = asset_url(activity, key) {
+                        images.push((url.clone(), url));
+                    }
+                }
+                if let Some(app) = field(activity, "application_id")
+                    && seen_apps.insert(app.to_owned())
+                {
+                    app_ids.push(app.to_owned());
+                }
             }
         }
-        if activities.iter().any(dc_state::now_playing::is_spotify) {
+
+        if has_spotify {
             self.request_image(
                 super::spotify_activity::ICON_KEY.into(),
                 format!(
@@ -446,58 +560,33 @@ impl Root {
                 ),
             );
         }
-        for activity in &activities {
-            // The header's platform mark (770689 `platformIcon`) and the console picture of 325158 `P`.
-            if let Some(platform) = platform_presence::provider(activity) {
-                self.request_image(
-                    platform_presence::asset_key(platform.white_svg),
-                    platform_presence::asset_url(platform.white_svg),
-                );
-            }
-            if let Some(file) = platform_presence::fallback_art(activity, false) {
-                self.request_image(
-                    platform_presence::asset_key(file),
-                    platform_presence::asset_url(file),
-                );
-            }
-            for key in ["large_image", "small_image"] {
-                if let Some(url) = asset_url(activity, key) {
-                    self.request_image(url.clone(), url);
-                }
-            }
-            if let Some(app) = field(activity, "application_id") {
-                let key = format!("presence-app:{app}");
-                // A failed lookup left its placeholder; once it is due again the placeholder goes.
-                if self.retry_failed_fetch(&key) {
-                    self.fetched.remove(&key);
-                }
+        for (key, url) in images {
+            self.request_image(key, url);
+        }
+
+        self.request_game_records_batch(&app_ids);
+        self.request_presence_apps_batch(&app_ids);
+        for app in &app_ids {
+            // 704824 `useEffect`: the first render of a card with a known application asks the token store
+            // about it (`GET /oauth2/tokens?application_ids=`), once.
+            let linked_id = self
+                .fetched
+                .get(&format!("presence-app:{app}"))
+                .and_then(|body| body.as_array())
+                .and_then(|apps| apps.first())
+                .and_then(link_id);
+            if let Some(id) = linked_id {
+                let key = tokens_key(&id);
                 if !self.fetched.contains_key(&key) {
                     self.fetched.insert(key.clone(), Value::Null);
                     let _ = self.requests.send(Request::Fetch {
                         key,
-                        route: format!("/applications/public?application_ids={app}"),
+                        route: format!("/oauth2/tokens?application_ids={id}"),
                     });
-                }
-                // 704824 `useEffect`: the first render of a card with a known application asks the token store
-                // about it (`GET /oauth2/tokens?application_ids=`), once.
-                let linked_id = self
-                    .fetched
-                    .get(&format!("presence-app:{app}"))
-                    .and_then(|body| body.as_array())
-                    .and_then(|apps| apps.first())
-                    .and_then(link_id);
-                if let Some(id) = linked_id {
-                    let key = tokens_key(&id);
-                    if !self.fetched.contains_key(&key) {
-                        self.fetched.insert(key.clone(), Value::Null);
-                        let _ = self.requests.send(Request::Fetch {
-                            key,
-                            route: format!("/oauth2/tokens?application_ids={id}"),
-                        });
-                    }
                 }
             }
         }
+
         if let Some(mut delay) = self.live_clock_delay()
             && !self.presence_ticking
         {
@@ -546,6 +635,42 @@ impl Root {
             })
             .detach();
         }
+    }
+
+    pub(super) fn live_batch_failed(&mut self, key: &str) {
+        let now = std::time::Instant::now();
+        if key.starts_with("game-profile-batch:")
+            && let Some(ids) = self.batch_game_ids.remove(key)
+        {
+            for id in ids {
+                self.fetch_failures
+                    .insert(format!("game-profile:{id}"), now);
+            }
+        } else if key.starts_with("presence-app-batch:")
+            && let Some(ids) = self.batch_app_ids.remove(key)
+        {
+            for id in ids {
+                self.fetch_failures
+                    .insert(format!("presence-app:{id}"), now);
+            }
+        }
+    }
+
+    pub(super) fn live_application_batch_fetched(
+        &mut self,
+        key: &str,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_application_fetched(body);
+        let ids = self.batch_app_ids.remove(key).unwrap_or_default();
+        for (id, single_body) in unpack_batch_by_id(&ids, body) {
+            let item_key = format!("presence-app:{id}");
+            self.public_application_answered(&item_key, &single_body);
+            self.fetched.insert(item_key, single_body);
+        }
+        self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
+        cx.notify();
     }
 
     /// The answer of the token lookup: the array of tokens, or none when the lookup failed (733110 still counts the
@@ -763,8 +888,20 @@ impl Root {
                 // picture for a console game.
                 let has_large = asset_url(activity, "large_image").is_some()
                     || application.and_then(|app| field(app, "icon")).is_some();
-                let art = asset_url(activity, "large_image")
-                    .and_then(|url| {
+                let activity_art = asset_url(activity, "large_image");
+                let detected_game = activity["type"].as_u64() == Some(0)
+                    && activity["flags"].as_u64().unwrap_or_default() & 256 == 0;
+                let game_art = detected_game.then(|| game_record.as_ref()
+                    .and_then(super::active_now::game_icon_url)).flatten();
+                if detected_game && game_record.is_none()
+                    && let Some(id) = app_id.map(str::to_owned)
+                {
+                    let root = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = root.update(cx, |root, _| root.request_game_record(&id));
+                    });
+                }
+                let art = game_art.into_iter().chain(activity_art).find_map(|url| {
                         let cached = self.images.get(&url).cloned();
                         if cached.is_none() {
                             self.want_image(url.clone(), url, cx);
@@ -879,7 +1016,7 @@ impl Root {
                         .truncate()
                         .text_size(px(12.))
                         .line_height(px(16.))
-                        .text_color(if spotify { palette.text } else { subtle })
+                        .text_color(palette.text)
                         .child(text)
                 };
                 let mut details = div()
@@ -991,6 +1128,7 @@ impl Root {
                                     .child(icon(glyph, 12., "--text-feedback-positive"))
                                     .child(
                                         div()
+                                            .font_family(super::MONO)
                                             .font_features(gpui::FontFeatures(std::sync::Arc::new(
                                                 vec![("kern".into(), 1), ("tnum".into(), 1)],
                                             )))
@@ -1468,6 +1606,7 @@ impl Root {
                 if large {
                     details = details.children(actions.take());
                 }
+                let card_hover = palette.token("--user-profile-overlay-background-hover");
                 let card = div()
                     .id(SharedString::from(format!(
                         "live-activity-{user}-{index}-{large}"
@@ -1477,6 +1616,16 @@ impl Root {
                     .p(px(if large { 12. } else { 8. }))
                     .rounded(px(if large { 12. } else { 8. }))
                     .bg(card_background)
+                    .when(!large && !bot, |card| {
+                        card.cursor_pointer()
+                            .hover(move |style| style.bg(card_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.profile = None;
+                                this.status_popout = None;
+                                this.open_full_profile_tab(user, super::full_profile::Tab::Activity, window, cx);
+                                cx.stop_propagation();
+                            }))
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1662,7 +1811,13 @@ impl Root {
                             })
                             .child(details),
                     )
-                    .children(actions);
+                    .children(actions.map(|actions| {
+                        div()
+                            .id(("activity-card-actions", index))
+                            .cursor_default()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(actions)
+                    }));
                 if stacked {
                     div()
                         .relative()
@@ -2301,5 +2456,35 @@ mod tests {
         assert!(cloud_play_launch_app_id(&demo, "ja").is_none());
         let no_bot = json!({"id": "555", "flags": CLOUD_GAMING_DEMO_FLAG});
         assert!(cloud_play_launch_app_id(&no_bot, "en-US").is_none());
+    }
+
+    #[test]
+    fn batch_query_chunks_and_unpacks_present_and_missing_ids() {
+        let ids: Vec<String> = (1..=50).map(|n| n.to_string()).collect();
+        let chunks: Vec<Vec<String>> = ids
+            .chunks(LIVE_BATCH_CHUNK)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), LIVE_BATCH_CHUNK);
+        assert_eq!(chunks[1].len(), LIVE_BATCH_CHUNK);
+        assert_eq!(chunks[2].len(), 10);
+
+        let route = batch_query_route(
+            "/applications/public",
+            "application_ids",
+            &["10".into(), "20".into(), "30".into()],
+        );
+        assert_eq!(
+            route,
+            "/applications/public?application_ids=10&application_ids=20&application_ids=30"
+        );
+
+        let body = json!([{"id": "10", "name": "Alpha"}, {"id": 30, "name": "Gamma"}]);
+        let unpacked = unpack_batch_by_id(&["10".into(), "20".into(), "30".into()], &body);
+        assert_eq!(unpacked.len(), 3);
+        assert_eq!(unpacked[0].1, json!([{"id": "10", "name": "Alpha"}]));
+        assert_eq!(unpacked[1].1, json!([]));
+        assert_eq!(unpacked[2].1, json!([{"id": 30, "name": "Gamma"}]));
     }
 }

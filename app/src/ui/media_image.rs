@@ -319,11 +319,65 @@ pub(super) fn attachment_url(attachment: &Attachment, width: u32, height: u32) -
 /// `window.devicePixelRatio` (module 835517) as the main window last drew: f32 bits, 1.0 until the first frame.
 static PIXEL_RATIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
-/// Records the main window's scale factor; pictures asked for afterwards are sized for it.
-pub(super) fn set_pixel_ratio(ratio: f32) {
-    if ratio.is_finite() && ratio > 0. {
-        PIXEL_RATIO.store(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed);
+/// Records the main window's scale factor (with the UI zoom); pictures asked for afterwards are sized for it. Returns
+/// whether it changed, so the pictures already sized for the old one can be asked for again.
+pub(super) fn set_pixel_ratio(ratio: f32) -> bool {
+    if !ratio.is_finite() || ratio <= 0. {
+        return false;
     }
+    PIXEL_RATIO.swap(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed) != ratio.to_bits()
+}
+
+/// Whether a picture's address is a media proxy copy sized for the pixel ratio (`scaled_image_url`).
+pub(super) fn sized_for_ratio(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.host_str() == Some("media.discordapp.net")
+            && url.query_pairs().any(|(name, _)| name == "width")
+            && url.query_pairs().any(|(name, _)| name == "height")
+    })
+}
+
+/// The sizes the CDN serves (module 776231), smallest first.
+const CDN_SIZES: [u32; 31] = [
+    16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320, 480,
+    512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
+];
+
+/// The size a custom emoji's copy is asked for at: `getEmojiURL` (486020) asks for the drawn size times
+/// `devicePixelRatio`, the first CDN size that holds it. Every place shares one copy of an emoji (`custom:<id>`), so
+/// it is the picker's and a jumbo emoji's 48px, which also holds a message's 22px.
+const EMOJI_DRAWN: f32 = 48.;
+
+/// A custom emoji's CDN address with its `size` for the screen's pixel ratio, preserving any larger explicit `size`
+/// already requested on the URL and keeping other parameters; `None` for any other address.
+pub(super) fn emoji_url_at_ratio(url: &str, ratio: f32) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.host_str() != Some("cdn.discordapp.com") || !parsed.path().starts_with("/emojis/") {
+        return None;
+    }
+    let existing = parsed
+        .query_pairs()
+        .find(|(name, _)| name == "size")
+        .and_then(|(_, value)| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let wanted = EMOJI_DRAWN * ratio.max(1.);
+    let size = CDN_SIZES
+        .iter()
+        .copied()
+        .find(|size| wanted <= *size as f32)
+        .unwrap_or(4096)
+        .max(existing);
+    let others: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(name, _)| name != "size")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .append_pair("size", &size.to_string())
+        .extend_pairs(others);
+    Some(parsed.to_string())
 }
 
 pub(super) fn pixel_ratio() -> f32 {
@@ -1568,6 +1622,65 @@ mod tests {
         );
         let cdn = "https://cdn.discordapp.com/attachments/1/2/a.png";
         assert_eq!(scaled_image_url_at(cdn, false, 400, 300, 2.0), cdn);
+    }
+
+    #[test]
+    fn only_media_proxy_copies_sized_for_the_ratio_are_asked_for_again() {
+        let proxy = "https://media.discordapp.net/attachments/1/2/a.png";
+        let sized = scaled_image_url_at(proxy, false, 280, 350, 2.0);
+        assert!(sized_for_ratio(&sized));
+        assert!(!sized_for_ratio(
+            "https://cdn.discordapp.com/attachments/1/2/a.png"
+        ));
+        assert!(!sized_for_ratio(
+            "https://cdn.discordapp.com/avatars/1/a.webp?size=80"
+        ));
+        assert!(!set_pixel_ratio(f32::NAN));
+    }
+
+    #[test]
+    fn custom_emoji_are_asked_for_at_the_screen_s_ratio_and_nothing_else_changes() {
+        let at = |url: &str, ratio| emoji_url_at_ratio(url, ratio);
+        assert_eq!(
+            at("https://cdn.discordapp.com/emojis/7.webp?size=48", 1.).as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=48")
+        );
+        assert_eq!(
+            at(
+                "https://cdn.discordapp.com/emojis/7.webp?size=32&animated=true",
+                2.
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=96&animated=true")
+        );
+        assert_eq!(
+            at("https://cdn.discordapp.com/emojis/7.gif?size=48", 1.25).as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.gif?size=60")
+        );
+        assert_eq!(
+            at(
+                "https://cdn.discordapp.com/emojis/7.webp?size=96&quality=lossless",
+                1.
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=96&quality=lossless")
+        );
+        assert_eq!(
+            at(
+                "https://cdn.discordapp.com/emojis/7.webp?size=96&quality=lossless",
+                3.
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=160&quality=lossless")
+        );
+        assert_eq!(
+            at("https://cdn.discordapp.com/avatars/1/a.webp?size=48", 2.),
+            None
+        );
+        assert_eq!(
+            at("https://media.discordapp.net/emojis/7.webp?size=48", 2.),
+            None
+        );
     }
 
     #[test]

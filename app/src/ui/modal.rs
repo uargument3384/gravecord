@@ -237,7 +237,10 @@ fn footer_button_shape(
         (
             half(background),
             half(border),
-            half_over(text, color("--background-surface-high")),
+            half_over(
+                text,
+                super::settings::client_theme::solid("--background-surface-high"),
+            ),
         )
     } else {
         (background, border, text)
@@ -262,7 +265,7 @@ fn footer_button_shape(
             spec_focus.map(|handle| handle.tab_index(0).tab_stop(!disabled)),
             |button, focus| button.track_focus(&focus),
         )
-        .when(fill, |this| this.flex_1())
+        .when(fill, |this| this.flex_1().min_w(px(0.)))
         .when(icon_only, |this| this.w(px(40.)).flex_none())
         .when(!fill && !icon_only, |this| {
             this.px(px(if small { 11. } else { 15. }))
@@ -304,8 +307,10 @@ fn footer_button_shape(
                     .text_color(color(token)),
             )
         })
+        // `buttonChildren_F7qvhY`: `overflow: hidden; white-space: nowrap; text-overflow: ellipsis`: a label longer
+        // than its button is cut, never wrapped onto a second line.
         .when(!loading && !icon_only, |this| {
-            this.child(spec.label.clone())
+            this.child(div().min_w(px(0.)).truncate().child(spec.label.clone()))
         })
         .when(loading, |this| {
             // `.buttonChildren.loading{opacity:0}` keeps the label's width; the dots sit centred over it
@@ -496,7 +501,9 @@ fn render_sized_at(
         .rounded(px(12.))
         .border_1()
         .border_color(color("--border-subtle"))
-        .bg(color("--background-surface-high"))
+        .bg(super::settings::client_theme::solid(
+            "--background-surface-high",
+        ))
         .shadow(vec![super::shadow_high()])
         .flex()
         .flex_col()
@@ -736,7 +743,8 @@ impl Root {
         div()
             .py(px(10.))
             .rounded(px(3.))
-            .bg(color("--background-base-low"))
+            // A plain `background-color`: opaque under a colour theme, not the level's translucent layer.
+            .bg(super::settings::client_theme::solid("--background-base-low"))
             .shadow(vec![
                 gpui::BoxShadow {
                     color: gpui::Rgba {
@@ -822,10 +830,7 @@ impl Root {
                 .find(|known| known.id == message.channel_id)
         });
         let subtitle = match channel {
-            Some(channel) => format!(
-                "Hey, just double checking that you want to pin this message to #{} for posterity and greatness?",
-                channel.name
-            ),
+            Some(channel) => dc_intl::t!("3IRluI", channelName = channel.name.as_str()),
             None => dc_intl::tr("Hey, just double checking that you want to pin this message to the current channel for posterity and greatness?").to_owned(),
         };
         let target = (message.channel_id, message.id);

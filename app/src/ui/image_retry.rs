@@ -421,6 +421,15 @@ impl Images {
     }
 
     /// If `key` was evicted from memory, clears its evicted mark and returns its remembered URL.
+    /// The keys whose remembered address passes `test`.
+    pub(super) fn keys_with_url(&self, test: impl Fn(&str) -> bool) -> Vec<String> {
+        self.urls
+            .iter()
+            .filter(|(_, url)| test(url))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     pub(super) fn take_evicted_url(&mut self, key: &str) -> Option<String> {
         self.evicted
             .remove(key)
@@ -428,19 +437,13 @@ impl Images {
             .flatten()
     }
 
-    /// Evicts off-screen encoded pictures that push encoded bytes past `ENCODED_BUDGET` or are idle past `ENCODED_IDLE_MS`
-    /// while above three-quarters of budget. Returns the evicted keys so the caller can drop them from its requested set.
-    pub(super) fn evict(&mut self, at_ms: u64, protected_ids: &HashSet<u64>) -> Vec<String> {
-        self.evict_with(
-            at_ms,
-            protected_ids,
-            ENCODED_BUDGET,
-            ENCODED_BUDGET * 3 / 4,
-            ENCODED_IDLE_MS,
-            ENCODED_RECENT_MS,
-        )
+    /// Total encoded bytes held in memory for decoded image re-loads.
+    pub(super) fn encoded_bytes(&self) -> usize {
+        self.map.values().map(|image| image.bytes().len()).sum()
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn evict_with(
         &mut self,
         at_ms: u64,
@@ -450,7 +453,29 @@ impl Images {
         idle_ms: u64,
         recent_ms: u64,
     ) -> Vec<String> {
-        let mut total_bytes: usize = self.map.values().map(|image| image.bytes().len()).sum();
+        self.evict_with_shop_idle(
+            at_ms,
+            protected_ids,
+            budget,
+            soft_budget,
+            idle_ms,
+            recent_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evict_with_shop_idle(
+        &mut self,
+        at_ms: u64,
+        protected_ids: &HashSet<u64>,
+        budget: usize,
+        soft_budget: usize,
+        idle_ms: u64,
+        recent_ms: u64,
+        shop_idle_ms: Option<u64>,
+    ) -> Vec<String> {
+        let mut total_bytes: usize = self.encoded_bytes();
         let mut touched = self.touched.borrow_mut();
         touched.retain(|key, _| self.map.contains_key(key));
         let mut candidates: Vec<(String, u64, usize)> = self
@@ -465,7 +490,10 @@ impl Images {
                     return None;
                 }
                 let last = touched.get(key).copied().unwrap_or(0);
-                if at_ms.saturating_sub(last) < recent_ms {
+                let age = at_ms.saturating_sub(last);
+                let shop_expired =
+                    shop_idle_ms.is_some_and(|ttl| key.starts_with("shop:img:") && age >= ttl);
+                if age < recent_ms && !shop_expired {
                     return None;
                 }
                 Some((key.clone(), last, image.bytes().len()))
@@ -473,16 +501,26 @@ impl Images {
             .collect();
         drop(touched);
         candidates.sort_by(|a, b| {
-            is_persistent_chrome_key(&a.0)
-                .cmp(&is_persistent_chrome_key(&b.0))
+            let a_shop_expired = shop_idle_ms.is_some_and(|ttl| {
+                a.0.starts_with("shop:img:") && at_ms.saturating_sub(a.1) >= ttl
+            });
+            let b_shop_expired = shop_idle_ms.is_some_and(|ttl| {
+                b.0.starts_with("shop:img:") && at_ms.saturating_sub(b.1) >= ttl
+            });
+            b_shop_expired
+                .cmp(&a_shop_expired)
+                .then_with(|| is_persistent_chrome_key(&a.0).cmp(&is_persistent_chrome_key(&b.0)))
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
         let mut dropped = Vec::new();
         for (key, last, bytes) in candidates {
+            let age = at_ms.saturating_sub(last);
             let is_chrome = is_persistent_chrome_key(&key);
-            let stale = !is_chrome && total_bytes > soft_budget && at_ms.saturating_sub(last) >= idle_ms;
-            if !stale && total_bytes <= budget {
+            let shop_expired =
+                shop_idle_ms.is_some_and(|ttl| key.starts_with("shop:img:") && age >= ttl);
+            let stale = !is_chrome && total_bytes > soft_budget && age >= idle_ms;
+            if !shop_expired && !stale && total_bytes <= budget {
                 break;
             }
             if self.map.remove(&key).is_some() {
@@ -971,5 +1009,27 @@ mod tests {
                 .existing_if_identical("guild:missing", &[7u8; 32])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn shop_img_evicts_after_short_idle_even_under_soft_budget() {
+        let mut images = Images::default();
+        images.remember_url("shop:img:banner", "https://cdn/banner.png");
+        images.remember_url("avatar:2", "https://cdn/avatars/2/b.png");
+        images.insert_at("shop:img:banner".into(), dummy_image(1, 200), 1_000);
+        images.insert_at("avatar:2".into(), dummy_image(2, 200), 1_000);
+
+        let dropped = images.evict_with_shop_idle(
+            70_000,
+            &HashSet::new(),
+            10_000,
+            5_000,
+            900_000,
+            15_000,
+            Some(60_000),
+        );
+        assert_eq!(dropped, vec!["shop:img:banner".to_owned()]);
+        assert!(!images.contains_key("shop:img:banner"));
+        assert!(images.contains_key("avatar:2"));
     }
 }

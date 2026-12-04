@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
@@ -42,6 +43,13 @@ pub(in crate::ui) fn nitro_ribbon_icon() -> Arc<gpui::Image> {
     });
     IMAGE.clone()
 }
+/// The official Linux client's picker: the desktop's own picker (the ScreenCast portal) chooses the screen or window,
+/// so the Applications tab offers "Share entire screen" and "Share a window" instead of a grid of sources, and there is
+/// no Entire Screen tab. The stream's sound is chosen per application in the options menu instead.
+const PORTAL_PICKER: bool = cfg!(target_os = "linux");
+/// Where the per-application sound choice is kept (not in the pinned client, which has none).
+const AUDIO_STORE_KEY: &str = "GravecordStreamAudio";
+
 /// `getArticleURL(0x53d41ade17)` of the empty Devices tab.
 const DEVICES_HELP: &str = "https://support.discord.com/hc/en-us/articles/360040816151";
 
@@ -487,10 +495,16 @@ pub(super) fn settings_for(
 /// `eA` renames the native screen names: "Entire screen" and "Screen N".
 fn screen_name(name: &str) -> String {
     if name == "Entire screen" {
-        return dc_intl::tr("Entire Screen").to_owned();
+        return dc_intl::t("R4wpLN").to_owned();
     }
-    match name.strip_prefix("Screen ").map(str::parse::<u32>) {
-        Some(Ok(index)) => format!("Screen {index}"),
+    // `/^Screen \d+$/`, then `y/R7n4` ("Screen {index}", "Ekran {index}") with `parseInt` of the number.
+    match name.strip_prefix("Screen ") {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            match digits.parse::<u32>() {
+                Ok(index) => dc_intl::t!("y/R7n4", index = index),
+                Err(_) => name.to_owned(),
+            }
+        }
         _ => name.to_owned(),
     }
 }
@@ -565,6 +579,8 @@ struct Listing {
     thumbs: HashMap<SourceId, Arc<RenderImage>>,
     icons: HashMap<SourceId, Arc<RenderImage>>,
     devices: Vec<dc_media::camera::CameraDevice>,
+    /// The applications playing sound: executable, name and icon.
+    audio_apps: Vec<AudioApp>,
     /// A first list arrived in this run of the client.
     fetched: bool,
 }
@@ -574,6 +590,27 @@ thread_local! {
     /// The Nitro upsell of streaming quality (module 826789) is open; `true` when closing it closes the picker too
     /// (`tf({onClose: t})`).
     static UPSELL: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The Stream Audio modal of a running stream: its sound choice, and the open it belongs to.
+    static AUDIO_MODAL: RefCell<Option<(u64, screen::AudioSelection)>> = const { RefCell::new(None) };
+}
+
+/// Where the Go Live modal is, on a platform whose desktop picks the source ([`screen::DESKTOP_PICKS`]).
+#[derive(Clone, Debug, Default)]
+pub(super) enum Step {
+    /// Choosing what kind of source to share.
+    #[default]
+    Choose,
+    /// The desktop's picker is open.
+    Picking { window: bool },
+    /// The desktop gave a source: its preview, its sound and Go Live.
+    Chosen(Source),
+}
+
+/// Which sound choice a Stream Audio panel edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioAt {
+    GoLive,
+    Modal,
 }
 
 /// What one card of the grid shows.
@@ -603,6 +640,13 @@ pub(super) struct State {
     /// Bumped on each open: a refresh loop of an older open stops.
     pub generation: u64,
     pub opened_at: Instant,
+    /// Whose sound the stream sends, where applications can be told apart.
+    pub audio: screen::AudioSelection,
+    pub step: Step,
+    /// Closes the desktop's picker when the modal closes first.
+    pub pick_cancel: Arc<AtomicBool>,
+    /// The chosen source's latest picture.
+    pub preview: Option<Arc<RenderImage>>,
 }
 
 impl State {
@@ -618,6 +662,10 @@ impl State {
             fetching: !LISTING.with(|listing| listing.borrow().fetched),
             generation,
             opened_at: Instant::now(),
+            audio: load_audio(),
+            step: Step::Choose,
+            pick_cancel: Arc::new(AtomicBool::new(false)),
+            preview: None,
         }
     }
 
@@ -639,6 +687,227 @@ impl State {
                 .collect()
         })
     }
+}
+
+/// While the desktop's picker is open.
+fn go_live_picking(window: bool) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(16.))
+        .child(super::login::wandering_cubes())
+        .child(
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-default"))
+                .child(if window {
+                    "Choose a window in your desktop's picker."
+                } else {
+                    "Choose a screen in your desktop's picker."
+                }),
+        )
+        .into_any_element()
+}
+
+/// The stored sound choice, also handed to the capture so a running stream follows it.
+pub(super) fn load_audio() -> screen::AudioSelection {
+    let value = crate::storage::get(AUDIO_STORE_KEY);
+    let selection = audio_from_value(value.as_ref());
+    screen::set_audio_selection(selection.clone());
+    selection
+}
+
+fn audio_from_value(value: Option<&Value>) -> screen::AudioSelection {
+    let Some(value) = value else {
+        return screen::AudioSelection::default();
+    };
+    screen::AudioSelection {
+        mode: if value["mode"].as_str() == Some("only") {
+            screen::AudioMode::Only
+        } else {
+            screen::AudioMode::System
+        },
+        apps: value["apps"]
+            .as_array()
+            .map(|apps| {
+                apps.iter()
+                    .filter_map(Value::as_str)
+                    .take(64)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn audio_to_value(selection: &screen::AudioSelection) -> Value {
+    json!({
+        "mode": match selection.mode {
+            screen::AudioMode::System => "system",
+            screen::AudioMode::Only => "only",
+        },
+        "apps": selection.apps,
+    })
+}
+
+fn save_audio(selection: &screen::AudioSelection) {
+    crate::storage::set(AUDIO_STORE_KEY, audio_to_value(selection));
+    screen::set_audio_selection(selection.clone());
+}
+
+/// Where the applications heard before are kept, newest first, so they can be set before they play again.
+const AUDIO_SEEN_KEY: &str = "GravecordStreamAudioSeen";
+/// How many applications heard before are remembered.
+const AUDIO_SEEN_MAX: usize = 24;
+
+/// One application the Stream Audio panel lists.
+#[derive(Clone)]
+struct AudioApp {
+    binary: String,
+    name: String,
+    icon: Option<Arc<RenderImage>>,
+    /// Playing now, rather than heard before or only chosen.
+    playing: bool,
+}
+
+/// The applications heard before, as executable and name, newest first.
+fn load_seen() -> Vec<(String, String)> {
+    crate::storage::get(AUDIO_SEEN_KEY)
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|app| {
+            Some((
+                app["binary"].as_str()?.to_owned(),
+                app["name"].as_str()?.to_owned(),
+            ))
+        })
+        .take(AUDIO_SEEN_MAX)
+        .collect()
+}
+
+/// `seen` with the applications playing now moved to its front; `None` when nothing changed.
+fn remember(
+    seen: &[(String, String)],
+    playing: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    let mut next: Vec<(String, String)> = playing.to_vec();
+    for app in seen {
+        if !next
+            .iter()
+            .any(|(binary, _)| binary.eq_ignore_ascii_case(&app.0))
+        {
+            next.push(app.clone());
+        }
+    }
+    next.truncate(AUDIO_SEEN_MAX);
+    // Only a new application, or a name that changed, is worth a write; the order of those playing is not.
+    let known =
+        |list: &[(String, String)], app: &(String, String)| list.iter().any(|other| other == app);
+    let changed = next.len() != seen.len() || next.iter().any(|app| !known(seen, app));
+    changed.then_some(next)
+}
+
+/// What the panel lists: the applications playing now, then those heard before or chosen that are not.
+fn audio_rows(
+    playing: &[(String, String)],
+    seen: &[(String, String)],
+    chosen: &[String],
+) -> Vec<(String, String, bool)> {
+    let mut rows: Vec<(String, String, bool)> = playing
+        .iter()
+        .map(|(binary, name)| (binary.clone(), name.clone(), true))
+        .collect();
+    let others = seen
+        .iter()
+        .cloned()
+        .chain(chosen.iter().map(|binary| (binary.clone(), binary.clone())));
+    for (binary, name) in others {
+        if !rows
+            .iter()
+            .any(|(known, ..)| known.eq_ignore_ascii_case(&binary))
+        {
+            rows.push((binary, name, false));
+        }
+    }
+    rows
+}
+
+/// The icons already drawn, by executable.
+fn known_audio_icons() -> HashMap<String, Option<Arc<RenderImage>>> {
+    LISTING.with(|listing| {
+        listing
+            .borrow()
+            .audio_apps
+            .iter()
+            .map(|app| (app.binary.clone(), app.icon.clone()))
+            .collect()
+    })
+}
+
+/// The panel's applications, with their icons; an icon already drawn is kept rather than drawn again each round.
+fn list_audio_apps(
+    known: HashMap<String, Option<Arc<RenderImage>>>,
+    chosen: Vec<String>,
+) -> Vec<AudioApp> {
+    let playing = screen::audio_applications();
+    let pairs: Vec<(String, String)> = playing
+        .iter()
+        .map(|app| (app.binary.clone(), app.name.clone()))
+        .collect();
+    let seen = load_seen();
+    audio_rows(&pairs, &seen, &chosen)
+        .into_iter()
+        .map(|(binary, name, is_playing)| {
+            let icon = match known.get(&binary) {
+                Some(icon) => icon.clone(),
+                None => {
+                    let picture = match playing.iter().find(|app| app.binary == binary) {
+                        Some(app) => app.icon.clone(),
+                        None => screen::describe_application(&binary, &name).icon,
+                    };
+                    picture.as_ref().and_then(render_image)
+                }
+            };
+            AudioApp {
+                binary,
+                name,
+                icon,
+                playing: is_playing,
+            }
+        })
+        .collect()
+}
+
+/// A new list of the panel's applications: those now playing are remembered, and the icons of those gone released.
+fn replace_audio_apps(listing: &mut Listing, apps: Vec<AudioApp>, cx: &mut gpui::App) {
+    for app in &listing.audio_apps {
+        let kept = apps.iter().any(|other| other.binary == app.binary);
+        if !kept && let Some(icon) = &app.icon {
+            cx.drop_image(icon.clone(), None);
+        }
+    }
+    let playing: Vec<(String, String)> = apps
+        .iter()
+        .filter(|app| app.playing)
+        .map(|app| (app.binary.clone(), app.name.clone()))
+        .collect();
+    if let Some(seen) = remember(&load_seen(), &playing) {
+        crate::storage::set(
+            AUDIO_SEEN_KEY,
+            Value::Array(
+                seen.into_iter()
+                    .map(|(binary, name)| json!({"binary": binary, "name": name}))
+                    .collect(),
+            ),
+        );
+    }
+    listing.audio_apps = apps;
 }
 
 // ---- where sources come from ----
@@ -775,7 +1044,226 @@ impl Root {
 
     /// Closes the picker. The listing and its pictures stay for the next open.
     pub(super) fn close_go_live(&mut self, cx: &mut Context<Self>) {
-        self.go_live = None;
+        if let Some(state) = self.go_live.take() {
+            state.pick_cancel.store(true, Ordering::Release);
+            if matches!(state.step, Step::Chosen(_)) && self.own_started().is_none() {
+                screen::forget_pick();
+            }
+            if let Some(preview) = state.preview {
+                cx.drop_image(preview, None);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the desktop's picker for a window or a screen; what it gives is previewed with its sound before Go Live.
+    fn go_live_start_pick(&mut self, window: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.go_live.as_mut() else {
+            return;
+        };
+        state.pick_cancel.store(true, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.pick_cancel = cancel.clone();
+        state.step = Step::Picking { window };
+        state.options = false;
+        let generation = state.generation;
+        let size = LISTING.with(|listing| {
+            listing
+                .borrow()
+                .sources
+                .first()
+                .map(|source| (source.width, source.height))
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn({
+                    let cancel = cancel.clone();
+                    async move { screen::pick(window, &cancel) }
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let Some(state) = root.go_live.as_mut().filter(|state| {
+                    state.generation == generation && Arc::ptr_eq(&state.pick_cancel, &cancel)
+                }) else {
+                    return;
+                };
+                match picked {
+                    Ok(id) => {
+                        let (width, height) = size.unwrap_or((1920, 1080));
+                        state.step = Step::Chosen(Source {
+                            id,
+                            name: if window {
+                                "Window".to_owned()
+                            } else {
+                                dc_intl::tr("Entire Screen").to_owned()
+                            },
+                            width,
+                            height,
+                            refresh_hz: 0,
+                            icon: None,
+                        });
+                        root.go_live_preview(generation, id, cx);
+                    }
+                    Err(error) => {
+                        state.step = Step::Choose;
+                        if !matches!(error, dc_media::Error::Failed(_)) {
+                            root.put_app_toast(error.to_string(), false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Keeps the chosen source's preview current while it is shown.
+    fn go_live_preview(&mut self, generation: u64, id: SourceId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let shown = this
+                    .update(cx, |root, _| {
+                        root.go_live.as_ref().is_some_and(|state| {
+                            state.generation == generation
+                                && matches!(&state.step, Step::Chosen(source) if source.id == id)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !shown {
+                    return;
+                }
+                let image = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let picture = list_thumbnail(&id)?;
+                        (!is_blank(&picture))
+                            .then(|| render_image(&picture))
+                            .flatten()
+                    })
+                    .await;
+                let _ = this.update(cx, |root, cx| {
+                    let Some(image) = image else {
+                        return;
+                    };
+                    match root
+                        .go_live
+                        .as_mut()
+                        .filter(|state| state.generation == generation)
+                    {
+                        Some(state) => {
+                            if let Some(old) = state.preview.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                        }
+                        None => cx.drop_image(image, None),
+                    }
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Back to the two choices; the source given is let go.
+    fn go_live_unpick(&mut self, cx: &mut Context<Self>) {
+        let streaming = self.own_started().is_some();
+        if let Some(state) = self.go_live.as_mut() {
+            state.pick_cancel.store(true, Ordering::Release);
+            if matches!(state.step, Step::Chosen(_)) && !streaming {
+                screen::forget_pick();
+            }
+            state.step = Step::Choose;
+            if let Some(preview) = state.preview.take() {
+                cx.drop_image(preview, None);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Go Live with the source the desktop gave.
+    fn go_live_chosen_start(&mut self, cx: &mut Context<Self>) {
+        let Some(Step::Chosen(source)) = self.go_live.as_ref().map(|state| state.step.clone())
+        else {
+            return;
+        };
+        if let Some(state) = self.go_live.as_mut() {
+            // The pick now belongs to the stream: closing the modal must not let it go.
+            state.step = Step::Choose;
+        }
+        let name = source.name.clone();
+        self.go_live_start(source, name, cx);
+    }
+
+    /// Opens Stream Audio for the running stream (Stream Audio Settings in its menu).
+    pub(super) fn open_stream_audio(&mut self, cx: &mut Context<Self>) {
+        let generation = self.go_live_generation + 1;
+        self.go_live_generation = generation;
+        AUDIO_MODAL.with(|modal| *modal.borrow_mut() = Some((generation, load_audio())));
+        cx.spawn(async move |_, cx| {
+            loop {
+                let open = AUDIO_MODAL.with(|modal| {
+                    modal
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(open, _)| *open == generation)
+                });
+                if !open {
+                    return;
+                }
+                let known = known_audio_icons();
+                let chosen = AUDIO_MODAL.with(|modal| {
+                    modal
+                        .borrow()
+                        .as_ref()
+                        .map(|(_, selection)| selection.apps.clone())
+                        .unwrap_or_default()
+                });
+                let apps = cx
+                    .background_executor()
+                    .spawn(async move { list_audio_apps(known, chosen) })
+                    .await;
+                cx.update(|cx| {
+                    LISTING.with(|listing| replace_audio_apps(&mut listing.borrow_mut(), apps, cx));
+                    cx.refresh_windows();
+                });
+                cx.background_executor().timer(REFRESH).await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_stream_audio(&mut self, cx: &mut Context<Self>) {
+        AUDIO_MODAL.with(|modal| modal.borrow_mut().take());
+        cx.notify();
+    }
+
+    /// Changes a sound choice where `at` keeps it, stores it and hands it to the capture.
+    fn edit_audio(
+        &mut self,
+        at: AudioAt,
+        change: impl FnOnce(&mut screen::AudioSelection),
+        cx: &mut Context<Self>,
+    ) {
+        match at {
+            AudioAt::GoLive => {
+                if let Some(state) = self.go_live.as_mut() {
+                    change(&mut state.audio);
+                    save_audio(&state.audio);
+                }
+            }
+            AudioAt::Modal => AUDIO_MODAL.with(|modal| {
+                if let Some((_, selection)) = modal.borrow_mut().as_mut() {
+                    change(selection);
+                    save_audio(selection);
+                }
+            }),
+        }
         cx.notify();
     }
 
@@ -809,8 +1297,17 @@ impl Root {
                 };
                 let known: HashSet<SourceId> =
                     LISTING.with(|listing| listing.borrow().icons.keys().copied().collect());
+                let known_audio = known_audio_icons();
+                let chosen = this
+                    .update(cx, |root, _| {
+                        root.go_live
+                            .as_ref()
+                            .map(|state| state.audio.apps.clone())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
                 let started = Instant::now();
-                let (sources, icons, devices) = cx
+                let (sources, icons, devices, audio_apps) = cx
                     .background_executor()
                     .spawn(async move {
                         let sources = list_sources();
@@ -821,7 +1318,12 @@ impl Root {
                                 Some((source.id, source.icon.as_ref().and_then(render_image)?))
                             })
                             .collect();
-                        (sources, icons, list_devices())
+                        (
+                            sources,
+                            icons,
+                            list_devices(),
+                            list_audio_apps(known_audio, chosen),
+                        )
                     })
                     .await;
                 debug!(
@@ -831,7 +1333,7 @@ impl Root {
                     opened.elapsed().as_millis()
                 );
                 let Ok(Some(tab)) = this.update(cx, |root, cx| {
-                    root.go_live_listed(generation, sources, icons, devices, cx)
+                    root.go_live_listed(generation, sources, icons, devices, audio_apps, cx)
                 }) else {
                     return;
                 };
@@ -885,11 +1387,13 @@ impl Root {
         sources: Vec<Source>,
         icons: Vec<(SourceId, Arc<RenderImage>)>,
         devices: Vec<dc_media::camera::CameraDevice>,
+        audio_apps: Vec<AudioApp>,
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
         let mut dropped = Vec::new();
         LISTING.with(|listing| {
             let mut listing = listing.borrow_mut();
+            replace_audio_apps(&mut listing, audio_apps, cx);
             let present: HashSet<SourceId> = sources.iter().map(|source| source.id).collect();
             listing.thumbs.retain(|id, image| {
                 let keep = present.contains(id);
@@ -967,6 +1471,10 @@ impl Root {
         let Some((id, name)) = state.listed().get(index).cloned() else {
             return;
         };
+        self.go_live_pick_source(id, name, cx);
+    }
+
+    fn go_live_pick_source(&mut self, id: SourceId, name: String, cx: &mut Context<Self>) {
         let Some(source) = LISTING.with(|listing| {
             listing
                 .borrow()
@@ -977,6 +1485,15 @@ impl Root {
         }) else {
             return;
         };
+        self.go_live_start(source, name, cx);
+    }
+
+    fn go_live_start(&mut self, source: Source, name: String, cx: &mut Context<Self>) {
+        let Some(state) = &self.go_live else {
+            return;
+        };
+        let id = source.id;
+        screen::set_audio_selection(state.audio.clone());
         let account = self.stream_account();
         let prefs = state.prefs;
         let (preset, resolution, fps) = prefs.start_choice(account);
@@ -1047,7 +1564,9 @@ impl Root {
         let upsell = UPSELL
             .with(|upsell| upsell.get())
             .map(|_| self.stream_upsell(cx));
-        let modal = self.go_live_modal(window, cx);
+        let modal = self
+            .go_live_modal(window, cx)
+            .or_else(|| self.stream_audio_modal(window, cx));
         match (modal, upsell) {
             (None, None) => None,
             (Some(one), None) | (None, Some(one)) => Some(one),
@@ -1068,13 +1587,18 @@ impl Root {
         let upsell = account.needs_hd_upsell();
         let (resolution, fps) = state.prefs.shown(account);
         let is_game = state.game.is_some();
+        // The modal shrinks to a smaller window (or a larger zoom) rather than being cut off.
+        let viewport = window.viewport_size();
+        let fit_width = 960f32.min((f32::from(viewport.width) - 48.).max(0.));
+        let fit_height = 608f32.min((f32::from(viewport.height) - 112.).max(0.));
         let choose_channel = state.game.as_ref().is_some_and(|game| game.choose_channel);
 
         let tab = |tab: Tab, label: &'static str, glyph: &'static str, cx: &mut Context<Root>| {
             let selected = state.tab == tab;
             div()
                 .id(SharedString::from(format!("golive-tab-{glyph}")))
-                .w(px(298.))
+                .when(PORTAL_PICKER, |this| this.flex_1())
+                .when(!PORTAL_PICKER, |this| this.w(px(298.)))
                 .h(px(32.))
                 .rounded(px(8.))
                 .flex()
@@ -1127,12 +1651,14 @@ impl Root {
                 "golive_tab_apps",
                 cx,
             ))
-            .child(tab(
-                Tab::Screen,
-                dc_intl::tr("Entire Screen"),
-                "golive_tab_screen",
-                cx,
-            ))
+            .when(!PORTAL_PICKER, |this| {
+                this.child(tab(
+                    Tab::Screen,
+                    dc_intl::tr("Entire Screen"),
+                    "golive_tab_screen",
+                    cx,
+                ))
+            })
             .child(tab(
                 Tab::Devices,
                 dc_intl::tr("Devices"),
@@ -1220,7 +1746,12 @@ impl Root {
             .filter(|_| state.tab == Tab::Devices)
             .and_then(|id| devices.iter().find(|(known, _)| known == id))
             .map(|(_, name)| name.clone())
-            .or_else(|| state.game.as_ref().map(|game| game.name.clone()));
+            .or_else(|| state.game.as_ref().map(|game| game.name.clone()))
+            .or_else(|| match &state.step {
+                Step::Chosen(source) => Some(source.name.clone()),
+                _ => None,
+            });
+        let chosen = matches!(state.step, Step::Chosen(_));
         let bullet = || div().text_color(rgba(0x97979f1f)).child("\u{2022}");
         let mut detail_row = div()
             .flex()
@@ -1328,8 +1859,8 @@ impl Root {
             }))
             .child(icon("voice_view_gear", 20., "--text-strong"));
         // The Devices tab's "Stream", off until a device is chosen.
-        let stream_button =
-            (state.tab == Tab::Devices || (is_game && !choose_channel)).then(|| {
+        let stream_button = (state.tab == Tab::Devices || chosen || (is_game && !choose_channel))
+            .then(|| {
                 let ready = if let Some(game) = &state.game {
                     game.source.is_some()
                         && game.pending_channel.is_none()
@@ -1361,6 +1892,12 @@ impl Root {
                                     .is_some_and(|state| state.game.is_some())
                                 {
                                     this.game_share_start(cx);
+                                } else if this
+                                    .go_live
+                                    .as_ref()
+                                    .is_some_and(|state| matches!(state.step, Step::Chosen(_)))
+                                {
+                                    this.go_live_chosen_start(cx);
                                 } else {
                                     this.put_app_toast(
                                         "This source can't be shared.".to_owned(),
@@ -1370,7 +1907,11 @@ impl Root {
                                 }
                             }))
                     })
-                    .child(dc_intl::tr("Stream"))
+                    .child(if chosen {
+                        dc_intl::tr("Go Live")
+                    } else {
+                        dc_intl::tr("Stream")
+                    })
             });
 
         let game_icon = state.game.as_ref().map(|game| {
@@ -1464,6 +2005,13 @@ impl Root {
                     .child(super::login::wandering_cubes())
                     .into_any_element(),
                 Content::NoDevices => self.go_live_no_devices(cx),
+                Content::Cards if PORTAL_PICKER && state.tab == Tab::Applications => {
+                    match &state.step {
+                        Step::Choose => self.go_live_portal_choices(cx),
+                        Step::Picking { window } => go_live_picking(*window),
+                        Step::Chosen(_) => self.go_live_chosen(state, (fit_width, fit_height), cx),
+                    }
+                }
                 Content::Cards => div()
                     .w_full()
                     .flex()
@@ -1476,20 +2024,16 @@ impl Root {
             }
         };
 
-        let modal_width = if is_game {
-            960f32.min((f32::from(window.viewport_size().width) - 48.).max(0.))
-        } else {
-            960.
-        };
+        let modal_width = fit_width;
         let modal_height = if is_game {
             let desired = if choose_channel {
                 530.
             } else {
                 (modal_width - 2.) * 9. / 16. + if upsell { 112. } else { 56. } + 26.
             };
-            desired.min((f32::from(window.viewport_size().height) - 112.).max(0.))
+            desired.min((f32::from(viewport.height) - 112.).max(0.))
         } else {
-            608.
+            fit_height
         };
 
         let modal = div()
@@ -1514,28 +2058,12 @@ impl Root {
                         .flex_none()
                         .px(px(24.))
                         .py(px(16.))
-                        .child(tabs),
+                        .when(matches!(state.step, Step::Choose), |this| this.child(tabs))
+                        .when(!matches!(state.step, Step::Choose), |this| {
+                            this.child(self.go_live_back(cx))
+                        }),
                 )
             })
-            // Linux has no per-process audio loopback: a window share there sends the whole system's
-            // audio, not just the window's. Say so before the user picks one.
-            .when(
-                !is_game && state.tab == Tab::Applications && cfg!(target_os = "linux"),
-                |this| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .px(px(24.))
-                            .pb(px(8.))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(color("--text-muted"))
-                            .child(
-                                "On Linux, sharing a window also shares all system audio, not just that window's.",
-                            ),
-                    )
-                },
-            )
             .child(
                 div()
                     .id("golive-content")
@@ -1563,6 +2091,539 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| this.close_go_live(cx)))
+                    .child(modal.posed(pose)),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// The official Linux client's Applications tab: "Share a screen, window, or app" over two choices, each opening the
+    /// desktop's picker for its kind when the stream starts.
+    fn go_live_portal_choices(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sources: Vec<(SourceId, String)> = LISTING.with(|listing| {
+            let listing = listing.borrow();
+            // The screen first, as the official client places it.
+            let mut sources: Vec<(SourceId, String)> = listing
+                .sources
+                .iter()
+                .map(|source| (source.id, source.name.clone()))
+                .collect();
+            sources.sort_by_key(|(id, _)| matches!(id, SourceId::Window(_)));
+            sources
+        });
+        let choices = sources.into_iter().map(|(id, name)| {
+            let glyph = match id {
+                SourceId::Display(_) => "golive_tab_screen",
+                SourceId::Window(_) => "golive_tab_apps",
+            };
+            let label = match id {
+                SourceId::Display(_) => dc_intl::tr("Share entire screen"),
+                SourceId::Window(_) => dc_intl::tr("Share a window"),
+            };
+            div()
+                .id(SharedString::from(format!("golive-portal-{glyph}")))
+                .w(px(203.))
+                .h(px(165.))
+                .px(px(24.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(rgba(0x000000ff))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(16.))
+                .cursor_pointer()
+                .text_color(color("--interactive-text-default"))
+                .hover(|style| {
+                    style
+                        .border_color(color("--border-strong"))
+                        .text_color(color("--interactive-text-hover"))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let _ = &name;
+                    this.go_live_start_pick(matches!(id, SourceId::Window(_)), cx);
+                }))
+                .child(icon(glyph, 28., "--interactive-icon-default"))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(500.))
+                        .text_center()
+                        .child(label),
+                )
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(48.))
+            .gap(px(40.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-strong"))
+                    .child(dc_intl::tr("Share a screen, window, or app")),
+            )
+            .child(div().flex().gap(px(16.)).children(choices))
+            .into_any_element()
+    }
+
+    /// The header while the desktop picks or once it has: back to the two choices.
+    fn go_live_back(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("golive-back")
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--interactive-text-default"))
+            .hover(|style| style.text_color(color("--interactive-text-hover")))
+            .on_click(cx.listener(|this, _, _, cx| this.go_live_unpick(cx)))
+            .child(icon("arrow_large_left", 20., "--interactive-icon-default"))
+            .child(dc_intl::tr("Back"))
+            .into_any_element()
+    }
+
+    /// The chosen source: its live preview, and beside it whose sound goes with it.
+    fn go_live_chosen(
+        &self,
+        state: &State,
+        modal: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Step::Chosen(source) = &state.step else {
+            return div().into_any_element();
+        };
+        let window = matches!(source.id, SourceId::Window(_));
+        // Half the content's width at most, and short enough for its name row under it: the content is the modal less
+        // its 24px and 40px sides, its 72px tabs, its footer and paddings.
+        let (modal_width, modal_height) = modal;
+        let mut preview_width = ((modal_width - 64. - 24.) * 0.55).clamp(0., 480.);
+        let tallest = (modal_height - 72. - 72. - 24. - 16. - 44.).max(0.);
+        if preview_width * 9. / 16. > tallest {
+            preview_width = tallest * 16. / 9.;
+        }
+        let preview_height = preview_width * 9. / 16.;
+        div()
+            .size_full()
+            .flex()
+            .gap(px(24.))
+            .child(
+                div()
+                    .w(px(preview_width))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(preview_height))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .bg(rgba(0x000000ff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when_some(state.preview.clone(), |this, image| {
+                                this.child(
+                                    gpui::img(image)
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                )
+                            })
+                            .when(state.preview.is_none(), |this| {
+                                this.child(super::login::wandering_cubes())
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(16.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-strong"))
+                                    .child(icon(
+                                        if window {
+                                            "golive_tab_apps"
+                                        } else {
+                                            "golive_tab_screen"
+                                        },
+                                        20.,
+                                        "--interactive-icon-default",
+                                    ))
+                                    .child(source.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("golive-change-source")
+                                    .cursor_pointer()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-link"))
+                                    .hover(|style| style.underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.go_live_start_pick(window, cx);
+                                    }))
+                                    .child(if window {
+                                        "Change Window"
+                                    } else {
+                                        "Change Screen"
+                                    }),
+                            ),
+                    ),
+            )
+            .child(self.stream_audio_panel(
+                AudioAt::GoLive,
+                &state.audio,
+                Some(state.prefs.sound),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// Stream Audio: share the sound or not, every app but gravecord or only some, and the apps playing now, each with
+    /// a switch saying whether it is heard. Not in the pinned client, whose Linux build shares no application sound.
+    fn stream_audio_panel(
+        &self,
+        at: AudioAt,
+        selection: &screen::AudioSelection,
+        sound: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = sound == Some(false);
+        let mode_pill = |mode: screen::AudioMode, label: &'static str, cx: &mut Context<Root>| {
+            let selected = selection.mode == mode;
+            div()
+                .id(SharedString::from(format!("stream-audio-mode-{mode:?}")))
+                .flex_1()
+                .h(px(32.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(14.))
+                .line_height(px(14.))
+                .font_weight(FontWeight(500.))
+                .when(selected, |this| {
+                    this.bg(color("--background-surface-high"))
+                        .text_color(color("--control-secondary-text-default"))
+                })
+                .when(!selected, |this| {
+                    this.text_color(color("--interactive-text-default"))
+                        .hover(|style| style.text_color(color("--interactive-text-hover")))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_audio(at, |selection| selection.mode = mode, cx);
+                }))
+                .child(label)
+        };
+        let apps = LISTING.with(|listing| listing.borrow().audio_apps.clone());
+        let description = match selection.mode {
+            screen::AudioMode::System => {
+                "Everything playing on your computer, except gravecord. Turn off the apps you want to leave out."
+            }
+            screen::AudioMode::Only => "Only the apps you turn on are heard.",
+        };
+        let row = |index: usize, app: AudioApp, cx: &mut Context<Root>| {
+            let AudioApp {
+                binary,
+                name,
+                icon: picture,
+                ..
+            } = app;
+            let listed = selection
+                .apps
+                .iter()
+                .any(|app| app.eq_ignore_ascii_case(&binary));
+            let heard = match selection.mode {
+                screen::AudioMode::System => !listed,
+                screen::AudioMode::Only => listed,
+            };
+            div()
+                .id(SharedString::from(format!("stream-audio-app-{index}")))
+                .h(px(48.))
+                .flex_none()
+                .px(px(12.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .cursor_pointer()
+                .hover(|style| style.bg(color("--interactive-background-hover")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_audio(
+                        at,
+                        |selection| match selection
+                            .apps
+                            .iter()
+                            .position(|app| app.eq_ignore_ascii_case(&binary))
+                        {
+                            Some(found) => {
+                                selection.apps.remove(found);
+                            }
+                            None => selection.apps.push(binary.clone()),
+                        },
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(picture.clone(), |this, picture| {
+                            this.child(gpui::img(picture).size_full())
+                        })
+                        .when(picture.is_none(), |this| {
+                            this.child(icon("golive_tab_apps", 20., "--interactive-icon-default"))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-default"))
+                        .child(name),
+                )
+                .child(super::create_channel::switch(heard))
+        };
+        // Playing now first; then the apps heard before, so they can be set before they play again.
+        let group = |label: &'static str| {
+            div()
+                .pt(px(8.))
+                .pb(px(4.))
+                .px(px(12.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(600.))
+                .text_color(color("--text-muted"))
+                .child(label)
+                .into_any_element()
+        };
+        let (now, before): (Vec<AudioApp>, Vec<AudioApp>) =
+            apps.iter().cloned().partition(|app| app.playing);
+        let mut row_list: Vec<AnyElement> = Vec::new();
+        if !now.is_empty() {
+            row_list.push(group(dc_intl::tr("Playing Now")));
+        }
+        let mut index = 0;
+        for app in now {
+            row_list.push(row(index, app, cx).into_any_element());
+            index += 1;
+        }
+        if !before.is_empty() {
+            row_list.push(group("Heard Before"));
+        }
+        for app in before {
+            row_list.push(row(index, app, cx).into_any_element());
+            index += 1;
+        }
+        let pills = [
+            mode_pill(screen::AudioMode::System, "All Apps", cx),
+            mode_pill(screen::AudioMode::Only, "Chosen Apps", cx),
+        ];
+        let empty = apps.is_empty();
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-strong"))
+                            .child(dc_intl::tr("Stream Audio")),
+                    )
+                    .when_some(sound, |this, on| {
+                        this.child(
+                            div()
+                                .id("stream-audio-share")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| match at {
+                                    AudioAt::GoLive => {
+                                        if let Some(state) = this.go_live.as_mut() {
+                                            state.prefs.sound = !state.prefs.sound;
+                                        }
+                                        cx.notify();
+                                    }
+                                    // A running capture starts its sound with it: the stream restarts from the
+                                    // same source, as Share Stream Audio does.
+                                    AudioAt::Modal => {
+                                        let mut prefs = Prefs::load();
+                                        prefs.sound = !prefs.sound;
+                                        this.restart_stream_with(prefs, cx);
+                                    }
+                                }))
+                                .child(super::create_channel::switch(on)),
+                        )
+                    }),
+            )
+            .when(muted, |this| {
+                this.child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-muted"))
+                        .child("The stream is muted: no sound is shared."),
+                )
+            })
+            .when(!muted, |this| {
+                this.child(
+                    div()
+                        .h(px(40.))
+                        .flex_none()
+                        .p(px(4.))
+                        .gap(px(4.))
+                        .rounded(px(12.))
+                        .bg(color("--background-base-lowest"))
+                        .flex()
+                        .children(pills),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-muted"))
+                        .child(description),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("stream-audio-apps-{at:?}")))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .when(empty, |this| {
+                            this.child(
+                                div()
+                                    .py(px(16.))
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .text_color(color("--text-muted"))
+                                    .child("No apps are playing sound right now. Apps appear here once they play."),
+                            )
+                        })
+                        .children(row_list),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Stream Audio for a running stream: the same panel in a modal of its own, followed by the stream at once.
+    fn stream_audio_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let selection = AUDIO_MODAL.with(|modal| {
+            modal
+                .borrow()
+                .as_ref()
+                .map(|(_, selection)| selection.clone())
+        })?;
+        let pose = crate::ui::motion::modal_pose("stream-audio");
+        let modal = div()
+            .id("stream-audio-modal")
+            .occlude()
+            .w(px(480f32.min(
+                (f32::from(window.viewport_size().width) - 48.).max(0.),
+            )))
+            .h(px(560f32.min(
+                (f32::from(window.viewport_size().height) - 112.).max(0.),
+            )))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(color("--background-surface-high"))
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p(px(24.))
+                    .child(self.stream_audio_panel(
+                        AudioAt::Modal,
+                        &selection,
+                        Some(Prefs::load().sound),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(24.))
+                    .pb(px(24.))
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("stream-audio-done")
+                            .min_w(px(96.))
+                            .h(px(40.))
+                            .px(px(16.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(color("--control-primary-background-default"))
+                            .text_color(color("--control-primary-text-default"))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_stream_audio(cx)))
+                            .child(dc_intl::tr("Done")),
+                    ),
+            );
+        Some(
+            deferred(
+                div()
+                    .id("stream-audio-layer")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .bg(pose.dim(rgba(0x000000b8)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| this.close_stream_audio(cx)))
                     .child(modal.posed(pose)),
             )
             .with_priority(1)
@@ -1934,8 +2995,11 @@ impl Root {
         // The offset of each submenu's row from the menu's top, for the submenu's own top.
         let mut row_tops: HashMap<Sub, f32> = HashMap::new();
         let mut top = 9.;
+        let mut sub_at: Vec<(usize, Sub)> = Vec::new();
         if custom {
             rows.push((separator(tint), 17.));
+            sub_at.push((rows.len(), Sub::Resolution));
+            sub_at.push((rows.len() + 1, Sub::FrameRate));
             rows.push((
                 sub_row(
                     "stream-option-resolution",
@@ -1979,20 +3043,15 @@ impl Root {
             .into_any_element(),
             36.,
         ));
+        sub_at.push((rows.len(), Sub::Advanced));
         rows.push((
             sub_row("advanced-items", dc_intl::tr("Advanced"), Sub::Advanced, cx),
             36.,
         ));
         // Record where the submenu rows sit (the menu's 8px padding and 1px border above the first row).
         for (index, (_, height)) in rows.iter().enumerate() {
-            let sub = match (custom, index) {
-                (true, i) if i == presets.len() + 2 => Some(Sub::Resolution),
-                (true, i) if i == presets.len() + 3 => Some(Sub::FrameRate),
-                (_, i) if i == rows.len() - 1 => Some(Sub::Advanced),
-                _ => None,
-            };
-            if let Some(sub) = sub {
-                row_tops.insert(sub, top);
+            if let Some((_, sub)) = sub_at.iter().find(|(at, _)| *at == index) {
+                row_tops.insert(*sub, top);
             }
             top += height;
         }
@@ -2588,6 +3647,49 @@ mod tests {
     }
 
     #[test]
+    fn the_sound_choice_round_trips_and_lists_chosen_apps_not_playing() {
+        let chosen = screen::AudioSelection {
+            mode: screen::AudioMode::Only,
+            apps: vec!["mpv".to_owned(), "firefox".to_owned()],
+        };
+        assert_eq!(audio_from_value(Some(&audio_to_value(&chosen))), chosen);
+        assert_eq!(audio_from_value(None), screen::AudioSelection::default());
+        assert_eq!(
+            audio_from_value(Some(&json!({"mode": "bogus", "apps": [1, "vlc"]}))),
+            screen::AudioSelection {
+                mode: screen::AudioMode::System,
+                apps: vec!["vlc".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn apps_heard_before_are_listed_after_those_playing_and_remembered_newest_first() {
+        let pair = |binary: &str| (binary.to_owned(), binary.to_uppercase());
+        let playing = [pair("firefox")];
+        let seen = [pair("mpv"), pair("Firefox")];
+        let rows = audio_rows(&playing, &seen, &["vlc".to_owned(), "MPV".to_owned()]);
+        let listed: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|(binary, _, playing)| (binary.as_str(), *playing))
+            .collect();
+        assert_eq!(listed, [("firefox", true), ("mpv", false), ("vlc", false)]);
+
+        assert_eq!(
+            remember(&[pair("firefox")], &[pair("firefox")]),
+            None,
+            "nothing new"
+        );
+        let next = remember(&[pair("mpv"), pair("firefox")], &[pair("steam")]).unwrap();
+        assert_eq!(next[0], pair("steam"));
+        let full: Vec<(String, String)> = (0..AUDIO_SEEN_MAX)
+            .map(|n| pair(&format!("app{n}")))
+            .collect();
+        let next = remember(&full, &[pair("new")]).unwrap();
+        assert_eq!((next.len(), next[0].0.as_str()), (AUDIO_SEEN_MAX, "new"));
+    }
+
+    #[test]
     fn defaults_are_the_official_ones() {
         let prefs = Prefs::default();
         assert_eq!(prefs.preset, Preset::Video);
@@ -2908,8 +4010,11 @@ mod tests {
 
     #[test]
     fn native_screen_names_read_like_the_official() {
-        assert_eq!(screen_name("Entire screen"), "Entire Screen");
-        assert_eq!(screen_name("Screen 2"), "Screen 2");
+        assert_eq!(screen_name("Entire screen"), dc_intl::t("R4wpLN"));
+        assert_eq!(screen_name("Screen 2"), dc_intl::t!("y/R7n4", index = 2u32));
+        assert!(screen_name("Screen 2").contains('2'));
+        assert_eq!(screen_name("Screen 2b"), "Screen 2b");
+        assert_eq!(screen_name("Screen "), "Screen ");
         assert_eq!(screen_name("Something"), "Something");
     }
 

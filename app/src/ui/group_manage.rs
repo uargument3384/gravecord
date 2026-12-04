@@ -335,10 +335,8 @@ impl Root {
                     .when(row_selected, |this| {
                         this.bg(color("--interactive-background-selected"))
                     })
-                    .when(!row_selected, |this| {
-                        this.hover(|style| style.bg(color("--interactive-background-hover")))
-                            .active(|style| style.bg(color("--interactive-background-selected")))
-                    })
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .active(|style| style.bg(color("--interactive-background-selected")))
                     .child(
                         div()
                             .relative()

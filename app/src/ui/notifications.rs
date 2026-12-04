@@ -67,7 +67,13 @@ fn channel_title_parts(
     Some((thread.name.clone(), parent.map(|p| p.name.clone())))
 }
 
+#[cfg(test)]
 fn fallback_body(message: &Value) -> String {
+    fallback_body_with(message, &|span| span.source().to_owned())
+}
+
+/// [`fallback_body`], with each span of the content read by `text`: the window resolves mentions to names there.
+fn fallback_body_with(message: &Value, text: &dyn Fn(&dc_markdown::Span) -> String) -> String {
     if let Some(sticker) = message["sticker_items"]
         .as_array()
         .and_then(|items| items.first())
@@ -85,9 +91,17 @@ fn fallback_body(message: &Value) -> String {
         return format!("[poll] {question}");
     }
     if let Some(content) = message["content"].as_str().filter(|text| !text.is_empty()) {
+        use dc_markdown::Block;
         return dc_markdown::parse(content)
             .iter()
-            .map(super::block_text)
+            .map(|block| match block {
+                Block::Paragraph(spans)
+                | Block::Quote(spans)
+                | Block::Subtext(spans)
+                | Block::Heading { spans, .. }
+                | Block::ListItem { spans, .. } => spans.iter().map(text).collect(),
+                Block::Code { text, .. } => text.clone(),
+            })
             .collect::<Vec<_>>()
             .join("\n");
     }
@@ -162,11 +176,17 @@ impl Root {
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let disabled = !crate::notifications::switch_value("enable_unread_message_badge", user)
             .unwrap_or(true);
-        let requests = dc_state::unread::desktop_requests(&self.stores);
+        let requests = if super::plugin_hooks::hide_friend_request_count() {
+            0
+        } else {
+            dc_state::unread::desktop_requests(&self.stores)
+        };
         let count =
             dc_state::unread::badge_count(counts.high_mentions, requests, counts.unread, disabled);
-        // Not in the pinned client: NoSystemBadge makes `setBadge` do nothing.
-        if !crate::plugin_on!("NoSystemBadge") {
+        // Not in the pinned client: NoSystemBadge makes `setBadge` do nothing; clear any existing badge if toggled on.
+        if crate::plugin_on!("NoSystemBadge") {
+            self.notification_runtime.clear_badge_if_shown();
+        } else {
             self.notification_runtime.badge(count);
         }
         self.refresh_tray(dc_state::unread::tray_unread(
@@ -249,7 +269,95 @@ impl Root {
                 })
                 .collect();
         }
-        fallback_body(message)
+        let guild = message["guild_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Id>().ok())
+            .or_else(|| {
+                let channel = message["channel_id"].as_str()?.parse::<Id>().ok()?;
+                self.stores
+                    .guilds
+                    .iter()
+                    .find(|guild| {
+                        guild.channels.iter().any(|known| known.id == channel)
+                            || guild.threads.iter().any(|thread| thread.id == channel)
+                    })
+                    .map(|guild| guild.id)
+            });
+        fallback_body_with(message, &|span| {
+            self.notification_span_text(guild, message, span)
+        })
+    }
+
+    /// A span of a notification's text as the message shows it: a user mention is `@` and the name the server shows
+    /// (a nickname first), a role mention `@` and the role, a channel mention `#` and the channel, a custom emoji its
+    /// `:name:`. Anything the client does not know stays as written, as in a message.
+    fn notification_span_text(
+        &self,
+        guild: Option<Id>,
+        message: &Value,
+        span: &dc_markdown::Span,
+    ) -> String {
+        use dc_markdown::Kind;
+        let in_guild = self.guild_by_id(guild);
+        let named = match &span.kind {
+            Kind::User(id) => {
+                // The message names the users it mentions, with their server nickname: they need not be in the
+                // client's stores.
+                let mentioned = message["mentions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|user| user["id"].as_str() == Some(id.to_string().as_str()));
+                let nick = guild
+                    .and_then(|guild| self.stores.members.get(guild, *id))
+                    .and_then(|member| member.nick.clone())
+                    .or_else(|| {
+                        mentioned
+                            .and_then(|user| user["member"]["nick"].as_str())
+                            .map(str::to_owned)
+                    });
+                nick.or_else(|| {
+                    self.stores
+                        .users
+                        .get(id)
+                        .map(|user| self.guild_display_name_in(guild, user))
+                })
+                .or_else(|| {
+                    mentioned.and_then(|user| {
+                        user["global_name"]
+                            .as_str()
+                            .or_else(|| user["username"].as_str())
+                            .map(str::to_owned)
+                    })
+                })
+                .map(|name| format!("@{name}"))
+            }
+            Kind::Role(id) => in_guild
+                .and_then(|guild| guild.roles.get(id))
+                .map(|role| format!("@{role}")),
+            Kind::Channel(id) => self
+                .stores
+                .guilds
+                .iter()
+                .find_map(|guild| {
+                    guild
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == *id)
+                        .map(|channel| channel.name.clone())
+                        .or_else(|| {
+                            guild
+                                .threads
+                                .iter()
+                                .find(|thread| thread.id == *id)
+                                .map(|thread| thread.name.clone())
+                        })
+                })
+                .map(|name| format!("#{name}")),
+            Kind::Emoji { name, .. } => Some(format!(":{name}:")),
+            _ => None,
+        };
+        named.unwrap_or_else(|| span.source().to_owned())
     }
 
     pub(super) fn notify_message(&mut self, message: &Value, cx: &mut Context<Self>) {
@@ -605,6 +713,15 @@ mod tests {
             "Sent a voice message"
         );
         assert_eq!(fallback_body(&json!({"content":"**hello**"})), "hello");
+        // The window reads each span: a mention comes out as its name, the rest as written.
+        let named = fallback_body_with(&json!({"content":"hi <@5>, see <#9>"}), &|span| match span
+            .kind
+        {
+            dc_markdown::Kind::User(5) => "@five".to_owned(),
+            dc_markdown::Kind::Channel(9) => "#nine".to_owned(),
+            _ => span.source().to_owned(),
+        });
+        assert_eq!(named, "hi @five, see #nine");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use super::member_filters::FilterMenu;
 use super::server_members::{MEMBERS_PREFIX, from_now};
 use super::{Root, avatar_source, color, icon};
 use crate::parity::Parity;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User, permissions};
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
 use serde_json::Value;
@@ -143,19 +144,24 @@ impl Root {
             .flex_1()
             .min_w(px(0.))
             .h_full()
-            .pt(px(1.))
             .overflow_hidden()
             .child(
+                // `.header_zjGJlN` (102247): 49px plus a 1px `--app-frame-border` top border over its own background.
                 div()
                     .flex_none()
-                    .h(px(49.))
+                    .relative()
+                    .h(px(50.))
+                    .pt(px(1.))
+                    .child(super::settings::client_theme::frame_border_overlay(
+                        super::settings::client_theme::BorderOver::Painted,
+                    ))
                     .border_b_1()
                     .border_color(color("--background-mod-subtle"))
                     .pl(px(26.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .bg(color("--background-base-lower"))
+                    .bg(super::settings::client_theme::header_bar_background())
                     .child(icon("members_nav", 20., "--channels-default"))
                     .child(
                         div()
@@ -170,7 +176,7 @@ impl Root {
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .pt(px(16.))
                     .pl(px(16.))
                     .pr(px(14.))
@@ -467,7 +473,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(gpui::rgba(0x97979f1f))
-            .bg(color("--background-base-low"))
+            .bg(solid("--background-base-low"))
             .flex()
             .flex_col()
             .child(
@@ -722,7 +728,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .overflow_hidden()
                             .flex()
                             .flex_col()
@@ -824,7 +830,7 @@ impl Root {
                                 div()
                                     .px(px(20.))
                                     .py(px(14.))
-                                    .bg(color("--background-base-lower"))
+                                    .bg(solid("--background-base-lower"))
                                     .border_t_1()
                                     .border_color(color("--border-subtle"))
                                     .flex()

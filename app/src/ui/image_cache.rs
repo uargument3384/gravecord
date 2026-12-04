@@ -22,6 +22,9 @@ pub(super) const BUDGET: usize = 64 * 1024 * 1024;
 /// A picture not painted for this long is dropped even when the cache is under its budget, so a view that was closed
 /// gives its memory back.
 pub(super) const IDLE_AFTER: Duration = Duration::from_secs(300);
+/// While no window of the client is focused, a picture off screen goes once it was not painted for this long: nothing
+/// is looked at, and what comes back on screen later is decoded again.
+pub(super) const BACKGROUND_IDLE_AFTER: Duration = Duration::from_secs(30);
 /// How often the cache looks at what was painted.
 const PERIOD: Duration = Duration::from_secs(2);
 
@@ -50,6 +53,8 @@ pub(super) struct Tracker<V> {
     budget: usize,
     idle_after: Duration,
     evicted: usize,
+    partial_merges: u32,
+    last_reconcile: Option<Instant>,
 }
 
 impl<V> Tracker<V> {
@@ -61,6 +66,8 @@ impl<V> Tracker<V> {
             budget,
             idle_after,
             evicted: 0,
+            partial_merges: 0,
+            last_reconcile: None,
         }
     }
 
@@ -72,6 +79,7 @@ impl<V> Tracker<V> {
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
     ) {
+        self.partial_merges = 0;
         let ids = self.record_pictures(pictures, now);
         if !ids.is_empty() {
             self.on_screen.insert(window, ids);
@@ -87,6 +95,7 @@ impl<V> Tracker<V> {
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
     ) {
+        self.partial_merges = self.partial_merges.saturating_add(1);
         let ids = self.record_pictures(pictures, now);
         let kept = self.on_screen.entry(window).or_default();
         for id in kept.iter() {
@@ -95,6 +104,34 @@ impl<V> Tracker<V> {
             }
         }
         kept.extend(ids);
+    }
+
+    /// Whether partial region merges pushed decoded usage high enough (> 1.5x budget) that a single full-region
+    /// repaint should reconcile `on_screen` (at most once every 30s) so scrolled-off images can evict cleanly.
+    ///
+    /// In the `background`, a picture counted as on screen through partial merges alone that was not painted for
+    /// [`BACKGROUND_IDLE_AFTER`] asks for the reconcile too: it may belong to a view that was left.
+    pub(super) fn needs_reconcile(&mut self, now: Instant, background: bool) -> bool {
+        if self.partial_merges == 0 {
+            return false;
+        }
+        let stale_on_screen = background
+            && self.on_screen.values().flatten().any(|id| {
+                self.entries.get(id).is_some_and(|entry| {
+                    now.saturating_duration_since(entry.painted) >= BACKGROUND_IDLE_AFTER
+                })
+            });
+        if self.used <= self.budget + self.budget / 2 && !stale_on_screen {
+            return false;
+        }
+        let cooled_down = self
+            .last_reconcile
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(30));
+        if !cooled_down {
+            return false;
+        }
+        self.last_reconcile = Some(now);
+        true
     }
 
     fn record_pictures(
@@ -133,6 +170,11 @@ impl<V> Tracker<V> {
     /// Removes and returns the pictures to drop at `now`: those unpainted for the idle time, then the longest
     /// unpainted until the rest fits the budget. A picture a window painted in its latest frames is never returned.
     pub(super) fn evict(&mut self, now: Instant) -> Vec<V> {
+        self.evict_idle(now, self.idle_after)
+    }
+
+    /// [`Self::evict`] with `idle_after` in place of the cache's own idle time.
+    pub(super) fn evict_idle(&mut self, now: Instant, idle_after: Duration) -> Vec<V> {
         let protected: HashSet<u64> = self.on_screen.values().flatten().copied().collect();
         let mut candidates: Vec<(u64, Instant)> = self
             .entries
@@ -143,12 +185,29 @@ impl<V> Tracker<V> {
         candidates.sort_by_key(|(_, painted)| *painted);
         let mut dropped = Vec::new();
         for (id, painted) in candidates {
-            let stale = now.saturating_duration_since(painted) >= self.idle_after;
+            let stale = now.saturating_duration_since(painted) >= idle_after;
             if !stale && self.used <= self.budget {
                 // Sorted oldest first: everything after this one is newer and the budget holds.
                 break;
             }
             if let Some(entry) = self.entries.remove(&id) {
+                self.used -= entry.bytes;
+                self.evicted += 1;
+                dropped.push(entry.value);
+            }
+        }
+        dropped
+    }
+
+    /// Removes and returns these pictures, those that no window painted in its latest frames.
+    pub(super) fn release(&mut self, ids: &HashSet<u64>) -> Vec<V> {
+        let protected: HashSet<u64> = self.on_screen.values().flatten().copied().collect();
+        let mut dropped = Vec::new();
+        for id in ids {
+            if protected.contains(id) {
+                continue;
+            }
+            if let Some(entry) = self.entries.remove(id) {
                 self.used -= entry.bytes;
                 self.evicted += 1;
                 dropped.push(entry.value);
@@ -169,12 +228,10 @@ impl<V> Tracker<V> {
         self.on_screen.values().flatten().copied().collect()
     }
 
-    #[cfg(any(test, feature = "capture"))]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(any(test, feature = "capture"))]
     pub(super) fn used(&self) -> usize {
         self.used
     }
@@ -193,7 +250,8 @@ thread_local! {
 /// and the picture's atlas texture. Whether a later sweep may still have something to drop.
 pub(super) fn sweep(cx: &mut App) -> bool {
     let now = Instant::now();
-    let (dropped, more) = CACHE.with(|cache| {
+    let background = super::voice_video::client_unfocused(cx);
+    let (dropped, more, reconcile) = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         for (window, pictures) in gpui::take_painted_images() {
             let items = pictures.into_iter().map(|(image, render)| {
@@ -206,14 +264,33 @@ pub(super) fn sweep(cx: &mut App) -> bool {
                 cache.painted_merged(window, items, now);
             }
         }
-        let dropped = cache.evict(now);
-        (dropped, cache.has_unprotected())
+        let dropped = if background {
+            cache.evict_idle(now, BACKGROUND_IDLE_AFTER)
+        } else {
+            cache.evict(now)
+        };
+        let reconcile = cache.needs_reconcile(now, background);
+        // In the background, pictures counted on screen through partial merges may still go after a reconcile.
+        let more = cache.has_unprotected() || (background && cache.partial_merges > 0);
+        (dropped, more, reconcile)
     });
     for (image, render) in dropped {
         cx.drop_image(render, None);
         image.remove_asset(cx);
     }
-    more
+    if reconcile {
+        super::regions::notify_root(cx);
+    }
+    more || reconcile
+}
+
+/// Drops the decoded copies of these pictures now, unless a window shows them: their encoded pictures left memory.
+pub(super) fn release(ids: &HashSet<u64>, cx: &mut App) {
+    let dropped = CACHE.with(|cache| cache.borrow_mut().release(ids));
+    for (image, render) in dropped {
+        cx.drop_image(render, None);
+        image.remove_asset(cx);
+    }
 }
 
 thread_local! {
@@ -246,6 +323,22 @@ pub(super) fn protected_ids() -> HashSet<u64> {
     CACHE.with(|cache| cache.borrow().protected_ids())
 }
 
+/// Decoded image bytes currently tracked across all windows.
+pub(super) fn used_bytes() -> usize {
+    CACHE.with(|cache| cache.borrow().used)
+}
+
+/// The pictures kept and their decoded bytes, for the memory report.
+pub(super) fn size() -> crate::mem_size::Size {
+    CACHE.with(|cache| {
+        let cache = cache.borrow();
+        crate::mem_size::Size {
+            items: cache.len(),
+            bytes: cache.used(),
+        }
+    })
+}
+
 /// The pictures kept and their decoded bytes, for the perf harness.
 #[cfg(feature = "capture")]
 pub(super) fn perf_size() -> (crate::perf::Size, usize) {
@@ -271,6 +364,17 @@ mod tests {
 
     fn at(base: Instant, seconds: u64) -> Instant {
         base + Duration::from_secs(seconds)
+    }
+
+    /// Released pictures go at once, before their idle time, unless a window still shows them.
+    #[test]
+    fn released_pictures_go_unless_on_screen() {
+        let (mut cache, base) = tracker();
+        cache.painted(1, [(1, 1, 10), (2, 2, 10)], at(base, 0));
+        cache.painted(1, [(2, 2, 10)], at(base, 1));
+        let dropped = cache.release(&HashSet::from([1, 2]));
+        assert_eq!(dropped, vec![1], "picture 2 is on screen");
+        assert_eq!(cache.used(), 10);
     }
 
     /// The sweep timer stops once every picture left is on screen: nothing can go until a window paints again.
@@ -395,5 +499,62 @@ mod tests {
         dropped.sort();
         assert_eq!(dropped, vec![1, 2]);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn partial_merge_over_high_watermark_schedules_throttled_reconcile() {
+        let (mut cache, base) = tracker();
+        // Budget 100 -> high watermark is 150.
+        cache.painted(1, [(1, 1, 80)], at(base, 0));
+        cache.painted_merged(1, [(2, 2, 80)], at(base, 1));
+        assert_eq!(cache.used(), 160);
+        assert!(cache.needs_reconcile(at(base, 2), false));
+        assert!(
+            !cache.needs_reconcile(at(base, 10), false),
+            "cooldown within 30s"
+        );
+        assert!(
+            cache.needs_reconcile(at(base, 33), false),
+            "cooldown elapsed"
+        );
+        // Full paint resets partial merge counter.
+        cache.painted(1, [(1, 1, 80), (2, 2, 80)], at(base, 34));
+        assert!(!cache.needs_reconcile(at(base, 70), false));
+    }
+
+    #[test]
+    fn in_the_background_pictures_off_screen_go_sooner() {
+        let (mut cache, base) = tracker();
+        cache.painted(1, [(1, 1, 10)], at(base, 0));
+        cache.painted(1, [(2, 2, 10)], at(base, 1));
+        // Under the budget and short of the idle time of 60s, but not painted for the background's 30s.
+        assert!(
+            cache
+                .evict_idle(at(base, 20), BACKGROUND_IDLE_AFTER)
+                .is_empty()
+        );
+        assert_eq!(
+            cache.evict_idle(at(base, 31), BACKGROUND_IDLE_AFTER),
+            vec![1]
+        );
+        // What is on screen stays, however long ago it was painted.
+        assert!(
+            cache
+                .evict_idle(at(base, 600), BACKGROUND_IDLE_AFTER)
+                .is_empty()
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn in_the_background_a_left_view_counted_on_screen_asks_for_a_reconcile() {
+        let (mut cache, base) = tracker();
+        // A full paint of a page, then partial paints of another page: the first page's picture still counts as on
+        // screen. Under the budget, so only the background asks to look again, once it was not painted for 30s.
+        cache.painted(1, [(1, 1, 10)], at(base, 0));
+        cache.painted_merged(1, [(2, 2, 10)], at(base, 1));
+        assert!(!cache.needs_reconcile(at(base, 40), false));
+        assert!(!cache.needs_reconcile(at(base, 20), true));
+        assert!(cache.needs_reconcile(at(base, 40), true));
     }
 }

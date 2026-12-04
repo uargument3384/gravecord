@@ -1048,20 +1048,19 @@ impl Root {
     }
 }
 
-/// The pictures, clips and painted frames this cache holds, for the perf harness.
-#[cfg(feature = "capture")]
+/// The pictures, clips and painted frames this cache holds, for the memory report and the perf harness.
 impl Cache {
-    pub(super) fn perf_size(&self) -> crate::perf::Size {
-        let mut size = crate::perf::Size::default();
+    pub(super) fn perf_size(&self) -> crate::mem_size::Size {
+        let mut size = crate::mem_size::Size::default();
         for image in self.decoded.values().flatten() {
             size.add(1, image.as_raw().len());
         }
         for frame in self.frames.values() {
-            size.add(1, crate::perf::render_bytes(&frame.image));
+            size.add(1, crate::mem_size::render_bytes(&frame.image));
         }
         for plate in self.composed.values() {
             for image in plate.frames.values() {
-                size.add(1, crate::perf::render_bytes(image));
+                size.add(1, crate::mem_size::render_bytes(image));
             }
         }
         for bytes in self.encoded.values() {

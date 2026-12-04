@@ -886,8 +886,8 @@ impl Root {
             .into_iter()
             .take(5)
             .map(|item| {
-                let key = item.image_key(self.skin_tone);
-                let text = item.message_text(self.skin_tone);
+                let key = item.image_key(self.skin_tone());
+                let text = item.message_text(self.skin_tone());
                 div()
                     .id(SharedString::from(format!("inventory-emoji-{key}")))
                     .w(px(24.))

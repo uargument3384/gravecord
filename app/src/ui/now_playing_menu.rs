@@ -436,11 +436,13 @@ pub(super) fn people(
             )
         })
         .collect();
-    groups.push((
-        Some(format!("{} - {}", dc_intl::t("mIx+gG"), idle.len())),
-        list(&idle),
-        0,
-    ));
+    if !idle.is_empty() {
+        groups.push((
+            Some(format!("{} - {}", dc_intl::t("mIx+gG"), idle.len())),
+            list(&idle),
+            0,
+        ));
+    }
     groups
 }
 
@@ -700,25 +702,39 @@ impl Root {
                 Line::Heading(label) => div()
                     .min_h(px(32.))
                     .p(px(8.))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-muted"))
-                    .child(label)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-muted"))
+                            .child(label),
+                    )
                     .into_any_element(),
                 Line::Member(user) => {
                     // `_7`: the 24px avatar, with the status dot for the priority people (`uz.eu` with `status`).
-                    let avatar =
-                        self.active_now_avatar(user, 24., party.priority.contains(&user), cx);
+                    let avatar = self.active_now_avatar(
+                        user,
+                        24.,
+                        party.priority.contains(&user),
+                        false,
+                        cx,
+                    );
                     let name = self
                         .stores
                         .users
                         .get(&user)
                         .map(|known| known.display_name().to_owned())
                         .unwrap_or_default();
+                    let member_group = SharedString::from(format!("now-playing-member-{index}"));
                     let party = party.clone();
                     div()
                         .id(key)
+                        .group(member_group.clone())
                         .min_h(px(24.))
                         .py(px(6.))
                         .px(px(8.))
@@ -737,7 +753,10 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
+                                .text_color(color("--interactive-text-default"))
+                                .group_hover(member_group, |style| {
+                                    style.text_color(color("--text-strong"))
+                                })
                                 .truncate()
                                 .child(name),
                         )
@@ -765,7 +784,7 @@ impl Root {
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
+                            .text_color(color("--interactive-text-default"))
                             .child(dc_intl::format(
                                 "6Kqn9M",
                                 &[("count", (count as i64).into())],
@@ -779,6 +798,7 @@ impl Root {
                     act,
                 } => {
                     let party = party.clone();
+                    let item_group = SharedString::from(format!("now-playing-item-{index}"));
                     div()
                         .id(key)
                         .min_h(px(if sub.is_some() { 52. } else { 34. }))
@@ -787,12 +807,15 @@ impl Root {
                         .flex()
                         .flex_col()
                         .justify_center()
+                        .when(disabled, |this| this.opacity(0.5))
                         .when(!disabled, |this| {
-                            this.cursor_pointer().hover(|style| {
-                                style
-                                    .bg(color("--interactive-background-hover"))
-                                    .rounded(px(4.))
-                            })
+                            this.group(item_group.clone())
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .bg(color("--interactive-background-hover"))
+                                        .rounded(px(4.))
+                                })
                         })
                         .child(
                             div()
@@ -807,10 +830,17 @@ impl Root {
                                 .child(label),
                         )
                         .children(sub.map(|sub| {
+                            let hover_group = item_group.clone();
                             div()
+                                .mt(px(2.))
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(color("--text-muted"))
+                                .when(!disabled, |s| {
+                                    s.group_hover(hover_group, |style| {
+                                        style.text_color(color("--text-subtle"))
+                                    })
+                                })
                                 .child(sub)
                         }))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -823,6 +853,7 @@ impl Root {
             };
             rows.push(row);
         }
+        let max_height = (self.viewport.1 - 96.).max(120.);
         Some(
             deferred(
                 anchored()
@@ -834,27 +865,34 @@ impl Root {
                             .id("now-playing-menu")
                             .aria_label(dc_intl::t("ogxXGq"))
                             .occlude()
-                            .min_w(px(188.))
+                            .min_w(px(144.))
                             .max_w(px(320.))
                             .rounded(px(8.))
                             .bg(color("--background-surface-higher"))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .shadow(vec![gpui::BoxShadow {
-                                color: gpui::hsla(0., 0., 0., 0.24),
-                                offset: gpui::point(px(0.), px(12.)),
-                                blur_radius: px(24.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
+                            .shadow(vec![super::shadow_high()])
                             .p(px(8.))
                             .flex()
                             .flex_col()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.active_now.menu = None;
-                                cx.notify();
-                            }))
-                            .children(rows),
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    if card.contains(&event.position) {
+                                        return;
+                                    }
+                                    this.active_now.menu = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("now-playing-menu-scroll")
+                                    .max_h(px(max_height))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows),
+                            ),
                     ),
             )
             .with_priority(2)
@@ -964,5 +1002,45 @@ mod tests {
         );
         assert!(matches!(&lines[2], Line::Item { disabled: true, .. }));
         assert!(matches!(&lines[5], Line::Item { sub: Some(name), .. } if name == "Halo"));
+    }
+
+    #[test]
+    fn people_omits_empty_other_members_group() {
+        let party = Party {
+            id: "party".to_owned(),
+            members: vec![1],
+            priority: vec![1],
+            voice: Vec::new(),
+            streams: Vec::new(),
+            guild_context: None,
+            spotify: false,
+            activities: vec![
+                dc_state::now_playing::Activity {
+                    application: dc_state::now_playing::Application {
+                        id: "10".to_owned(),
+                        name: "Game A".to_owned(),
+                        icon: None,
+                    },
+                    value: json!({"type": 0, "name": "Game A"}),
+                    user: 1,
+                    members: vec![1],
+                    started: None,
+                },
+                dc_state::now_playing::Activity {
+                    application: dc_state::now_playing::Application {
+                        id: "20".to_owned(),
+                        name: "Game B".to_owned(),
+                        icon: None,
+                    },
+                    value: json!({"type": 0, "name": "Game B"}),
+                    user: 1,
+                    members: vec![1],
+                    started: None,
+                },
+            ],
+        };
+        let groups = people(&party, |index| format!("Game {}", index + 1));
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|(_, members, _)| !members.is_empty()));
     }
 }

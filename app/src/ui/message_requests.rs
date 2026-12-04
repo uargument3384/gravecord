@@ -224,6 +224,7 @@ impl Root {
         self.guild = None;
         self.channel = None;
         self.unread_from = None;
+        self.clear_navigation_overlays();
         self.stop_lurking_elsewhere();
         self.message_requests.open = true;
         self.message_requests.tab = Tab::Requests;
@@ -487,7 +488,7 @@ impl Root {
                 .map(|width| width as f32)
         });
         let (width, floating) = panel_layout(page_width, stored);
-        let page = div().flex_1().min_w(px(0.)).h_full().pt(px(1.)).child(
+        let page = div().flex_1().min_w(px(0.)).h_full().relative().pt(px(1.)).child(
             div()
                 .relative()
                 .size_full()
@@ -496,7 +497,11 @@ impl Root {
                 .bg(color("--background-base-lower"))
                 .child(self.mr_header(cx))
                 .child(div().flex_1().min_h(px(0.)).w_full().relative().child(body)),
-        );
+        )
+        // `.chat_z_gUBg.container_nMe-a6` (dda4d7): the 1px top border over the page's own background.
+        .child(super::settings::client_theme::frame_border_overlay(
+            super::settings::client_theme::BorderOver::ChatOnLower,
+        ));
         let panel = sidebar.map(|id| self.mr_sidebar(id, messages, width, floating, cx));
         div()
             .relative()

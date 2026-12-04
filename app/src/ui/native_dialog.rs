@@ -46,8 +46,8 @@ fn strip_unc_prefix(path: &Path) -> String {
     }
 }
 
-/// Extracts a clean default extension without leading dot from a suggested filename or first filter spec.
-fn default_extension(suggested_name: Option<&str>, filters: &[FileFilter]) -> Option<String> {
+/// Extracts a clean default extension without leading dot from a suggested filename or the first filter's spec.
+fn default_extension(suggested_name: Option<&str>, first_spec: Option<&str>) -> Option<String> {
     if let Some(name) = suggested_name
         && let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str())
         && !ext.is_empty()
@@ -55,8 +55,8 @@ fn default_extension(suggested_name: Option<&str>, filters: &[FileFilter]) -> Op
     {
         return Some(ext.to_owned());
     }
-    filters.first().and_then(|filter| {
-        let first = filter.spec.split(';').next()?.trim();
+    first_spec.and_then(|spec| {
+        let first = spec.split(';').next()?.trim();
         let ext = first.strip_prefix("*.")?;
         (!ext.is_empty() && ext != "*").then(|| ext.to_owned())
     })
@@ -110,6 +110,20 @@ pub(super) fn save_path(
     filters: &'static [FileFilter],
     cx: &gpui::App,
 ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+    let filters = filters
+        .iter()
+        .map(|filter| (filter.name.to_owned(), filter.spec.to_owned()))
+        .collect();
+    save_path_with(directory, suggested_name, filters, cx)
+}
+
+/// [`save_path`] with filters built at run time, as `(name, spec)` pairs.
+pub(super) fn save_path_with(
+    directory: &Path,
+    suggested_name: Option<&str>,
+    filters: Vec<(String, String)>,
+    cx: &gpui::App,
+) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
     #[cfg(windows)]
     {
         let _ = cx;
@@ -119,7 +133,7 @@ pub(super) fn save_path(
         let spawn = std::thread::Builder::new()
             .name("gravecord-save-dialog".into())
             .spawn(move || {
-                let result = win::save_path(&directory, suggested_name.as_deref(), filters);
+                let result = win::save_path(&directory, suggested_name.as_deref(), &filters);
                 let _ = tx.send(result);
             });
         if let Err(error) = spawn {
@@ -190,10 +204,12 @@ mod win {
         }
     }
 
-    fn build_filters(filters: &[FileFilter]) -> (Vec<(HSTRING, HSTRING)>, Vec<COMDLG_FILTERSPEC>) {
+    fn build_filters<'a>(
+        filters: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> (Vec<(HSTRING, HSTRING)>, Vec<COMDLG_FILTERSPEC>) {
         let storage: Vec<(HSTRING, HSTRING)> = filters
-            .iter()
-            .map(|f| (HSTRING::from(f.name), HSTRING::from(f.spec)))
+            .into_iter()
+            .map(|(name, spec)| (HSTRING::from(name), HSTRING::from(spec)))
             .collect();
         let specs: Vec<COMDLG_FILTERSPEC> = storage
             .iter()
@@ -238,7 +254,8 @@ mod win {
         unsafe {
             dialog.SetOptions(flags)?;
             if !options.directories && !filters.is_empty() {
-                let (_storage, specs) = build_filters(filters);
+                let (_storage, specs) =
+                    build_filters(filters.iter().map(|filter| (filter.name, filter.spec)));
                 let _ = dialog.SetFileTypes(&specs);
             }
             if let Some(prompt) = options.prompt {
@@ -267,7 +284,7 @@ mod win {
     pub(super) fn save_path(
         directory: &Path,
         suggested_name: Option<&str>,
-        filters: &[FileFilter],
+        filters: &[(String, String)],
     ) -> Result<Option<PathBuf>> {
         let _sta = StaGuard::enter()?;
         // SAFETY: Allow the ownerless shell dialog to take foreground focus cleanly.
@@ -293,14 +310,21 @@ mod win {
             if let Some(name) = suggested_name {
                 let _ = dialog.SetFileName(&HSTRING::from(name));
             }
-            let active_filters = if filters.is_empty() {
+            let active_filters: Vec<(&str, &str)> = if filters.is_empty() {
                 super::ALL_FILTERS
+                    .iter()
+                    .map(|filter| (filter.name, filter.spec))
+                    .collect()
             } else {
                 filters
+                    .iter()
+                    .map(|(name, spec)| (name.as_str(), spec.as_str()))
+                    .collect()
             };
-            let (_storage, specs) = build_filters(active_filters);
+            let (_storage, specs) = build_filters(active_filters.iter().copied());
             let _ = dialog.SetFileTypes(&specs);
-            if let Some(ext) = default_extension(suggested_name, active_filters) {
+            let first_spec = active_filters.first().map(|(_, spec)| *spec);
+            if let Some(ext) = default_extension(suggested_name, first_spec) {
                 let _ = dialog.SetDefaultExtension(&HSTRING::from(ext));
             }
             if let Err(error) = dialog.Show(None) {
@@ -337,14 +361,16 @@ mod tests {
 
     #[test]
     fn default_extension_prefers_suggested_name_then_first_filter() {
+        let json = JSON_FILTERS.first().map(|filter| filter.spec);
+        let all = ALL_FILTERS.first().map(|filter| filter.spec);
         assert_eq!(
-            default_extension(Some("gravecord-plugins-2026-11-20.json"), JSON_FILTERS).as_deref(),
+            default_extension(Some("gravecord-plugins-2026-11-20.json"), json).as_deref(),
             Some("json")
         );
         assert_eq!(
-            default_extension(Some("backup"), JSON_FILTERS).as_deref(),
+            default_extension(Some("backup"), json).as_deref(),
             Some("json")
         );
-        assert_eq!(default_extension(None, ALL_FILTERS), None);
+        assert_eq!(default_extension(None, all), None);
     }
 }

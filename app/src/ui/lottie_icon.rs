@@ -67,7 +67,7 @@ impl Marker {
     }
 }
 
-/// The tray animations.
+/// The tray and chrome icon animations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Anim {
     ScreenShare,
@@ -77,6 +77,11 @@ pub(crate) enum Anim {
     Soundboard,
     Activity,
     Disconnect,
+    Settings,
+    Gift,
+    Gif,
+    Sticker,
+    NoiseSuppression,
 }
 
 const SCREEN_SHARE: [Marker; 4] = [
@@ -106,10 +111,20 @@ const DEAFEN: [Marker; 4] = [
 const SOUNDBOARD: [Marker; 1] = [Marker::new("all", 0, 66)];
 const ACTIVITY: [Marker; 2] = [Marker::new("hover", 0, 59), Marker::new("click", 68, 26)];
 const DISCONNECT: [Marker; 1] = [Marker::new("all", 0, 90)];
+const SETTINGS: [Marker; 1] = [Marker::new("all", 0, 66)];
+const GIFT: [Marker; 1] = [Marker::new("all", 0, 66)];
+const GIF: [Marker; 2] = [Marker::new("click", 0, 66), Marker::new("hover", 90, 40)];
+const STICKER: [Marker; 2] = [Marker::new("click", 0, 66), Marker::new("hover", 90, 40)];
+const NOISE_SUPPRESSION: [Marker; 4] = [
+    Marker::new("disable", 0, 70),
+    Marker::new("enable", 100, 70),
+    Marker::new("hover_enabled", 200, 70),
+    Marker::new("hover_disabled", 300, 70),
+];
 
 impl Anim {
     #[cfg(any(test, feature = "capture"))]
-    pub(crate) const ALL: [Anim; 7] = [
+    pub(crate) const ALL: [Anim; 12] = [
         Anim::ScreenShare,
         Anim::Camera,
         Anim::Microphone,
@@ -117,9 +132,14 @@ impl Anim {
         Anim::Soundboard,
         Anim::Activity,
         Anim::Disconnect,
+        Anim::Settings,
+        Anim::Gift,
+        Anim::Gif,
+        Anim::Sticker,
+        Anim::NoiseSuppression,
     ];
 
-    /// The file stem under `app/assets/lottie/call`.
+    /// The file stem under `app/assets/lottie/call` or `app/assets/lottie/icons`.
     #[cfg(any(test, feature = "capture"))]
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -130,6 +150,11 @@ impl Anim {
             Anim::Soundboard => "soundboard",
             Anim::Activity => "activity",
             Anim::Disconnect => "disconnect",
+            Anim::Settings => "settings",
+            Anim::Gift => "gift",
+            Anim::Gif => "gif",
+            Anim::Sticker => "sticker",
+            Anim::NoiseSuppression => "noise_suppression",
         }
     }
 
@@ -147,6 +172,13 @@ impl Anim {
             Anim::Soundboard => include_str!("../../assets/lottie/call/soundboard.json"),
             Anim::Activity => include_str!("../../assets/lottie/call/activity.json"),
             Anim::Disconnect => include_str!("../../assets/lottie/call/disconnect.json"),
+            Anim::Settings => include_str!("../../assets/lottie/icons/settings.json"),
+            Anim::Gift => include_str!("../../assets/lottie/icons/gift.json"),
+            Anim::Gif => include_str!("../../assets/lottie/icons/gif.json"),
+            Anim::Sticker => include_str!("../../assets/lottie/icons/sticker.json"),
+            Anim::NoiseSuppression => {
+                include_str!("../../assets/lottie/icons/noise_suppression.json")
+            }
         }
     }
 
@@ -160,6 +192,11 @@ impl Anim {
             Anim::Soundboard => &SOUNDBOARD,
             Anim::Activity => &ACTIVITY,
             Anim::Disconnect => &DISCONNECT,
+            Anim::Settings => &SETTINGS,
+            Anim::Gift => &GIFT,
+            Anim::Gif => &GIF,
+            Anim::Sticker => &STICKER,
+            Anim::NoiseSuppression => &NOISE_SUPPRESSION,
         }
     }
 
@@ -174,7 +211,7 @@ impl Anim {
     pub(crate) fn hover_marker(self, state: Option<&str>) -> &'static str {
         match self {
             // 416696 and 446080: `"enable" === e ? "hover_disabled" : "hover_enabled"`.
-            Anim::ScreenShare | Anim::Camera => {
+            Anim::ScreenShare | Anim::Camera | Anim::NoiseSuppression => {
                 if state == Some("enable") {
                     "hover_disabled"
                 } else {
@@ -197,18 +234,17 @@ impl Anim {
                     "hover_deafened"
                 }
             }
-            Anim::Soundboard | Anim::Disconnect => "all",
-            Anim::Activity => "hover",
+            Anim::Soundboard | Anim::Disconnect | Anim::Settings | Anim::Gift => "all",
+            Anim::Activity | Anim::Gif | Anim::Sticker => "hover",
         }
     }
 
-    /// What a click on the tray button plays directly: the activity button plays `click` (168754), the soundboard
-    /// button plays `all` when it opens its picker (533978 `ed`). The toggles play through their state change instead
-    /// (the wrappers' `useEffect(() => () => play(), [state, play])`), and disconnect plays nothing on click.
+    /// What a click on the tray button plays directly: the activity, gif and sticker buttons play `click`,
+    /// the soundboard button plays `all` when it opens its picker, and toggles play through their state change.
     pub(crate) fn click_marker(self) -> Option<&'static str> {
         match self {
-            Anim::Activity => Some("click"),
-            Anim::Soundboard => Some("all"),
+            Anim::Activity | Anim::Gif | Anim::Sticker => Some("click"),
+            Anim::Soundboard | Anim::Gift => Some("all"),
             _ => None,
         }
     }
@@ -329,12 +365,30 @@ struct Art {
 ///   the deafen icon have one).
 /// * A trim path whose start equals its end draws nothing in lottie-web (`TrimModifier`: `s === e` empties the
 ///   paths); rasterlottie draws the untrimmed path instead. See `hide_empty_trims`.
+/// * A solid-color matte layer (`ty: 1`) is rejected by rasterlottie's support checker; rewriting it to an equivalent
+///   shape layer (`ty: 4`) with a filled rectangle of `(sw, sh)` preserves its track-matte coverage.
+/// * Paths that share a fill are one compound path in lottie-web and separate fills in rasterlottie. See
+///   `merge_group_paths`.
 fn for_rasterlottie(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::Object(map) => {
+            if map.get("ty").and_then(Value::as_i64) == Some(1)
+                && map.contains_key("sw")
+                && map.contains_key("sh")
+            {
+                solid_layer_to_shape(map);
+            }
             if map.get("ty").and_then(Value::as_i64) == Some(4) {
                 hide_empty_trims(map);
+            }
+            let items = match map.get("ty") {
+                Some(Value::String(kind)) if kind == "gr" => "it",
+                Some(Value::Number(kind)) if kind.as_i64() == Some(4) => "shapes",
+                _ => "",
+            };
+            if let Some(Value::Array(items)) = map.get_mut(items) {
+                merge_group_paths(items);
             }
             if let Some(Value::Object(position)) = map.get_mut("p")
                 && let Some(Value::Bool(split)) = position.get("s").cloned()
@@ -354,6 +408,110 @@ fn for_rasterlottie(value: &mut serde_json::Value) {
         Value::Array(items) => items.iter_mut().for_each(for_rasterlottie),
         _ => {}
     }
+}
+
+/// lottie-web's SVG renderer draws every path of a group into the single `<path>` of each style that applies to it
+/// (module 883885: `s.styles[p].d += o`), so a nonzero fill of a gear outline and a circle wound the other way leaves
+/// the circle as a hole. rasterlottie fills each path on its own and the circle comes out filled. A merge item in
+/// mode 1 after the paths makes rasterlottie join them into one path filled with the nonzero rule, as lottie-web
+/// does. Only groups whose items are paths followed by styles and a transform are rewritten, which is the shape
+/// rasterlottie merges; an even-odd fill (`r: 2`) is left alone, as rasterlottie fills a merged path nonzero.
+fn merge_group_paths(items: &mut Vec<serde_json::Value>) {
+    use serde_json::Value;
+    let kind = |item: &Value| -> Option<String> {
+        if item.get("hd").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        item.get("ty").and_then(Value::as_str).map(str::to_owned)
+    };
+    let kinds: Vec<Option<String>> = items.iter().map(kind).collect();
+    let is_path =
+        |kind: &Option<String>| matches!(kind.as_deref(), Some("sh" | "rc" | "el" | "sr"));
+    let paths = kinds.iter().filter(|kind| is_path(kind)).count();
+    let Some(last_path) = kinds.iter().rposition(is_path) else {
+        return;
+    };
+    let before_ok = kinds[..last_path]
+        .iter()
+        .all(|kind| kind.is_none() || is_path(kind));
+    let after_ok = kinds[last_path + 1..].iter().all(|kind| {
+        matches!(
+            kind.as_deref(),
+            None | Some("fl" | "st" | "gf" | "gs" | "tr" | "rp")
+        )
+    });
+    let fills: Vec<&Value> = items
+        .iter()
+        .zip(&kinds)
+        .filter(|(_, kind)| matches!(kind.as_deref(), Some("fl" | "gf")))
+        .map(|(item, _)| item)
+        .collect();
+    let nonzero = fills
+        .iter()
+        .all(|fill| fill.get("r").and_then(Value::as_i64).unwrap_or(1) != 2);
+    if paths < 2 || !before_ok || !after_ok || fills.is_empty() || !nonzero {
+        return;
+    }
+    items.insert(
+        last_path + 1,
+        serde_json::json!({ "ty": "mm", "mm": 1, "nm": "Merge" }),
+    );
+}
+
+fn parse_solid_hex(hex: Option<&serde_json::Value>) -> [f64; 4] {
+    let Some(raw) = hex.and_then(|v| v.as_str()) else {
+        return [1., 1., 1., 1.];
+    };
+    let clean = raw.trim().trim_start_matches('#');
+    if clean.len() < 6 {
+        return [1., 1., 1., 1.];
+    }
+    let byte = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(&clean[range], 16)
+            .map(|n| f64::from(n) / 255.)
+            .unwrap_or(1.)
+    };
+    [byte(0..2), byte(2..4), byte(4..6), 1.]
+}
+
+fn solid_layer_to_shape(layer: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{Value, json};
+    let sw = layer.remove("sw").and_then(|v| v.as_f64()).unwrap_or(0.);
+    let sh = layer.remove("sh").and_then(|v| v.as_f64()).unwrap_or(0.);
+    let sc = layer.remove("sc");
+    let color = parse_solid_hex(sc.as_ref());
+    layer.insert("ty".to_owned(), Value::from(4));
+    layer.insert(
+        "shapes".to_owned(),
+        json!([{
+            "ty": "gr",
+            "nm": "Solid",
+            "bm": 0,
+            "it": [
+                {
+                    "ty": "rc",
+                    "d": 1,
+                    "p": { "a": 0, "k": [sw / 2., sh / 2.] },
+                    "s": { "a": 0, "k": [sw, sh] },
+                    "r": { "a": 0, "k": 0 }
+                },
+                {
+                    "ty": "fl",
+                    "c": { "a": 0, "k": color },
+                    "o": { "a": 0, "k": 100 },
+                    "r": 1
+                },
+                {
+                    "ty": "tr",
+                    "p": { "a": 0, "k": [0, 0] },
+                    "a": { "a": 0, "k": [0, 0] },
+                    "s": { "a": 0, "k": [100, 100] },
+                    "r": { "a": 0, "k": 0 },
+                    "o": { "a": 0, "k": 100 }
+                }
+            ]
+        }]),
+    );
 }
 
 /// The value of a scalar property (static, or keyframed in the layer's own frames) at frame `at`, when it is not
@@ -1136,6 +1294,18 @@ mod tests {
         assert_eq!(Anim::Soundboard.hover_marker(None), "all");
         assert_eq!(Anim::Disconnect.hover_marker(None), "all");
         assert_eq!(Anim::Activity.hover_marker(None), "hover");
+        assert_eq!(Anim::Settings.hover_marker(None), "all");
+        assert_eq!(Anim::Gift.hover_marker(None), "all");
+        assert_eq!(Anim::Gif.hover_marker(None), "hover");
+        assert_eq!(Anim::Sticker.hover_marker(None), "hover");
+        assert_eq!(
+            Anim::NoiseSuppression.hover_marker(Some("enable")),
+            "hover_disabled"
+        );
+        assert_eq!(
+            Anim::NoiseSuppression.hover_marker(Some("disable")),
+            "hover_enabled"
+        );
         for anim in Anim::ALL {
             assert!(anim.marker(anim.hover_marker(None)).is_some());
             if let Some(click) = anim.click_marker() {
@@ -1200,6 +1370,84 @@ mod tests {
             .map(|key| (key["t"].as_i64().unwrap(), key["s"][0].as_f64().unwrap()))
             .collect();
         assert_eq!(keys, [(0, 0.), (48, 100.), (132, 0.)]);
+    }
+
+    #[test]
+    fn the_settings_gear_keeps_its_hole_at_rest_and_while_spinning() {
+        // The official rest frame (DOM dump of the user panel): the gear outline and a radius 4 circle in one `d`,
+        // nonzero, so the circle is a hole.
+        let art = load(Anim::Settings).expect("loads");
+        for frame in [0, 31, 65] {
+            let mask = render_mask(&art, frame, 48).expect("renders");
+            let at = |x: usize, y: usize| mask.alpha[y * 48 + x];
+            assert_eq!(at(24, 24), 0, "frame {frame}: centre of the hole");
+            assert_eq!(at(23, 23), 0, "frame {frame}: centre of the hole");
+            // 5.75 units from the centre: between the hole (4) and the roots of the teeth (about 7.4).
+            assert!(at(35, 24) > 250, "frame {frame}: the ring, {}", at(35, 24));
+            assert!(at(12, 24) > 250, "frame {frame}: the ring, {}", at(12, 24));
+        }
+    }
+
+    #[test]
+    fn paths_sharing_a_fill_are_merged_as_lottie_web_draws_them() {
+        let path = serde_json::json!({ "ty": "sh", "ks": { "a": 0, "k": {} } });
+        let fill = serde_json::json!({ "ty": "fl", "r": 1 });
+        let transform = serde_json::json!({ "ty": "tr" });
+        let kinds = |items: &[serde_json::Value]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| item["ty"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let mut two = vec![path.clone(), path.clone(), fill.clone(), transform.clone()];
+        merge_group_paths(&mut two);
+        assert_eq!(kinds(&two), ["sh", "sh", "mm", "fl", "tr"]);
+        assert_eq!(two[2]["mm"], 1);
+        // One path, an even-odd fill, a trim, a nested group or no fill: left as they are.
+        let mut one = vec![path.clone(), fill.clone(), transform.clone()];
+        merge_group_paths(&mut one);
+        assert_eq!(kinds(&one), ["sh", "fl", "tr"]);
+        let even_odd = serde_json::json!({ "ty": "fl", "r": 2 });
+        let mut odd = vec![path.clone(), path.clone(), even_odd, transform.clone()];
+        merge_group_paths(&mut odd);
+        assert_eq!(kinds(&odd), ["sh", "sh", "fl", "tr"]);
+        let trim = serde_json::json!({ "ty": "tm" });
+        let mut trimmed = vec![path.clone(), path.clone(), trim, fill.clone()];
+        merge_group_paths(&mut trimmed);
+        assert_eq!(kinds(&trimmed), ["sh", "sh", "tm", "fl"]);
+        let group = serde_json::json!({ "ty": "gr", "it": [] });
+        let mut nested = vec![path.clone(), group, path.clone(), fill.clone()];
+        merge_group_paths(&mut nested);
+        assert_eq!(kinds(&nested), ["sh", "gr", "sh", "fl"]);
+        let stroke = serde_json::json!({ "ty": "st" });
+        let mut stroked = vec![path.clone(), path, stroke, transform];
+        merge_group_paths(&mut stroked);
+        assert_eq!(kinds(&stroked), ["sh", "sh", "st", "tr"]);
+    }
+
+    #[test]
+    fn only_the_groups_with_several_filled_paths_are_merged() {
+        fn merges(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::Object(map) => {
+                    usize::from(map.get("ty").and_then(serde_json::Value::as_str) == Some("mm"))
+                        + map.values().map(merges).sum::<usize>()
+                }
+                serde_json::Value::Array(items) => items.iter().map(merges).sum(),
+                _ => 0,
+            }
+        }
+        for anim in Anim::ALL {
+            let mut json: serde_json::Value = serde_json::from_str(anim.json()).expect("parses");
+            assert_eq!(merges(&json), 0, "{} has no merge of its own", anim.name());
+            for_rasterlottie(&mut json);
+            let expected = match anim {
+                Anim::Settings | Anim::Gift | Anim::Soundboard => 1,
+                Anim::Sticker => 3,
+                _ => 0,
+            };
+            assert_eq!(merges(&json), expected, "{}", anim.name());
+        }
     }
 
     #[test]

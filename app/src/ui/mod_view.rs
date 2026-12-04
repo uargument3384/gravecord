@@ -181,10 +181,10 @@ fn tone((r, g, b): (u8, u8, u8)) -> Rgba {
 /// 16px hole of the card's colour; the dnd bar, the offline hole and the idle bite are cut in the same colour.
 fn card_status_dot(status: &str) -> impl IntoElement {
     let tint = match status {
-        "dnd" => "--icon-status-dnd",
-        "idle" => "--icon-status-idle",
-        "invisible" | "offline" => "--icon-status-offline",
-        _ => "--icon-status-online",
+        "dnd" => "--red-new-46",
+        "idle" => "--yellow-new-30",
+        "invisible" | "offline" => "--neutral-34",
+        _ => "--green-new-38",
     };
     let cut = tone(CARD);
     div()
@@ -422,8 +422,7 @@ impl Root {
             self.stores.status.clone()
         } else {
             self.stores
-                .presences
-                .get(&user_id)
+                .known_status(user_id)
                 .cloned()
                 .unwrap_or_else(|| "offline".to_owned())
         };

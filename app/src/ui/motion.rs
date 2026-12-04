@@ -606,6 +606,9 @@ struct Motion {
     active: bool,
     /// The views that asked for another frame in their last render, and the view being built.
     active_views: std::collections::HashSet<gpui::EntityId>,
+    /// The views that asked for another frame for something they alone draw (`keep_animating_here`): the main view
+    /// is then redrawn without its regions.
+    local_views: std::collections::HashSet<gpui::EntityId>,
     views: HashMap<gpui::EntityId, ViewFrames>,
     view: Option<gpui::EntityId>,
     reduced: bool,
@@ -663,6 +666,21 @@ impl Motion {
         }
     }
 
+    /// As `mark_active`, for something drawn entirely by the view being built.
+    fn mark_local(&mut self) {
+        match self.view {
+            Some(view) => {
+                self.local_views.insert(view);
+            }
+            None => self.active = true,
+        }
+    }
+
+    /// Whether `view` asked for another frame, for any reason.
+    fn wants_frame(&self, view: gpui::EntityId) -> bool {
+        self.active_views.contains(&view) || self.local_views.contains(&view)
+    }
+
     /// The draw a value must have been read in, at the latest, to count as shown in the previous render of the view
     /// being built (a value that was not is mounting again).
     fn gap_floor(&self) -> u64 {
@@ -687,6 +705,7 @@ pub fn begin_view(view: gpui::EntityId) {
             },
         );
         motion.active_views.remove(&view);
+        motion.local_views.remove(&view);
         motion.view = Some(view);
     });
 }
@@ -695,7 +714,14 @@ pub fn begin_view(view: gpui::EntityId) {
 /// known is moving (the capture harness notifies them when it draws by hand).
 #[cfg(feature = "capture")]
 pub fn animating_views() -> (Vec<gpui::EntityId>, bool) {
-    with(|motion| (motion.active_views.iter().copied().collect(), motion.active))
+    with(|motion| {
+        let views = motion
+            .active_views
+            .union(&motion.local_views)
+            .copied()
+            .collect();
+        (views, motion.active)
+    })
 }
 
 /// The reads that follow belong to `view` (its rows are built after its render ended).
@@ -800,7 +826,9 @@ pub fn frames_requested() -> u64 {
 
 /// Whether anything read this frame is still moving (what the driver acts on).
 pub fn is_active() -> bool {
-    with(|motion| motion.active || !motion.active_views.is_empty())
+    with(|motion| {
+        motion.active || !motion.active_views.is_empty() || !motion.local_views.is_empty()
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1255,6 +1283,11 @@ pub fn popout_pose(id: &str, kind: PopKind, side: PopSide) -> PopPose {
         key(&("popout", id)),
         Drive::Css(css(duration, ease).delay(10.)),
     );
+    if progress < 1. {
+        // A popout belongs to the main view's layers, whichever view the read was counted for: while it moves the
+        // whole window is driven, so its entrance always gets the frame that draws it at rest.
+        with(|motion| motion.active = true);
+    }
     let rest = 1. - progress;
     match kind {
         PopKind::Fade => PopPose {
@@ -1437,6 +1470,12 @@ pub fn keep_animating() {
     with(|motion| motion.mark_active());
 }
 
+/// As [`keep_animating`], for a looping animation that the view being built draws by itself and that changes
+/// nothing another view reads (the typing dots). In the main view this redraws the main view alone, not every region.
+pub fn keep_animating_here() {
+    with(|motion| motion.mark_local());
+}
+
 /// The typing indicator's dot, `typing-dot-pulse_U9Tvvz` (stylesheet of `.dot_U9Tvvz`): 1.2 s, `steps(12)` between
 /// keyframes, `infinite`, the dots delayed by -1.2 s, -1.05 s and -0.9 s. Keyframes: opacity .32 and scale .8 at
 /// 0%, 50% and 100%, opacity 1 and scale 1 at 25%. Reduced motion slows it to 2.4 s with `steps(24)`. A window
@@ -1452,7 +1491,7 @@ pub fn typing_dot(index: usize, window_active: bool) -> (f32, f32) {
     };
     let time = now() + period - stagger * index as f64;
     let phase = (time % period) / period;
-    keep_animating();
+    keep_animating_here();
     let (from, to, start, end) = if phase < 0.25 {
         ((0.32, 0.8), (1., 1.), 0., 0.25)
     } else if phase < 0.5 {
@@ -2019,23 +2058,31 @@ pub fn driver() -> AnyElement {
     gpui::deferred(
         canvas(
             |_, _, _| (),
-            |_, _, window, _| {
+            |_, _, window, cx| {
                 ghosts_step(window);
                 let root = window.current_view();
-                let (want, everywhere) = with(|motion| {
-                    let live = motion.frozen.is_none();
-                    let everywhere = motion.active && live;
-                    let want = (everywhere || motion.active_views.contains(&root)) && live;
-                    if want {
+                let wake = with(|motion| {
+                    let wake = root_wake(
+                        motion.frozen.is_none(),
+                        motion.active,
+                        motion.active_views.contains(&root),
+                        motion.local_views.contains(&root),
+                    );
+                    if wake != RootWake::None {
                         motion.requested += 1;
                     }
-                    (want, everywhere)
+                    wake
                 });
-                if want {
-                    window.request_animation_frame();
-                }
-                if everywhere {
-                    window.on_next_frame(|_, cx| super::regions::notify_all(cx));
+                match wake {
+                    RootWake::None => {}
+                    // Only the main view's own drawing moves: its regions keep their frames.
+                    RootWake::Main => paced(window, cx, super::regions::wake_main),
+                    // The main view's notify redraws every region (they observe it).
+                    RootWake::Root => paced(window, cx, super::regions::notify_root),
+                    RootWake::Everywhere => paced(window, cx, |cx| {
+                        super::regions::notify_root(cx);
+                        super::regions::notify_all(cx);
+                    }),
                 }
             },
         )
@@ -2046,22 +2093,131 @@ pub fn driver() -> AnyElement {
     .into_any_element()
 }
 
+/// Runs `wake` on the next tick of the shared frame clock (the grid of `gif_tiles::shared_epoch` at the refresh
+/// interval of the window's display, 60 a second when the display does not say): a moving thing is drawn no more
+/// often than the display shows frames, however fast the platform hands out frame callbacks, and every animation of
+/// the window wakes on the same ticks.
+fn paced(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    wake: impl FnOnce(&mut gpui::App) + 'static,
+) {
+    let wait = until_tick(
+        window.refresh_interval(cx),
+        super::gif_tiles::shared_epoch(),
+        Instant::now(),
+    );
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = cx.update(|_, cx| wake(cx));
+        })
+        .detach();
+}
+
+/// Redraws the main view alone (none of its regions) on the next tick of the shared frame clock: for something the
+/// main view paints by itself frame by frame.
+pub(crate) fn wake_main_paced(window: &mut gpui::Window, cx: &mut gpui::App) {
+    if is_frozen() {
+        return;
+    }
+    paced(window, cx, super::regions::wake_main);
+}
+
+/// The time from `now` to the next tick of the grid that starts at `epoch` and steps by the display's refresh
+/// interval (16.67 ms when unknown, never under 4 ms).
+fn until_tick(
+    interval: Option<std::time::Duration>,
+    epoch: Instant,
+    now: Instant,
+) -> std::time::Duration {
+    let step = interval
+        .filter(|interval| *interval >= std::time::Duration::from_millis(4))
+        .unwrap_or(std::time::Duration::from_nanos(16_666_667))
+        .as_nanos();
+    let since = now.saturating_duration_since(epoch).as_nanos();
+    let next = (since / step + 1) * step;
+    std::time::Duration::from_nanos((next - since) as u64)
+}
+
+/// What the main view's driver asks for after a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootWake {
+    /// Nothing moves.
+    None,
+    /// Only what the main view draws by itself moves: the main view alone.
+    Main,
+    /// Something the main view prepares for its regions moves: the main view and every region.
+    Root,
+    /// Something drawn where no view was known moves: every view.
+    Everywhere,
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::until_tick;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_wake_waits_for_the_next_tick_of_the_display() {
+        let epoch = Instant::now();
+        let hz60 = Some(Duration::from_nanos(16_666_667));
+        assert_eq!(
+            until_tick(hz60, epoch, epoch + Duration::from_millis(10)),
+            Duration::from_nanos(6_666_667)
+        );
+        // On a tick the wake goes to the next one: never two frames in one refresh.
+        assert_eq!(
+            until_tick(hz60, epoch, epoch),
+            Duration::from_nanos(16_666_667)
+        );
+        // An unknown or implausible interval counts as 60 a second.
+        assert_eq!(
+            until_tick(None, epoch, epoch),
+            Duration::from_nanos(16_666_667)
+        );
+        assert_eq!(
+            until_tick(Some(Duration::from_millis(1)), epoch, epoch),
+            Duration::from_nanos(16_666_667)
+        );
+        let hz144 = Some(Duration::from_nanos(6_944_444));
+        assert_eq!(
+            until_tick(hz144, epoch, epoch),
+            Duration::from_nanos(6_944_444)
+        );
+    }
+}
+
+fn root_wake(live: bool, everywhere: bool, root_active: bool, root_local: bool) -> RootWake {
+    if !live {
+        RootWake::None
+    } else if everywhere {
+        RootWake::Everywhere
+    } else if root_active {
+        RootWake::Root
+    } else if root_local {
+        RootWake::Main
+    } else {
+        RootWake::None
+    }
+}
+
 /// The driver of a region: after the region is laid out it asks for the region's next frame if something in it
 /// moves. A region that does not move is not asked for, and its previous frame is reused.
 pub fn region_driver() -> AnyElement {
     canvas(
         |_, _, _| (),
-        |_, _, window, _| {
+        |_, _, window, cx| {
             let view = window.current_view();
             let want = with(|motion| {
-                let want = motion.active_views.contains(&view) && motion.frozen.is_none();
+                let want = motion.wants_frame(view) && motion.frozen.is_none();
                 if want {
                     motion.requested += 1;
                 }
                 want
             });
             if want {
-                window.request_animation_frame();
+                paced(window, cx, move |cx| cx.notify(view));
             }
         },
     )
@@ -2297,6 +2453,16 @@ pub(crate) async fn step(
             root.update(cx, |root, cx| root.show_app_toast("Copied!", cx));
             "motion toast: show".to_owned()
         }
+        // The size of the selected text, never the text: `selection: <chars> chars, <lines> lines`.
+        ["selection"] => {
+            let text = root.update(cx, |root, _| root.selected_text());
+            let lines = if text.is_empty() {
+                0
+            } else {
+                text.lines().count()
+            };
+            format!("selection: {} chars, {lines} lines", text.chars().count())
+        }
         ["toast", "hide"] => {
             root.update(cx, |root, cx| {
                 root.app_toast = None;
@@ -2416,10 +2582,11 @@ fn open_dialog(
                 waveform: None,
                 ..dc_state::Attachment::default()
             };
-            root.texts.insert(
-                super::files::text_key(&attachment),
-                "first line of the file\nsecond line of the file".to_owned(),
-            );
+            let text = (1..=60)
+                .map(|line| format!("line {line} of the file, long enough to select across words"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            root.texts.insert(super::files::text_key(&attachment), text);
             root.file_expanded = Some(attachment);
             "dialog: file expanded".to_owned()
         }

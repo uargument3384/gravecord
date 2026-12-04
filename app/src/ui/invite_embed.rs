@@ -161,6 +161,7 @@ impl Root {
             cx.notify();
             return true;
         }
+        self.onboarding_invite_accepted(code, &report["body"]);
         if let Some(settings) = pending
             && let Some(gid) = report["body"]["guild"]["id"]
                 .as_str()

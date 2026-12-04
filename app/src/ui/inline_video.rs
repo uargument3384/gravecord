@@ -460,6 +460,27 @@ impl Cache {
         retired
     }
 
+    /// The views the playing clips were drawn in, each once; `None` when one of them was drawn where no view was
+    /// known (the whole window is redrawn then).
+    fn playing_views(&self) -> Option<Vec<EntityId>> {
+        let mut views = Vec::new();
+        for entry in self.entries.values() {
+            if entry.clip.is_some() && entry.clock.playing {
+                let view = entry.view?;
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+            }
+        }
+        Some(views)
+    }
+
+    /// The view the clip `key` was last drawn in: `None` for a clip no longer kept, `Some(None)` when no view was
+    /// known.
+    fn view_of(&self, key: &str) -> Option<Option<EntityId>> {
+        self.entries.get(key).map(|entry| entry.view)
+    }
+
     fn frame(&mut self, key: &str) -> Option<PaintedFrame> {
         let entry = self.entries.get_mut(key)?;
         let clip = entry.clip.as_ref()?;
@@ -528,11 +549,20 @@ impl Root {
                     .spawn(async move { crate::video_clip::decode(&bytes, size) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    let retired = this.inline_videos.borrow_mut().decoded(&key, decoded);
+                    let (retired, view) = {
+                        let mut cache = this.inline_videos.borrow_mut();
+                        let retired = cache.decoded(&key, decoded);
+                        (retired, cache.view_of(&key))
+                    };
                     for image in retired {
                         cx.drop_image(image, None);
                     }
-                    cx.notify();
+                    // Only the view the clip is drawn in shows its first frame.
+                    match view {
+                        Some(Some(view)) => super::regions::wake_views(cx, &[view]),
+                        Some(None) => cx.notify(),
+                        None => {}
+                    }
                 });
             })
             .detach();
@@ -562,7 +592,17 @@ impl Root {
                     let mut cache = this.inline_videos.borrow_mut();
                     if cache.generation == generation {
                         cache.deadline = None;
-                        cx.notify();
+                        // The next frame of each playing clip: the views they are drawn in, not the whole window
+                        // (a notify of the main view redraws every region, the message list with it).
+                        let views = cache.playing_views();
+                        drop(cache);
+                        match views {
+                            Some(views) if !views.is_empty() => {
+                                super::regions::wake_views(cx, &views)
+                            }
+                            Some(_) => {}
+                            None => cx.notify(),
+                        }
                     }
                 });
             })
@@ -662,6 +702,48 @@ impl Root {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The Quest Home hero's looping video (module 886328 `s4`), decoded at the box it fills: it plays while most
+    /// of it is in view in the focused window, as a GIFV does, and shows nothing (the still under it) otherwise.
+    pub(super) fn quests_hero_video(&self, url: &str, size: (f32, f32)) -> AnyElement {
+        let mut hash = std::hash::DefaultHasher::new();
+        url.hash(&mut hash);
+        let key = format!("{PREFIX}quests-hero:{:x}", hash.finish());
+        self.inline_videos.borrow_mut().register(
+            &key,
+            url,
+            (size.0.round() as u32, size.1.round() as u32),
+        );
+        let cache = self.inline_videos.clone();
+        canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, cx| {
+                let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                let visible_area =
+                    f32::from(visible.size.width).max(0.) * f32::from(visible.size.height).max(0.);
+                if area <= 0. || visible_area <= 0. {
+                    return;
+                }
+                {
+                    let mut cache = cache.borrow_mut();
+                    cache.seen.insert(key.clone(), visible_area / area >= 0.6);
+                    let epoch = cache.epoch;
+                    if let Some(entry) = cache.entries.get_mut(&key) {
+                        entry.epoch = epoch;
+                    }
+                }
+                if let Some((image, retired)) = cache.borrow_mut().frame(&key) {
+                    if let Some(retired) = retired {
+                        cx.drop_image(retired, Some(window));
+                    }
+                    let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
     }
 
     /// Silent looping GIFV layer for the media lightbox: always plays while open in the focused window
@@ -803,11 +885,10 @@ impl Root {
     }
 }
 
-/// The downloads and decoded clips this cache holds, for the perf harness.
-#[cfg(feature = "capture")]
+/// The downloads and decoded clips this cache holds, for the memory report and the perf harness.
 impl Cache {
-    pub(super) fn perf_size(&self) -> crate::perf::Size {
-        let mut size = crate::perf::Size::default();
+    pub(super) fn perf_size(&self) -> crate::mem_size::Size {
+        let mut size = crate::mem_size::Size::default();
         size.add(
             self.entries.len(),
             self.encoded_used() + self.decoded_used(),
@@ -845,6 +926,34 @@ mod tests {
         cache.prepare(true, true);
         assert!(cache.entries["long"].clock.playing);
         assert!(cache.frame("long").is_some());
+    }
+
+    #[test]
+    fn a_clip_frame_wakes_only_the_views_its_playing_clips_are_drawn_in() {
+        let messages = EntityId::from(7u64);
+        let mut cache = Cache::default();
+        for key in ["a", "b", "paused"] {
+            cache.register(key, "https://example.com/clip.mp4", (2, 2));
+            cache.entries.get_mut(key).unwrap().view = Some(messages);
+            cache.decoded(key, Ok(clip()));
+            if key != "paused" {
+                cache.seen.insert(key.into(), true);
+            }
+        }
+        cache.prepare(true, true);
+        assert!(cache.entries["a"].clock.playing);
+        assert!(!cache.entries["paused"].clock.playing);
+        // Two clips in one view: that view once.
+        assert_eq!(cache.playing_views(), Some(vec![messages]));
+        assert_eq!(cache.view_of("a"), Some(Some(messages)));
+        assert_eq!(cache.view_of("gone"), None);
+        // A playing clip drawn where no view was known: the whole window.
+        cache.entries.get_mut("b").unwrap().view = None;
+        assert_eq!(cache.playing_views(), None);
+        // Nothing playing: nothing to wake.
+        let mut idle = Cache::default();
+        idle.register("c", "https://example.com/clip.mp4", (2, 2));
+        assert_eq!(idle.playing_views(), Some(Vec::new()));
     }
 
     #[test]

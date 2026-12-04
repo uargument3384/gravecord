@@ -1410,8 +1410,11 @@ impl Root {
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.token("--text-subtle").into();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let current =
+        let mut current =
             self.live_activity_cards(id, super::live_activity::Surface::Modal, strong, subtle, cx);
+        if let Some(stream) = self.profile_voice_card(id, palette, true, cx) {
+            current.insert(0, stream);
+        }
         let entries: Vec<Value> = outbox
             .and_then(|outbox| outbox["entries"].as_array())
             .cloned()

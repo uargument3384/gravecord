@@ -1,7 +1,7 @@
 //! Home: the DM sidebar, the friends panel and direct messages. Geometry is from `design/dom/home/friends-darker-cozy.json`.
 
 use super::tooltip::{Body, Side, Tip};
-use super::{Root, avatar_source, color, icon, motion};
+use super::{Root, color, icon, motion};
 use crate::parity::Parity;
 use dc_state::{Id, PrivateChannel};
 use gpui::{
@@ -55,11 +55,88 @@ impl gpui::Asset for RailIcon {
 
 thread_local! {
     static HOME_SIDEBAR_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    /// The conversations whose rows end the home sidebar's list, in the order they were last drawn.
+    static HOME_DM_ROWS: std::cell::RefCell<Vec<Id>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The scroll handle of the home sidebar's list, shared with the code that asks which DM rows are in view.
 pub(super) fn home_sidebar_scroll() -> gpui::ScrollHandle {
     HOME_SIDEBAR_SCROLL.with(Clone::clone)
+}
+
+/// The rows of the DM list in `ids` that are far from view, each with the height it took when last laid out.
+///
+/// A row is far when both its own last place and the last place of the slot it now takes lie more than a viewport
+/// above or below the visible part of the list. Such rows are drawn as empty boxes of the same height, so the list
+/// keeps its height and scroll position while a long list builds only the rows near the view.
+fn far_dm_rows(ids: &[Id]) -> std::collections::HashMap<Id, gpui::Pixels> {
+    let previous = HOME_DM_ROWS.with(|rows| rows.replace(ids.to_vec()));
+    let scroll = home_sidebar_scroll();
+    let viewport = scroll.bounds();
+    let count = scroll.children_count();
+    // The rows are the children before the list's bottom padding.
+    if previous.is_empty() || count < previous.len() + 1 || viewport.size.height <= px(1.) {
+        return std::collections::HashMap::new();
+    }
+    let start = count - 1 - previous.len();
+    let slots: Vec<gpui::Bounds<gpui::Pixels>> = (0..previous.len())
+        .filter_map(|index| scroll.bounds_for_item(start + index))
+        .collect();
+    if slots.len() != previous.len() {
+        return std::collections::HashMap::new();
+    }
+    far_rows(
+        &previous,
+        &slots,
+        ids,
+        viewport.top() - scroll.offset().y,
+        viewport.size.height,
+    )
+}
+
+/// [`far_dm_rows`] once the last layout is known: `previous` rows were laid out at `slots` (unscrolled), and the
+/// visible part of the list starts at `top` and is `height` tall.
+fn far_rows(
+    previous: &[Id],
+    slots: &[gpui::Bounds<gpui::Pixels>],
+    ids: &[Id],
+    top: gpui::Pixels,
+    height: gpui::Pixels,
+) -> std::collections::HashMap<Id, gpui::Pixels> {
+    let near = |bounds: &gpui::Bounds<gpui::Pixels>| {
+        bounds.bottom() >= top - height && bounds.top() <= top + height + height
+    };
+    let last: std::collections::HashMap<Id, &gpui::Bounds<gpui::Pixels>> =
+        previous.iter().copied().zip(slots).collect();
+    let mut far = std::collections::HashMap::new();
+    for (index, id) in ids.iter().enumerate() {
+        let Some(own) = last.get(id) else {
+            continue;
+        };
+        let slot_near = slots.get(index).is_none_or(near);
+        if !slot_near && !near(own) {
+            far.insert(*id, own.size.height);
+        }
+    }
+    far
+}
+
+/// An empty stand-in for a DM row far from view. Should it come into view before the list is drawn again (a jump
+/// that moves the list without drawing it), it asks for the list to be drawn again at once.
+fn far_dm_row(height: gpui::Pixels) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = home_sidebar_scroll().bounds();
+            if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom() {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(height)
+    .into_any_element()
 }
 
 impl Root {
@@ -120,6 +197,7 @@ impl Root {
         self.selection.borrow_mut().clear_all();
         self.note_activity();
         self.unread_from = None;
+        self.clear_navigation_overlays();
         if let Some(channel) = channel {
             self.remember_channel(channel);
         }
@@ -285,11 +363,9 @@ impl Root {
                         })
                         .bg(color("--interactive-background-selected"))
                     })
-                    // `.interactive_zln_tS:hover` and `:active` (834050).
-                    .when(!selected, |this| {
-                        this.hover(|style| style.bg(color("--interactive-background-hover")))
-                            .active(|style| style.bg(color("--interactive-background-selected")))
-                    })
+                    // `.interactive_zln_tS:hover` and `:active` (834050) override `.interactiveSelected_zln_tS`.
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .active(|style| style.bg(color("--interactive-background-selected")))
                     .child(icon(name, 20., tint))
                     .child(
                         div()
@@ -365,7 +441,6 @@ impl Root {
             .as_ref()
             .is_some_and(|open| open.target == super::context_menu::Target::Dm(id));
         let row_selected = selected || context_menu_open;
-        let avatar = self.images.get(&avatar_source(&recipient).0).cloned();
         // Module 935154: a Twitch or YouTube stream shows as the streaming status.
         let status = self.display_status(recipient.id, None);
         let look = row_look_with_menu(
@@ -471,42 +546,42 @@ impl Root {
                         .gap(px(12.))
                         .text_color(color(tint))
                         // `.interactive_zln_tS:hover`, `:active` and `.interactiveSelected_zln_tS` (834050; `s || eo` in
-                        // 181254): a pressed or menu-open row looks like the selected one.
+                        // 181254): hover overrides the selected fill and active restores it.
                         .when(row_selected, |this| {
                             this.bg(color("--interactive-background-selected"))
                         })
-                        .when(!row_selected, |this| {
-                            this.hover(|style| style.bg(color("--interactive-background-hover")))
-                                .active(|style| {
-                                    style.bg(color("--interactive-background-selected"))
-                                })
-                        })
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
+                        .active(|style| style.bg(color("--interactive-background-selected")))
                         .child(
                             div()
                                 .relative()
                                 .size(px(32.))
                                 // `.muted_TBNqol .avatar_TBNqol`.
                                 .when(look.dimmed, |avatar| avatar.opacity(0.3))
-                                .children(self.live_avatar(&recipient, 32., hovered, cx).or_else(
-                                    || {
-                                        if avatar.is_none() {
-                                            let (k, u) = super::avatar_source(&recipient);
-                                            self.want_image(k, u, cx);
-                                        }
-                                        avatar.map(|image| {
-                                            img(image)
-                                                .size(px(32.))
-                                                .rounded_full()
-                                                .into_any_element()
-                                        })
-                                    },
-                                ))
-                                // `r.isSystemUser() || (n = ...)`: the system account's avatar has no status.
-                                .when(!system || typing, |this| {
-                                    this.child(super::typing_avatar::status_corner(
-                                        &status,
+                                .child(self.decorated_avatar_custom(
+                                    &recipient,
+                                    super::member_avatars::AvatarOptions {
+                                        guild: None,
+                                        status: if system && !typing {
+                                            super::member_avatars::HIDDEN_STATUS
+                                        } else {
+                                            &status
+                                        },
+                                        size: super::member_avatars::Size::Member,
+                                        probe: false,
+                                        hovered: hovered || row_selected,
+                                        only_animate_decoration_on_hover: true,
                                         typing,
-                                        "--background-base-lowest",
+                                        avatar_override: None,
+                                        decoration_override: None,
+                                        speaking_ring: None,
+                                        tile_scope: "dm-row",
+                                    },
+                                    cx,
+                                ))
+                                .when(typing, |this| {
+                                    this.child(super::typing_avatar::typing_pill_overlay(
+                                        &status,
                                         32.,
                                         motion::key(&("dm-row-avatar", id)),
                                         super::typing_avatar::css_dots(&self.stores.experiments),
@@ -830,12 +905,23 @@ impl Root {
                 }
             }
         }
-        let rows: Vec<AnyElement> = listed
+        // Only conversations that have a row (a group, or a DM whose recipient is known).
+        let listed: Vec<_> = listed
             .into_iter()
             .filter(|channel| {
-                !dm_collapsed && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+                !dm_collapsed
+                    && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+                    && (channel.kind == 3 || self.stores.dm_recipient(channel).is_some())
             })
-            .filter_map(|channel| self.dm_row(channel, cx))
+            .collect();
+        let ids: Vec<Id> = listed.iter().map(|channel| channel.id).collect();
+        let far = far_dm_rows(&ids);
+        let rows: Vec<AnyElement> = listed
+            .into_iter()
+            .filter_map(|channel| match far.get(&channel.id) {
+                Some(height) => Some(far_dm_row(*height)),
+                None => self.dm_row(channel, cx),
+            })
             .collect();
         div()
             .parity("sidebar")
@@ -959,7 +1045,12 @@ impl Root {
                                     .home_link(
                                         "nitro",
                                         "home_nitro",
-                                        dc_intl::tr("Nitro"),
+                                        // "Nitro Home" on full Nitro (`YE(user, TIER_2)`, an exact match).
+                                        if self.premium() == dc_state::premium::PremiumType::Nitro {
+                                            dc_intl::t("4gwVVn")
+                                        } else {
+                                            dc_intl::t("Ipxkog")
+                                        },
                                         nitro_selected,
                                     )
                                     .cursor_pointer()
@@ -1107,10 +1198,11 @@ impl Root {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| this.open_shop(cx)))
                                         .relative()
-                                        // The NEW pill is gone once the page is open (the Shop capture has none).
-                                        .when(
-                                            !shop_selected && !quests_selected,
-                                            |row| {
+                                        // `fN` of module 596339: the marketing's badge, until the Shop is
+                                        // selected or its version is dismissed (module 352373).
+                                        .when_some(
+                                            self.shop_button_badge(),
+                                            |row, label| {
                                                 row.child(
                                                     div()
                                                         .parity("shop-new-badge")
@@ -1130,7 +1222,7 @@ impl Root {
                                                         .text_color(color(
                                                             "--badge-expressive-text",
                                                         ))
-                                                        .child(dc_intl::tr("NEW")),
+                                                        .child(label),
                                                 )
                                             },
                                         )
@@ -1325,7 +1417,7 @@ impl Root {
             .w_full()
             .min_w(px(0.))
             .h_full()
-            .pt(px(1.))
+            .child(super::settings::client_theme::frame_border_row(super::settings::client_theme::BorderOver::Chat))
             .child(self.friends_header(cx))
             .child(
                 div()
@@ -1544,6 +1636,48 @@ mod tests {
         DM_BOLD_FONT_OPACITY, DmRightAccessory, dm_name_display, dm_right_accessory,
         rail_icon_crop, row_look, row_look_with_menu,
     };
+
+    /// `count` rows of 44px from y 0.
+    fn column(count: u64) -> (Vec<dc_state::Id>, Vec<gpui::Bounds<gpui::Pixels>>) {
+        let ids = (0..count).collect();
+        let slots = (0..count)
+            .map(|index| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(index as f32 * 44.)),
+                    gpui::size(gpui::px(300.), gpui::px(44.)),
+                )
+            })
+            .collect();
+        (ids, slots)
+    }
+
+    #[test]
+    fn only_rows_a_viewport_away_from_view_are_left_out() {
+        let (ids, slots) = column(100);
+        // Scrolled to 2200 (row 50, showing 2200..2640): rows touching 1760..3080, a view above and below, stay.
+        let far = super::far_rows(&ids, &slots, &ids, gpui::px(2200.), gpui::px(440.));
+        assert!(!far.contains_key(&50));
+        assert!(!far.contains_key(&40), "a view above is kept");
+        assert!(!far.contains_key(&70), "a view below is kept");
+        assert!(far.contains_key(&38));
+        assert!(far.contains_key(&71));
+        assert_eq!(far.get(&0), Some(&gpui::px(44.)));
+        assert_eq!(far.len(), 100 - (70 - 39 + 1));
+    }
+
+    #[test]
+    fn a_row_that_moves_into_view_is_built() {
+        let (previous, slots) = column(100);
+        // Row 99 got a message and moved to the top while the list shows its top: it is built where it now is,
+        // and a row never measured before is built too.
+        let mut ids: Vec<dc_state::Id> = vec![99];
+        ids.extend(0..99);
+        ids.insert(1, 500);
+        let far = super::far_rows(&previous, &slots, &ids, gpui::px(0.), gpui::px(440.));
+        assert!(!far.contains_key(&99));
+        assert!(!far.contains_key(&500));
+        assert!(far.contains_key(&60));
+    }
 
     #[test]
     fn dm_right_accessory_matches_hover_blocked_ignored_pinned_precedence() {

@@ -6,6 +6,7 @@
 //! behind Manage.
 
 use super::{Root, color, icon};
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
 use serde_json::Value;
@@ -311,7 +312,7 @@ impl Root {
                                 .flex_none()
                                 .rounded_full()
                                 .overflow_hidden()
-                                .bg(color("--background-surface-high"))
+                                .bg(solid("--background-surface-high"))
                                 .children(
                                     picture
                                         .map(|picture| img(picture).size(px(48.)).rounded_full()),
@@ -479,7 +480,7 @@ impl Root {
                             .flex_none()
                             .rounded_full()
                             .overflow_hidden()
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .children(
                                 picture
                                     .clone()
@@ -555,7 +556,7 @@ impl Root {
                         .flex_none()
                         .rounded_full()
                         .overflow_hidden()
-                        .bg(color("--background-surface-high"))
+                        .bg(solid("--background-surface-high"))
                         .children(
                             picture
                                 .clone()

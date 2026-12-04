@@ -54,6 +54,9 @@ pub(crate) struct Gifs {
     /// The last search whose answer arrived: its tiles stay while the next query is on its way
     /// (`GIF_PICKER_QUERY_SUCCESS` sets the items; `GIF_PICKER_QUERY` keeps them).
     pub shown_search: Option<String>,
+    /// The pictures the panel drew in its last render (the view open now): kept in memory while the GIF tab is open
+    /// (`memory_trim`).
+    pub shown: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 /// The filter of module 649529 for the Favorites view: the query lower-cased without `-`, `_` and spaces, found in
@@ -220,6 +223,33 @@ pub(crate) fn no_results_key(
     }
 }
 
+/// The tiles to ask for this frame, given each tile's place when its picture is missing (`None`: it has it): those in
+/// or within `LOAD_AHEAD` views of the list's view, the ones in view first, then by distance from it.
+fn request_order(tiles: &[Option<(f32, f32)>], scroll_top: f32, view: f32) -> Vec<usize> {
+    // Before the list's first frame its view is not measured: as `tile_near_view`, a panel's height.
+    let view = if view > 0. { view } else { 400. };
+    let distance = |top: f32, height: f32| {
+        if top + height < scroll_top {
+            scroll_top - (top + height)
+        } else if top > scroll_top + view {
+            top - (scroll_top + view)
+        } else {
+            0.
+        }
+    };
+    let mut near: Vec<(usize, f32)> = tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tile)| {
+            let (top, height) = (*tile)?;
+            tile_near_view(top, height, scroll_top, view).then(|| (index, distance(top, height)))
+        })
+        .collect();
+    // A stable sort: tiles as far from the view keep the list's order.
+    near.sort_by(|a, b| a.1.total_cmp(&b.1));
+    near.into_iter().map(|(index, _)| index).collect()
+}
+
 /// Whether a tile `top`..`top + height` of the list is in its view or within `LOAD_AHEAD` views of it, with the list
 /// scrolled to `scroll_top` and `view` tall (before the first frame, when the view is not known yet, 400).
 pub(crate) fn tile_near_view(top: f32, height: f32, scroll_top: f32, view: f32) -> bool {
@@ -244,6 +274,15 @@ pub(crate) fn masonry(gifs: &[Gif], count: usize, width: f32) -> Vec<(usize, f32
 
 impl Root {
     pub(super) fn ensure_gifs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gifs) = self.gifs.as_mut() {
+            gifs.view = GifView::Categories;
+            gifs.search_edits += 1;
+            gifs.shown_search = None;
+            gifs.results_scroll = gpui::ScrollHandle::new();
+            gifs.search.update(cx, |editor, _| editor.set_text(""));
+            gifs.favorites_search
+                .update(cx, |editor, _| editor.set_text(""));
+        }
         if self.gifs.is_none() {
             let search = cx.new(|cx| {
                 let mut editor = Editor::new(editor_style(), cx);
@@ -302,6 +341,7 @@ impl Root {
                 results_scroll: gpui::ScrollHandle::new(),
                 search_edits: 0,
                 shown_search: None,
+                shown: Default::default(),
             });
         }
         if !self.fetched.contains_key(TRENDING_KEY) {
@@ -947,6 +987,9 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        if let Some((key, _)) = &picture {
+            self.note_gif_shown(key);
+        }
         let (_, tile_width) = self.gif_grid();
         div()
             .id(SharedString::from(id))
@@ -1256,13 +1299,25 @@ impl Root {
             )
         });
 
+        // The missing pictures are asked for in view first, then outward: the lane serves them in that order.
+        let missing: Vec<Option<(f32, f32)>> = list
+            .iter()
+            .zip(&placed)
+            .map(|(gif, (_, top, height))| {
+                (!self.images.contains_key(&format!("gif:{}", gif.id))).then_some((*top, *height))
+            })
+            .collect();
+        for index in request_order(&missing, scroll_top, view_height) {
+            let gif = &list[index];
+            self.want_image(format!("gif:{}", gif.id), runtime_gif_url(&gif.picture), cx);
+        }
         let tiles: Vec<AnyElement> = list
             .iter()
             .zip(placed)
             .map(|(gif, (column, top, height))| {
                 let picture = self.images.get(&format!("gif:{}", gif.id)).cloned();
-                if picture.is_none() && tile_near_view(top, height, scroll_top, view_height) {
-                    self.want_image(format!("gif:{}", gif.id), runtime_gif_url(&gif.picture), cx);
+                if picture.is_some() {
+                    self.note_gif_shown(&format!("gif:{}", gif.id));
                 }
                 let art = picture.map(|image| {
                     self.gif_art(
@@ -1435,11 +1490,19 @@ impl Root {
             .into_any_element()
     }
 
+    /// Records that the panel drew the picture `key` this render.
+    fn note_gif_shown(&self, key: &str) {
+        if let Some(gifs) = self.gifs.as_ref() {
+            gifs.shown.borrow_mut().insert(key.to_owned());
+        }
+    }
+
     /// `container_rfDq2B`: the header (search, or a back arrow and the view's title) over the tiles.
     pub(super) fn gif_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(gifs) = self.gifs.as_ref() else {
             return div().into_any_element();
         };
+        gifs.shown.borrow_mut().clear();
         let view = gifs.view.clone();
         let search = gifs.search.clone();
         let favorites_search = gifs.favorites_search.clone();
@@ -1569,13 +1632,17 @@ impl Root {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .child(header)
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .bg(color("--background-base-lower"))
+                    .bg(super::settings::client_theme::solid(
+                        "--background-base-lower",
+                    ))
                     .child(content),
             )
             .into_any_element()
@@ -1681,6 +1748,22 @@ mod tests {
         assert_eq!(placed[2].0, 0);
         assert!((placed[0].2 - 133.).abs() < 0.1);
         assert!((placed[2].1 - 145.).abs() < 0.1);
+    }
+
+    #[test]
+    fn missing_tiles_in_view_are_asked_for_first_then_outward() {
+        // A view of 400 from 1000: one view above and below are loaded ahead.
+        let tiles = [
+            Some((0., 100.)),    // far above: not asked
+            Some((700., 200.)),  // 100 above the view
+            Some((1500., 200.)), // 100 below the view
+            Some((1100., 200.)), // in view
+            None,                // in view, already here
+            Some((1300., 200.)), // in view, past its bottom edge
+            Some((1900., 100.)), // 500 below the view: not asked
+        ];
+        assert_eq!(request_order(&tiles, 1000., 400.), vec![3, 5, 1, 2]);
+        assert!(request_order(&[None, None], 0., 400.).is_empty());
     }
 
     #[test]

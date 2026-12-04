@@ -474,13 +474,7 @@ impl Cache {
             )
     }
 
-    /// Whether the tile has a picture to draw (its poster or a frame).
-    #[cfg(feature = "capture")]
-    pub(super) fn has_frame(&self, key: &str) -> bool {
-        self.frame(key).is_some()
-    }
-
-    fn decoded_used(&self) -> usize {
+    pub(super) fn decoded_used(&self) -> usize {
         self.entries.values().map(Tile::bytes).sum()
     }
 
@@ -593,28 +587,51 @@ impl Cache {
             }
         });
         let mut decoding = self.entries.values().filter(|tile| tile.decoding).count();
-        let mut used = self.decoded_used();
         let mut keys: Vec<String> = self.entries.keys().cloned().collect();
         // Older keys first is as good as any order; sorting keeps the budget's choice stable from frame to frame.
         keys.sort();
+        for key in &keys {
+            if self.visible.get(key) == Some(&true) {
+                continue;
+            }
+            // Off screen: nothing stays decoded, and a picture that failed to decode is tried again when it returns.
+            let tile = self.entries.get_mut(key).expect("listed");
+            tile.playing_now = false;
+            Self::stop(tile, &mut work.retired);
+            work.retired.extend(tile.poster.take());
+            if tile.decoding {
+                tile.generation = tile.generation.wrapping_add(1);
+                tile.decoding = false;
+            }
+            tile.failed = false;
+            tile.clock = Playback::default();
+        }
+        let mut used = self.decoded_used();
+        // Posters come before playing: a tile on screen without one is an empty box. The posters this frame can start
+        // are kept room for, and tiles that play give their frames back when that room is not there.
+        let mut pending = self.poster_room(&keys, DECODING.saturating_sub(decoding));
+        if used + pending > TOTAL_DECODED {
+            for key in &keys {
+                if used + pending <= TOTAL_DECODED {
+                    break;
+                }
+                if self.visible.get(key) != Some(&true) {
+                    continue;
+                }
+                let tile = self.entries.get_mut(key).expect("listed");
+                if tile.is_playing() || tile.ended {
+                    used -= tile.bytes();
+                    Self::stop(tile, &mut work.retired);
+                    used += tile.bytes();
+                }
+            }
+        }
         let mut shortest: Option<Duration> = None;
         for key in keys {
             let visible = self.visible.get(&key) == Some(&true);
             let tile = self.entries.get_mut(&key).expect("listed");
             tile.playing_now = false;
-            if !visible {
-                // Off screen: nothing stays decoded.
-                used -= tile.bytes();
-                Self::stop(tile, &mut work.retired);
-                work.retired.extend(tile.poster.take());
-                if tile.decoding {
-                    tile.generation = tile.generation.wrapping_add(1);
-                    tile.decoding = false;
-                }
-                tile.clock = Playback::default();
-                continue;
-            }
-            if tile.failed {
+            if !visible || tile.failed {
                 continue;
             }
             if tile.poster.is_none() && !tile.decoding {
@@ -622,6 +639,7 @@ impl Cache {
                     tile.decoding = true;
                     decoding += 1;
                     used += tile.frame_bytes();
+                    pending = pending.saturating_sub(tile.frame_bytes());
                     work.posters.push((
                         key.clone(),
                         tile.image.clone(),
@@ -675,7 +693,7 @@ impl Cache {
             }
             if tile.stream.is_none() && !tile.ended {
                 let more = (AHEAD + 2) * tile.frame_bytes();
-                if used + more > TOTAL_DECODED {
+                if used + more + pending > TOTAL_DECODED {
                     // No room: the poster stays until a tile leaves the screen.
                     continue;
                 }
@@ -836,6 +854,18 @@ impl Cache {
         work
     }
 
+    /// The room the posters about to start need: the first `slots` tiles on screen (in `keys` order) without a
+    /// poster or a decode on its way.
+    fn poster_room(&self, keys: &[String], slots: usize) -> usize {
+        keys.iter()
+            .filter(|key| self.visible.get(*key) == Some(&true))
+            .filter_map(|key| self.entries.get(key))
+            .filter(|tile| !tile.failed && tile.poster.is_none() && !tile.decoding)
+            .take(slots)
+            .map(Tile::frame_bytes)
+            .sum()
+    }
+
     fn poster_decoded(
         &mut self,
         key: &str,
@@ -862,6 +892,7 @@ impl Cache {
         tile.frame.clone().or_else(|| tile.poster.clone())
     }
 
+    /// Whether the tile has a picture to draw (its poster or a frame).
     pub(super) fn has_frame(&self, key: &str) -> bool {
         self.frame(key).is_some()
     }
@@ -1633,6 +1664,78 @@ mod tests {
         cache.seen.insert("friends".to_owned(), true);
         let _ = step(&mut cache, true, Instant::now());
         assert_eq!(cache.playing_views(), Some(vec![friends_view]));
+    }
+
+    #[test]
+    fn a_tile_on_screen_gets_its_poster_before_others_keep_playing() {
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            gif(2, 10, Some(0)),
+        ));
+        let size = (1024, 1024);
+        let mut cache = Cache::default();
+        let mut senders = Vec::new();
+        // Three tiles already play and hold more than the budget between them.
+        for key in ["a", "b", "c"] {
+            cache.register(key, &image, size, true, None, true);
+            cache.seen.insert(key.to_owned(), true);
+            let (sender, frames) = sync_channel(AHEAD);
+            senders.push(sender);
+            let tile = cache.entries.get_mut(key).unwrap();
+            tile.poster = Some(render_image(RgbaImage::new(1, 1)));
+            tile.stream = Some(Stream {
+                frames,
+                due: None,
+                shown: 0,
+                recording: None,
+                recorded_bytes: 0,
+                shortest: Duration::MAX,
+            });
+        }
+        assert!(cache.decoded_used() > TOTAL_DECODED);
+        // A fourth scrolls into view: it gets its poster, and a playing tile gives its frames back for it.
+        cache.register("z", &image, size, true, None, true);
+        cache.seen.insert("z".to_owned(), true);
+        for key in ["a", "b", "c"] {
+            cache.register(key, &image, size, true, None, true);
+            cache.seen.insert(key.to_owned(), true);
+        }
+        let work = cache.prepare(true, Instant::now(), &mut |_| {});
+        assert_eq!(work.posters.len(), 1);
+        assert_eq!(work.posters[0].0, "z");
+        let playing = ["a", "b", "c"]
+            .iter()
+            .filter(|key| cache.entries[**key].stream.is_some())
+            .count();
+        assert_eq!(playing, 2);
+        // The stopped tile keeps its poster.
+        assert!(
+            ["a", "b", "c"]
+                .iter()
+                .all(|key| cache.entries[*key].poster.is_some())
+        );
+        assert!(cache.decoded_used() <= TOTAL_DECODED);
+    }
+
+    #[test]
+    fn a_tile_that_failed_to_decode_tries_again_when_it_comes_back() {
+        let image = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Gif,
+            gif(2, 10, Some(0)),
+        ));
+        let mut cache = Cache::default();
+        seen(&mut cache, "a", &image, true);
+        let work = step(&mut cache, true, Instant::now());
+        cache.poster_decoded("a", work.posters[0].5, None);
+        // On screen and failed: not asked again every frame.
+        seen(&mut cache, "a", &image, true);
+        assert!(step(&mut cache, true, Instant::now()).posters.is_empty());
+        // Scrolled away and back (or the picker closed and opened): decoded again.
+        cache.register("a", &image, (2, 2), true, None, true);
+        step(&mut cache, true, Instant::now());
+        assert!(!cache.entries["a"].failed);
+        seen(&mut cache, "a", &image, true);
+        assert_eq!(step(&mut cache, true, Instant::now()).posters.len(), 1);
     }
 
     #[test]

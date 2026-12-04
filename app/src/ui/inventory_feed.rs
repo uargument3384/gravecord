@@ -550,6 +550,8 @@ impl Root {
             .into_iter()
             .cloned()
             .collect();
+        let mut presence_app_ids = Vec::new();
+        let mut game_ids = Vec::new();
         for entry in visible_entries {
             if let Some(user) = self.stores.users.get(&entry.author).cloned() {
                 let (key, url) = self.guild_avatar_source(&user);
@@ -559,29 +561,18 @@ impl Root {
                 .as_str()
                 .filter(|id| id.parse::<u64>().is_ok())
             {
-                let key = format!("presence-app:{app}");
-                // A failed lookup left its placeholder; once it is due again the placeholder goes.
-                if self.retry_failed_fetch(&key) {
-                    self.fetched.remove(&key);
+                presence_app_ids.push(app.to_owned());
+                // 322789: a game card's title opens the game's profile when its record allows it.
+                if entry.kind == 1 {
+                    game_ids.push(app.to_owned());
                 }
-                if !self.fetched.contains_key(&key) {
-                    self.fetched.insert(key.clone(), Value::Null);
-                    let _ = self.requests.send(Request::Fetch {
-                        key,
-                        route: format!("/applications/public?application_ids={app}"),
-                    });
-                }
-            }
-            // 322789: a game card's title opens the game's profile when its record allows it.
-            if entry.kind == 1
-                && let Some(app) = entry.extra["application_id"].as_str()
-            {
-                self.request_game_record(app);
             }
             if let Some(url) = entry.extra["media"]["image_url"].as_str() {
                 self.request_image(url.to_owned(), url.to_owned());
             }
         }
+        self.request_presence_apps_batch(&presence_app_ids);
+        self.request_game_records_batch(&game_ids);
         if !members.is_empty() {
             let _ = self.requests.send(Request::GuildMembers {
                 guilds: vec![guild_id],

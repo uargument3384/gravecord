@@ -62,7 +62,9 @@ impl Root {
     fn channel_settings_target(&self) -> Option<(Id, Id, Option<Id>)> {
         let guild = self.guild?;
         // A forum post open beside its forum: the header (and its bell, module 187360) is still the forum's.
-        if let Some(forum) = self.open_post_forum() {
+        if self.forum_post_in_split_viewport()
+            && let Some(forum) = self.open_post_forum()
+        {
             let forum = self
                 .current_guild()?
                 .channels
@@ -149,15 +151,71 @@ impl Root {
             })
     }
 
+    fn thread_with_guild(&self, id: Id) -> Option<(Id, dc_state::Thread)> {
+        let guild = self.guild_of_channel(id).or(self.guild)?;
+        let thread = self
+            .stores
+            .guild(guild)?
+            .threads
+            .iter()
+            .find(|known| known.id == id)
+            .cloned()?;
+        Some((guild, thread))
+    }
+
+    pub(super) fn thread_bell_slashed(&self, id: Id) -> bool {
+        let Some((guild, thread)) = self.thread_with_guild(id) else {
+            return false;
+        };
+        let Some(guild_ref) = self.stores.guild(guild) else {
+            return false;
+        };
+        let now = chrono::Utc::now();
+        thread.is_muted(now)
+            || dc_state::notifications::thread_level(&self.stores, guild_ref, &thread, now)
+                != dc_state::THREAD_ALL_MESSAGES
+    }
+
+    pub(super) fn toggle_thread_notify_menu(
+        &mut self,
+        thread_id: Id,
+        anchor: &'static str,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift {
+            if let Some((_, thread)) = self.thread_with_guild(thread_id) {
+                let muted = thread.is_muted(chrono::Utc::now());
+                self.patch_thread_settings(thread_id, json!({"muted": !muted}));
+            }
+            cx.notify();
+            return;
+        }
+        if self.notify_open && self.notify_anchor != Some(anchor) {
+            self.notify_anchor = Some(anchor);
+            self.notify_submenu = None;
+        } else {
+            self.notify_open = !self.notify_open;
+            self.notify_anchor = self.notify_open.then_some(anchor);
+            self.notify_submenu = None;
+        }
+        cx.notify();
+    }
+
     /// Module 187360's icon: `BellSlashIcon` when `isChannelMuted` or `resolvedMessageNotifications` is not
     /// ALL_MESSAGES.
     pub(super) fn channel_bell_slashed(&self) -> bool {
-        self.channel_settings_target()
-            .is_some_and(|(guild, channel, category)| {
-                let settings = &self.stores.guild_settings;
-                settings.channel_muted(guild, channel, chrono::Utc::now())
-                    || settings.resolved(guild, channel, category) != ALL_MESSAGES
-            })
+        if let Some((guild, channel, category)) = self.channel_settings_target() {
+            let settings = &self.stores.guild_settings;
+            return settings.channel_muted(guild, channel, chrono::Utc::now())
+                || settings.resolved(guild, channel, category) != ALL_MESSAGES;
+        }
+        if !self.forum_post_in_split_viewport()
+            && let Some(thread) = self.current_thread()
+        {
+            return self.thread_bell_slashed(thread.id);
+        }
+        false
     }
 
     /// Module 187360's shift-click: `updateChannelOverrideSettings({muted: !muted})`.
@@ -165,6 +223,11 @@ impl Root {
         if let Some((guild, channel, _)) = self.channel_settings_target() {
             let muted = self.channel_muted_now();
             self.patch_channel_override(guild, channel, json!({"muted": !muted}));
+        } else if !self.forum_post_in_split_viewport()
+            && let Some(thread) = self.current_thread()
+        {
+            let muted = thread.is_muted(chrono::Utc::now());
+            self.patch_thread_settings(thread.id, json!({"muted": !muted}));
         }
     }
 
@@ -234,16 +297,17 @@ impl Root {
         if !self.notify_open {
             return None;
         }
-        let thread = self
-            .channel
-            .filter(|_| self.open_post_forum().is_none())
-            .and_then(|channel| {
-                self.current_guild()?
-                    .threads
-                    .iter()
-                    .find(|known| known.id == channel)
-                    .cloned()
-            });
+        let thread = match self.notify_anchor {
+            Some("thread-side-notifications") => self
+                .thread_side
+                .as_ref()
+                .and_then(|side| self.thread_with_guild(side.thread))
+                .map(|(_, thread)| thread),
+            Some("forum-post-notifications") => self.current_thread(),
+            _ => self
+                .current_thread()
+                .filter(|_| !self.forum_post_in_split_viewport()),
+        };
         if let Some(thread) = thread {
             return self.thread_notify_menu(&thread, window, cx);
         }
@@ -365,15 +429,9 @@ impl Root {
                     .min_w(px(144.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(color("--border-subtle"))
+                    .border_color(color(super::settings::client_theme::menu_border()))
                     .bg(color("--background-surface-higher"))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .shadow(vec![super::shadow_high()])
                     .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                         let in_submenu = this
                             .tip_anchors
@@ -540,15 +598,9 @@ impl Root {
                     .min_w(px(144.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(color("--border-subtle"))
+                    .border_color(color(super::settings::client_theme::menu_border()))
                     .bg(color("--background-surface-higher"))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .shadow(vec![super::shadow_high()])
                     .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                         let in_submenu = this
                             .tip_anchors

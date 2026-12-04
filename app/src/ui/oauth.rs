@@ -938,6 +938,12 @@ impl Root {
                 }
                 if let Some(flow) = self.activities.oauth.as_mut() {
                     if step == "oauth-get" {
+                        let bot = body["body"]["bot"]["id"]
+                            .as_str()
+                            .and_then(|id| id.parse::<dc_state::Id>().ok());
+                        self.activities
+                            .bot_users
+                            .insert(flow.args.client_id.clone(), bot);
                         flow.get = Some(body["body"].clone());
                     } else {
                         flow.disclosures = Some(body["body"].clone());

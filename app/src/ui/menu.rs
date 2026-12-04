@@ -505,8 +505,10 @@ pub(super) struct MenuExtra {
     /// The confirmation of a bulk reaction removal, asked for by Remove All Reactions or by a row of Remove Reactions.
     pub reactions_confirm: Option<ReactionsConfirm>,
     /// A message the menu is for that need not be in the open channel: a search result (module 36544
-    /// `handleContextMenu` passes the result's own message and channel).
+    /// `handleContextMenu` passes the result's own message and channel) or a pinned message outside history.
     pub foreign: Option<Message>,
+    /// Whether the foreign menu originated from a search result (`FullSearchContext` applies only there).
+    pub from_search: bool,
 }
 
 /// What `ConfirmModal` of module 761304 (`eH.A.show`) is asked to remove: every reaction of the message, or those of
@@ -1668,6 +1670,8 @@ impl Root {
         // Not in the pinned client: FullSearchContext opens a result's channel first
         // (`plugin_hooks/full_search_context.rs`).
         if matches!(action, Action::Edit | Action::Reply) {
+            self.pins_open = None;
+            self.pins_loading_more = false;
             self.full_search_context_open(&found, cx);
         }
         match action {
@@ -2590,7 +2594,7 @@ impl Root {
                         .rounded(px(8.))
                         .bg(color("--background-surface-higher"))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -2726,7 +2730,7 @@ impl Root {
                 .w(px(width))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(color("--border-subtle"))
+                .border_color(color(super::settings::client_theme::menu_border()))
                 .bg(color("--background-surface-higher"))
                 .shadow(vec![super::shadow_high()])
                 .p(px(8.))
@@ -2947,6 +2951,33 @@ impl Root {
         (a.x - b.x).abs() <= px(8.) && (a.y - b.y).abs() <= px(8.)
     }
 
+    fn try_open_inline_mention_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        if let Some((hit_at, game_id)) = self.chat_extra.game_mention_hit.take()
+            && Self::hit_near(at, hit_at)
+        {
+            self.menu_hit = None;
+            self.open_context_menu(super::context_menu::Target::GameMention(game_id), hit_at, cx);
+            return true;
+        }
+        // A right press on a channel mention opens the mention's menu (module 223998) in place of the message's.
+        if let Some((hit_at, channel)) = self.chat_extra.mention_hit.take()
+            && Self::hit_near(at, hit_at)
+        {
+            self.menu_hit = None;
+            self.open_context_menu(super::context_menu::Target::ChannelMention(channel), hit_at, cx);
+            return true;
+        }
+        if let Some((hit_at, url, name)) = self.chat_extra.attachment_hit.take()
+            && Self::hit_near(at, hit_at)
+        {
+            self.menu_hit = None;
+            self.context.attachment_link = Some((url, name));
+            self.open_context_menu(super::context_menu::Target::AttachmentLink, hit_at, cx);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn open_menu(
         &mut self,
         anchor: Anchor,
@@ -2954,27 +2985,9 @@ impl Root {
         own: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some((at, game_id)) = self.chat_extra.game_mention_hit.take()
-            && matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at))
+        if let Anchor::Pointer(pointer) = anchor
+            && self.try_open_inline_mention_menu(pointer, cx)
         {
-            self.menu_hit = None;
-            self.open_context_menu(super::context_menu::Target::GameMention(game_id), at, cx);
-            return;
-        }
-        // A right press on a channel mention opens the mention's menu (module 223998) in place of the message's.
-        if let Some((at, channel)) = self.chat_extra.mention_hit.take()
-            && matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at))
-        {
-            self.menu_hit = None;
-            self.open_context_menu(super::context_menu::Target::ChannelMention(channel), at, cx);
-            return;
-        }
-        if let Some((at, url, name)) = self.chat_extra.attachment_hit.take()
-            && matches!(anchor, Anchor::Pointer(pointer) if Self::hit_near(pointer, at))
-        {
-            self.menu_hit = None;
-            self.context.attachment_link = Some((url, name));
-            self.open_context_menu(super::context_menu::Target::AttachmentLink, at, cx);
             return;
         }
         // The element under a right press recorded what it was before this handler ran; allow slight pointer jitter.
@@ -2984,6 +2997,7 @@ impl Root {
         self.menu_extra = MenuExtra {
             reactions_confirm: None,
             foreign: None,
+            from_search: false,
             hit,
             selection: if matches!(anchor, Anchor::Pointer(_)) {
                 self.selected_text()
@@ -3047,20 +3061,24 @@ impl Root {
         // Not in the pinned client: Quoter's Quote (`plugin_hooks/quoter.rs`).
         Self::quoter_items(&mut items, saved.empty);
         // Not in the pinned client: FullSearchContext's Copy Author ID (`plugin_hooks/full_search_context.rs`).
-        if self.menu_extra.foreign.is_some() {
+        if self.menu_extra.from_search {
             super::plugin_hooks::full_search_context_items(&mut items);
         }
         items
     }
 
-    /// A right press on a search result (module 36544 `handleContextMenu`): the result's menu (module 847342) for its
-    /// own message and channel, which need not be the open one, keeping any media/link pointer hit under it.
-    pub(super) fn open_search_result_menu(
+    /// Opens the message menu for a card rendered outside the timeline (Pinned Messages popout or Search Results),
+    /// honoring inline mention/link/media hits and capturing any active text selection.
+    pub(super) fn open_foreign_message_menu(
         &mut self,
         at: Point<Pixels>,
         message: Message,
+        from_search: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.try_open_inline_mention_menu(at, cx) {
+            return;
+        }
         let own = self
             .stores
             .current_user
@@ -3071,6 +3089,8 @@ impl Root {
             .menu_hit
             .take()
             .and_then(|(recorded_at, hit)| Self::hit_near(at, recorded_at).then_some(hit));
+        // Not in the pinned client: FullSearchContext opens the chat's full menu (`plugin_hooks/full_search_context.rs`).
+        let search = from_search && !super::plugin_hooks::full_search_context();
         self.close_all_context_menus();
         self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.menu_extra = MenuExtra {
@@ -3078,16 +3098,30 @@ impl Root {
             selection: self.selected_text(),
             reactions_confirm: None,
             foreign: Some(message),
+            from_search,
         };
         self.menu = Some(OpenMenu {
             anchor: Anchor::Pointer(at),
             message: id,
             own,
-            // Not in the pinned client: FullSearchContext opens the chat's full menu
-            // (`plugin_hooks/full_search_context.rs`).
-            search: !super::plugin_hooks::full_search_context(),
+            search,
         });
+        if !search {
+            self.request_quick_reaction_images();
+            self.request_reaction_images(id);
+        }
         cx.notify();
+    }
+
+    /// A right press on a search result (module 36544 `handleContextMenu`): the result's menu (module 847342) for its
+    /// own message and channel, which need not be the open one, keeping any media/link pointer hit under it.
+    pub(super) fn open_search_result_menu(
+        &mut self,
+        at: Point<Pixels>,
+        message: Message,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_foreign_message_menu(at, message, true, cx);
     }
 
     /// The pictures of the emoji in Remove Reactions' rows.

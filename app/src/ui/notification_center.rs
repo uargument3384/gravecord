@@ -3,7 +3,7 @@
 use super::{Root, color, icon};
 use dc_intl::Arg;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px,
 };
 use std::borrow::Cow;
 
@@ -315,7 +315,9 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.3),
                 offset: gpui::point(px(0.), px(12.)),
@@ -392,7 +394,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x000000b8))
+                    .bg(color("--background-scrim"))
                     .flex()
                     .items_center()
                     .justify_center()

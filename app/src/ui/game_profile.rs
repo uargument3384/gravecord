@@ -641,6 +641,25 @@ impl Root {
         true
     }
 
+    pub(super) fn game_profile_batch_fetched(
+        &mut self,
+        key: &str,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.batch_game_ids.remove(key).unwrap_or_default();
+        for (id, single_body) in super::live_activity::unpack_batch_by_id(&ids, body) {
+            if self.game_profile.is_some()
+                && let Some(game) = single_body.as_array().and_then(|games| games.first())
+            {
+                self.request_game_profile_images(&id, game);
+            }
+            self.fetched.insert(format!("{KEY_PREFIX}{id}"), single_body);
+        }
+        self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
+        cx.notify();
+    }
+
     /// The game's name, for the Report Issue dialog its More menu opens.
     pub(super) fn game_profile_name(&self, id: &str) -> String {
         self.game_record(id)

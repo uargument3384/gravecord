@@ -5,7 +5,6 @@
 //! `theme-midnight` whatever the app's theme is.
 
 use super::{Root, avatar_source, icon};
-use crate::net::Request;
 use dc_state::{Attachment, Message};
 use dc_tokens::Theme;
 use gpui::{
@@ -15,7 +14,6 @@ use gpui::{
 
 /// `ZOOM`: `setZoomed(true)` scales to this.
 const ZOOM: f32 = 2.5;
-pub(super) const SAVED_KEY: &str = "lightbox-saved";
 
 fn midnight(name: &str) -> gpui::Rgba {
     rgba(Theme::Midnight.color(name))
@@ -635,6 +633,7 @@ impl Root {
     }
 
     pub(super) fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        self.image_zoom_clear();
         // Not in the pinned client: the picture runs back into its thumbnail first (`motion/media_open.rs`).
         let current = self
             .lightbox
@@ -657,6 +656,7 @@ impl Root {
 
     /// Closes the viewer at once.
     pub(super) fn close_lightbox_now(&mut self, cx: &mut Context<Self>) {
+        self.image_zoom_clear();
         super::motion::media_open::end();
         self.lightbox = None;
         self.release_lightbox_videos(None, cx);
@@ -727,6 +727,7 @@ impl Root {
     }
 
     pub(super) fn lightbox_step(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.image_zoom_clear();
         self.video_hub.borrow_mut().pause_all();
         if let Some(open) = self.lightbox.as_mut() {
             open.index = step(open.index, open.items.len(), delta);
@@ -750,30 +751,20 @@ impl Root {
         cx.notify();
     }
 
+    /// Save Image (`saveImage` of module 253400) or Save Video: Save As named after the file.
     fn lightbox_save(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.lightbox.as_mut() else {
             return;
         };
         let item = open.items[open.index].clone();
         open.saving = true;
-        let _ = self.requests.send(Request::Download {
-            url: item.url,
-            filename: item.filename,
-            done: Some(SAVED_KEY.to_owned()),
-        });
-        cx.notify();
-    }
-
-    /// The answer to Save Image: the "Image Saved" toast, or the critical one.
-    pub(super) fn lightbox_saved(&mut self, body: &serde_json::Value, cx: &mut Context<Self>) {
-        if let Some(open) = self.lightbox.as_mut() {
-            open.saving = false;
-        }
-        if body["ok"].as_bool() == Some(true) {
-            self.show_success_toast("Image Saved".to_owned(), cx);
+        let kind = if item.is_video {
+            super::save_as::SaveKind::File
         } else {
-            self.put_app_toast("Unable to save image".to_owned(), false, cx);
-        }
+            super::save_as::SaveKind::Image
+        };
+        self.save_as(item.url, &item.filename, kind, cx);
+        cx.notify();
     }
 
     /// Escape closes, the arrows page. True when the key was the viewer's.
@@ -835,6 +826,7 @@ impl Root {
             .or_else(|| self.images.get(&format!("lightbox:stage:{}", item.key)))
             .or_else(|| self.images.get(&item.key))
             .cloned();
+        let picture_for_zoom = (!item.is_video).then(|| picture.clone()).flatten();
         let avatar = self
             .images
             .get(&avatar_source(&open.message.author).0)
@@ -1179,20 +1171,6 @@ impl Root {
                                 cx.stop_propagation();
                             }),
                         )
-                        // Not in the pinned client: ImageZoom's lens and its probe (`plugin_hooks/image_zoom.rs`).
-                        .children(
-                            picture
-                                .clone()
-                                .and_then(|picture| {
-                                    self.image_zoom_lens(
-                                        picture,
-                                        width as f32 * scale,
-                                        height as f32 * scale,
-                                    )
-                                })
-                                .into_iter()
-                                .flatten(),
-                        )
                         // An animation plays in its own decoded tile (`gif_tiles`) or looping video (`inline_video`
                         // for GIFV embeds): the media viewer always plays it instead of freezing on a static frame.
                         .children(picture.map(|picture| {
@@ -1235,6 +1213,8 @@ impl Root {
                                 .min(item.height.max(1));
                             self.lightbox_inline_video(&item.key, src, (decode_w, decode_h), cx)
                         }))
+                        // Not in the pinned client: ImageZoom bounds probe (`plugin_hooks/image_zoom.rs`).
+                        .children(self.image_zoom_probe())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1260,7 +1240,12 @@ impl Root {
                         )
                         .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                             // Not in the pinned client: ImageZoom's lens follows the pointer.
-                            if this.image_zoom_move(event.position, cx) {
+                            if this.image_zoom_move(
+                                event.position,
+                                event.pressed_button == Some(MouseButton::Left),
+                                cx,
+                            ) {
+                                cx.stop_propagation();
                                 return;
                             }
                             if let Some(open) = this.lightbox.as_mut()
@@ -1352,6 +1337,32 @@ impl Root {
                     this.close_lightbox(cx);
                 }
             }))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.image_zoom_move(
+                    event.position,
+                    event.pressed_button == Some(MouseButton::Left),
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.image_zoom_release(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                let delta = match event.delta {
+                    gpui::ScrollDelta::Lines(lines) => -lines.y * 100.,
+                    gpui::ScrollDelta::Pixels(pixels) => -f32::from(pixels.y),
+                };
+                if this.image_zoom_scroll(delta, event.modifiers.shift, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child({
                 // Not in the pinned client: with the shared transition the picture is not faded, and the controls
                 // fade in and out with the transition (`motion/media_open.rs`).
@@ -1377,7 +1388,8 @@ impl Root {
                             .children(open.more.then(|| self.lightbox_more_menu(cx)))
                             .child(close),
                     )
-            });
+            })
+            .children(picture_for_zoom.and_then(|picture| self.image_zoom_overlay(picture)));
         Some(deferred(layer).with_priority(2).into_any_element())
     }
 

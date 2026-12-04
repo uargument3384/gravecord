@@ -15,7 +15,7 @@
 //! message (`968060`, default text `ZkOo1U`, 190 characters) and the Select gift rows (`813267`). Opened from a server
 //! channel or the Nitro page there is no recipient, which the captures do not cover: the cards stay inert there.
 
-use super::nitro::{BASIC_FEATURES, NITRO_FEATURES, oklab, rgb};
+use super::nitro::{oklab, rgb};
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
@@ -607,6 +607,8 @@ pub(crate) struct Purchase {
     pub preview_currency: Option<String>,
     pub submitting: bool,
     pub auth_redirect_url: Option<String>,
+    pub last_submit_request:
+        Option<(reqwest::Method, String, serde_json::Value, Option<serde_json::Value>)>,
     /// Modules 671334 & 677959: Add Payment Card provider/validation and Gift Card Balance Redeem state.
     pub extra: CheckoutExtraState,
 }
@@ -650,6 +652,7 @@ impl Purchase {
             preview_currency: None,
             submitting: false,
             auth_redirect_url: None,
+            last_submit_request: None,
             extra: CheckoutExtraState::default(),
         }
     }
@@ -767,7 +770,7 @@ pub(crate) fn new_subscription_preview_request(
     }
 }
 
-/// REST request builder for `GET /store/skus/{sku}/purchase?gift=true&subscription_plan_id=...` (module 830382).
+/// REST request builder for `GET /store/skus/{sku}/purchase?gift=true&sku_subscription_plan_id=...` (module 543767).
 pub(crate) fn gift_sku_preview_request(
     sku: u64,
     plan_id: u64,
@@ -776,7 +779,7 @@ pub(crate) fn gift_sku_preview_request(
     quantity: u32,
 ) -> crate::net::Request {
     let mut route = format!(
-        "/store/skus/{sku}/purchase?gift=true&subscription_plan_id={plan_id}&currency={currency}"
+        "/store/skus/{sku}/purchase?gift=true&sku_subscription_plan_id={plan_id}&currency={currency}&apply_wallet_balance=false"
     );
     if quantity > 1 {
         route.push_str(&format!("&quantity={quantity}"));
@@ -1524,6 +1527,7 @@ impl Root {
     }
 
     pub(super) fn close_purchase(&mut self) {
+        self.cancel_rest_captcha_if(&super::rest_captcha::CaptchaContext::NitroPurchase);
         self.nitro.purchase = None;
         self.soundboard.gift_picker = None;
         if self
@@ -1874,11 +1878,7 @@ impl Root {
         let plan_sku = if nitro { sku::TIER_2 } else { sku::TIER_0 };
         let monthly = self.plan_price_for(plan_sku, false, gift);
         let yearly = self.plan_price_for(plan_sku, true, gift);
-        let features: &[(&str, &str)] = if nitro {
-            &NITRO_FEATURES
-        } else {
-            &BASIC_FEATURES
-        };
+        let features = super::settings::nitro_page::plan_features(nitro);
         // Module 156601: until the store holds the SKU's plans (`isLoadedForSKUs`) each price line is a pulsing
         // ellipsis spinner, with no unit after it.
         let loaded = self.nitro.plans.iter().any(|plan| plan.sku_id == plan_sku);
@@ -2070,7 +2070,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .children(features.iter().map(|(glyph, line)| {
+                        .children(features.into_iter().map(|(glyph, line)| {
                             div()
                                 .flex()
                                 .gap(px(10.))
@@ -2079,7 +2079,7 @@ impl Root {
                                 .min_h(px(20.))
                                 .child(div().child(icon(glyph, 18., "--text-default")))
                                 .child(div().flex_1().min_w(px(0.)).child(Self::nitro_text(
-                                    *line,
+                                    line,
                                     16.,
                                     20.,
                                     400.,
@@ -2501,8 +2501,10 @@ impl Root {
             .and_then(|(year, month)| savings_percent(month.amount, year.amount))
             // `IAybsG` "save {discount}", drawn upper case by the badge's `text-transform`.
             .map(|percent| {
-                dc_intl::format("IAybsG", &[("discount", format!("{percent}%").into())])
-                    .to_uppercase()
+                dc_intl::uppercase(&dc_intl::format(
+                    "IAybsG",
+                    &[("discount", format!("{percent}%").into())],
+                ))
             });
 
         // Build searchable friends + 1:1 DMs list for direct gifting.
@@ -4702,9 +4704,9 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_purchase();
                         if is_nitro {
-                            this.shop.open = true;
+                            this.open_shop(cx);
                         } else {
-                            this.nitro_open = true;
+                            this.open_nitro(cx);
                         }
                         cx.notify();
                     })),
@@ -6761,18 +6763,18 @@ impl Root {
             .unwrap_or_else(|| "usd".to_owned());
 
         let request = if gift {
-            let gift_info_options = if direct_gift
+            let mut opts = serde_json::json!({
+                "gift_style": gift_style,
+            });
+            if direct_gift
                 && let Some(uid) = recipient_user
             {
                 let custom_message = msg_ed
                     .as_ref()
                     .map(|ed| ed.read(cx).text().to_owned())
                     .unwrap_or_default();
-                let mut opts = serde_json::json!({
-                    "recipient_id": uid.to_string(),
-                    "custom_message": custom_message,
-                    "gift_style": gift_style,
-                });
+                opts["recipient_id"] = serde_json::json!(uid.to_string());
+                opts["custom_message"] = serde_json::json!(custom_message);
                 if let Some(s) = sound.as_ref() {
                     opts["sound_id"] = serde_json::json!(s.id);
                 }
@@ -6783,35 +6785,27 @@ impl Root {
                         opts["emoji_name"] = serde_json::json!(glyph);
                     }
                 }
-                Some(opts)
-            } else {
-                None
-            };
-            let mut body = serde_json::json!({
+            }
+            let body = serde_json::json!({
                 "gift": true,
-                "subscription_plan_id": plan.id.to_string(),
+                "sku_subscription_plan_id": plan.id.to_string(),
                 "payment_source_id": source.id,
+                "payment_source_token": serde_json::Value::Null,
                 "expected_amount": expected_amount,
                 "expected_currency": expected_currency,
                 "purchase_token": token,
-                "load_id": load_id,
-                "gift_style": gift_style,
+                "load_id": load_id.clone(),
+                "quantity": gift_qty,
+                "apply_wallet_balance": false,
                 "gateway_checkout_context": null,
+                "gift_info_options": opts,
             });
-            if gift_qty > 1 {
-                body["quantity"] = serde_json::json!(gift_qty);
-            }
-            if let Some(opts) = gift_info_options {
-                body["gift_info_options"] = opts;
-            }
-            if let Some(ref cc) = self.nitro.country_code {
-                body["country_code"] = serde_json::json!(cc);
-            }
-            crate::net::Request::Rest {
+            crate::net::Request::RestWithContext {
                 key: Some(super::nitro::PURCHASE_SUBMIT_KEY.to_owned()),
                 method: reqwest::Method::POST,
                 route: format!("/store/skus/{sku}/purchase"),
                 body: Some(body),
+                context: serde_json::json!({ "load_id": load_id }),
             }
         } else if let Some(sub) = active_sub {
             crate::net::Request::Rest {
@@ -6852,9 +6846,31 @@ impl Root {
             }
         };
 
+        let saved_req = match &request {
+            crate::net::Request::RestWithContext {
+                method,
+                route,
+                body: Some(req_body),
+                context,
+                ..
+            } => Some((
+                method.clone(),
+                route.clone(),
+                req_body.clone(),
+                Some(context.clone()),
+            )),
+            crate::net::Request::Rest {
+                method,
+                route,
+                body: Some(req_body),
+                ..
+            } => Some((method.clone(), route.clone(), req_body.clone(), None)),
+            _ => None,
+        };
         if let Some(p) = self.nitro.purchase.as_mut() {
             p.submitting = true;
             p.payment_error = None;
+            p.last_submit_request = saved_req;
         }
         let _ = self.requests.send(request);
         cx.notify();
@@ -6914,14 +6930,21 @@ impl Root {
             if let Some(p) = self.nitro.purchase.as_mut() {
                 p.preview_loading = false;
                 if ok {
+                    let total = body["total"].as_i64().or_else(|| body["amount"].as_i64());
                     if let Some(sub) = body["subtotal"].as_i64() {
                         p.preview_subtotal = Some(sub);
                     }
                     if let Some(tax) = body["tax"].as_i64() {
                         p.preview_tax = Some(tax);
                     }
-                    if let Some(total) = body["total"].as_i64() {
+                    if let Some(total) = total {
                         p.preview_total = Some(total);
+                    }
+                    if body["tax_inclusive"].as_bool() == Some(true)
+                        && let Some(total) = total
+                    {
+                        p.preview_subtotal = Some(total);
+                        p.preview_tax = Some(0);
                     }
                     if let Some(cur) = body["currency"].as_str() {
                         p.preview_currency = Some(cur.to_owned());
@@ -6933,6 +6956,37 @@ impl Root {
         }
 
         if key == super::nitro::PURCHASE_SUBMIT_KEY {
+            if !ok
+                && let Some((challenge, invalid_retry)) =
+                    super::rest_captcha::parse_captcha_response(report)
+                && let Some((method, route, req_body, rest_context)) = self
+                    .nitro
+                    .purchase
+                    .as_ref()
+                    .and_then(|p| p.last_submit_request.clone())
+            {
+                if let Some(p) = self.nitro.purchase.as_mut() {
+                    p.submitting = true;
+                    p.payment_error = None;
+                }
+                self.open_rest_captcha(
+                    challenge,
+                    super::rest_captcha::PendingRestRequest {
+                        key: super::nitro::PURCHASE_SUBMIT_KEY.to_owned(),
+                        method,
+                        route,
+                        body: Some(req_body),
+                        rest_context,
+                        context: super::rest_captcha::CaptchaContext::NitroPurchase,
+                    },
+                    super::rest_captcha::invalid_retry_note(invalid_retry),
+                    cx,
+                );
+                return;
+            }
+            if let Some(p) = self.nitro.purchase.as_mut() {
+                p.last_submit_request = None;
+            }
             if ok {
                 let is_gift = self.nitro.purchase.as_ref().is_some_and(|p| p.gift);
                 if is_gift {
@@ -7001,6 +7055,7 @@ impl Root {
             }
 
             let mut open_url: Option<String> = None;
+            let mut needs_handoff = false;
             let err_code = body["code"].as_u64().unwrap_or(0) as u32;
             match super::shop::data::parse_purchase_error(status, body) {
                 super::shop::data::PurchaseError::EmailVerificationRequired => {
@@ -7012,6 +7067,7 @@ impl Root {
                     }
                 }
                 super::shop::data::PurchaseError::RequiresAuthentication { redirect_url } => {
+                    needs_handoff = redirect_url.is_none();
                     open_url = redirect_url.clone();
                     if let Some(p) = self.nitro.purchase.as_mut() {
                         p.submitting = false;
@@ -7032,6 +7088,9 @@ impl Root {
                         p.step = Step::Review;
                     }
                 }
+            }
+            if needs_handoff {
+                self.start_checkout_handoff();
             }
             #[cfg(not(feature = "capture"))]
             if let Some(url) = open_url {
@@ -7516,7 +7575,8 @@ mod tests {
         };
         assert_eq!(gift_method, reqwest::Method::GET);
         assert!(gift_route.contains("gift=true"));
-        assert!(gift_route.contains("subscription_plan_id=511651885459963904"));
+        assert!(gift_route.contains("sku_subscription_plan_id=511651885459963904"));
+        assert!(gift_route.contains("apply_wallet_balance=false"));
         assert!(!gift_route.contains("quantity="));
 
         let crate::net::Request::Rest {
