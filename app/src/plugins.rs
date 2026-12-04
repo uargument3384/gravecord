@@ -173,14 +173,35 @@ pub(crate) use state::State;
 pub(crate) use tags::{PluginTag, tags_for};
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// The `storage.json` key that holds [`State`].
 const STORAGE_KEY: &str = "plugins";
 
-fn cell() -> &'static RwLock<State> {
-    static CELL: OnceLock<RwLock<State>> = OnceLock::new();
+struct CachedPlugins {
+    rev: u64,
+    state: Arc<State>,
+    enabled: HashMap<&'static str, bool>,
+}
+
+impl CachedPlugins {
+    fn from_state(rev: u64, state: State) -> Arc<Self> {
+        let mut enabled = HashMap::with_capacity(DEFS.len());
+        for def in DEFS {
+            // Read without `note` here: `EFFECTS` must only count actual call sites via `on`/`is_on`.
+            enabled.insert(def.id, state.master && state.enabled(def.id));
+        }
+        Arc::new(Self {
+            rev,
+            state: Arc::new(state),
+            enabled,
+        })
+    }
+}
+
+fn cell() -> &'static RwLock<Arc<CachedPlugins>> {
+    static CELL: OnceLock<RwLock<Arc<CachedPlugins>>> = OnceLock::new();
     CELL.get_or_init(|| {
         // Unit tests never read the user's storage: they start from the defaults.
         let saved = if cfg!(test) {
@@ -204,8 +225,31 @@ fn cell() -> &'static RwLock<State> {
             }
         }
         sync_globals(&state);
-        RwLock::new(state)
+        RwLock::new(CachedPlugins::from_state(0, state))
     })
+}
+
+thread_local! {
+    static LOCAL_CACHE: RefCell<Option<Arc<CachedPlugins>>> = const { RefCell::new(None) };
+}
+
+fn current_cached() -> Arc<CachedPlugins> {
+    let rev = REVISION.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(cached) = LOCAL_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|cached| cached.rev == rev)
+            .cloned()
+    }) {
+        return cached;
+    }
+    let cached = cell()
+        .read()
+        .map(|guard| Arc::clone(&guard))
+        .unwrap_or_else(|_| CachedPlugins::from_state(rev, State::default()));
+    LOCAL_CACHE.with(|cache| *cache.borrow_mut() = Some(Arc::clone(&cached)));
+    cached
 }
 
 /// Plugins that change a setting of a library crate rather than a place in the app set it here, at start and after
@@ -266,15 +310,12 @@ pub(crate) fn reset_effects() {
 
 /// A copy of the current state, for the settings pages.
 pub(crate) fn snapshot() -> State {
-    cell().read().map(|state| state.clone()).unwrap_or_default()
+    (*current_cached().state).clone()
 }
 
 /// Reads the state without copying it (the settings pages copy it with [`snapshot`]).
 pub(crate) fn with<R>(read: impl FnOnce(&State) -> R) -> R {
-    match cell().read() {
-        Ok(state) => read(&state),
-        Err(_) => read(&State::default()),
-    }
+    read(&current_cached().state)
 }
 
 /// Bumped on every [`update`]: a hook that builds something from the settings each frame builds it again only when
@@ -283,25 +324,44 @@ static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// The settings' revision (see [`REVISION`]).
 pub(crate) fn revision() -> u64 {
-    REVISION.load(std::sync::atomic::Ordering::Relaxed)
+    REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The plugin is turned on and the master switch is on.
 pub(crate) fn on(id: &str) -> bool {
-    !bypassed() && cell().read().is_ok_and(|state| state.is_on(id))
+    if bypassed() {
+        return false;
+    }
+    let cached = current_cached();
+    let is_on = cached
+        .enabled
+        .get(id)
+        .copied()
+        .unwrap_or_else(|| cached.state.master && cached.state.enabled(id));
+    if is_on {
+        note(id);
+    }
+    is_on
 }
 
 /// Changes the state and writes it through to `storage.json` (a harness run keeps it in memory, see `storage`).
 pub(crate) fn update(change: impl FnOnce(&mut State)) {
-    let Ok(mut state) = cell().write() else {
+    let Ok(mut guard) = cell().write() else {
         return;
     };
+    let mut state = (*guard.state).clone();
     change(&mut state);
     sync_globals(&state);
-    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rev = guard.rev.wrapping_add(1);
+    let next = CachedPlugins::from_state(rev, state);
+    let persisted = (!cfg!(test)).then(|| next.state.to_value());
+    *guard = Arc::clone(&next);
+    REVISION.store(rev, std::sync::atomic::Ordering::Release);
+    drop(guard);
+    LOCAL_CACHE.with(|cache| *cache.borrow_mut() = Some(next));
     note("storage:plugins");
-    if !cfg!(test) {
-        crate::storage::set(STORAGE_KEY, state.to_value());
+    if let Some(value) = persisted {
+        crate::storage::set(STORAGE_KEY, value);
     }
 }
 
@@ -420,5 +480,24 @@ mod tests {
     fn outgoing_text_is_unchanged_while_every_plugin_is_off() {
         let text = "see https://example.com/?utm_source=x";
         assert_eq!(outgoing(text), text);
+    }
+
+    #[test]
+    fn registry_def_and_cached_plugins_match_state() {
+        assert!(def("ClearURLs").is_some());
+        assert!(def("MessageClickActions").is_some());
+        assert!(def("nonexistent-plugin-id").is_none());
+
+        let mut state = State::default();
+        state.set_enabled("ClearURLs", true);
+        let cached = CachedPlugins::from_state(1, state.clone());
+        assert_eq!(cached.enabled.get("ClearURLs").copied(), Some(true));
+        assert_eq!(cached.enabled.get("MessageClickActions").copied(), Some(true));
+        assert_eq!(cached.enabled.get("Unindent").copied(), Some(false));
+
+        state.master = false;
+        let disabled = CachedPlugins::from_state(2, state);
+        assert_eq!(disabled.enabled.get("ClearURLs").copied(), Some(false));
+        assert_eq!(disabled.enabled.get("MessageClickActions").copied(), Some(false));
     }
 }

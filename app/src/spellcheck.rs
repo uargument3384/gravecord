@@ -731,7 +731,303 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+/// Hunspell dictionaries installed on the system (`hunspell-en_us` and the like), read by spellbook, as Chromium checks
+/// on Linux with Hunspell dictionaries. Words are split at Unicode's word boundaries, as Chromium's word iterator
+/// splits them, leaving out links, addresses and anything with a digit, which the Windows checker also passes.
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::{HashMap, HashSet};
+    use std::ops::Range;
+    use std::path::PathBuf;
+
+    /// Where distributions put Hunspell dictionaries, the user's own first.
+    fn folders() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
+        {
+            out.push(data.join("hunspell"));
+        }
+        out.extend(
+            [
+                "/usr/share/hunspell",
+                "/usr/share/myspell/dicts",
+                "/usr/share/myspell",
+            ]
+            .map(PathBuf::from),
+        );
+        out
+    }
+
+    /// `en_US` back as `en-US`: a dictionary named for a language, not a variant (`en_US-large`) or a hyphenation
+    /// table (`hyph_en_US`).
+    pub(super) fn tag_of(stem: &str) -> Option<String> {
+        let mut parts = stem.split('_');
+        let language = parts.next()?;
+        let region = parts.next();
+        let plain = |part: &str, lower: bool| {
+            (2..=3).contains(&part.len())
+                && part.chars().all(|c| {
+                    if lower {
+                        c.is_ascii_lowercase()
+                    } else {
+                        c.is_ascii_uppercase()
+                    }
+                })
+        };
+        if parts.next().is_some()
+            || !plain(language, true)
+            || region.is_some_and(|r| !plain(r, false))
+        {
+            return None;
+        }
+        Some(match region {
+            Some(region) => format!("{language}-{region}"),
+            None => language.to_owned(),
+        })
+    }
+
+    /// The installed dictionaries by tag, the first folder's winning.
+    fn installed() -> HashMap<String, PathBuf> {
+        let mut out = HashMap::new();
+        for folder in folders() {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "dic")
+                    || !path.with_extension("aff").is_file()
+                {
+                    continue;
+                }
+                if let Some(tag) = path
+                    .file_stem()
+                    .and_then(|stem| tag_of(&stem.to_string_lossy()))
+                {
+                    out.entry(tag).or_insert_with(|| path.with_extension(""));
+                }
+            }
+        }
+        out
+    }
+
+    /// A dictionary file as text: UTF-8, else ISO 8859-1, which the older dictionaries that are not UTF-8 mostly use.
+    fn text(path: PathBuf) -> Option<String> {
+        let bytes = std::fs::read(path).ok()?;
+        Some(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect()),
+        )
+    }
+
+    /// The session's languages (`LANGUAGE`, then the locale), as Chromium reads them for `navigator.languages`.
+    pub fn system_languages() -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for locale in sys_locale::get_locales() {
+            if !out.contains(&locale) {
+                out.push(locale);
+            }
+        }
+        out
+    }
+
+    /// A token a checker passes whole: a link, an address, or anything with a digit.
+    fn skipped(token: &str) -> bool {
+        token.contains("://")
+            || token.starts_with("www.")
+            || token.contains('@')
+            || token.chars().any(|c| c.is_numeric())
+    }
+
+    /// The words of `piece` by byte range, by Unicode's word boundaries (UAX #29, which keeps `don't` whole), from
+    /// the whitespace-separated tokens that are not links, addresses or numbers.
+    pub(super) fn words(piece: &str) -> Vec<Range<usize>> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut out = Vec::new();
+        let mut at = 0;
+        for token in piece.split_inclusive(char::is_whitespace) {
+            let start = at;
+            at += token.len();
+            if skipped(token.trim_end()) {
+                continue;
+            }
+            out.extend(
+                token
+                    .split_word_bound_indices()
+                    .filter(|(_, word)| word.chars().any(char::is_alphabetic))
+                    .map(|(offset, word)| start + offset..start + offset + word.len()),
+            );
+        }
+        out
+    }
+
+    pub struct Engine {
+        installed: Option<HashMap<String, PathBuf>>,
+        dictionaries: HashMap<String, spellbook::Dictionary>,
+        active: Vec<String>,
+        added: HashSet<String>,
+        ignored: HashSet<String>,
+    }
+
+    impl Engine {
+        pub fn new() -> Self {
+            Self {
+                installed: None,
+                dictionaries: HashMap::new(),
+                active: Vec::new(),
+                added: HashSet::new(),
+                ignored: HashSet::new(),
+            }
+        }
+
+        fn installed(&mut self) -> &HashMap<String, PathBuf> {
+            self.installed.get_or_insert_with(installed)
+        }
+
+        pub fn supported(&mut self) -> Vec<String> {
+            let mut tags: Vec<String> = self.installed().keys().cloned().collect();
+            tags.sort();
+            tags
+        }
+
+        fn load(&mut self, tag: &str) -> bool {
+            if self.dictionaries.contains_key(tag) {
+                return true;
+            }
+            let Some(base) = self.installed().get(tag).cloned() else {
+                return false;
+            };
+            let loaded =
+                text(base.with_extension("aff"))
+                    .zip(text(base.with_extension("dic")))
+                    .and_then(|(aff, dic)| {
+                        spellbook::Dictionary::new(&aff, &dic)
+                    .map_err(|error| tracing::warn!(tag, %error, "Hunspell dictionary unreadable"))
+                    .ok()
+                    });
+            match loaded {
+                Some(dictionary) => {
+                    self.dictionaries.insert(tag.to_owned(), dictionary);
+                    true
+                }
+                None => false,
+            }
+        }
+
+        pub fn select(&mut self, tags: &[String]) -> Vec<String> {
+            let mut applied = Vec::new();
+            for tag in tags {
+                if !applied.contains(tag) && self.load(tag) {
+                    applied.push(tag.clone());
+                }
+            }
+            self.active = applied.clone();
+            applied
+        }
+
+        /// Whether any active language takes the word (a word valid in any language is fine).
+        fn correct(&self, word: &str) -> bool {
+            let word = word.replace('\u{2019}', "'");
+            self.added.contains(&word)
+                || self.ignored.contains(&word)
+                || self
+                    .active
+                    .iter()
+                    .filter_map(|tag| self.dictionaries.get(tag))
+                    .any(|dictionary| dictionary.check(&word))
+        }
+
+        pub fn check(&mut self, text: &str, segments: &[Range<usize>]) -> Vec<Range<usize>> {
+            if self.active.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for segment in segments {
+                let piece = &text[segment.clone()];
+                for word in words(piece) {
+                    if !self.correct(&piece[word.clone()]) {
+                        out.push(segment.start + word.start..segment.start + word.end);
+                    }
+                }
+            }
+            out
+        }
+
+        pub fn suggest(&mut self, word: &str) -> Vec<String> {
+            let word = word.replace('\u{2019}', "'");
+            let lists: Vec<Vec<String>> = self
+                .active
+                .iter()
+                .filter_map(|tag| self.dictionaries.get(tag))
+                .map(|dictionary| {
+                    let mut found = Vec::new();
+                    dictionary.suggest(&word, &mut found);
+                    found
+                })
+                .collect();
+            // Interleave the languages' lists, best first, without repeats.
+            let mut out: Vec<String> = Vec::new();
+            let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+            for position in 0..longest {
+                for list in &lists {
+                    if let Some(item) = list.get(position)
+                        && !out.contains(item)
+                    {
+                        out.push(item.clone());
+                    }
+                }
+            }
+            out
+        }
+
+        /// Hunspell has no user dictionary of its own; added words last for the run, and the app keeps the learned
+        /// words in its store.
+        pub fn add(&mut self, word: &str) -> bool {
+            !self.active.is_empty() && {
+                self.added.insert(word.replace('\u{2019}', "'"));
+                true
+            }
+        }
+
+        pub fn remove(&mut self, word: &str) -> bool {
+            self.added.remove(&word.replace('\u{2019}', "'"))
+        }
+
+        pub fn ignore(&mut self, word: &str) -> bool {
+            !self.active.is_empty() && {
+                self.ignored.insert(word.replace('\u{2019}', "'"));
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dictionaries_are_named_for_languages_only() {
+            assert_eq!(tag_of("en_US").as_deref(), Some("en-US"));
+            assert_eq!(tag_of("de").as_deref(), Some("de"));
+            assert_eq!(tag_of("en_US-large"), None);
+            assert_eq!(tag_of("hyph_en_US"), None);
+            assert_eq!(tag_of("th_en_US_v2"), None);
+        }
+
+        #[test]
+        fn words_keep_inner_apostrophes_and_skip_links_and_numbers() {
+            let text = "don't see https://exampel.com 4th l\u{2019}homme, 'quoted' me@x.org";
+            let found: Vec<&str> = words(text).into_iter().map(|range| &text[range]).collect();
+            assert_eq!(found, ["don't", "see", "l\u{2019}homme", "quoted"]);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use std::ops::Range;
 

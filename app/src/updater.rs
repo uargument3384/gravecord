@@ -15,14 +15,18 @@
 //! staged the hourly check goes on: a version newer than the staged one is downloaded and verified beside it, replaces
 //! it, and the old file is deleted. The staged setup stays installable throughout.
 //!
-//! On Linux the same flow takes the release's `gravecord-<version>-x86_64-linux.tar.xz` asset instead. The signed
+//! On Linux the AppImage updates itself the same way (`cargo xtask package-linux --appimage`): the release carries
+//! `gravecord-<version>-x86_64.AppImage`, its zsync control file (`.zsync`) and its update manifest (`.manifest`),
+//! signed with the same release key. The manifest is checked first; then only the blocks the running AppImage lacks
+//! are downloaded (zsync-rs, seeded with the running file) into the data folder, and the result is checked against the
+//! manifest's SHA-256. The button replaces the AppImage file in place and starts it once this process has quit.
+//! A tarball install takes the release's `gravecord-<version>-x86_64-linux.tar.xz` asset instead. The signed
 //! manifest cannot be appended to an archive, so `cargo xtask package-linux` puts it inside, as `update.manifest`
 //! with its detached signature `update.manifest.sig`, naming the size and plain SHA-256 of the `gravecord` binary
 //! the archive carries; `verify_linux_package` checks that signature and that binary before the archive may apply.
 //! Applying runs a small shell helper that waits for this process to exit, unpacks the archive over the install
 //! folder and starts the new binary. Only the tarball install carries the `install.manifest` marker this needs:
-//! a `.deb` install belongs to the package manager and an AppImage is a single read-only file, so neither is
-//! offered updates.
+//! a `.deb` or Arch package belongs to the package manager and is not offered updates.
 //!
 //! Safety rules, each with a test: HTTPS only; the setup URL and every redirect stay on the feed's host (a GitHub feed
 //! may also use GitHub's download host); the hash is mandatory; a version that is not newer is ignored (after a
@@ -299,16 +303,58 @@ fn redirect_allowed(feed: &Url, target: &Url, policy: Policy) -> bool {
 /// The release asset that is the setup file.
 pub const SETUP_ASSET: &str = "gravecord-setup.exe";
 
+/// What a release must carry for this copy to update: the Windows setup, the Linux AppImage with its zsync control
+/// file and signed update manifest, or the Linux tarball.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asset {
+    Setup,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    AppImage,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Tarball,
+}
+
+/// The asset this platform's copy updates from: the tarball on Linux, the setup elsewhere.
+fn platform_asset() -> Asset {
+    #[cfg(target_os = "linux")]
+    {
+        Asset::Tarball
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Asset::Setup
+    }
+}
+
+/// The AppImage's companions in the release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppImageAssets {
+    /// The zsync control file: the AppImage's blocks and their checksums.
+    pub zsync: Url,
+    /// The update manifest signed with the release key (`verify_appimage_manifest`).
+    pub manifest: Url,
+}
+
+/// Whether `name` is a release's AppImage for this machine (`gravecord-<version>-x86_64.AppImage`).
+fn is_appimage_asset(name: &str) -> bool {
+    name.starts_with("gravecord-")
+        && name.ends_with(&format!("-{}.AppImage", std::env::consts::ARCH))
+}
+
 /// An update the feed offers: a GitHub release as the REST API describes it (`GET /repos/{owner}/{repo}/releases/latest`
 /// or `/releases/tags/nightly`), reduced to its version and its setup asset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub version: Version,
+    /// The asset's file name.
+    pub name: String,
     pub url: Url,
     pub size: u64,
     /// The asset's `digest` as GitHub computed it on upload: the whole signed setup file.
     pub sha256: [u8; 32],
     pub prerelease: bool,
+    /// For an AppImage, its control file and signed manifest.
+    pub appimage: Option<AppImageAssets>,
 }
 
 fn decode_hash(text: &str) -> Result<[u8; 32]> {
@@ -343,21 +389,21 @@ impl Manifest {
     /// be on the feed's host (GitHub's file host for the API). The version is the tag (`v0.2.0`), or the release's name
     /// for the rolling `nightly` tag. A draft is refused; nothing here is trusted beyond choosing what to download: the
     /// file is checked against its digest and then against the signature it carries (`verify_signed`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(bytes: &[u8], feed: &Url, policy: Policy) -> Result<Self> {
-        Self::parse_named(bytes, feed, policy, &|_| SETUP_ASSET.to_owned())
+        Self::parse_for(bytes, feed, policy, Asset::Setup)
     }
 
-    /// [`Self::parse`] taking this platform's asset ([`platform_asset_name`]).
+    /// [`Self::parse`] for the asset this copy updates from ([`platform_asset`]): the tarball on Linux, the setup
+    /// elsewhere.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse_platform(bytes: &[u8], feed: &Url, policy: Policy) -> Result<Self> {
-        Self::parse_named(bytes, feed, policy, &platform_asset_name)
+        Self::parse_for(bytes, feed, policy, platform_asset())
     }
 
-    fn parse_named(
-        bytes: &[u8],
-        feed: &Url,
-        policy: Policy,
-        name_for: &dyn Fn(&Version) -> String,
-    ) -> Result<Self> {
+    /// [`Self::parse`] for the asset this copy updates from. An AppImage release must also carry the AppImage's
+    /// `.zsync` and `.manifest`, under the same rules as the file.
+    pub fn parse_for(bytes: &[u8], feed: &Url, policy: Policy, kind: Asset) -> Result<Self> {
         let raw: serde_json::Value =
             serde_json::from_slice(bytes).context("the release answer is not valid")?;
         if !raw.is_object() {
@@ -376,13 +422,17 @@ impl Manifest {
                     .and_then(|name| Version::parse(name).ok())
             })
             .context("the release names no version")?;
-        let wanted = name_for(&version);
-        let asset = raw["assets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|asset| asset["name"].as_str() == Some(wanted.as_str()))
-            .context("the release has no setup file")?;
+        let assets = || raw["assets"].as_array().into_iter().flatten();
+        let named = |name: &str| assets().find(|asset| asset["name"].as_str() == Some(name));
+        let asset = match kind {
+            Asset::Setup => named(SETUP_ASSET).context("the release has no setup file")?,
+            Asset::AppImage => assets()
+                .find(|asset| asset["name"].as_str().is_some_and(is_appimage_asset))
+                .context("the release has no AppImage")?,
+            Asset::Tarball => named(&platform_asset_name(&version))
+                .context("the release has no tarball")?,
+        };
+        let name = asset["name"].as_str().unwrap_or_default().to_owned();
         let text = |key: &str| {
             asset
                 .get(key)
@@ -401,29 +451,56 @@ impl Manifest {
                 .strip_prefix("sha256:")
                 .context("the setup file's digest is not SHA-256")?,
         )?;
-        let url = feed
-            .join(text("browser_download_url")?.trim())
-            .context("the setup address is not a URL")?;
-        if !policy.scheme_allowed(&url) {
-            bail!("the setup file must be fetched over https");
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            bail!("the setup address is not allowed");
-        }
-        let feed_host = feed.host_str().unwrap_or_default().to_ascii_lowercase();
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let on_feed =
-            host == feed_host && url.port_or_known_default() == feed.port_or_known_default();
-        let on_github = feed_host == "api.github.com" && host == "github.com";
-        if !(on_feed || on_github) {
-            bail!("the setup file is not on the feed's host");
-        }
+        let address = |asset: &serde_json::Value| -> Result<Url> {
+            let url = feed
+                .join(
+                    asset
+                        .get("browser_download_url")
+                        .and_then(serde_json::Value::as_str)
+                        .context("the setup file has no browser_download_url")?
+                        .trim(),
+                )
+                .context("the setup address is not a URL")?;
+            if !policy.scheme_allowed(&url) {
+                bail!("the setup file must be fetched over https");
+            }
+            if !url.username().is_empty() || url.password().is_some() {
+                bail!("the setup address is not allowed");
+            }
+            let feed_host = feed.host_str().unwrap_or_default().to_ascii_lowercase();
+            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            let on_feed =
+                host == feed_host && url.port_or_known_default() == feed.port_or_known_default();
+            let on_github = feed_host == "api.github.com" && host == "github.com";
+            if !(on_feed || on_github) {
+                bail!("the setup file is not on the feed's host");
+            }
+            Ok(url)
+        };
+        let url = address(asset)?;
+        let appimage = match kind {
+            Asset::Setup | Asset::Tarball => None,
+            Asset::AppImage => {
+                let companion = |suffix: &str| -> Result<Url> {
+                    address(
+                        named(&format!("{name}{suffix}"))
+                            .with_context(|| format!("the release has no {name}{suffix}"))?,
+                    )
+                };
+                Some(AppImageAssets {
+                    zsync: companion(".zsync")?,
+                    manifest: companion(".manifest")?,
+                })
+            }
+        };
         Ok(Self {
             version,
+            name,
             url,
             size,
             sha256,
             prerelease,
+            appimage,
         })
     }
 }
@@ -433,7 +510,7 @@ impl Manifest {
 pub enum Check {
     /// No feed (404), or nothing newer than this build: a normal outcome, never an error.
     NoUpdate,
-    Available(Manifest),
+    Available(Box<Manifest>),
 }
 
 /// Whether the feed's version is an update for `current`. An equal or older one (a downgrade) is refused.
@@ -492,7 +569,10 @@ pub async fn check(
     policy: Policy,
     current: &Version,
 ) -> Result<Check> {
-    check_offer(client, feed, policy, &|offered| is_update(current, offered)).await
+    check_offer(client, feed, policy, Asset::Setup, &|offered| {
+        is_update(current, offered)
+    })
+    .await
 }
 
 /// [`check`] with the channel's own rule for what counts as an offer ([`is_offer`]).
@@ -500,28 +580,21 @@ pub async fn check_offer(
     client: &reqwest::Client,
     feed: &Url,
     policy: Policy,
+    kind: Asset,
     accept: &(dyn Fn(&Version) -> bool + Sync),
 ) -> Result<Check> {
-    check_offer_named(client, feed, policy, accept, false).await
+    check_offer_parsed(client, feed, policy, accept, &|body| {
+        Manifest::parse_for(body, feed, policy, kind)
+    })
+    .await
 }
 
-/// [`check_offer`] reading this platform's asset from the release ([`Manifest::parse_platform`]): what the
-/// running updater uses, so a Linux install is offered the tarball and never the Windows setup.
-pub async fn check_offer_platform(
+async fn check_offer_parsed(
     client: &reqwest::Client,
     feed: &Url,
     policy: Policy,
     accept: &(dyn Fn(&Version) -> bool + Sync),
-) -> Result<Check> {
-    check_offer_named(client, feed, policy, accept, true).await
-}
-
-async fn check_offer_named(
-    client: &reqwest::Client,
-    feed: &Url,
-    policy: Policy,
-    accept: &(dyn Fn(&Version) -> bool + Sync),
-    platform: bool,
+    parse: &dyn Fn(&[u8]) -> Result<Manifest>,
 ) -> Result<Check> {
     // GitHub answers an unchanged release with 304, which does not count against the 60 requests an hour an address
     // may make without signing in.
@@ -561,13 +634,9 @@ async fn check_offer_named(
         }
         body
     };
-    let manifest = if platform {
-        Manifest::parse_platform(&body, feed, policy)?
-    } else {
-        Manifest::parse(&body, feed, policy)?
-    };
+    let manifest = parse(&body)?;
     Ok(if accept(&manifest.version) {
-        Check::Available(manifest)
+        Check::Available(Box::new(manifest))
     } else {
         Check::NoUpdate
     })
@@ -1010,9 +1079,9 @@ pub fn quit_and_install() -> Result<()> {
     )
 }
 
-/// The title bar button was clicked while "Update Ready!" showed: starts the apply helper for the verified
-/// tarball. The caller quits the app afterwards; the helper waits for it to close, unpacks the tarball over
-/// the install folder and starts the new binary.
+/// The title bar button was clicked while "Update Ready!" showed: an AppImage is replaced in place, a tarball
+/// install starts the apply helper for the verified tarball. The caller quits the app afterwards; the helper
+/// waits for it to close, unpacks the tarball over the install folder and starts the new binary.
 #[cfg(target_os = "linux")]
 pub fn quit_and_install() -> Result<()> {
     let ready = READY
@@ -1020,6 +1089,14 @@ pub fn quit_and_install() -> Result<()> {
         .ok()
         .and_then(|ready| ready.clone())
         .context("no update is ready")?;
+    if let Some(target) = appimage_path() {
+        return replace_appimage(
+            &ready,
+            &target,
+            crate::storage::is_capture_run(),
+            relaunch_when_closed,
+        );
+    }
     let exe = std::env::current_exe()?;
     let dir = installed_dir(&exe).context("this copy of gravecord is not installed")?;
     apply_linux_with(&ready, &dir, crate::storage::is_capture_run(), spawn_detached)
@@ -1078,8 +1155,8 @@ pub fn attach(sender: UnboundedSender<Update>) {
     if crate::storage::is_capture_run() {
         return;
     }
-    // Platforms without an applying updater (anything but Windows and Linux) are updated by replacing their
-    // archive or package by hand, and nothing is checked or downloaded.
+    // The releases carry a Windows setup and, on Linux, an AppImage and a tarball: elsewhere the app is updated by
+    // replacing its archive or package, and nothing is checked or downloaded.
     if !cfg!(any(windows, target_os = "linux")) {
         let _ = sender;
         set_status(|status| status.not_installed = true);
@@ -1145,13 +1222,12 @@ pub fn attach(sender: UnboundedSender<Update>) {
 /// One check, and the download when something newer is offered. With a setup staged, only a version newer than it is
 /// offered; it replaces the staged one once verified.
 async fn cycle() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let not_installed = installed_dir(&exe).is_none();
-    set_status(|status| status.not_installed = not_installed);
-    if not_installed {
-        // Not an install: nothing here could apply an update.
+    let target = updatable();
+    set_status(|status| status.not_installed = target.is_none());
+    let Some((kind, running)) = target else {
+        // Not an install or an AppImage: nothing here could apply an update.
         return Ok(());
-    }
+    };
     let dir = crate::storage::data_dir()
         .context("no data folder")?
         .join("update");
@@ -1166,6 +1242,8 @@ async fn cycle() -> Result<()> {
         policy: Policy::STRICT,
         public_key: &crate::release_key::PUBLIC_KEY,
         dir: &dir,
+        kind,
+        running: running.as_deref(),
     };
     let found = refresh(
         &source,
@@ -1180,14 +1258,7 @@ async fn cycle() -> Result<()> {
                 });
             }
         },
-        &|done, total| {
-            // A step per percent is enough for the page; every chunk would wake the window thousands of times.
-            let percent = |bytes: u64| bytes.saturating_mul(100) / total.max(1);
-            let step = status().progress.map(|(before, _)| percent(before));
-            if step != Some(percent(done)) || done == total {
-                set_status(|status| status.progress = Some((done, total)));
-            }
-        },
+        &report_progress,
     )
     .await?;
     let Some(ready) = found else {
@@ -1201,6 +1272,35 @@ async fn cycle() -> Result<()> {
     let version = install_staged(&READY, &dir, ready);
     set_state(State::Ready { version });
     Ok(())
+}
+
+/// Shows a download's progress on the Updates page. A step per percent is enough for the page; every chunk would wake
+/// the window thousands of times.
+fn report_progress(done: u64, total: u64) {
+    let percent = |bytes: u64| bytes.saturating_mul(100) / total.max(1);
+    let step = status().progress.map(|(before, _)| percent(before));
+    if step != Some(percent(done)) || done == total {
+        set_status(|status| status.progress = Some((done, total)));
+    }
+}
+
+/// What this copy updates from, and for an AppImage the running file: a Windows install takes the setup, a Linux
+/// AppImage the release's AppImage, a Linux tarball install the release's tarball. Anything else is not updated here.
+fn updatable() -> Option<(Asset, Option<PathBuf>)> {
+    #[cfg(target_os = "linux")]
+    {
+        appimage_path()
+            .map(|path| (Asset::AppImage, Some(path)))
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                installed_dir(&exe).map(|_| (Asset::Tarball, None))
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        installed_dir(&exe).map(|_| (Asset::Setup, None))
+    }
 }
 
 /// Swaps `ready` into `slot` before sweeping old staged files from `dir`, so `quit_and_install` never reads a
@@ -1222,6 +1322,9 @@ struct Source<'a> {
     policy: Policy,
     public_key: &'a [u8; 32],
     dir: &'a Path,
+    kind: Asset,
+    /// The running AppImage, whose blocks an AppImage update reuses.
+    running: Option<&'a Path>,
 }
 
 /// What a check accepts: with a setup staged only a version newer than it, otherwise the channel's rule ([`is_offer`]).
@@ -1251,7 +1354,7 @@ async fn refresh(
 ) -> Result<Option<Ready>> {
     let staged_version = staged.map(|ready| &ready.manifest.version);
     let accept = |offered: &Version| offer_rule(current, channel, staged_version, offered);
-    let found = check_offer_platform(source.client, source.feed, source.policy, &accept).await?;
+    let found = check_offer(source.client, source.feed, source.policy, source.kind, &accept).await?;
     tracing::debug!(
         channel = channel.key(),
         current = %current,
@@ -1274,18 +1377,57 @@ async fn refresh(
         sweep(source.dir, &keep);
         return Ok(None);
     };
-    let wanted = source.dir.join(final_name(&manifest.version));
-    keep.extend([wanted.clone(), wanted.with_extension(PART_SUFFIX)]);
+    let manifest = *manifest;
+    let wanted = match source.kind {
+        Asset::Setup => source.dir.join(final_name(&manifest.version)),
+        Asset::AppImage => source.dir.join(&manifest.name),
+        Asset::Tarball => source.dir.join(&manifest.name),
+    };
+    keep.extend([
+        wanted.clone(),
+        wanted.with_extension(PART_SUFFIX),
+        PathBuf::from(format!("{}.zsync-tmp", wanted.display())),
+    ]);
     sweep(source.dir, &keep);
     begin(&manifest);
-    let path = fetch_verified(
-        source.client,
-        &manifest,
-        source.dir,
-        source.public_key,
-        progress,
-    )
-    .await?;
+    let path = match (source.kind, source.running) {
+        #[cfg(target_os = "linux")]
+        (Asset::AppImage, Some(running)) => {
+            fetch_appimage(
+                source.client,
+                &manifest,
+                source.dir,
+                source.public_key,
+                running,
+                progress,
+            )
+            .await?
+        }
+        #[cfg(target_os = "linux")]
+        (Asset::AppImage, None) => bail!("no running AppImage to update"),
+        #[cfg(not(target_os = "linux"))]
+        (Asset::AppImage, _) => bail!("AppImage updates are supported on Linux only"),
+        (Asset::Setup, _) => {
+            fetch_verified(
+                source.client,
+                &manifest,
+                source.dir,
+                source.public_key,
+                progress,
+            )
+            .await?
+        }
+        (Asset::Tarball, _) => {
+            fetch_verified(
+                source.client,
+                &manifest,
+                source.dir,
+                source.public_key,
+                progress,
+            )
+            .await?
+        }
+    };
     // Keep the prior staged setup on disk until the caller swaps READY in `install_staged`.
     Ok(Some(Ready { manifest, path }))
 }
@@ -1449,6 +1591,218 @@ pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> R
         bail!("the setup does not match its signed manifest");
     }
     Ok(())
+}
+
+// ---- the AppImage ----
+
+/// The running AppImage (`$APPIMAGE`, which the AppImage runtime sets), when it is a file.
+#[cfg(target_os = "linux")]
+pub fn appimage_path() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+/// A zsync control file or an update manifest larger than this is not read (a 150 MB AppImage's is about 250 KB).
+#[cfg(target_os = "linux")]
+const MAX_SIDECAR_BYTES: usize = 16 << 20;
+
+#[cfg(target_os = "linux")]
+async fn fetch_small(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>> {
+    let response = client.get(url.clone()).send().await?;
+    if !response.status().is_success() {
+        bail!("{} answered {}", url.path(), response.status());
+    }
+    read_limited(response, MAX_SIDECAR_BYTES).await
+}
+
+/// Checks an AppImage's update manifest (`cargo xtask package-linux --appimage`): the Ed25519 signature over the
+/// manifest against `public_key`, then that it names the release's version, the AppImage's name and size, and the
+/// SHA-256 GitHub reports for it. Returns that SHA-256, which the assembled file must have.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn verify_appimage_manifest(
+    signed: &[u8],
+    release: &Manifest,
+    public_key: &[u8; 32],
+) -> Result<[u8; 32]> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let outer: serde_json::Value =
+        serde_json::from_slice(signed).context("the AppImage's update manifest is not valid")?;
+    let manifest = outer["manifest"]
+        .as_str()
+        .context("the AppImage's update manifest holds no manifest")?;
+    let signature = outer["signature"].as_str().unwrap_or_default().trim();
+    if signature.len() != 128 || !signature.is_ascii() {
+        bail!("the AppImage's update manifest is not signed");
+    }
+    let mut bytes = [0u8; 64];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&signature[index * 2..index * 2 + 2], 16)
+            .context("the AppImage's signature is not hex")?;
+    }
+    let key = VerifyingKey::from_bytes(public_key).context("the release key is not valid")?;
+    key.verify(manifest.as_bytes(), &Signature::from_bytes(&bytes))
+        .map_err(|_| anyhow::anyhow!("the AppImage's update manifest is not signed with the release key"))?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(manifest).context("the signed update manifest is not valid")?;
+    if manifest["format"].as_u64() != Some(1) {
+        bail!("the signed update manifest has an unknown format");
+    }
+    let named = manifest["version"]
+        .as_str()
+        .and_then(|text| Version::parse(text).ok())
+        .context("the signed update manifest names no version")?;
+    if named != release.version {
+        bail!("the AppImage is version {named}, not the {} the release names", release.version);
+    }
+    let package = &manifest["package"];
+    if package["name"].as_str() != Some(release.name.as_str()) {
+        bail!("the signed update manifest names another AppImage");
+    }
+    if package["size"].as_u64() != Some(release.size) {
+        bail!("the AppImage is not the size its signed manifest names");
+    }
+    let sha256 = decode_hash(package["sha256"].as_str().unwrap_or_default())?;
+    if sha256 != release.sha256 {
+        bail!("the AppImage does not match its signed manifest");
+    }
+    Ok(sha256)
+}
+
+/// Downloads the release's AppImage into `dir`: its signed manifest is checked first ([`verify_appimage_manifest`]),
+/// then the blocks of `running` are reused and only the others fetched by range (zsync), each checked against the
+/// control file, and the whole against the control file's SHA-1 and the manifest's SHA-256. A file that fails is
+/// deleted. A finished one left by an earlier run is reused when it verifies.
+#[cfg(target_os = "linux")]
+pub async fn fetch_appimage(
+    client: &reqwest::Client,
+    manifest: &Manifest,
+    dir: &Path,
+    public_key: &[u8; 32],
+    running: &Path,
+    progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf> {
+    let assets = manifest
+        .appimage
+        .as_ref()
+        .context("the release has no AppImage update files")?;
+    std::fs::create_dir_all(dir)?;
+    let signed = fetch_small(client, &assets.manifest).await?;
+    let sha256 = verify_appimage_manifest(&signed, manifest, public_key)?;
+    let done = dir.join(&manifest.name);
+    if done.exists() {
+        if verify_file(&done, manifest.size, &sha256).is_ok() {
+            return Ok(done);
+        }
+        let _ = std::fs::remove_file(&done);
+    }
+    let control = zsync_rs::ControlFile::parse(&fetch_small(client, &assets.zsync).await?[..])
+        .map_err(|error| anyhow::anyhow!("the AppImage's control file is not valid: {error}"))?;
+    if control.length != manifest.size {
+        bail!("the AppImage's control file is for another size");
+    }
+    // Relative block addresses resolve against the control file's folder, the release's downloads.
+    let base = assets.zsync.join(".")?.to_string();
+    let agent = ureq::Agent::config_builder()
+        .https_only(!base.starts_with("http://127.0.0.1"))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent();
+    let mut assembly = zsync_rs::ZsyncAssembly::with_client(
+        control,
+        &done,
+        Some(&base),
+        zsync_rs::HttpClient::with_agent(agent),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let total = manifest.size;
+    // The assembly reports from inside its own calls; the page reads the bytes it has after each.
+    let have = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = have.clone();
+    assembly.set_progress_callback(move |done, _| counter.store(done, AtomicOrdering::Relaxed));
+    let assembled = (|| -> Result<()> {
+        assembly
+            .submit_source_file(running)
+            .map_err(|error| anyhow::anyhow!("reading the running AppImage: {error}"))?;
+        progress(assembly.progress().0, total);
+        while assembly
+            .download_missing_blocks()
+            .map_err(|error| anyhow::anyhow!("downloading the AppImage: {error}"))?
+            > 0
+        {
+            progress(have.load(AtomicOrdering::Relaxed), total);
+        }
+        if !assembly.is_complete() {
+            bail!("the AppImage's blocks did not all arrive");
+        }
+        assembly
+            .complete()
+            .map_err(|error| anyhow::anyhow!("finishing the AppImage: {error}"))
+    })();
+    if let Err(error) = assembled {
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}.zsync-tmp", done.display())));
+        return Err(error);
+    }
+    progress(total, total);
+    if let Err(error) = verify_file(&done, manifest.size, &sha256) {
+        let _ = std::fs::remove_file(&done);
+        return Err(error);
+    }
+    Ok(done)
+}
+
+/// Puts the verified AppImage in place of `target`, after checking it once more: copied beside it, made executable
+/// and renamed over it, so `target` is always a whole AppImage. The running copy keeps reading the old file, which
+/// stays until it quits. Then `relaunch` starts `target` again once this process is gone. Refused in a capture run.
+#[cfg(target_os = "linux")]
+pub fn replace_appimage(
+    ready: &Ready,
+    target: &Path,
+    capture: bool,
+    relaunch: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if capture {
+        bail!("updates are never applied from a capture run");
+    }
+    verify_file(&ready.path, ready.manifest.size, &ready.manifest.sha256)?;
+    let name = target
+        .file_name()
+        .context("the AppImage has no file name")?
+        .to_string_lossy();
+    let beside = target.with_file_name(format!(".{name}.update"));
+    let placed = (|| -> std::io::Result<()> {
+        std::fs::copy(&ready.path, &beside)?;
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::File::open(&beside)?.sync_all()?;
+        std::fs::rename(&beside, target)
+    })();
+    if let Err(error) = placed {
+        let _ = std::fs::remove_file(&beside);
+        return Err(error).context("could not replace the AppImage");
+    }
+    let _ = std::fs::remove_file(&ready.path);
+    relaunch(target).context("could not start the updated AppImage")
+}
+
+/// Starts `appimage` once this process has quit, as the Windows setup's `--launch` does: gravecord runs one copy at a
+/// time, so the new one must not start while this one still holds the claim.
+#[cfg(target_os = "linux")]
+fn relaunch_when_closed(appimage: &Path) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"",
+            "sh",
+        ])
+        .arg(std::process::id().to_string())
+        .arg(appimage)
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(drop)
 }
 
 #[cfg(test)]

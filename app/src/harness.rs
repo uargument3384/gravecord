@@ -494,10 +494,16 @@ pub async fn run(
                 });
                 let _ = writeln!(output, "{note:?}");
             }
-            // Capture only: `profile-popout <user id>` opens that person's popout as if their name at 400,80 was pressed.
-            ["profile-popout", user] => {
+            // Capture only: `profile-popout <user id> [x y width height]` opens that person's popout as if their name
+            // at those bounds (400,80 40x20 when left out) was pressed.
+            ["profile-popout", user, rest @ ..] => {
                 let user = user.parse::<u64>().unwrap_or(0);
-                let note = root.update(cx, |root, cx| root.script_profile_popout(user, cx));
+                let bounds: Vec<f32> = rest.iter().filter_map(|value| value.parse().ok()).collect();
+                let anchor = match bounds.as_slice() {
+                    [x, y, width, height] => Some((*x, *y, *width, *height)),
+                    _ => None,
+                };
+                let note = root.update(cx, |root, cx| root.script_profile_popout(user, anchor, cx));
                 let _ = writeln!(output, "{note}");
             }
             // Capture only: `menu-run <row label with _ for spaces>` runs a row of the open message menu.
@@ -1309,6 +1315,22 @@ pub async fn run(
                 let line = root.read_with(cx, |root, _| root.script_connect_state());
                 let _ = writeln!(output, "{line}");
             }
+            // `call fullscreen`: Full Screen of the call bar on or off. `call idle`: whether the call view is idle and
+            // what holds it off.
+            #[cfg(feature = "capture")]
+            ["call", "fullscreen"] => {
+                let line = window
+                    .update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_call_fullscreen(window, cx))
+                    })
+                    .unwrap_or_else(|error| format!("call fullscreen: {error}"));
+                let _ = writeln!(output, "{line}");
+            }
+            #[cfg(feature = "capture")]
+            ["call", "idle"] => {
+                let line = root.read_with(cx, |root, _| root.script_call_idle());
+                let _ = writeln!(output, "call idle: {line}");
+            }
             ["dmcall", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_dmcall(rest, cx));
                 let _ = writeln!(output, "dmcall: {line}");
@@ -1441,6 +1463,16 @@ pub async fn run(
                     if *state == "published" { 2 } else { 1 },
                     std::sync::atomic::Ordering::Relaxed,
                 );
+            }
+            // A colour theme on screen for this run only, as the Appearance page would draw it (nothing is saved).
+            ["client-theme", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_client_theme(rest);
+                    cx.refresh_windows();
+                    cx.notify();
+                    line
+                });
+                let _ = writeln!(output, "client-theme: {line}");
             }
             // A preference of the proto settings, read as the account holds it, or changed as its row would.
             ["pref", rest @ ..] => {
@@ -1606,7 +1638,7 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_command_permissions(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
-            // `quest-bar <expand|collapse|console|console-connected|warning|clear>`: controls the Quest Bar (66246).
+            // `quest-bar <expand|collapse|console|console-connected|warning|decide|clear>`: controls the Quest Bar (66246).
             ["quest-bar", rest @ ..] => {
                 let arg = rest.join(" ");
                 let line = root.update(cx, |root, cx| root.script_quest_bar(&arg, cx));
@@ -1716,11 +1748,16 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_server_shop(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
-            // `onboarding-flow [cover|connections|prompt|rules]`: Member-facing Server Onboarding flow (215764).
+            // `onboarding-flow [cover|connections|prompt|dropdown|dropdown-open|rules]`: the member onboarding flow
+            // (215764) of the open server on that step (`ui/member_onboarding.rs`), in memory.
             ["onboarding-flow", rest @ ..] => {
                 let arg = rest.join(" ");
-                let line = root.update(cx, |root, cx| root.script_onboarding_flow(&arg, cx));
-                let _ = writeln!(output, "{line}");
+                let line = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_onboarding_flow(&arg, window, cx))
+                    })
+                });
+                let _ = writeln!(output, "{line:?}");
             }
             // `nitro-referral [select|remind|sent|error|rowerr|bannererr]`: Share Nitro Trial Friend Picker (581846).
             ["nitro-referral", rest @ ..] => {
@@ -2864,6 +2901,24 @@ pub async fn run(
                 let line = crate::perf::threads_report(*which == "begin");
                 let _ = writeln!(output, "perf {line}");
             }
+            // `perf prof begin [thread id]` samples the UI thread (or that thread) every millisecond; `perf prof end
+            // [top]` names the functions it was in (`perf/prof.rs`).
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ["perf", "prof", "begin", rest @ ..] => {
+                // `waker`: the thread woken most often over two seconds.
+                let thread = match rest.first() {
+                    Some(&"waker") => crate::perf::busiest_waker(std::time::Duration::from_secs(2)),
+                    other => other.and_then(|id| id.parse::<u32>().ok()),
+                };
+                let _ = writeln!(output, "perf {}", crate::perf::prof::begin(thread));
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ["perf", "prof", "end", rest @ ..] => {
+                let top = rest.first().and_then(|n| n.parse().ok()).unwrap_or(25);
+                for line in crate::perf::prof::end(top) {
+                    let _ = writeln!(output, "perf {line}");
+                }
+            }
             ["perf", "ws"] => {
                 for line in crate::perf::working_set_report() {
                     let _ = writeln!(output, "perf ws: {line}");
@@ -3379,6 +3434,10 @@ pub async fn run(
                     .unwrap_or_else(|_| "template-accept: window closed".to_owned());
                 let _ = writeln!(output, "{msg}");
             }
+            ["shop-countdown", seconds] => {
+                let msg = root.update(cx, |root, cx| root.script_shop_countdown(seconds, cx));
+                let _ = writeln!(output, "{msg}");
+            }
             ["shop-error", rest @ ..] => {
                 let arg = rest.join(" ");
                 let msg = root.update(cx, |root, cx| root.script_shop_error(&arg, cx));
@@ -3604,6 +3663,14 @@ pub async fn run(
                         root.update(cx, |root, cx| root.script_share_moment(&arg, window, cx))
                     })
                     .unwrap_or_else(|_| "share-moment: window closed".to_owned());
+                let _ = writeln!(output, "{msg}");
+            }
+            ["new-thread"] => {
+                let msg = window
+                    .update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_new_thread(window, cx))
+                    })
+                    .unwrap_or_else(|_| "new-thread: window closed".to_owned());
                 let _ = writeln!(output, "{msg}");
             }
             ["share-custom-theme", rest @ ..] => {

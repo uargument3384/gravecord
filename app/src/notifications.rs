@@ -108,7 +108,14 @@ pub fn restore_window(window: &gpui::Window) {
     }
     #[cfg(windows)]
     window_hook::restore(window);
-    #[cfg(not(windows))]
+    // A clicked notification's activation token, when the server gave one, is what lets a Wayland compositor focus
+    // the window: without it the window only asks for attention.
+    #[cfg(target_os = "linux")]
+    match linux::take_activation_token() {
+        Some(token) => window.activate_window_with_token(token),
+        None => window.activate_window(),
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     window.activate_window();
 }
 
@@ -261,6 +268,13 @@ impl Runtime {
             && sender.try_send(Command::Badge(count, set)).is_ok()
         {
             self.badge = Some((count, set));
+        }
+    }
+
+    /// Clears the taskbar overlay badge only if a non-zero badge is currently applied.
+    pub fn clear_badge_if_shown(&mut self) {
+        if self.badge.is_some_and(|(count, _)| count != 0) {
+            self.badge(0);
         }
     }
     pub fn flash(&self, enabled: bool) {

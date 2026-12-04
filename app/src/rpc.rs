@@ -42,6 +42,14 @@ pub fn set_party_privacy(friends: bool, voice: bool) {
     PARTY_VOICE.store(voice, Ordering::Relaxed);
 }
 
+/// The two party privacy settings: (friends, voice channel).
+pub fn party_privacy() -> (bool, bool) {
+    (
+        PARTY_FRIENDS.load(Ordering::Relaxed),
+        PARTY_VOICE.load(Ordering::Relaxed),
+    )
+}
+
 struct Rest(Arc<Client>);
 
 impl Directory for Rest {
@@ -92,7 +100,11 @@ pub fn start(client: Arc<Client>, updates: mpsc::UnboundedSender<Update>) -> Opt
         return None;
     }
     let (events, mut received) = mpsc::unbounded_channel();
-    let server = match Server::start(Arc::new(Rest(client)), events, Config::default()) {
+    let config = Config {
+        sandbox_names: dc_rpc::sandbox_names(),
+        ..Config::default()
+    };
+    let server = match Server::start(Arc::new(Rest(client)), events, config) {
         Ok(server) => server,
         Err(error) => {
             tracing::warn!(%error, "RPC pipe unavailable");

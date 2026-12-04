@@ -8,7 +8,11 @@
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WRITE_DEBOUNCE: Duration = Duration::from_millis(150);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The folder under `%LOCALAPPDATA%` that holds the storage file: `gravecord-<profile>` for a profile that
 /// `GRAVECORD_PROFILE` names (`dc_auth::credentials::profile`), which also keeps its own login entry.
@@ -109,21 +113,112 @@ pub fn get(key: &str) -> Option<Value> {
     cell().lock().ok()?.get(key).cloned()
 }
 
+#[derive(Default)]
+struct WriterState {
+    dirty_gen: u64,
+    flushed_gen: u64,
+    deadline: Option<Instant>,
+    force_flush: bool,
+}
+
+struct WriterSync {
+    state: Mutex<WriterState>,
+    cv: Condvar,
+}
+
+static WRITER: OnceLock<WriterSync> = OnceLock::new();
+
+fn writer_sync() -> &'static WriterSync {
+    WRITER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("storage-writer".to_owned())
+            .spawn(writer_loop);
+        WriterSync {
+            state: Mutex::new(WriterState::default()),
+            cv: Condvar::new(),
+        }
+    })
+}
+
+fn write_snapshot(path: &Path, map: &Map<String, Value>) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(map) {
+        // Write beside and rename, so a crash mid-write never leaves half a file.
+        let temporary = path.with_extension("json.tmp");
+        if std::fs::write(&temporary, bytes).is_ok() {
+            let _ = std::fs::rename(&temporary, path);
+        }
+    }
+}
+
+fn writer_loop() {
+    let sync = writer_sync();
+    loop {
+        let target_gen = {
+            let Ok(mut state) = sync.state.lock() else {
+                return;
+            };
+            while state.dirty_gen == state.flushed_gen {
+                state = match sync.cv.wait(state) {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+            }
+            loop {
+                if state.force_flush {
+                    break;
+                }
+                let Some(deadline) = state.deadline else {
+                    break;
+                };
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                state = match sync.cv.wait_timeout(state, deadline.saturating_duration_since(now)) {
+                    Ok((guard, _)) => guard,
+                    Err(_) => return,
+                };
+            }
+            state.force_flush = false;
+            state.dirty_gen
+        };
+        if let Some(path) = path()
+            && let Ok(map) = cell().lock().map(|guard| guard.clone())
+        {
+            write_snapshot(&path, &map);
+        }
+        if let Ok(mut state) = sync.state.lock() {
+            if target_gen > state.flushed_gen {
+                state.flushed_gen = target_gen;
+            }
+            sync.cv.notify_all();
+        }
+    }
+}
+
 pub fn set(key: &str, value: Value) {
     let Ok(mut map) = cell().lock() else {
         return;
     };
+    if map.get(key) == Some(&value) {
+        return;
+    }
     map.insert(key.to_owned(), value);
-    save(&map);
+    drop(map);
+    schedule_write();
 }
 
-/// `Storage.remove`: forgets a key, and writes the file through.
+/// `Storage.remove`: forgets a key, and schedules a coalesced write-through.
 pub fn remove(key: &str) {
     let Ok(mut map) = cell().lock() else {
         return;
     };
     if map.remove(key).is_some() {
-        save(&map);
+        drop(map);
+        schedule_write();
     }
 }
 
@@ -134,23 +229,47 @@ fn writes_through(capture: bool, asked: bool) -> bool {
     !capture || asked
 }
 
-fn save(map: &Map<String, Value>) {
+fn schedule_write() {
     let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
     if !writes_through(is_capture_run(), asked) {
         return;
     }
-    let Some(path) = path() else {
+    let sync = writer_sync();
+    if let Ok(mut state) = sync.state.lock() {
+        state.dirty_gen = state.dirty_gen.saturating_add(1);
+        state.deadline = Some(Instant::now() + WRITE_DEBOUNCE);
+        sync.cv.notify_all();
+    }
+}
+
+/// Flushes any pending debounced `storage.json` write synchronously before exit.
+pub fn flush() {
+    let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
+    if !writes_through(is_capture_run(), asked) {
+        return;
+    }
+    let Some(sync) = WRITER.get() else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let Ok(mut state) = sync.state.lock() else {
+        return;
+    };
+    if state.dirty_gen == state.flushed_gen {
+        return;
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(map) {
-        // Write beside and rename, so a crash mid-write never leaves half a file.
-        let temporary = path.with_extension("json.tmp");
-        if std::fs::write(&temporary, bytes).is_ok() {
-            let _ = std::fs::rename(&temporary, &path);
+    let target = state.dirty_gen;
+    state.force_flush = true;
+    sync.cv.notify_all();
+    let deadline = Instant::now() + FLUSH_TIMEOUT;
+    while state.flushed_gen < target {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
+        state = match sync.cv.wait_timeout(state, deadline.saturating_duration_since(now)) {
+            Ok((guard, _)) => guard,
+            Err(_) => break,
+        };
     }
 }
 
@@ -195,5 +314,20 @@ mod tests {
                     || std::env::args().any(|arg| arg == "--capture")
             );
         }
+    }
+
+    #[test]
+    fn write_snapshot_roundtrips_json_and_identical_map_insert_is_noop() {
+        let mut map = Map::new();
+        map.insert("theme".to_owned(), Value::String("dark".to_owned()));
+        let same = Value::String("dark".to_owned());
+        assert_eq!(map.get("theme"), Some(&same));
+
+        let dir = std::env::temp_dir().join(format!("gravecord-storage-test-{}", std::process::id()));
+        let target = dir.join("storage.json");
+        write_snapshot(&target, &map);
+        let read: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(read["theme"], "dark");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

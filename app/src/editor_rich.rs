@@ -7,7 +7,7 @@
 //! `--font-weight-medium`, `padding:0 2px`), drawn as the message pills are, or a custom emoji (`.emoji`: 1.375em,
 //! `vertical-align:bottom`). It never breaks across rows.
 
-use super::EditorStyle;
+use super::{EditorStyle, TokenSpan};
 use gpui::{
     App, Bounds, Corners, Hsla, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun,
     TransformationMatrix, Window, WrappedLine, fill, point, px, size,
@@ -66,6 +66,83 @@ pub struct CodeStyle {
     pub radius: Pixels,
 }
 
+/// `.searchToken_tknKcK`: an `inline-flex` box of `22px`, `padding: 1px var(--space-4)`, a 1px `--border-muted` border
+/// on `--background-surface-highest`, `--radius-xs` corners, `top: -1px`. `.searchFilter_tknKcK` squares its right
+/// corners and drops its right border where an answer follows; `.searchAnswer_tknKcK` squares its left corners, drops
+/// its left border and padding, and takes `margin-inline: -2px 2px`; a filter right after a filter pads 2px at the
+/// start.
+#[derive(Clone, Copy, Debug)]
+struct TokenBox {
+    margin_left: Pixels,
+    margin_right: Pixels,
+    border_left: Pixels,
+    border_right: Pixels,
+    padding_left: Pixels,
+    padding_right: Pixels,
+    radii: Corners<Pixels>,
+}
+
+const TOKEN_HEIGHT: f32 = 22.;
+const TOKEN_TOP: f32 = -1.;
+const TOKEN_BORDER: f32 = 1.;
+const TOKEN_PADDING: f32 = 4.;
+const TOKEN_RADIUS: f32 = 4.;
+
+impl TokenBox {
+    /// The box of token `index` of `tokens`, which sit against each other where their ranges touch.
+    fn of(tokens: &[TokenSpan], index: usize) -> Self {
+        let token = &tokens[index];
+        let touches_before = index > 0 && tokens[index - 1].range.end == token.range.start;
+        let after_filter = touches_before && tokens[index - 1].filter;
+        let before_answer = tokens
+            .get(index + 1)
+            .is_some_and(|next| next.range.start == token.range.end && !next.filter);
+        let (border, padding, radius) = (px(TOKEN_BORDER), px(TOKEN_PADDING), px(TOKEN_RADIUS));
+        if token.filter {
+            Self {
+                margin_left: px(0.),
+                margin_right: px(0.),
+                border_left: border,
+                border_right: if before_answer { px(0.) } else { border },
+                padding_left: if after_filter { px(2.) } else { padding },
+                padding_right: padding,
+                radii: Corners {
+                    top_left: radius,
+                    bottom_left: radius,
+                    top_right: px(0.),
+                    bottom_right: px(0.),
+                },
+            }
+        } else {
+            let attached = after_filter;
+            Self {
+                margin_left: px(-2.),
+                margin_right: px(2.),
+                border_left: if attached { px(0.) } else { border },
+                border_right: border,
+                padding_left: if attached { px(0.) } else { padding },
+                padding_right: padding,
+                radii: Corners {
+                    top_left: if attached { px(0.) } else { radius },
+                    bottom_left: if attached { px(0.) } else { radius },
+                    top_right: radius,
+                    bottom_right: radius,
+                },
+            }
+        }
+    }
+
+    /// Where the text starts, from the start of the box's margin.
+    fn text_dx(&self) -> Pixels {
+        self.margin_left + self.border_left + self.padding_left
+    }
+
+    /// The room the box takes in the line around a text of `text` width.
+    fn advance(&self, text: Pixels) -> Pixels {
+        self.text_dx() + text + self.padding_right + self.border_right + self.margin_right
+    }
+}
+
 pub(super) struct RichLine {
     rows: Vec<Row>,
 }
@@ -86,6 +163,7 @@ struct Piece {
 
 enum Body {
     Text(ShapedLine, Option<CodeStyle>),
+    Token(ShapedLine, TokenBox),
     Atom {
         look: Rc<AtomLook>,
         label: Option<ShapedLine>,
@@ -139,6 +217,12 @@ impl Line {
                             Body::Text(shaped, _) => {
                                 piece.range.start
                                     + shaped.closest_index_for_x((at.x - piece.x).max(px(0.)))
+                            }
+                            Body::Token(shaped, look) => {
+                                piece.range.start
+                                    + shaped.closest_index_for_x(
+                                        (at.x - piece.x - look.text_dx()).max(px(0.)),
+                                    )
                             }
                             Body::Atom { .. } if at.x < piece.x + piece.width / 2. => {
                                 piece.range.start
@@ -250,6 +334,17 @@ impl Line {
                                     cx,
                                 );
                             }
+                            Body::Token(shaped, look) => {
+                                paint_token_box(look, shaped, left, top, line_height, window);
+                                let _ = shaped.paint(
+                                    point(left + look.text_dx(), top + px(TOKEN_TOP)),
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
                             Body::Atom { look, label } => {
                                 paint_atom(
                                     look,
@@ -287,6 +382,43 @@ fn paint_code_box(code: &CodeStyle, piece: &Piece, left: Pixels, top: Pixels, wi
     ));
 }
 
+/// The token's box, centred in the row and moved up by `top: -1px`; its text is centred in it the same way.
+fn paint_token_box(
+    look: &TokenBox,
+    shaped: &ShapedLine,
+    left: Pixels,
+    top: Pixels,
+    line_height: Pixels,
+    window: &mut Window,
+) {
+    let width = look.border_left
+        + look.padding_left
+        + shaped.width
+        + look.padding_right
+        + look.border_right;
+    let height = px(TOKEN_HEIGHT);
+    let bounds = Bounds::new(
+        point(
+            left + look.margin_left,
+            top + (line_height - height) / 2. + px(TOKEN_TOP),
+        ),
+        size(width, height),
+    );
+    window.paint_quad(gpui::quad(
+        bounds,
+        look.radii,
+        Hsla::from(crate::ui::color("--background-surface-highest")),
+        gpui::Edges {
+            top: px(TOKEN_BORDER),
+            right: look.border_right,
+            bottom: px(TOKEN_BORDER),
+            left: look.border_left,
+        },
+        Hsla::from(crate::ui::color("--border-muted")),
+        gpui::BorderStyle::Solid,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_atom(
     look: &AtomLook,
@@ -303,7 +435,7 @@ fn paint_atom(
             // `vertical-align: bottom` on the row; Chromium snaps replaced images to whole pixels.
             let at = point(left.round(), (top + line_height - *side).round());
             let area = Bounds::new(at, size(*side, *side));
-            let frame = crate::ui::frame_clock::frame_index(&data, window);
+            let frame = crate::ui::frame_clock::frame_index(&data, window, cx);
             let _ = window.paint_image(area, area, Corners::default(), data, frame, false);
         }
         return;
@@ -358,6 +490,9 @@ impl Row {
                     Body::Text(shaped, _) => {
                         piece.x + shaped.x_for_index(local - piece.range.start)
                     }
+                    Body::Token(shaped, look) => {
+                        piece.x + look.text_dx() + shaped.x_for_index(local - piece.range.start)
+                    }
                     Body::Atom { .. } if local == piece.range.start => piece.x,
                     Body::Atom { .. } => piece.x + piece.width,
                 };
@@ -384,11 +519,14 @@ fn slice_runs(runs: &[TextRun], range: &Range<usize>) -> Vec<TextRun> {
 }
 
 /// A paragraph with voids: `atoms` are byte ranges of `paragraph` with their looks, `runs` style the whole paragraph.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rich_line(
     paragraph: &str,
     atoms: &[(Range<usize>, Rc<AtomLook>)],
     // Inline code spans with their look.
     code: Option<(&[Range<usize>], CodeStyle)>,
+    // The search box's filter and answer boxes.
+    tokens: &[TokenSpan],
     runs: &[TextRun],
     style: &EditorStyle,
     width: Option<Pixels>,
@@ -400,6 +538,7 @@ pub(super) fn rich_line(
     enum Item {
         Text(Range<usize>),
         Code(Range<usize>, Box<ShapedLine>),
+        Token(Range<usize>, Box<ShapedLine>, TokenBox),
         Atom(Range<usize>, Rc<AtomLook>, Option<Box<ShapedLine>>, Pixels),
     }
     let mut items = Vec::new();
@@ -470,6 +609,41 @@ pub(super) fn rich_line(
         }
         items = split;
     }
+    // Filter and answer boxes: each stays whole on a row, shaped at the field's size.
+    if !tokens.is_empty() {
+        let mut split = Vec::new();
+        for item in items {
+            let Item::Text(range) = item else {
+                split.push(item);
+                continue;
+            };
+            let mut at = range.start;
+            for (index, span) in tokens.iter().enumerate() {
+                if span.range.start < at || span.range.end > range.end {
+                    continue;
+                }
+                if at < span.range.start {
+                    split.push(Item::Text(at..span.range.start));
+                }
+                let shaped = system.shape_line(
+                    SharedString::from(paragraph[span.range.clone()].to_owned()),
+                    font_size,
+                    &slice_runs(runs, &span.range),
+                    None,
+                );
+                split.push(Item::Token(
+                    span.range.clone(),
+                    Box::new(shaped),
+                    TokenBox::of(tokens, index),
+                ));
+                at = span.range.end;
+            }
+            if at < range.end {
+                split.push(Item::Text(at..range.end));
+            }
+        }
+        items = split;
+    }
     let breaks: Vec<usize> = match width {
         Some(width) => {
             let fragments: Vec<gpui::LineFragment> = items
@@ -478,6 +652,9 @@ pub(super) fn rich_line(
                     Item::Text(range) => gpui::LineFragment::text(&paragraph[range.clone()]),
                     Item::Code(range, shaped) => {
                         gpui::LineFragment::element(shaped.width, range.len())
+                    }
+                    Item::Token(range, shaped, look) => {
+                        gpui::LineFragment::element(look.advance(shaped.width), range.len())
                     }
                     Item::Atom(range, _, _, width) => {
                         gpui::LineFragment::element(*width, range.len())
@@ -535,6 +712,19 @@ pub(super) fn rich_line(
                     });
                     x += shaped.width;
                 }
+                Item::Token(range, shaped, look) => {
+                    if range.start < start || range.start >= end {
+                        continue;
+                    }
+                    let width = look.advance(shaped.width);
+                    pieces.push(Piece {
+                        range: range.clone(),
+                        x,
+                        width,
+                        body: Body::Token((**shaped).clone(), *look),
+                    });
+                    x += width;
+                }
                 Item::Atom(range, look, label, width) => {
                     if range.start < start || range.start >= end {
                         continue;
@@ -560,4 +750,56 @@ pub(super) fn rich_line(
         });
     }
     RichLine { rows }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    fn span(range: Range<usize>, filter: bool) -> TokenSpan {
+        TokenSpan {
+            range,
+            filter,
+            mutable: !filter,
+        }
+    }
+
+    #[test]
+    fn a_filter_before_its_answer_loses_its_right_border_and_the_answer_its_left() {
+        let tokens = [span(0..3, true), span(3..11, false)];
+        let filter = TokenBox::of(&tokens, 0);
+        let answer = TokenBox::of(&tokens, 1);
+        assert_eq!(filter.border_left, px(1.));
+        assert_eq!(filter.border_right, px(0.));
+        assert_eq!(filter.radii.top_right, px(0.));
+        assert_eq!(filter.radii.top_left, px(4.));
+        assert_eq!(answer.border_left, px(0.));
+        assert_eq!(answer.padding_left, px(0.));
+        assert_eq!(answer.radii.top_left, px(0.));
+        assert_eq!(answer.radii.top_right, px(4.));
+        assert_eq!((answer.margin_left, answer.margin_right), (px(-2.), px(2.)));
+    }
+
+    #[test]
+    fn a_filter_alone_keeps_all_four_borders_and_squares_only_its_right_corners() {
+        let tokens = [span(0..3, true)];
+        let filter = TokenBox::of(&tokens, 0);
+        assert_eq!((filter.border_left, filter.border_right), (px(1.), px(1.)));
+        assert_eq!((filter.padding_left, filter.padding_right), (px(4.), px(4.)));
+        assert_eq!(filter.radii.bottom_right, px(0.));
+    }
+
+    #[test]
+    fn a_filter_right_after_a_filter_pads_two_pixels_at_the_start() {
+        let tokens = [span(0..3, true), span(3..8, true)];
+        assert_eq!(TokenBox::of(&tokens, 1).padding_left, px(2.));
+    }
+
+    #[test]
+    fn the_room_a_token_takes_adds_text_padding_borders_and_margins() {
+        let tokens = [span(0..3, true), span(3..11, false)];
+        // The answer: -2 margin, no border or padding on the left, 4 padding, 1 border, 2 margin on the right.
+        assert_eq!(TokenBox::of(&tokens, 1).advance(px(40.)), px(45.));
+        assert_eq!(TokenBox::of(&tokens, 1).text_dx(), px(-2.));
+    }
 }

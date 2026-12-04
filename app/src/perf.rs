@@ -1,7 +1,6 @@
 //! Capture-only performance counters for the perf harness steps: process memory, CPU time, thread count, the moments the
 //! first content showed, frame-time statistics and cache sizes. Nothing here is built into a normal build.
 
-use gpui::RenderImage;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
@@ -21,6 +20,8 @@ use windows::Win32::System::Threading::{
 
 #[cfg(not(windows))]
 mod linux;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod prof;
 #[cfg(not(windows))]
 pub use linux::{
     committed, cpu_ms, heap_summary, memory, since_process_start_ms, thread_cpu_ms, thread_times,
@@ -624,9 +625,219 @@ pub fn thread_times() -> std::collections::HashMap<u32, (u64, String)> {
 static THREAD_BASE: std::sync::Mutex<Option<std::collections::HashMap<u32, (u64, String)>>> =
     std::sync::Mutex::new(None);
 
+/// CPU cycles of every thread of the process by thread id. Thread times move in scheduler ticks (15.6 ms), so a thread
+/// that wakes briefly and often shows 0 ms; its cycles still count.
+#[cfg(windows)]
+fn thread_cycles() -> std::collections::HashMap<u32, u64> {
+    use windows::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+    }
+    let mut out = std::collections::HashMap::new();
+    let process = unsafe { GetCurrentProcessId() };
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+        return out;
+    };
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) }.is_ok();
+    while more {
+        if entry.th32OwnerProcessID == process
+            && let Ok(thread) =
+                unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID) }
+        {
+            let mut cycles = 0u64;
+            if unsafe { QueryThreadCycleTime(thread, &mut cycles) } != 0 {
+                out.insert(entry.th32ThreadID, cycles);
+            }
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(thread) };
+        }
+        more = unsafe { Thread32Next(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(snapshot.0)) };
+    out
+}
+
+#[cfg(not(windows))]
+fn thread_cycles() -> std::collections::HashMap<u32, u64> {
+    std::collections::HashMap::new()
+}
+
+/// Context switches of every thread of the process by thread id: how often each was woken, however little it did.
+/// From `NtQuerySystemInformation(SystemProcessInformation)`, whose x64 records are a `SYSTEM_PROCESS_INFORMATION` of
+/// 0x100 bytes (the process id at 0x50) followed by its threads' `SYSTEM_THREAD_INFORMATION` of 0x50 bytes each (the
+/// thread id at 0x30, the context switches at 0x40).
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn thread_switches() -> std::collections::HashMap<u32, u32> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            class: u32,
+            buffer: *mut u8,
+            length: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const PROCESS_RECORD: usize = 0x100;
+    const THREAD_RECORD: usize = 0x50;
+    let mut out = std::collections::HashMap::new();
+    let process = u64::from(unsafe { GetCurrentProcessId() });
+    let mut buffer = vec![0u8; 4 << 20];
+    let mut returned = 0u32;
+    loop {
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut returned,
+            )
+        };
+        // STATUS_INFO_LENGTH_MISMATCH: the list grew; try again with more room.
+        if status == 0xC000_0004_u32 as i32 && buffer.len() < 64 << 20 {
+            buffer = vec![0u8; buffer.len() * 2];
+            continue;
+        }
+        if status != 0 {
+            return out;
+        }
+        break;
+    }
+    let read_u32 =
+        |at: usize| u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap_or_default());
+    let read_u64 =
+        |at: usize| u64::from_le_bytes(buffer[at..at + 8].try_into().unwrap_or_default());
+    let mut at = 0usize;
+    while at + PROCESS_RECORD <= buffer.len() {
+        let next = read_u32(at) as usize;
+        let threads = read_u32(at + 4) as usize;
+        if read_u64(at + 0x50) == process {
+            for index in 0..threads {
+                let thread = at + PROCESS_RECORD + index * THREAD_RECORD;
+                if thread + THREAD_RECORD > buffer.len() {
+                    break;
+                }
+                out.insert(read_u64(thread + 0x30) as u32, read_u32(thread + 0x40));
+            }
+            break;
+        }
+        if next == 0 {
+            break;
+        }
+        at += next;
+    }
+    out
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn thread_switches() -> std::collections::HashMap<u32, u32> {
+    std::collections::HashMap::new()
+}
+
+/// The thread of the process, other than the calling one, woken most often during `probe`.
+pub fn busiest_waker(probe: std::time::Duration) -> Option<u32> {
+    let before = thread_switches();
+    std::thread::sleep(probe);
+    let me = current_thread_id();
+    thread_switches()
+        .into_iter()
+        .filter(|(id, _)| *id != me)
+        .max_by_key(|(id, count)| count.saturating_sub(before.get(id).copied().unwrap_or(0)))
+        .map(|(id, _)| id)
+}
+
+#[cfg(windows)]
+fn current_thread_id() -> u32 {
+    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn current_thread_id() -> u32 {
+    0
+}
+
+static SWITCH_BASE: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
+    std::sync::Mutex::new(None);
+
+/// The threads woken most often since `perf threads begin`, as `id:name=switches`.
+fn switches_report(begin: bool, names: &std::collections::HashMap<u32, (u64, String)>) -> String {
+    let now = thread_switches();
+    let Ok(mut base) = SWITCH_BASE.lock() else {
+        return String::new();
+    };
+    if begin {
+        *base = Some(now);
+        return String::new();
+    }
+    let Some(before) = base.take() else {
+        return String::new();
+    };
+    let mut woken: Vec<(u32, u32)> = now
+        .into_iter()
+        .map(|(id, count)| {
+            (
+                count.saturating_sub(before.get(&id).copied().unwrap_or(0)),
+                id,
+            )
+        })
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    woken.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let total: u64 = woken.iter().map(|(count, _)| u64::from(*count)).sum();
+    let mut line = format!(" total_switches={total} by_switches=[");
+    for (count, id) in woken.iter().take(16) {
+        let name = names.get(id).map_or("", |(_, name)| name.as_str());
+        line.push_str(&format!("{id}:{name}={count}; "));
+    }
+    line.push(']');
+    line
+}
+
+static CYCLE_BASE: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// The threads that used the most cycles since `perf threads begin`, as `id:name=Mcycles`.
+fn cycles_report(begin: bool, names: &std::collections::HashMap<u32, (u64, String)>) -> String {
+    let now = thread_cycles();
+    let Ok(mut base) = CYCLE_BASE.lock() else {
+        return String::new();
+    };
+    if begin {
+        *base = Some(now);
+        return String::new();
+    }
+    let Some(before) = base.take() else {
+        return String::new();
+    };
+    let mut used: Vec<(u64, u32)> = now
+        .into_iter()
+        .map(|(id, cycles)| {
+            (
+                cycles.saturating_sub(before.get(&id).copied().unwrap_or(0)),
+                id,
+            )
+        })
+        .filter(|(cycles, _)| *cycles > 0)
+        .collect();
+    used.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let total: u64 = used.iter().map(|(cycles, _)| cycles).sum();
+    let mut line = format!(" total_mcycles={} by_cycles=[", total / 1_000_000);
+    for (cycles, id) in used.iter().take(12) {
+        let name = names.get(id).map_or("", |(_, name)| name.as_str());
+        line.push_str(&format!("{id}:{name}={:.1}M; ", *cycles as f64 / 1e6));
+    }
+    line.push(']');
+    line
+}
+
 /// `perf threads begin` remembers every thread's CPU time; `perf threads end` says which threads used the most since.
 pub fn threads_report(begin: bool) -> String {
     let now = thread_times();
+    let cycles = cycles_report(begin, &now) + &switches_report(begin, &now);
     let Ok(mut base) = THREAD_BASE.lock() else {
         return String::new();
     };
@@ -655,6 +866,7 @@ pub fn threads_report(begin: bool) -> String {
         line.push_str(&format!("{id}:{name}={ms}ms; "));
     }
     line.push(']');
+    line.push_str(&cycles);
     line
 }
 
@@ -700,35 +912,7 @@ pub fn threads() -> usize {
     count
 }
 
-/// Bytes of a decoded picture as the atlas holds it: 4 per pixel and frame.
-pub fn render_bytes(image: &RenderImage) -> usize {
-    (0..image.frame_count())
-        .map(|frame| {
-            let size = image.size(frame);
-            size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
-        })
-        .sum()
-}
-
-/// The count and byte size of one cache, as one log field.
-#[derive(Default, Clone, Copy)]
-pub struct Size {
-    pub items: usize,
-    pub bytes: usize,
-}
-
-impl Size {
-    pub fn add(&mut self, items: usize, bytes: usize) {
-        self.items += items;
-        self.bytes += bytes;
-    }
-}
-
-impl std::fmt::Display for Size {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "{}/{}", self.items, self.bytes)
-    }
-}
+pub use crate::mem_size::Size;
 
 /// Median, 95th percentile and worst of `samples`, in milliseconds, with the count over `limit`.
 pub fn summary(samples: &mut [f64], limit: f64) -> String {

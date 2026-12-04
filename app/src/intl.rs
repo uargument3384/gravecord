@@ -439,10 +439,34 @@ mod guard {
         "ui/voice_panel/rtc_debug.rs",
         "ui/video_player.rs",
         "ui/picker/nitro_packs.rs",
+        "ui/nitro.rs",
+        "ui/boost_page.rs",
     ];
 
     /// Literals that read like a message but are not shown as written, with why: (file, text, reason).
     pub(super) const ALLOWED: &[(&str, &str, &str)] = &[
+        // The System page's General rows sit in the `system_general!` macro, which the guard does not read as an item;
+        // the page draws their labels through `tr` like every other row.
+        (
+            "ui/settings/pages.rs",
+            "Automatically open Discord when your computer starts up",
+            "a System row in system_general!, translated where drawn",
+        ),
+        (
+            "ui/settings/pages.rs",
+            "Start Discord minimized",
+            "a System row in system_general!, translated where drawn",
+        ),
+        (
+            "ui/settings/pages.rs",
+            "Minimize Discord to System Tray",
+            "a System row in system_general!, translated where drawn",
+        ),
+        (
+            "ui/settings/pages.rs",
+            "Enable Hardware Acceleration",
+            "a System row in system_general!, translated where drawn",
+        ),
         // Not in the pinned client: Translate+'s own labels, English in the original whatever the locale.
         (
             "ui/hover_bar.rs",
@@ -619,6 +643,8 @@ mod guard {
             "Display the game you're playing on Discord",
             "props table",
         ),
+        // A plugin's row keeps the English label of the original plugin.
+        ("ui/context_menu.rs", "Remix", "RemixRevived plugin row"),
         // Module 338659 `getStats` writes the unknown resolution in English.
         (
             "ui/video_player.rs",
@@ -627,6 +653,79 @@ mod guard {
         ),
     ];
 
+    /// `format!` templates that read as an en-US message taking values and still compose it in English: (file,
+    /// template). Each is a site to move to `t!`; the list only shrinks.
+    pub(super) const COMPOSED_IN_ENGLISH: &[(&str, &str)] = &[];
+
+    /// `format!` templates that read like a message but are not interface text: (file, template, reason).
+    pub(super) const COMPOSED_NOT_SHOWN: &[(&str, &str, &str)] = &[(
+        "ui/settings/clips.rs",
+        "save {outcome}",
+        "the capture harness's reply to its save command",
+    )];
+
+    /// The skeleton of a `format!` template: its words with each run of `{...}` arguments as one
+    /// `dc_intl::TEMPLATE_HOLE`, `{{` and `}}` as braces.
+    pub(super) fn template_skeleton(template: &str) -> String {
+        let mut out = String::new();
+        let mut chars = template.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '{' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    out.push('{');
+                }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
+                    out.push('}');
+                }
+                '{' => {
+                    for inner in chars.by_ref() {
+                        if inner == '}' {
+                            break;
+                        }
+                    }
+                    if !out.ends_with(dc_intl::TEMPLATE_HOLE) {
+                        out.push(dc_intl::TEMPLATE_HOLE);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// The `format!` templates of `file` that compose an en-US message taking values in English, with its key.
+    pub(super) fn composed(file: &str, source: &str) -> Vec<String> {
+        let tests = tests_start(source);
+        literals(source)
+            .into_iter()
+            .filter(|literal| literal.start < tests)
+            .filter(|literal| source[..literal.start].trim_end().ends_with("format!("))
+            .filter(|literal| {
+                !COMPOSED_IN_ENGLISH
+                    .iter()
+                    .any(|(known, text)| *known == file && *text == literal.text)
+                    && !COMPOSED_NOT_SHOWN
+                        .iter()
+                        .any(|(known, text, _)| *known == file && *text == literal.text)
+            })
+            .filter_map(|literal| {
+                let skeleton = template_skeleton(&literal.text);
+                // Words, not punctuation around values (`#{}`, `{} ({})`).
+                let worded = skeleton
+                    .split(|ch: char| !ch.is_alphabetic())
+                    .any(|word| word.chars().count() >= 3);
+                if !worded || !skeleton.contains(dc_intl::TEMPLATE_HOLE) {
+                    return None;
+                }
+                let key = dc_intl::template_key(&skeleton)?;
+                let line = source[..literal.start].matches('\n').count() + 1;
+                Some(format!("{file}:{line}: {:?} is {key}", literal.text))
+            })
+            .collect()
+    }
+
     /// Functions whose literals are lookup keys (sidebar labels the navigation matches) or are translated where they
     /// are drawn (the message menu's items go through `tr` in `menu_row`).
     const KEY_FUNCTIONS: &[&str] = &[
@@ -634,6 +733,8 @@ mod guard {
         "link_destination",
         "message_items",
         "message_items_saved",
+        "push_saved_image_rows",
+        "saved_link_rows",
         "search_result_items",
     ];
 
@@ -681,6 +782,7 @@ mod guard {
         "run_label",
         "font",
         "log_effect",
+        "open_settings_section",
     ];
 
     pub(super) struct Literal {
@@ -810,9 +912,14 @@ mod guard {
             {
                 continue;
             }
-            let start: usize = source.lines().take(index).map(|line| line.len() + 1).sum();
+            let start: usize = source.split_inclusive('\n').take(index).map(str::len).sum();
+            // `;` at a line's end, CRLF too: a checkout with `core.autocrlf` would otherwise run the item to
+            // the end of the file.
             let end = source[start..]
                 .find(";\n")
+                .into_iter()
+                .chain(source[start..].find(";\r\n"))
+                .min()
                 .map_or(source.len(), |end| start + end);
             spans.push((start, end));
         }
@@ -891,6 +998,10 @@ mod guard {
         if compact.starts_with(",false") || compact.starts_with(",true") {
             return Some("runs part");
         }
+        // An analytics location (`location: "Message"`), sent with the request and never drawn.
+        if before.ends_with("location:") {
+            return Some("analytics location");
+        }
         if after.starts_with("=>") || after.starts_with('|') || before.ends_with('|') {
             return Some("pattern");
         }
@@ -922,10 +1033,23 @@ mod guard {
         if line.starts_with("#[") || line.starts_with("tracing::") {
             return Some("attribute or log");
         }
-        if source[..literal.start].rfind("json!(").is_some_and(|at| {
-            let open = &source[at..literal.start];
-            open.matches(['(', '[', '{']).count() > open.matches([')', ']', '}']).count()
-        }) {
+        // Inside a `json!(...)` that has not closed before the literal; a deeper literal after a closed one is not.
+        if source[..literal.start]
+            .match_indices("json!(")
+            .any(|(at, call)| {
+                let mut depth = 0i32;
+                source[at + call.len() - 1..literal.start]
+                    .chars()
+                    .all(|ch| {
+                        match ch {
+                            '(' | '[' | '{' => depth += 1,
+                            ')' | ']' | '}' => depth -= 1,
+                            _ => {}
+                        }
+                        depth > 0
+                    })
+            })
+        {
             return Some("json");
         }
         let function = source[..literal.start]
@@ -985,6 +1109,51 @@ mod tests {
         );
     }
 
+    /// A `format!` template that reads as a message taking values is a message composed in English: it fails here
+    /// unless it is a known site in `COMPOSED_IN_ENGLISH`, which only shrinks.
+    #[test]
+    fn adopted_files_compose_no_message_in_english() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for file in super::guard::ADOPTED {
+            let source = std::fs::read_to_string(src.join(file))
+                .unwrap_or_else(|error| panic!("{file}: {error}"));
+            found.extend(super::guard::composed(file, &source));
+        }
+        assert!(
+            found.is_empty(),
+            "messages composed in English (format them with dc_intl::t! and their key): {found:#?}"
+        );
+        // A fixed site leaves the list.
+        for (file, text) in super::guard::COMPOSED_IN_ENGLISH {
+            let source = std::fs::read_to_string(src.join(file))
+                .unwrap_or_else(|error| panic!("{file}: {error}"));
+            assert!(
+                source.contains(text),
+                "{file}: {text:?} is gone, drop it from COMPOSED_IN_ENGLISH"
+            );
+        }
+    }
+
+    #[test]
+    fn the_composition_guard_reads_words_around_values() {
+        let source = concat!(
+            "fn view() {\n",
+            "    let a = format!(\"Cooldown until {date}\");\n",
+            "    let b = format!(\"#{}\", name);\n",
+            "    let c = format!(\"{CDN}{path}\");\n",
+            "    let d = dc_intl::t!(\"YJlswH\", date = when);\n",
+            "}\n",
+        );
+        let found = super::guard::composed("example.rs", source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("example.rs:2: \"Cooldown until {date}\""));
+        assert_eq!(
+            super::guard::template_skeleton("{{x}} {a}{b} left"),
+            format!("{{x}} {} left", dc_intl::TEMPLATE_HOLE)
+        );
+    }
+
     /// The guard sees a bare message, and passes the translated, compared, keyed and test ones.
     #[test]
     fn the_guard_flags_a_bare_message_only() {
@@ -995,12 +1164,23 @@ mod tests {
             "    div().child(dc_intl::tr(if on { \"Mute\" } else { \"Unmute\" }));\n",
             "    if label == \"Settings\" {}\n",
             "    div().id(\"Settings\");\n",
+            "    send(json!({ \"name\": \"Settings\" }));\n",
+            "    if open { div().child(\"Settings\"); }\n",
             "}\n",
             "const LABELS: [&str; 1] = [\"Settings\"];\n",
             "#[cfg(test)]\nmod tests {\n    const X: &str = \"Settings\";\n    fn t() { div().child(\"Settings\"); }\n}\n",
         );
         let found = super::guard::untranslated("example.rs", source);
-        assert_eq!(found, ["example.rs:2: \"Settings\""]);
+        assert_eq!(
+            found,
+            ["example.rs:2: \"Settings\"", "example.rs:8: \"Settings\""]
+        );
+        // A CRLF checkout ends a `const` at its own line too.
+        let crlf = "const KEY: &str = \"Settings\";\r\nfn view() {\r\n    div().child(\"Settings\");\r\n}\r\n";
+        assert_eq!(
+            super::guard::untranslated("example.rs", crlf),
+            ["example.rs:3: \"Settings\""]
+        );
     }
 
     /// The string literals inside every `dc_intl::tr(...)` of the app's sources.

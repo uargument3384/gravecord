@@ -25,6 +25,8 @@ mod logging;
 mod login_art;
 mod lottie;
 mod markup_preview;
+mod mem_report;
+mod mem_size;
 mod mp4_info;
 mod net;
 mod notifications;
@@ -34,6 +36,7 @@ mod parity;
 mod perf;
 mod plugins;
 mod provenance;
+mod relaunch;
 mod release_key;
 mod rive;
 mod rpc;
@@ -56,6 +59,8 @@ mod video_clip;
 mod video_container;
 mod video_vod;
 mod webauthn;
+mod window_frame;
+mod window_state;
 #[cfg(feature = "capture")]
 mod webhook_demo;
 
@@ -63,8 +68,8 @@ use anyhow::{Context as _, Result};
 use dc_proto::identity::Identity;
 use dc_proto::secrets::Token;
 use gpui::{
-    App, AssetSource, Bounds, SharedString, TextRenderingMode, TitlebarOptions, WindowBounds,
-    WindowDecorations, WindowOptions, prelude::*, px, size,
+    App, AssetSource, Bounds, SharedString, TextRenderingMode, TitlebarOptions, WindowDecorations,
+    WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
 use std::borrow::Cow;
@@ -342,7 +347,11 @@ fn initial_start() -> shell::Start {
                 return shell::Start::Token(token);
             }
         }
-        if let Some(path) = find_upwards("secrets.toml")
+        // `GRAVECORD_SECRETS=<path>` names the file, for a run started from a worktree that has none of its own.
+        let named = std::env::var_os("GRAVECORD_SECRETS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = named.or_else(|| find_upwards("secrets.toml"))
             && let Ok(token) = dc_proto::secrets::load(&path)
         {
             return shell::Start::Token(token);
@@ -433,6 +442,10 @@ fn run() -> Result<()> {
     #[cfg(feature = "capture")]
     perf::start_heap_profile();
     #[cfg(feature = "capture")]
+    if perf::legacy("counts") {
+        dc_state::unread::FIXED_TTL.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(feature = "capture")]
     perf::checkpoint("main");
     // Read once by gpui's renderer. Set before any other thread exists.
     if std::env::var_os("GRAVECORD_TEXT_GAMMA").is_none() {
@@ -446,6 +459,8 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    // A copy started by Reload waits for the old one to release the single instance.
+    relaunch::wait_for_predecessor();
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
@@ -462,7 +477,13 @@ fn run() -> Result<()> {
     // Start reading cached core fonts immediately so disk I/O overlaps with startup and GPUI platform init.
     let font_read_task = std::thread::Builder::new()
         .name("fonts-read".to_owned())
-        .spawn(fonts::load_cached_core)
+        .spawn(|| {
+            if cfg!(feature = "capture") {
+                fonts::load_cached()
+            } else {
+                fonts::load_cached_core()
+            }
+        })
         .ok();
     record_panics();
     record_log();
@@ -474,6 +495,11 @@ fn run() -> Result<()> {
     {
         logging::start_tester_file(&dir.join("logs"));
         tracing::info!(version = %updater::current_version(), "tester build");
+    }
+    if !storage::is_capture_run()
+        && let Some(dir) = storage::data_dir()
+    {
+        dc_http::chromium::keep_tls_profile_in(dir.join("tls_profile.json"));
     }
     if let Some(error) = instance_error {
         tracing::warn!(%error, "single-instance claim unavailable");
@@ -536,11 +562,19 @@ fn run() -> Result<()> {
         && !storage::is_capture_run()
         && matches!(start, shell::Start::Token(_));
 
+    // The memory before any window or graphics device exists, so the report can tell what they add.
+    if let Some(path) = mem_report::requested_path() {
+        mem_report::write(&path, &[], false, "before the window");
+    }
     application()
         .with_assets(Assets { root: assets_root })
         .run(move |cx: &mut App| {
             // Chromium draws this UI with grayscale antialiasing.
             cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+            // gpui's hide on typing is process-wide: it calls `SetCursor(NULL)` and every window of the process answers
+            // `WM_SETCURSOR` with no cursor until one of them sees the mouse move again. The pointer is never hidden here
+            // for typing or a keyboard shortcut.
+            cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
             // Keeps the decoded pictures within their budget (`ui/image_cache.rs`).
             ui::image_cache::start(cx);
             // Core faces (`gg sans` and `gg mono`) finish reading and register beside window creation and shell build,
@@ -551,13 +585,23 @@ fn run() -> Result<()> {
                 let cached = font_read_task
                     .and_then(|task| task.join().ok())
                     .flatten()
-                    .or_else(fonts::load_cached_core);
+                    .or_else(|| {
+                        if cfg!(feature = "capture") {
+                            fonts::load_cached()
+                        } else {
+                            fonts::load_cached_core()
+                        }
+                    });
                 let faces = match cached {
                     Some(faces) => faces,
                     None => {
                         // The fonts are public files: no login is needed (or known) yet.
                         let font_client = dc_http::Client::new(Token::new(""), Identity::new())?;
-                        font_handle.block_on(fonts::load_core(&font_client))?
+                        if cfg!(feature = "capture") {
+                            font_handle.block_on(fonts::load_all(&font_client))?
+                        } else {
+                            font_handle.block_on(fonts::load_core(&font_client))?
+                        }
                     }
                 };
                 start_trace::mark("fonts_read");
@@ -574,12 +618,20 @@ fn run() -> Result<()> {
             });
             let deferred_text_system = cx.text_system().clone();
             let deferred_handle = handle.clone();
-            let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+            // Where the window was when it closed, when kept; else 1280 by 720, centred.
+            let min_size = size(px(940.), px(500.));
+            let (window_bounds, display_id) = window_state::bounds(
+                Bounds::centered(None, size(px(1280.), px(720.)), cx),
+                min_size,
+                cx,
+            );
+            let bounds = window_bounds.get_bounds();
             let window = cx
                 .open_window(
                     WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(940.), px(500.))),
+                        window_bounds: Some(window_bounds),
+                        display_id,
+                        window_min_size: Some(min_size),
                         titlebar: Some(TitlebarOptions {
                             title: Some(
                         crate::ui::plugin_hooks::title::window_base_title("gravecord").into(),
@@ -607,12 +659,16 @@ fn run() -> Result<()> {
                             None
                         },
                         // No window and no flash when started to the tray; no focus theft when started by Windows.
-                        show: !hidden,
+                        // Wayland has no hidden toplevel: on Linux a window started to the tray opens minimized.
+                        show: !hidden || cfg!(target_os = "linux"),
                         focus: !hidden && !flags.inactive,
                         // An unfocused window still scrolls under the pointer and plays what is on screen: its frames
                         // come at the monitor's rate, as a focused one's do, not at gpui's 30 Hz for background
                         // windows. It draws nothing while nothing changes either way.
                         inactive_frame_interval: None,
+                        // Wayland matches the window to gravecord.desktop by it, the name dc_hotkey gives the portal.
+                        app_id: Some("gravecord".into()),
+                        window_decorations: Some(window_frame::wanted()),
                         ..Default::default()
                     },
                     move |window, cx| {
@@ -641,6 +697,7 @@ fn run() -> Result<()> {
                 let main_window = window.window_id();
                 cx.on_window_closed(move |cx, closed| {
                     if closed == main_window {
+                        storage::flush();
                         cx.quit();
                     }
                 })
@@ -651,23 +708,41 @@ fn run() -> Result<()> {
             perf::mark(&perf::WINDOW_MS);
             #[cfg(feature = "capture")]
             perf::checkpoint("window");
-            // Secondary display faces (Nitro / Discover headings) and Run-key refresh run off the startup critical path.
+            // Register secondary faces (italic, 800, mono, display) off the startup critical path and re-shape windows.
+            #[cfg(not(feature = "capture"))]
+            cx.spawn(async move |cx| {
+                let deferred = cx
+                    .background_executor()
+                    .spawn(async move {
+                        fonts::load_cached_deferred().or_else(|| {
+                            let font_client =
+                                dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
+                            deferred_handle
+                                .block_on(fonts::load_deferred(&font_client))
+                                .ok()
+                        })
+                    })
+                    .await;
+                if let Some(faces) = deferred {
+                    match deferred_text_system
+                        .add_fonts(faces.into_iter().map(Cow::Owned).collect())
+                    {
+                        Ok(()) => {
+                            cx.update(|cx| cx.refresh_windows());
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "deferred display fonts could not be registered");
+                        }
+                    }
+                }
+            })
+            .detach();
+            #[cfg(feature = "capture")]
+            let _ = (deferred_text_system, deferred_handle);
+            // Run-key refresh runs off the startup critical path.
             let _ = std::thread::Builder::new()
                 .name("post-start".to_owned())
-                .spawn(move || {
-                    let deferred = fonts::load_cached_deferred().or_else(|| {
-                        let font_client =
-                            dc_http::Client::new(Token::new(""), Identity::new()).ok()?;
-                        deferred_handle
-                            .block_on(fonts::load_deferred(&font_client))
-                            .ok()
-                    });
-                    if let Some(faces) = deferred
-                        && let Err(error) = deferred_text_system
-                            .add_fonts(faces.into_iter().map(Cow::Owned).collect())
-                    {
-                        tracing::warn!(%error, "deferred display fonts could not be registered");
-                    }
+                .spawn(|| {
                     autostart::refresh_at_launch();
                 });
             // Capture runs only: `GRAVECORD_START_FRAMES=<folder>` saves the window at fixed moments after the
@@ -696,7 +771,9 @@ fn run() -> Result<()> {
                 .detach();
             }
             let shell = window.entity(cx).expect("the shell exists");
-            if hidden {
+            if hidden && cfg!(target_os = "linux") {
+                let _ = window.update(cx, |_, window, _| window.minimize_window());
+            } else if hidden {
                 let _ = window.update(cx, |_, window, _| autostart::place_hidden(window, bounds));
             } else if !flags.inactive {
                 cx.activate(true);
@@ -807,6 +884,8 @@ fn run() -> Result<()> {
         });
     // Release the claim before media teardown, which can wait for a device driver.
     drop(instance);
+    // Ensure any debounced settings writes hit storage.json before exit.
+    storage::flush();
     // The window closed: whatever Global Attenuation lowered goes back, and the call's recordings are written.
     dc_voice::shutdown();
     // A call still open leaves with the gateway's close.

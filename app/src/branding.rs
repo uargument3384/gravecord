@@ -128,12 +128,27 @@ pub fn badge_pixels(set: IconSet, index: usize) -> Option<Vec<u8>> {
 pub fn tray_pixels(set: IconSet, icon: crate::tray::Icon, size: u32) -> Option<(u32, Vec<u8>)> {
     tray_at(&crate::find_assets()?, set, icon, size)
 }
+/// The tray icon as straight (not premultiplied) RGBA, for a tray that takes plain pixels.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn tray_rgba(set: IconSet, icon: crate::tray::Icon, size: u32) -> Option<(u32, Vec<u8>)> {
+    let image = tray_image(&crate::find_assets()?, set, icon, size)?;
+    Some((image.width(), image.into_raw()))
+}
 fn tray_at(
     root: &Path,
     set: IconSet,
     icon: crate::tray::Icon,
     size: u32,
 ) -> Option<(u32, Vec<u8>)> {
+    let image = tray_image(root, set, icon, size)?;
+    Some((image.width(), premultiplied(image)))
+}
+fn tray_image(
+    root: &Path,
+    set: IconSet,
+    icon: crate::tray::Icon,
+    size: u32,
+) -> Option<image::RgbaImage> {
     // Voice state uses the call indicator rather than an application-logo badge (desktop core systemtray/win32).
     let set = match icon {
         crate::tray::Icon::Default | crate::tray::Icon::Unread => set,
@@ -165,10 +180,7 @@ fn tray_at(
         suffix
     ));
     let image = image::open(path).ok()?.into_rgba8();
-    if image.dimensions() != (size, size) {
-        return None;
-    }
-    Some((size, premultiplied(image)))
+    (image.dimensions() == (size, size)).then_some(image)
 }
 /// The taskbar's count badge. Both icon sets show the official client's badges (`images/badges` of desktop core):
 /// the set chooses the app's own icon, and a count drawn in another weight and size reads as another program's.

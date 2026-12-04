@@ -47,6 +47,8 @@ pub struct Shell {
     persist: bool,
     /// The next session replaces another account's: its main view announces the switch.
     switched: bool,
+    /// Keeps the window's size and place for the next start (`window_state.rs`).
+    _bounds: Subscription,
 }
 
 impl Shell {
@@ -69,7 +71,23 @@ impl Shell {
             _subscriptions: Vec::new(),
             persist: !cfg!(feature = "capture"),
             switched: false,
+            _bounds: crate::window_state::watch(window, cx),
         };
+        // Closing the window hides it to the tray while a tray shows the icon and "Minimize Discord to System Tray" is
+        // on: from the desktop's close button and from gravecord's own. Wayland lets no app unmap its window, so it is
+        // minimized; the icon brings it back.
+        #[cfg(target_os = "linux")]
+        {
+            let hide = |window: &mut Window, _: &mut gpui::App| {
+                if crate::tray::hides_on_close() {
+                    window.minimize_window();
+                    return false;
+                }
+                true
+            };
+            window.on_window_should_close(cx, hide);
+            window.on_close_request(hide);
+        }
         match start {
             Start::Token(token) => this.start_session(token, cached, session, window, cx),
             Start::Login => this.show_login(false, window, cx),
@@ -122,6 +140,10 @@ impl Shell {
         if quits_from_any_screen(&update) {
             cx.quit();
             return false;
+        }
+        if matches!(update, Update::Tray(Action::Show)) {
+            window.activate_window();
+            return true;
         }
         // Whether the start cache's key (the account read from the login) is READY's account. Only the answer is
         // kept, never the id: a token of another shape would make every start a cold one without this saying so.
@@ -235,6 +257,7 @@ impl Shell {
         }
         crate::ui::bind_focus(&root, window, cx);
         crate::ui::memory_trim::start(&root, cx);
+        crate::ui::mem_report::start(&root, cx);
         self._subscriptions = vec![
             cx.subscribe_in(&root, window, |this, _, event, window, cx| match event {
                 RootEvent::AccountSeen(id) => this.keep_account_token(*id),
@@ -496,14 +519,33 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let screen: AnyElement = match &self.screen {
             Screen::Empty => div().into_any_element(),
             Screen::Login(login) => login.clone().into_any_element(),
             Screen::Main(root) => root.clone().into_any_element(),
         };
-        div().size_full().child(screen)
+        let content = div()
+            .size_full()
+            // Ctrl+Q quits on Linux, as the official client's application menu does there.
+            .capture_key_down(|event, _, cx| {
+                if cfg!(target_os = "linux") && quits(&event.keystroke) {
+                    cx.stop_propagation();
+                    cx.quit();
+                }
+            })
+            .child(screen)
+            .into_any_element();
+        crate::window_frame::frame(content, window)
     }
+}
+
+/// Ctrl+Q alone, whatever the layout calls the key.
+fn quits(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    keystroke.key.eq_ignore_ascii_case("q")
+        && modifiers.control
+        && !(modifiers.alt || modifiers.shift || modifiers.platform || modifiers.function)
 }
 
 /// Updates that end the app whatever screen is showing.
@@ -514,6 +556,15 @@ fn quits_from_any_screen(update: &Update) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_q_alone_quits() {
+        let key = |text: &'static str| gpui::Keystroke::parse(text).unwrap();
+        assert!(quits(&key("ctrl-q")));
+        assert!(!quits(&key("ctrl-shift-q")));
+        assert!(!quits(&key("q")));
+        assert!(!quits(&key("ctrl-w")));
+    }
 
     #[test]
     fn tray_quit_is_handled_before_the_screen_is_consulted() {

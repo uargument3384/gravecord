@@ -128,6 +128,8 @@ pub struct Piece {
     pub gradient: Option<dc_state::RoleColors>,
     /// WigglyText per-character wave (`style`, `intensity`, `glyph_index`).
     pub wiggle: Option<(u8, f32, usize)>,
+    /// Optional search-match background highlight painted behind the glyphs and beneath selection.
+    pub highlight: Option<Hsla>,
 }
 
 impl Piece {
@@ -148,14 +150,64 @@ pub struct Position {
     pub offset: usize,
 }
 
-fn document_key((message, block): (u64, u32)) -> (u64, u64) {
+pub const PINNED_BLOCK_OFFSET: u32 = 0x1000_0000;
+pub const SEARCH_BLOCK_OFFSET: u32 = 0x2000_0000;
+/// The lines of a text attachment's preview card in the chat: `(attachment id, FILE_PREVIEW_BLOCK_OFFSET + line)`.
+pub const FILE_PREVIEW_BLOCK_OFFSET: u32 = 0x3000_0000;
+/// The lines of a text attachment in the whole-file dialog: `(attachment id, FILE_VIEWER_BLOCK_OFFSET + line)`.
+pub const FILE_VIEWER_BLOCK_OFFSET: u32 = 0x3800_0000;
+/// The surface of [`FILE_PREVIEW_BLOCK_OFFSET`] lines.
+pub const FILE_PREVIEW_SCOPE: u8 = 3;
+/// The surface of [`FILE_VIEWER_BLOCK_OFFSET`] lines.
+pub const FILE_VIEWER_SCOPE: u8 = 4;
+const CARD_BLOCK_SHIFT: u32 = 14;
+const MAX_SCOPED_CARD: usize = 16_383;
+
+/// Computes a non-overlapping block offset for a card inside a scoped popout or pane (`PINNED_BLOCK_OFFSET` or
+/// `SEARCH_BLOCK_OFFSET`) so adjacent cards stay ordered top-to-bottom and never collide with timeline messages.
+pub fn scoped_block_offset(scope_base: u32, card_index: usize) -> u32 {
+    scope_base + ((card_index.min(MAX_SCOPED_CARD) as u32) << CARD_BLOCK_SHIFT)
+}
+
+/// Identifies the selection surface a block key belongs to: `0` main timeline, `1` pins popout, `2` search pane,
+/// `3` a text attachment's preview card, `4` the whole-file dialog.
+pub fn block_scope(block: u32) -> u8 {
+    if (PINNED_BLOCK_OFFSET..SEARCH_BLOCK_OFFSET).contains(&block) {
+        1
+    } else if (SEARCH_BLOCK_OFFSET..FILE_PREVIEW_BLOCK_OFFSET).contains(&block) {
+        2
+    } else if (FILE_PREVIEW_BLOCK_OFFSET..FILE_VIEWER_BLOCK_OFFSET).contains(&block) {
+        FILE_PREVIEW_SCOPE
+    } else if (FILE_VIEWER_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
+        FILE_VIEWER_SCOPE
+    } else {
+        0
+    }
+}
+
+/// A text file's lines are one document each: a drag stays in the file it started in.
+fn same_document(anchor: (u64, u32), key: (u64, u32)) -> bool {
+    let scope = block_scope(anchor.1);
+    block_scope(key.1) == scope
+        && (!matches!(scope, FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE) || anchor.0 == key.0)
+}
+
+fn document_key((message, block): (u64, u32)) -> (u8, u64, u64) {
+    let scope = block_scope(block);
+    // Every text file numbers its lines from the same base, so a file's lines sort together, file by file.
+    if matches!(scope, FILE_PREVIEW_SCOPE | FILE_VIEWER_SCOPE) {
+        return (scope, message, u64::from(block));
+    }
+    if scope != 0 {
+        return (scope, u64::from(block), message);
+    }
     let index = match block {
         COMPACT_TIMESTAMP_BLOCK => 0,
         AUTHOR_BLOCK => 1,
         TIMESTAMP_BLOCK => 2,
         _ => u64::from(block) + 3,
     };
-    (message, index)
+    (0, message, index)
 }
 
 impl Ord for Position {
@@ -276,6 +328,11 @@ impl Selection {
         self.dragging
     }
 
+    /// Where the selection started, empty or not.
+    pub fn anchor(&self) -> Option<Position> {
+        self.anchor
+    }
+
     pub fn begin(&mut self, at: Position) {
         self.anchor = Some(at);
         self.head = Some(at);
@@ -369,10 +426,14 @@ impl Selection {
             return false;
         }
         let has_current = self.blocks.values().any(|block| block.epoch == self.epoch);
+        let anchor = self.anchor.map(|anchor| anchor.key);
         let mut active: Vec<((u64, u32), &SelectableBlock)> = self
             .blocks
             .iter()
-            .filter(|(_, block)| !has_current || block.epoch == self.epoch)
+            .filter(|(key, block)| {
+                (!has_current || block.epoch == self.epoch)
+                    && anchor.is_none_or(|anchor| same_document(anchor, **key))
+            })
             .map(|(key, block)| (*key, block))
             .collect();
         if active.is_empty() {
@@ -482,6 +543,10 @@ impl Selection {
     /// The selected bytes of one block of `length` bytes.
     pub fn range_in(&self, key: (u64, u32), length: usize) -> Option<(usize, usize)> {
         let (start, end) = self.range()?;
+        let scope = block_scope(key.1);
+        if scope != block_scope(start.key.1) || scope != block_scope(end.key.1) {
+            return None;
+        }
         if document_key(key) < document_key(start.key) || document_key(key) > document_key(end.key)
         {
             return None;
@@ -489,6 +554,62 @@ impl Selection {
         let from = if key == start.key { start.offset } else { 0 };
         let to = if key == end.key { end.offset } else { length };
         (from < to).then_some((from, to.min(length)))
+    }
+
+    /// Extracts selected text directly from registered `blocks` (used for pins, search results, embeds, and forwarded blocks).
+    pub fn selected_blocks_text(&self) -> String {
+        let Some((start, end)) = self.range() else {
+            return String::new();
+        };
+        let scope = block_scope(start.key.1);
+        if scope != block_scope(end.key.1) {
+            return String::new();
+        }
+        let mut selected: Vec<((u64, u32), String)> = self
+            .blocks
+            .iter()
+            .filter_map(|(&key, block)| {
+                let (from, to) = self.range_in(key, block.text.len())?;
+                let from = floor_char_boundary(&block.text, from);
+                let to = floor_char_boundary(&block.text, to);
+                (from < to).then(|| (key, block.text[from..to].to_owned()))
+            })
+            .collect();
+        selected.sort_by_key(|(key, _)| document_key(*key));
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut header_message: Option<u64> = None;
+        let mut header_parts: Vec<String> = Vec::new();
+        let flush_header =
+            |header_message: &mut Option<u64>, header_parts: &mut Vec<String>, lines: &mut Vec<String>| {
+                if !header_parts.is_empty() {
+                    lines.push(header_parts.join(" "));
+                    header_parts.clear();
+                }
+                *header_message = None;
+            };
+        for ((message_id, block_id), slice) in selected {
+            let is_header = matches!(
+                block_id,
+                COMPACT_TIMESTAMP_BLOCK | AUTHOR_BLOCK | TIMESTAMP_BLOCK
+            );
+            if is_header {
+                if header_message != Some(message_id) {
+                    flush_header(&mut header_message, &mut header_parts, &mut lines);
+                    header_message = Some(message_id);
+                }
+                if !slice.is_empty() {
+                    header_parts.push(slice);
+                }
+            } else {
+                flush_header(&mut header_message, &mut header_parts, &mut lines);
+                if !slice.is_empty() {
+                    lines.push(slice);
+                }
+            }
+        }
+        flush_header(&mut header_message, &mut header_parts, &mut lines);
+        lines.join("\n")
     }
 }
 
@@ -1168,6 +1289,8 @@ pub struct Inline {
     selectable: Option<Selectable>,
     fill_width: bool,
     truncate: bool,
+    /// `white-space: pre`: one line however wide, overflowing the box.
+    nowrap: bool,
     /// `-webkit-line-clamp`, and where to say whether lines were left out.
     clamp: Option<(usize, Rc<std::cell::Cell<bool>>)>,
     on_piece_click: Option<PieceClick>,
@@ -1254,6 +1377,7 @@ pub fn inline(pieces: Vec<Piece>, line_height: Pixels) -> Inline {
         selectable: None,
         fill_width: false,
         truncate: false,
+        nowrap: false,
         clamp: None,
         on_piece_click: None,
         on_piece_click_at: None,
@@ -1351,6 +1475,12 @@ impl Inline {
     /// One line, cut with an ellipsis.
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+
+    /// Never wraps: the text runs past the right edge (`white-space: pre`).
+    pub fn nowrap(mut self) -> Self {
+        self.nowrap = true;
         self
     }
 
@@ -1741,6 +1871,7 @@ impl Element for Inline {
         let line_height = self.line_height;
         let fill_width = self.fill_width;
         let truncate = self.truncate;
+        let nowrap = self.nowrap;
         let clamp = self.clamp.clone();
         let indent = self.first_line_indent.clone();
         let direction = self.direction;
@@ -1750,15 +1881,16 @@ impl Element for Inline {
                     gpui::AvailableSpace::Definite(width) => Some(width),
                     _ => None,
                 });
+                let wrap_at = if nowrap { None } else { limit };
                 let indent = indent
                     .as_ref()
                     .map_or(px(0.), |indent| indent(window).max(px(0.)));
-                let mut result = lay_out(&pieces, limit, truncate, indent, direction, window);
+                let mut result = lay_out(&pieces, wrap_at, truncate, indent, direction, window);
                 if let Some((lines, cut)) = &clamp {
-                    clamp_lines(&mut result, *lines, &pieces, limit, window);
+                    clamp_lines(&mut result, *lines, &pieces, wrap_at, window);
                     cut.set(result.cut);
                 }
-                order_lines(&mut result, &pieces, limit, direction);
+                order_lines(&mut result, &pieces, wrap_at, direction);
                 let width = if fill_width || result.right_aligned {
                     limit.map_or(result.width, |w| result.width.max(w))
                 } else {
@@ -1828,6 +1960,19 @@ impl Element for Inline {
             }
             self.listen(bounds, hitbox, window);
         }
+        {
+            let laid = self.laid.borrow();
+            for fragment in &laid.fragments {
+                if let Some(highlight) = self.pieces[fragment.piece].highlight {
+                    let top = bounds.origin.y + self.line_height * fragment.line as f32;
+                    let left = bounds.origin.x + fragment.x;
+                    window.paint_quad(fill(
+                        Bounds::new(point(left, top), size(fragment.width, self.line_height)),
+                        highlight,
+                    ));
+                }
+            }
+        }
         self.paint_selection(bounds, window);
         let laid = self.laid.borrow();
         // Plain text of different sizes shares a baseline, set by the line's largest text, as inline boxes do.
@@ -1858,7 +2003,7 @@ impl Element for Inline {
                     // Chromium snaps replaced images to whole pixels.
                     let area =
                         Bounds::new(point(left.round(), top.round()), gpui::size(*size, *size));
-                    let frame = crate::ui::frame_clock::frame_index(&data, window);
+                    let frame = crate::ui::frame_clock::frame_index(&data, window, cx);
                     let _ = window.paint_image(area, area, Corners::default(), data, frame, false);
                 }
                 continue;
@@ -1983,7 +2128,7 @@ impl Element for Inline {
                             (top + style.top + (style.height - *image_size) / 2.).round(),
                         );
                         let area = Bounds::new(at, gpui::size(*image_size, *image_size));
-                        let frame = crate::ui::frame_clock::frame_index(&data, window);
+                        let frame = crate::ui::frame_clock::frame_index(&data, window, cx);
                         let _ =
                             window.paint_image(area, area, Corners::default(), data, frame, false);
                     }
@@ -2008,7 +2153,7 @@ impl Element for Inline {
                 let sliding = piece.hover.is_some()
                     && crate::ui::motion::hovered(hover_key(piece, fragment))
                     && !crate::ui::motion::reduced();
-                if sliding {
+                if sliding && (window.is_window_active() || cfg!(feature = "capture")) {
                     window.request_animation_frame();
                 }
                 let text = fragment.shaped.text.as_ref();
@@ -2041,7 +2186,9 @@ impl Element for Inline {
                 && !crate::ui::motion::reduced()
                 && let Some(style) = crate::plugins::wiggly_text::WiggleStyle::from_code(code)
             {
-                window.request_animation_frame();
+                if window.is_window_active() || cfg!(feature = "capture") {
+                    window.request_animation_frame();
+                }
                 let time_secs = (crate::ui::motion::now() / 1000.0) as f32;
                 let (dx, dy) =
                     crate::plugins::wiggly_text::glyph_offset(style, amp, time_secs, glyph_idx);
@@ -2347,6 +2494,72 @@ mod tests {
         spread_ligatures, visible_width, words,
     };
     use gpui::px;
+
+    /// Text file lines sit in their own surfaces, apart from search cards and the timeline's own blocks, and a drag
+    /// that starts in one file never reaches another file or the other surface of the same file.
+    #[test]
+    fn text_file_lines_are_their_own_documents() {
+        use super::{
+            AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, FILE_PREVIEW_BLOCK_OFFSET, FILE_PREVIEW_SCOPE,
+            FILE_VIEWER_BLOCK_OFFSET, FILE_VIEWER_SCOPE, SEARCH_BLOCK_OFFSET, TIMESTAMP_BLOCK,
+            block_scope, same_document, scoped_block_offset,
+        };
+        let last_search = scoped_block_offset(SEARCH_BLOCK_OFFSET, usize::MAX) + 16_383;
+        assert_eq!(block_scope(last_search), 2);
+        assert_eq!(block_scope(FILE_PREVIEW_BLOCK_OFFSET), FILE_PREVIEW_SCOPE);
+        assert_eq!(
+            block_scope(FILE_VIEWER_BLOCK_OFFSET - 1),
+            FILE_PREVIEW_SCOPE
+        );
+        assert_eq!(
+            block_scope(FILE_VIEWER_BLOCK_OFFSET + 50_000),
+            FILE_VIEWER_SCOPE
+        );
+        for block in [TIMESTAMP_BLOCK, AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, 0, 7] {
+            assert_eq!(block_scope(block), 0);
+        }
+
+        let card = |file: u64, line: u32| (file, FILE_PREVIEW_BLOCK_OFFSET + line);
+        let dialog = |file: u64, line: u32| (file, FILE_VIEWER_BLOCK_OFFSET + line);
+        assert!(same_document(card(1, 0), card(1, 5)));
+        assert!(!same_document(card(1, 0), card(2, 0)));
+        assert!(!same_document(card(1, 0), dialog(1, 0)));
+        assert!(same_document(dialog(1, 0), dialog(1, 900)));
+        assert!(!same_document(dialog(1, 0), (1, 0)));
+        // Messages of the timeline still select across one another.
+        assert!(same_document((10, 0), (11, 3)));
+
+        let mut selection = Selection::default();
+        let (start, end) = (
+            Position {
+                key: dialog(1, 0),
+                offset: 0,
+            },
+            Position {
+                key: dialog(1, 59),
+                offset: 4,
+            },
+        );
+        selection.select_range(start, end);
+        assert_eq!(selection.anchor(), Some(start));
+
+        // Lines 2 to 5 of one card never paint the same lines of another card.
+        selection.select_range(
+            Position {
+                key: card(1, 2),
+                offset: 0,
+            },
+            Position {
+                key: card(1, 5),
+                offset: 3,
+            },
+        );
+        assert_eq!(selection.range_in(card(1, 3), 10), Some((0, 10)));
+        assert_eq!(selection.range_in(card(1, 5), 10), Some((0, 3)));
+        assert_eq!(selection.range_in(card(2, 3), 10), None);
+        assert_eq!(selection.range_in(card(0, 3), 10), None);
+        assert_eq!(selection.range_in(dialog(1, 3), 10), None);
+    }
 
     #[test]
     fn one_line_turns_line_breaks_into_spaces_and_keeps_the_byte_length() {
@@ -2968,6 +3181,7 @@ mod tests {
                 hover_underline: false,
                 gradient: None,
                 wiggle: None,
+                highlight: None,
             },
             Piece {
                 text: " ".into(),
@@ -2982,6 +3196,7 @@ mod tests {
                 hover_underline: false,
                 gradient: None,
                 wiggle: None,
+                highlight: None,
             },
         ];
         let bidi = Rc::new(Bidi::new("مرحبا ", true).unwrap());
@@ -3053,6 +3268,89 @@ mod tests {
             Some(Position {
                 key: (10, 0),
                 offset: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn selected_blocks_text_extracts_scoped_cards_top_to_bottom_and_clamps_utf8() {
+        use super::{PINNED_BLOCK_OFFSET, SEARCH_BLOCK_OFFSET, scoped_block_offset};
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        sel.begin_frame();
+        let bounds = |y: f32| Bounds::new(point(px(20.), px(y)), size(px(240.), px(20.)));
+        let chat_key = (500, 0);
+        let pin0_key = (200, scoped_block_offset(PINNED_BLOCK_OFFSET, 0));
+        let pin1_line0 = (900, scoped_block_offset(PINNED_BLOCK_OFFSET, 1));
+        let pin1_line1 = (900, scoped_block_offset(PINNED_BLOCK_OFFSET, 1) + 1);
+        let search_key = (500, scoped_block_offset(SEARCH_BLOCK_OFFSET, 0));
+
+        sel.register_block(chat_key, bounds(100.), px(20.), None, Rc::new("timeline text".to_owned()));
+        sel.register_block(pin0_key, bounds(20.), px(20.), None, Rc::new("Alpha İstanbul".to_owned()));
+        sel.register_block(pin1_line0, bounds(44.), px(20.), None, Rc::new("Second card".to_owned()));
+        sel.register_block(pin1_line1, bounds(64.), px(20.), None, Rc::new("Third line".to_owned()));
+        sel.register_block(search_key, bounds(140.), px(20.), None, Rc::new("search result".to_owned()));
+
+        // Intentionally pick byte offset 7 inside 2-byte UTF-8 'İ' (at byte 6..8) in "Alpha İstanbul".
+        sel.select_range(
+            Position { key: pin0_key, offset: 7 },
+            Position { key: pin1_line1, offset: 5 },
+        );
+
+        assert_eq!(sel.range_in(chat_key, 13), None);
+        assert_eq!(sel.range_in(search_key, 13), None);
+        assert_eq!(
+            sel.selected_blocks_text(),
+            "İstanbul\nSecond card\nThird"
+        );
+    }
+
+    #[test]
+    fn drag_to_point_stays_within_anchor_scope() {
+        use super::{PINNED_BLOCK_OFFSET, scoped_block_offset};
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut sel = Selection::default();
+        sel.begin_frame();
+        let pin0_key = (10, scoped_block_offset(PINNED_BLOCK_OFFSET, 0));
+        let pin1_key = (11, scoped_block_offset(PINNED_BLOCK_OFFSET, 1));
+        let chat_key = (12, 0);
+
+        sel.register_block(
+            pin0_key,
+            Bounds::new(point(px(20.), px(10.)), size(px(120.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("pin one".to_owned()),
+        );
+        sel.register_block(
+            pin1_key,
+            Bounds::new(point(px(20.), px(34.)), size(px(120.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("pin two".to_owned()),
+        );
+        sel.register_block(
+            chat_key,
+            Bounds::new(point(px(20.), px(200.)), size(px(120.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("main chat".to_owned()),
+        );
+
+        sel.begin(Position {
+            key: pin0_key,
+            offset: 0,
+        });
+        assert!(sel.drag_to_point(point(px(80.), px(210.))));
+        assert_eq!(
+            sel.head,
+            Some(Position {
+                key: pin1_key,
+                offset: "pin two".len(),
             })
         );
     }

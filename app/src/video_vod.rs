@@ -21,6 +21,9 @@ use tracing::{debug, warn};
 pub(crate) const KEY_PREFIX: &str = "video:";
 /// Bounded decoded frame queue (`4..=8` GPUI textures ahead of the playhead).
 pub(crate) const RING_CAPACITY: usize = 6;
+/// How far past the first picture a seek's target must be for that picture to show while the rest is decoded: a
+/// tenth of a second, so a seek near its keyframe shows only the exact picture.
+const PREVIEW_AHEAD_100NS: i64 = 1_000_000;
 /// Maximum downloadable VOD MP4 size (100 MiB).
 pub(crate) const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_FRAME_SECS: f64 = 1.0 / 30.0;
@@ -1070,6 +1073,9 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
     };
 
     let mut decode_idx = 0usize;
+    // The presentation time of the last picture the decoder gave, since it last started from a keyframe: a seek
+    // forward past it, within the same keyframe's reach, goes on decoding from here instead of starting over.
+    let mut last_out_100ns: Option<i64> = None;
     let mut skipped_in_a_row = 0u32;
 
     loop {
@@ -1103,10 +1109,17 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         if let Some(target_secs) = seek_req {
             let target_100ns = (target_secs * 10_000_000.0).round() as i64;
             let key_idx = track.keyframe_before(target_100ns);
-            if let Err(error) = decoder.flush() {
-                warn!("VOD flush failed on {key}: {error}");
+            // Dragging the seek bar forward asks for one target after another: when the decoder has already passed
+            // the target's keyframe and given nothing at or after the target, the pictures it holds lead straight to
+            // it, so it goes on from where it is. Anything else (backward, or a newer keyframe on the way) starts
+            // again from the keyframe.
+            if !resumes_toward(decode_idx, key_idx, samples.len(), last_out_100ns, target_100ns) {
+                if let Err(error) = decoder.flush() {
+                    warn!("VOD flush failed on {key}: {error}");
+                }
+                decode_idx = key_idx;
+                last_out_100ns = None;
             }
-            decode_idx = key_idx;
             // Decode forward from the nearest keyframe, keeping only the latest frame covering `target_100ns` plus
             // lookahead frames starting at `target_100ns`.
             // Frames before the target are only converted for the screen once the last of them is known.
@@ -1114,6 +1127,9 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             let mut lookahead: Vec<DecodedFrame> = Vec::with_capacity(RING_CAPACITY);
             let mut seek_done = false;
             let mut aborted = false;
+            // A target well past the first picture decoded shows that picture straight away, while the rest of the
+            // way is decoded: dragging the seek bar then moves the picture at once, and the exact one follows.
+            let mut previewed = false;
 
             while !seek_done && decode_idx <= samples.len() {
                 if let Ok(shared) = sync.shared.lock()
@@ -1144,12 +1160,31 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     }
                 };
                 for (pts_100ns, picture) in frames {
+                    last_out_100ns = Some(last_out_100ns.map_or(pts_100ns, |last| last.max(pts_100ns)));
                     if dimensions.is_none() {
                         dimensions = Some((picture.width, picture.height));
                         display_dimensions =
                             Some(transform.display_dimensions(picture.width, picture.height));
                     }
                     if pts_100ns < target_100ns && lookahead.is_empty() {
+                        if !previewed && target_100ns - pts_100ns > PREVIEW_AHEAD_100NS {
+                            previewed = true;
+                            if let Some(image) = picture_to_render_image(&picture, transform) {
+                                let frame = DecodedFrame {
+                                    pts_secs: (pts_100ns as f64) / 10_000_000.0,
+                                    duration_secs: lookup_duration(pts_100ns),
+                                    image,
+                                };
+                                if let Ok(mut shared) = sync.shared.lock() {
+                                    if shared.seek_generation == active_gen && !shared.shutdown {
+                                        shared.ring.push_back(frame);
+                                        shared.decoded_frames += 1;
+                                    } else {
+                                        shared.retired.push(frame.image);
+                                    }
+                                }
+                            }
+                        }
                         pre_target = Some((pts_100ns, picture));
                     } else {
                         let Some(image) = picture_to_render_image(&picture, transform) else {
@@ -1254,6 +1289,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         let mut converted = Vec::with_capacity(frames.len());
         let mut late = 0u64;
         for (pts_100ns, picture) in frames {
+            last_out_100ns = Some(last_out_100ns.map_or(pts_100ns, |last| last.max(pts_100ns)));
             if dimensions.is_none() {
                 dimensions = Some((picture.width, picture.height));
                 display_dimensions =
@@ -1310,6 +1346,21 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
     }
 }
 
+/// Whether a seek to `target_100ns` can go on decoding from `decode_idx` (the next sample in decode order) instead
+/// of starting over from `key_idx`, the target's keyframe: the decoder must have passed that keyframe, not reached
+/// the end, and given no picture at or after the target yet.
+fn resumes_toward(
+    decode_idx: usize,
+    key_idx: usize,
+    samples: usize,
+    last_out_100ns: Option<i64>,
+    target_100ns: i64,
+) -> bool {
+    decode_idx > key_idx
+        && decode_idx <= samples
+        && last_out_100ns.is_some_and(|last| last < target_100ns)
+}
+
 fn picture_to_render_image(
     picture: &Picture,
     transform: crate::video_container::VideoTransform,
@@ -1334,7 +1385,12 @@ fn picture_to_render_image(
     if !transform.is_identity() {
         buffer = transform.apply_rgba(buffer);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+    // Transient: a new picture shows several times a second, and gpui would otherwise make a scaled-down copy of each
+    // one on the window's thread, as it does for a picture shown smaller than its file. The GPU scales it instead, as
+    // a call's video tiles are drawn (`ui/video_tiles.rs`).
+    Some(Arc::new(
+        RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
+    ))
 }
 
 fn fetch_video_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -1613,6 +1669,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for VOD player frame");
+    }
+
+    #[test]
+    fn a_seek_forward_within_reach_goes_on_and_anything_else_starts_from_the_keyframe() {
+        // Decoder at sample 40, last picture at 1.0 s, the target's keyframe at sample 30.
+        assert!(resumes_toward(40, 30, 600, Some(10_000_000), 12_000_000));
+        // Backward, or onto a picture already given: start over.
+        assert!(!resumes_toward(40, 30, 600, Some(10_000_000), 9_000_000));
+        assert!(!resumes_toward(40, 30, 600, Some(10_000_000), 10_000_000));
+        // A newer keyframe on the way (the target's is ahead of the decoder): start from it.
+        assert!(!resumes_toward(40, 60, 600, Some(10_000_000), 25_000_000));
+        // Nothing given since the last keyframe start, or past the end: start over.
+        assert!(!resumes_toward(40, 30, 600, None, 12_000_000));
+        assert!(!resumes_toward(601, 30, 600, Some(10_000_000), 12_000_000));
     }
 
     #[test]
