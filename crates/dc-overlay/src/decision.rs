@@ -32,13 +32,138 @@ pub struct Rect {
 }
 
 /// The foreground window as the watcher reports it: its handle, its process, its client area on screen and how it is
-/// shown.
+/// shown, and what the native focus handler makes of its class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Foreground {
     pub hwnd: isize,
     pub pid: u32,
     pub client: Rect,
     pub fullscreen: FullscreenType,
+    pub kind: WindowKind,
+    /// `GetAncestor(hwnd, GA_ROOT)`: the overlay's own window is recognised by it.
+    pub root: isize,
+}
+
+/// The window classes `HandleFocusChanged` of `discord_desktop_overlay.node` sets apart (`isExcludedWindowClass`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WindowKind {
+    #[default]
+    Normal,
+    /// The Alt+Tab switcher (`GetAltTabInfoW` answers for it), the taskbars, tooltips and the shell's switcher and
+    /// staging windows: a focus change to one of them changes nothing.
+    Ignored,
+    /// A standard dialog (`#32770`): never the window the overlay is drawn over, even of the game's own process.
+    Dialog,
+}
+
+/// The classes of [`WindowKind::Ignored`], as the native module compares them.
+pub const IGNORED_CLASSES: [&str; 7] = [
+    "tooltips_class32",
+    "XamlExplorerHostIslandWindow",
+    "TaskSwitcherWnd",
+    "TaskSwitcherOverlayWnd",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "ForegroundStaging",
+];
+
+/// The class name of a window, sorted into a [`WindowKind`]. `alt_tab` is whether `GetAltTabInfoW` answered for it.
+pub fn window_kind(class: &str, alt_tab: bool) -> WindowKind {
+    if alt_tab || IGNORED_CLASSES.contains(&class) {
+        WindowKind::Ignored
+    } else if class == "#32770" {
+        WindowKind::Dialog
+    } else {
+        WindowKind::Normal
+    }
+}
+
+/// The overlay's hold on a game, as `discord_desktop_overlay.node` keeps it: the game window it is drawn over
+/// (`lastGameFocusedWindow` with its pid), the window that has the focus now (`focusedWindow`), and whether the
+/// game's window is being moved or resized by the user (the overlay is hidden meanwhile).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tracker {
+    pub target: Option<Foreground>,
+    /// The focused window's handle, `None` when nothing has the focus.
+    pub focused: Option<isize>,
+    pub moving: bool,
+}
+
+/// What the foreground watcher reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// The foreground window, or its state or bounds, changed (none: no window has the focus for a moment).
+    Front(Option<Foreground>),
+    /// A window of process `pid` started (`start`) or ended a move or resize by the user.
+    MoveSize { pid: u32, start: bool },
+}
+
+/// What a focus change did to the [`Tracker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusChange {
+    /// An ignored window (Alt+Tab, the taskbar, a tooltip): nothing changes.
+    Ignored,
+    /// The overlay's own window has the focus (unlocked): the game it covers stays the target.
+    Own,
+    /// A window of a tracked game: the overlay is drawn over it.
+    Target,
+    /// Any other window: the game lost the focus and the overlay hides.
+    Lost,
+}
+
+impl Tracker {
+    /// `HandleFocusChanged` (`discord_desktop_overlay.node`): a window came to the front. `tracked` says whether a
+    /// process is a game the overlay tracks; `overlay` is the overlay's own window.
+    pub fn focus(
+        &mut self,
+        front: Option<Foreground>,
+        tracked: impl Fn(u32) -> bool,
+        overlay: Option<isize>,
+    ) -> FocusChange {
+        // No foreground window (a moment during a switch) is passed over as the native module passes over a handle
+        // that is not a window; the switch's own event follows.
+        let Some(front) = front else {
+            return FocusChange::Ignored;
+        };
+        if front.kind == WindowKind::Ignored {
+            return FocusChange::Ignored;
+        }
+        self.focused = Some(front.hwnd);
+        if overlay.is_some_and(|own| own == front.root || own == front.hwnd) {
+            return FocusChange::Own;
+        }
+        if front.kind != WindowKind::Dialog && tracked(front.pid) {
+            if self.target.is_none_or(|target| target.hwnd != front.hwnd) {
+                self.moving = false;
+            }
+            self.target = Some(front);
+            return FocusChange::Target;
+        }
+        FocusChange::Lost
+    }
+
+    /// `EVENT_SYSTEM_MOVESIZESTART` / `MOVESIZEEND` of a window of the game's process: hidden while it moves.
+    pub fn move_size(&mut self, pid: u32, start: bool) {
+        if self.target.is_some_and(|target| target.pid == pid) {
+            self.moving = start;
+        }
+    }
+
+    /// The game's window is gone (`EVENT_OBJECT_DESTROY`, or no longer a window): no target until another comes.
+    pub fn gone(&mut self) {
+        self.target = None;
+        self.moving = false;
+    }
+
+    /// The target is the window that has the focus, or the overlay itself does (`OnVisibilityChanged`).
+    pub fn in_front(&self, overlay: Option<isize>) -> bool {
+        match (self.target, self.focused) {
+            (Some(target), Some(focused)) => {
+                focused == target.hwnd || overlay.is_some_and(|own| own == focused)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// `T.Ue` (module 861862): how the overlay reaches the game.
@@ -209,11 +334,16 @@ pub struct Inputs {
     /// The focused window, when it belongs to a running game this client tracks; with that game's enablement.
     pub focused: Option<(Focused, GameEnablement)>,
     pub limited_interaction: bool,
+    /// The game's window is being moved or resized (`EVENT_SYSTEM_MOVESIZESTART` until `MOVESIZEEND`).
+    pub moving: bool,
+    /// Another application's ordinary window lies over the middle of the game's client area (a browser or a launcher
+    /// page opened over it without taking the focus).
+    pub covered: bool,
 }
 
 /// Whether the overlay window is shown over the focused game, and with which method.
 pub fn visible(inputs: &Inputs) -> Option<OverlayMethod> {
-    if !inputs.authenticated {
+    if !inputs.authenticated || inputs.moving || inputs.covered {
         return None;
     }
     let (focused, game) = inputs.focused?;
@@ -239,6 +369,12 @@ pub fn hidden_reason(inputs: &Inputs) -> Option<&'static str> {
     let Some((focused, game)) = inputs.focused else {
         return Some("no tracked game in the foreground");
     };
+    if inputs.moving {
+        return Some("the game's window is being moved or resized");
+    }
+    if inputs.covered {
+        return Some("another application's window is over the game");
+    }
     if focused.fullscreen == FullscreenType::Minimized {
         return Some("the game is minimized");
     }
@@ -256,20 +392,6 @@ pub fn hidden_reason(inputs: &Inputs) -> Option<&'static str> {
             Some("the game window is under 640x360")
         }
         _ => None,
-    }
-}
-
-/// [`next_focus`] by window: the overlay's own window keeps the game it covers, any other window (the app's main
-/// window included, though it is the same process) replaces it.
-pub fn next_focus_window(
-    current: Option<u32>,
-    new: Option<(isize, u32)>,
-    overlay_window: Option<isize>,
-) -> Option<u32> {
-    match new {
-        Some((window, _)) if Some(window) == overlay_window => current,
-        Some((_, pid)) => Some(pid),
-        None => None,
     }
 }
 
@@ -301,18 +423,71 @@ pub fn current_game_scope(
     }
 }
 
-/// The focus moved to the overlay window itself (while unlocked): the game it covers stays the focused one, as the
-/// native module excludes its own window. Any other window replaces it.
-pub fn next_focus(current: Option<u32>, new_pid: Option<u32>, own_pid: u32) -> Option<u32> {
-    match new_pid {
-        Some(pid) if pid == own_pid => current,
-        other => other,
-    }
+/// Whether the overlay window is left out of screen captures. Module 48345 (`OverlayContentProtectionManagerV3`)
+/// turns the overlay's own protection on when this account starts a stream of a game (`pid`) or of a window
+/// (`sourceId` starting with "window") and off when no stream is left; module 926935 adds the global one, Streamer
+/// Mode's Hide Discord Window from Screen Capture. A display stream alone leaves the overlay capturable.
+pub fn capture_excluded(streaming_window_or_game: bool, streamer_protection: bool) -> bool {
+    streaming_window_or_game || streamer_protection
+}
+
+/// Whether any game can get the overlay's window with these switches. Only the out-of-process overlay draws one, and
+/// [`method`] gives it only with `global.oop` on; with it off no foreground hook, poll or cursor follower runs and no
+/// window exists, so nothing of this process lies over a game.
+pub fn window_possible(global: Global) -> bool {
+    global.oop
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_switch_combination_draws_a_window_that_window_possible_rules_out() {
+        let fullscreen = [
+            FullscreenType::Unknown,
+            FullscreenType::Windowed,
+            FullscreenType::Maximized,
+            FullscreenType::BorderlessFullscreen,
+            FullscreenType::Fullscreen,
+            FullscreenType::Minimized,
+        ];
+        for bits in 0..16u8 {
+            let global = Global {
+                oop: bits & 1 != 0,
+                legacy: bits & 2 != 0,
+            };
+            let game = GameEnablement {
+                oop: bits & 4 != 0,
+                legacy: bits & 8 != 0,
+            };
+            for kind in fullscreen {
+                for (supported, limited) in [(true, false), (true, true), (false, false)] {
+                    if method(global, Some(game), supported, kind, limited).is_out_of_process() {
+                        assert!(window_possible(global), "{global:?} {game:?} {kind:?}");
+                    }
+                }
+            }
+        }
+        // "Overlay is disabled for all games": both switches off, and the legacy one alone.
+        let off = Global {
+            oop: false,
+            legacy: false,
+        };
+        assert!(!window_possible(off));
+        assert!(!window_possible(Global {
+            legacy: true,
+            ..off
+        }));
+    }
+
+    #[test]
+    fn the_overlay_is_capturable_unless_a_window_is_streamed_or_streamer_mode_hides_it() {
+        assert!(!capture_excluded(false, false));
+        assert!(capture_excluded(true, false));
+        assert!(capture_excluded(false, true));
+        assert!(capture_excluded(true, true));
+    }
 
     const ON: Global = Global {
         oop: true,
@@ -335,6 +510,8 @@ mod tests {
             oop_supported: true,
             focused: Some((focused(fullscreen), game)),
             limited_interaction: false,
+            moving: false,
+            covered: false,
         }
     }
 
@@ -533,20 +710,185 @@ mod tests {
         );
     }
 
-    #[test]
-    fn focusing_the_overlay_keeps_the_game_focused() {
-        assert_eq!(next_focus(Some(42), Some(7), 7), Some(42));
-        assert_eq!(next_focus(Some(42), Some(9), 7), Some(9));
-        assert_eq!(next_focus(Some(42), None, 7), None);
+    fn front(hwnd: isize, pid: u32, kind: WindowKind) -> Option<Foreground> {
+        Some(Foreground {
+            hwnd,
+            pid,
+            client: Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            fullscreen: FullscreenType::Windowed,
+            kind,
+            root: hwnd,
+        })
+    }
+
+    const GAME: u32 = 42;
+    const OVERLAY: Option<isize> = Some(5);
+
+    fn tracked(pid: u32) -> bool {
+        pid == GAME
+    }
+
+    fn on_game() -> Tracker {
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.focus(front(100, GAME, WindowKind::Normal), tracked, OVERLAY),
+            FocusChange::Target
+        );
+        assert!(tracker.in_front(OVERLAY));
+        tracker
     }
 
     #[test]
-    fn the_app_window_of_the_same_process_hides_the_overlay() {
-        // The overlay window (handle 5) keeps the game; the app's own main window (handle 6, our pid 7) does not.
-        assert_eq!(next_focus_window(Some(42), Some((5, 7)), Some(5)), Some(42));
-        assert_eq!(next_focus_window(Some(42), Some((6, 7)), Some(5)), Some(7));
-        assert_eq!(next_focus_window(Some(42), Some((6, 9)), None), Some(9));
-        assert_eq!(next_focus_window(Some(42), None, Some(5)), None);
+    fn window_classes_sort_as_the_native_module_does() {
+        assert_eq!(window_kind("Shell_TrayWnd", false), WindowKind::Ignored);
+        assert_eq!(
+            window_kind("XamlExplorerHostIslandWindow", false),
+            WindowKind::Ignored
+        );
+        assert_eq!(window_kind("Chrome_WidgetWin_1", true), WindowKind::Ignored);
+        assert_eq!(window_kind("#32770", false), WindowKind::Dialog);
+        assert_eq!(window_kind("Chrome_WidgetWin_1", false), WindowKind::Normal);
+    }
+
+    #[test]
+    fn another_application_in_front_hides_the_overlay() {
+        // A browser opened from the game's launcher takes the focus: the overlay is no longer in front.
+        let mut tracker = on_game();
+        assert_eq!(
+            tracker.focus(front(200, 77, WindowKind::Normal), tracked, OVERLAY),
+            FocusChange::Lost
+        );
+        assert!(!tracker.in_front(OVERLAY));
+        // Back to the game.
+        tracker.focus(front(100, GAME, WindowKind::Normal), tracked, OVERLAY);
+        assert!(tracker.in_front(OVERLAY));
+    }
+
+    #[test]
+    fn the_taskbar_and_alt_tab_change_nothing() {
+        let mut tracker = on_game();
+        let before = tracker;
+        assert_eq!(
+            tracker.focus(front(300, 9, WindowKind::Ignored), tracked, OVERLAY),
+            FocusChange::Ignored
+        );
+        assert_eq!(tracker, before);
+        assert_eq!(tracker.focus(None, tracked, OVERLAY), FocusChange::Ignored);
+        assert!(tracker.in_front(OVERLAY));
+    }
+
+    #[test]
+    fn the_overlay_itself_keeps_the_game_and_the_app_window_does_not() {
+        let mut tracker = on_game();
+        assert_eq!(
+            tracker.focus(front(5, 7, WindowKind::Normal), tracked, OVERLAY),
+            FocusChange::Own
+        );
+        assert!(tracker.in_front(OVERLAY));
+        assert_eq!(tracker.target.map(|target| target.hwnd), Some(100));
+        // The app's main window, same process as the overlay, another window.
+        assert_eq!(
+            tracker.focus(front(6, 7, WindowKind::Normal), tracked, OVERLAY),
+            FocusChange::Lost
+        );
+        assert!(!tracker.in_front(OVERLAY));
+    }
+
+    #[test]
+    fn a_dialog_of_the_game_is_not_drawn_over_and_another_window_of_it_is() {
+        let mut tracker = on_game();
+        assert_eq!(
+            tracker.focus(front(101, GAME, WindowKind::Dialog), tracked, OVERLAY),
+            FocusChange::Lost
+        );
+        assert!(!tracker.in_front(OVERLAY));
+        // A second ordinary window of the tracked process becomes the target, at its own bounds.
+        let mut second = front(102, GAME, WindowKind::Normal);
+        if let Some(second) = second.as_mut() {
+            second.client.x = 1920;
+        }
+        assert_eq!(tracker.focus(second, tracked, OVERLAY), FocusChange::Target);
+        assert_eq!(tracker.target.map(|target| target.client.x), Some(1920));
+        assert!(tracker.in_front(OVERLAY));
+    }
+
+    #[test]
+    fn the_game_moved_to_another_monitor_takes_the_overlay_with_it() {
+        let mut tracker = on_game();
+        // The watcher reports the same window again with its new bounds (another monitor, another DPI).
+        let mut moved = front(100, GAME, WindowKind::Normal);
+        if let Some(moved) = moved.as_mut() {
+            moved.client = Rect {
+                x: -2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            };
+        }
+        assert_eq!(tracker.focus(moved, tracked, OVERLAY), FocusChange::Target);
+        assert_eq!(
+            tracker.target.map(|target| target.client),
+            moved.map(|moved| moved.client)
+        );
+        assert!(tracker.in_front(OVERLAY));
+    }
+
+    #[test]
+    fn a_launcher_that_opens_a_browser_page_loses_the_overlay() {
+        // The launcher is the tracked process (the detectable list may name it as the game); the page it opens
+        // belongs to the browser, another process, which takes the focus.
+        let mut tracker = on_game();
+        assert_eq!(
+            tracker.focus(front(400, 1234, WindowKind::Normal), tracked, OVERLAY),
+            FocusChange::Lost
+        );
+        assert!(!tracker.in_front(OVERLAY));
+        // A page the browser opens without the focus lies over the launcher instead: covered hides it.
+        let oop = GameEnablement {
+            oop: true,
+            legacy: false,
+        };
+        let mut covered = inputs(oop, FullscreenType::Windowed);
+        covered.covered = true;
+        assert_eq!(visible(&covered), None);
+    }
+
+    #[test]
+    fn moving_the_game_hides_until_the_move_ends_and_a_closed_game_is_dropped() {
+        let mut tracker = on_game();
+        tracker.move_size(77, true);
+        assert!(!tracker.moving);
+        tracker.move_size(GAME, true);
+        assert!(tracker.moving);
+        tracker.move_size(GAME, false);
+        assert!(!tracker.moving);
+        tracker.gone();
+        assert!(!tracker.in_front(OVERLAY));
+        assert_eq!(tracker.target, None);
+    }
+
+    #[test]
+    fn moving_or_covered_hides_with_a_reason() {
+        let oop = GameEnablement {
+            oop: true,
+            legacy: false,
+        };
+        let mut moving = inputs(oop, FullscreenType::Windowed);
+        moving.moving = true;
+        assert_eq!(visible(&moving), None);
+        assert_eq!(
+            hidden_reason(&moving),
+            Some("the game's window is being moved or resized")
+        );
+        let mut covered = inputs(oop, FullscreenType::Windowed);
+        covered.covered = true;
+        assert_eq!(visible(&covered), None);
+        assert!(hidden_reason(&covered).is_some());
     }
 
     #[test]

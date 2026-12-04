@@ -1,27 +1,40 @@
 //! Windows: the out-of-process overlay window's styles and placement, the foreground watcher, and the desktop check.
 //!
-//! The official native module (`discord_desktop_overlay`) watches the foreground with `SetWinEventHook`
-//! (`EVENT_SYSTEM_FOREGROUND`), keeps its window over the game with `SetWindowPos`, and turns input on and off
-//! (`setInteractionEnabled`). Its Electron window is frameless, transparent, always on top, out of the taskbar
-//! (`skipTaskbar`, `type: "toolbar"`) and shown without activation (`showInactive`). Here the same is done with the
-//! extended styles of a gpui window:
+//! The official native module (`discord_desktop_overlay.node`) watches the foreground with `SetWinEventHook`
+//! (`EVENT_SYSTEM_FOREGROUND`, `SWITCHEND`, `MINIMIZEEND`, `MOVESIZESTART`/`MOVESIZEEND`, `OBJECT_FOCUS`,
+//! `OBJECT_DESTROY`) and with a 100 ms timer that reads `GetForegroundWindow` again and puts its window back on top;
+//! it keeps its window over the game's client area with `SetWindowPos` (`MapWindowPoints` of `GetClientRect`) and
+//! shows it with `SW_SHOWNOACTIVATE` or hides it with `SW_HIDE` (`OnVisibilityChanged`). Its Electron window
+//! (`discord_desktop_core`, `outOfProcessOverlay`) is frameless (`frame: false`), transparent, always on top, out of
+//! the taskbar (`skipTaskbar`, `type: "toolbar"`) and shown without activation. Here the same is done with a gpui
+//! window:
 //!
+//! - No frame: gpui makes a pop-up an overlapped window with a caption and resize borders, which Windows 11 draws as
+//!   a rounded, bordered rectangle with a shadow around the whole game. The style becomes `WS_POPUP` alone, and DWM
+//!   is told not to round, border or shadow it.
 //! - `WS_EX_TOOLWINDOW`: no taskbar button, not in Alt+Tab.
 //! - `WS_EX_TOPMOST`, placed with `HWND_TOPMOST` and `SWP_NOACTIVATE`.
 //! - `WS_EX_LAYERED | WS_EX_TRANSPARENT` while locked: clicks go through to the game. `WS_EX_NOACTIVATE` keeps it from
 //!   taking the focus. Unlocked, both go and the window takes input.
-//! - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`: our own screen share and the clip recorder never show it.
+//! - Capturable by default, as the official overlay is. `WDA_EXCLUDEFROMCAPTURE` (see [`exclude_from_capture`]) only
+//!   while this account streams a window or a game (module 48345) or Streamer Mode hides Discord from captures
+//!   (module 926935).
 //!
 //! Nothing here reads input or another process's memory: only window positions, styles and the owning process id.
 
-use crate::decision::{Foreground, FullscreenType, Rect};
+use crate::decision::{Foreground, FullscreenType, Rect, Watch};
 use std::ptr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    ScreenToClient,
+    PtInRect, ScreenToClient,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
@@ -30,13 +43,18 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsIconic, IsWindow, IsZoomed, LWA_ALPHA, MSG, PostThreadMessageW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINEVENT_OUTOFCONTEXT,
-    WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    ALTTABINFO, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND, GA_ROOT,
+    GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAltTabInfoW, GetAncestor, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, LWA_ALPHA, MSG, PostThreadMessageW, RealGetWindowClassW, SW_HIDE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 /// The name of the desktop this thread draws on (`Default` for the user's own).
@@ -147,15 +165,110 @@ fn describe(window: HWND) -> Option<Foreground> {
     if pid == 0 {
         return None;
     }
+    // SAFETY: plain query; a stale handle gives null.
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
     Some(Foreground {
         hwnd: window as isize,
         pid,
         client: client_rect(window).unwrap_or_default(),
         fullscreen: fullscreen_type(window),
+        kind: crate::decision::window_kind(&class_name(window), alt_tab(window)),
+        root: if root.is_null() {
+            window as isize
+        } else {
+            root as isize
+        },
     })
 }
 
-type Callback = dyn Fn(Option<Foreground>) + Send + Sync;
+/// The window's class name (`RealGetWindowClassW`), empty when it cannot be read.
+fn class_name(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer holds as many characters as stated.
+    let length = unsafe { RealGetWindowClassW(window, buffer.as_mut_ptr(), buffer.len() as u32) };
+    String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())])
+}
+
+/// `GetAltTabInfoW` answers only for the Alt+Tab switcher's own window.
+fn alt_tab(window: HWND) -> bool {
+    let mut info = ALTTABINFO {
+        cbSize: std::mem::size_of::<ALTTABINFO>() as u32,
+        cItems: 0,
+        cColumns: 0,
+        cRows: 0,
+        iColFocus: 0,
+        iRowFocus: 0,
+        cxItem: 0,
+        cyItem: 0,
+        ptStart: POINT { x: 0, y: 0 },
+    };
+    // SAFETY: `info` is a valid ALTTABINFO with its size set; no text is asked for.
+    unsafe { GetAltTabInfoW(window, -1, &mut info, ptr::null_mut(), 0) != 0 }
+}
+
+/// Whether another application's ordinary window lies over the middle of `target`'s client area: a window above it
+/// in the z-order, of another process, visible, not cloaked or minimised, neither topmost (the taskbar, other
+/// overlays, this one) nor click-through, whose rectangle holds that point. The official module probes the same
+/// point (`ChildWindowFromPointEx` at the middle of the game's window) to see whether its own window is shown there.
+pub fn covered(target: isize) -> bool {
+    let target = hwnd(target);
+    let Some(rect) = client_rect(target) else {
+        return false;
+    };
+    let middle = POINT {
+        x: rect.x + rect.width / 2,
+        y: rect.y + rect.height / 2,
+    };
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer.
+    unsafe { GetWindowThreadProcessId(target, &mut pid) };
+    // SAFETY: plain query.
+    let mut window = unsafe { GetWindow(target, GW_HWNDPREV) };
+    for _ in 0..1024 {
+        if window.is_null() {
+            return false;
+        }
+        if covers(window, pid, middle) {
+            return true;
+        }
+        // SAFETY: as above.
+        window = unsafe { GetWindow(window, GW_HWNDPREV) };
+    }
+    false
+}
+
+fn covers(window: HWND, game_pid: u32, point: POINT) -> bool {
+    // SAFETY: plain queries with valid out pointers; a stale handle only makes them fail.
+    unsafe {
+        if IsWindowVisible(window) == 0 || IsIconic(window) != 0 {
+            return false;
+        }
+        let extended = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        if extended & (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) != 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, &mut pid);
+        if pid == game_pid {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            4,
+        ) == 0
+            && cloaked != 0
+        {
+            return false;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(window, &mut rect) != 0 && PtInRect(&rect, point) != 0
+    }
+}
+
+type Callback = dyn Fn(Watch) + Send + Sync;
 
 struct Shared {
     on_change: Box<Callback>,
@@ -173,7 +286,7 @@ impl Shared {
             _ => false,
         };
         if changed {
-            (self.on_change)(now);
+            (self.on_change)(Watch::Front(now));
         }
     }
 }
@@ -184,17 +297,29 @@ thread_local! {
 
 unsafe extern "system" fn event_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    _window: HWND,
+    event: u32,
+    window: HWND,
     _object: i32,
     _child: i32,
     _thread: u32,
     _time: u32,
 ) {
     let shared = ACTIVE.with(|active| active.borrow().clone());
-    if let Some(shared) = shared {
-        shared.report();
+    let Some(shared) = shared else {
+        return;
+    };
+    if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) && !window.is_null() {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid out pointer.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid != 0 {
+            (shared.on_change)(Watch::MoveSize {
+                pid,
+                start: event == EVENT_SYSTEM_MOVESIZESTART,
+            });
+        }
     }
+    shared.report();
 }
 
 /// The running watcher. Dropping it removes the hooks.
@@ -203,15 +328,17 @@ pub struct Watcher {
     thread: Option<JoinHandle<()>>,
 }
 
+/// How often the foreground is read again whatever the hooks said (the native module's timer, `SetTimer(.., 100)`).
+pub const POLL_MS: u32 = 100;
+
 /// Starts watching the foreground window on a thread of its own: `on_change` gets the new foreground (or none) each
-/// time it or its state changes, when a window has been moved or resized, and once at the start.
+/// time it or its state or bounds change, and once at the start; and the start and end of every move or resize.
 ///
-/// The hooks are the low-rate system events only (foreground, minimize, the end of a move or resize):
-/// `EVENT_OBJECT_LOCATIONCHANGE` would wake this thread for every cursor move of the whole system. A game that
-/// changes its size by itself (a resolution change) is caught by the overlay's own check of the game's rectangle.
-pub fn watch(
-    on_change: impl Fn(Option<Foreground>) + Send + Sync + 'static,
-) -> Result<Watcher, &'static str> {
+/// The hooks are the low-rate system events the native module hooks (foreground, the end of Alt+Tab, minimize, move
+/// and resize), and every [`POLL_MS`] the foreground is read again, so a missed or late event never leaves the overlay
+/// over a window that is not the game. `EVENT_OBJECT_FOCUS` and `EVENT_OBJECT_DESTROY` are left to the poll and to
+/// the overlay's own check that the game's window still exists: both fire for every control of every application.
+pub fn watch(on_change: impl Fn(Watch) + Send + Sync + 'static) -> Result<Watcher, &'static str> {
     let shared = Arc::new(Shared {
         on_change: Box::new(on_change),
         last: std::sync::Mutex::new(None),
@@ -256,7 +383,8 @@ fn run(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>, shared: &Shar
     let hooks = [
         hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-        hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+        hook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+        hook(EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_SWITCHEND),
     ];
     if hooks[0].is_null() {
         unhook(&hooks);
@@ -274,8 +402,18 @@ fn run(ready: &std::sync::mpsc::Sender<Result<u32, &'static str>>, shared: &Shar
         time: 0,
         pt: POINT { x: 0, y: 0 },
     };
+    // SAFETY: a thread timer: its WM_TIMER comes to this thread's queue with no window.
+    let timer = unsafe { SetTimer(ptr::null_mut(), 0, POLL_MS, None) };
     // SAFETY: `message` is a valid MSG; 0 is WM_QUIT, -1 an error.
-    while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {}
+    while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {
+        if message.message == WM_TIMER {
+            shared.report();
+        }
+    }
+    if timer != 0 {
+        // SAFETY: the timer this thread set.
+        unsafe { KillTimer(ptr::null_mut(), timer) };
+    }
     unhook(&hooks);
 }
 
@@ -304,17 +442,87 @@ pub fn overlay_styles(current: isize, locked: bool) -> isize {
     if locked { base | locked_only } else { base }
 }
 
-/// Gives the window the overlay's styles for the lock state and keeps it out of screen captures.
+/// The window style of the overlay: a pop-up with no caption, border or resize frame (`frame: false`).
+pub fn frameless_style(current: isize) -> isize {
+    let frame = (WS_CAPTION
+        | WS_BORDER
+        | WS_DLGFRAME
+        | WS_THICKFRAME
+        | WS_SYSMENU
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX) as isize;
+    (current & !frame) | WS_POPUP as isize
+}
+
+/// Takes the frame off the window and tells DWM not to round its corners, draw its border or cast its shadow.
+fn frameless(window: HWND) {
+    // SAFETY: style and attribute changes on a window this process created; each value is the 4 bytes DWM expects.
+    unsafe {
+        let current = GetWindowLongPtrW(window, GWL_STYLE);
+        let wanted = frameless_style(current);
+        if wanted != current {
+            SetWindowLongPtrW(window, GWL_STYLE, wanted);
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let corner = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner as *const i32).cast(),
+            4,
+        );
+        let border = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            (&border as *const u32).cast(),
+            4,
+        );
+        let policy = DWMNCRP_DISABLED;
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_NCRENDERING_POLICY as u32,
+            (&policy as *const i32).cast(),
+            4,
+        );
+    }
+}
+
+/// Gives the window the overlay's styles for the lock state (no frame, see [`frameless_style`]). Capture is left to
+/// [`exclude_from_capture`].
 pub fn style(window: isize, locked: bool) {
     let window = hwnd(window);
+    frameless(window);
     // SAFETY: style changes on a window this process created.
     unsafe {
         let current = GetWindowLongPtrW(window, GWL_EXSTYLE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, overlay_styles(current, locked));
         // A layered window needs its attributes once: fully opaque, the picture's own alpha does the rest.
         SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
-        SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
     }
+}
+
+/// `setWindowContentProtection`: `WDA_EXCLUDEFROMCAPTURE` leaves the window out of screenshots and screen captures,
+/// `WDA_NONE` lets them see it. Returns whether Windows took the change.
+pub fn exclude_from_capture(window: isize, on: bool) -> bool {
+    let affinity = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // SAFETY: an affinity change on a window this process created; a stale handle only fails.
+    unsafe { SetWindowDisplayAffinity(hwnd(window), affinity) != 0 }
+}
+
+/// The window's display affinity now (`WDA_NONE` is 0), `None` when it cannot be read.
+pub fn capture_affinity(window: isize) -> Option<u32> {
+    let mut affinity = 0u32;
+    // SAFETY: reads into a local.
+    (unsafe { GetWindowDisplayAffinity(hwnd(window), &mut affinity) } != 0).then_some(affinity)
 }
 
 /// The window rectangle whose client area is `client`, for a window whose frame adds `frame` (left, top, right,
@@ -328,7 +536,11 @@ pub fn outer_rect(client: Rect, frame: (i32, i32, i32, i32)) -> Rect {
     }
 }
 
-/// What the window's frame adds around its client area now (a gpui pop-up keeps resize borders).
+/// What the window's frame adds around its client area now: nothing once [`style`] took the frame off.
+pub fn frame_of_window(window: isize) -> (i32, i32, i32, i32) {
+    frame_of(hwnd(window))
+}
+
 fn frame_of(window: HWND) -> (i32, i32, i32, i32) {
     let mut outer = RECT::default();
     let mut inner = RECT::default();
@@ -393,6 +605,22 @@ pub fn client_rect_of(window: isize) -> Option<Rect> {
 pub fn window_alive(window: isize) -> bool {
     // SAFETY: plain query; any value is a valid argument.
     window != 0 && unsafe { IsWindow(hwnd(window)) } != 0
+}
+
+/// Puts the window back on top of every other (the native module does it on each tick of its timer).
+pub fn raise(window: isize) {
+    // SAFETY: placement of a window this process created; only its z-order changes.
+    unsafe {
+        SetWindowPos(
+            hwnd(window),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 pub fn hide(window: isize) {
@@ -514,6 +742,29 @@ mod tests {
         assert!(!window_alive(0));
         assert!(!window_alive(0x7fff_fff0));
         assert_eq!(client_rect_of(0x7fff_fff0), None);
+    }
+
+    #[test]
+    fn the_overlay_window_has_no_frame() {
+        let overlapped = (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX) as isize;
+        let popup = frameless_style(overlapped | 0x0400_0000);
+        assert_eq!(
+            popup & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_BORDER) as isize,
+            0
+        );
+        assert_ne!(popup & WS_POPUP as isize, 0);
+        // `WS_CLIPSIBLINGS` stays.
+        assert_ne!(popup & 0x0400_0000, 0);
+    }
+
+    #[test]
+    fn a_stale_window_is_not_covered_and_has_no_class() {
+        assert!(!covered(0x7fff_fff0));
+        assert_eq!(class_name(hwnd(0x7fff_fff0)), "");
+        assert!(!alt_tab(hwnd(0x7fff_fff0)));
+        assert_eq!(describe(ptr::null_mut()), None);
+        assert!(!exclude_from_capture(0x7fff_fff0, true));
+        assert_eq!(capture_affinity(0x7fff_fff0), None);
     }
 
     #[test]

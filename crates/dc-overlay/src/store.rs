@@ -208,6 +208,9 @@ pub const WELCOME_GENERAL: &str = "WELCOME_GENERAL";
 pub const GO_LIVE_NUDGE: &str = "GO_LIVE_NUDGE";
 pub const GAME_ACTIVITY: &str = "GAME_ACTIVITY";
 pub const NOW_PLAYING: &str = "NOW_PLAYING";
+pub const NOW_PLAYING_DIFFERENT_GAMES: &str = "NOW_PLAYING_DIFFERENT_GAMES";
+pub const CLIPS: &str = "CLIPS";
+pub const REQUEST_TO_STREAM: &str = "REQUEST_TO_STREAM";
 
 /// `isNotificationDisabledBySetting` of `OverlaySettingsStore`.
 pub fn notification_disabled(stored: &Value, setting: &str) -> bool {
