@@ -71,7 +71,7 @@ impl Render for Popout {
             .relative()
             .size_full()
             .bg(rgb(0x000000))
-            .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     // Full Screen here is the element fullscreen of this window's document (module 540462,
                     // `currentDocument`): the browser takes Escape to leave it before anything in the page.
@@ -143,6 +143,8 @@ impl Root {
             }
         }
         self.vv.menu = None;
+        // The call leaves this window's tree with the Pop Out button the pointer was on.
+        self.call_controls_moved();
         let root = cx.entity().downgrade();
         // The window draws its first frame as it opens, and that frame reads this view: it opens once this update
         // is over.
@@ -190,6 +192,7 @@ impl Root {
                                 root.drop_tips_of(id);
                                 root.vv.popout_on_top = false;
                                 root.vv.popout = None;
+                                root.call_controls_moved();
                                 cx.notify();
                                 true
                             })
@@ -233,6 +236,7 @@ impl Root {
     pub(super) fn close_call_popout(&mut self, cx: &mut Context<Self>) {
         self.vv.popout_on_top = false;
         if let Some(handle) = self.vv.popout.take() {
+            self.call_controls_moved();
             self.drop_tips_of(gpui::AnyWindowHandle::from(handle).window_id());
             // The window may be the one handling the press that closes it: it goes once this update is over.
             cx.defer(move |cx| {

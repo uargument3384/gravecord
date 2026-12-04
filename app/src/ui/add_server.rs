@@ -1294,14 +1294,10 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: gpui::point(px(0.), px(12.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1317,7 +1313,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(pose.dim(rgba(0x000000b8)))
+                    .bg(pose.dim(color("--background-scrim")))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1423,7 +1419,7 @@ impl Root {
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(pose.dim(rgba(0x000000b8)))
+                .bg(pose.dim(color("--background-scrim")))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1448,7 +1444,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x000000b8))
+                    .bg(color("--background-scrim"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2056,7 +2052,7 @@ impl Root {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(pose.dim(rgba(0x000000b8)))
+            .bg(pose.dim(color("--background-scrim")))
             .flex()
             .items_center()
             .justify_center()
@@ -2076,7 +2072,9 @@ impl Root {
                     .rounded(px(12.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
                     .shadow(vec![gpui::BoxShadow {
                         color: gpui::hsla(0., 0., 0., 0.28),
                         offset: gpui::point(px(0.), px(12.)),

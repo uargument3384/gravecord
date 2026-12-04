@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, Pixels, Point, SharedString,
     Subscription, Window, deferred, div, prelude::*, px,
 };
+use std::rc::Rc;
 
 /// The keys of module 652845's language table, in its order.
 pub(crate) const LANGUAGES: [&str; 101] = [
@@ -117,8 +118,6 @@ pub(crate) const LANGUAGES: [&str; 101] = [
     "zig",
     "zsh",
 ];
-
-pub(super) const DOWNLOAD_KEY_PREFIX: &str = "attachment-download:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileMenuKind {
@@ -230,32 +229,14 @@ impl Root {
         cx.notify();
     }
 
-    /// Saves the attachment into Downloads, under its own name (a number added when the name is taken),
-    /// showing a progress toast and a completion or error toast when the write finishes.
+    /// Saves the attachment through Save As, named after the attachment.
     pub(super) fn download_attachment(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
-        let filename = attachment.filename.clone();
-        self.put_app_toast(format!("Downloading {filename}..."), false, cx);
-        let _ = self.requests.send(crate::net::Request::Download {
-            url: attachment.url.clone(),
-            done: Some(format!("{DOWNLOAD_KEY_PREFIX}{filename}")),
-            filename,
-        });
-        cx.notify();
-    }
-
-    pub(super) fn attachment_downloaded(
-        &mut self,
-        key: &str,
-        body: &serde_json::Value,
-        cx: &mut Context<Self>,
-    ) {
-        let fallback = key.strip_prefix(DOWNLOAD_KEY_PREFIX).unwrap_or("file");
-        if body["ok"].as_bool() == Some(true) {
-            let saved = body["filename"].as_str().unwrap_or(fallback);
-            self.show_success_toast(format!("Saved {saved} to Downloads"), cx);
-        } else {
-            self.put_app_toast(format!("Unable to download {fallback}"), false, cx);
-        }
+        self.save_as(
+            attachment.url.clone(),
+            &attachment.filename,
+            super::save_as::SaveKind::File,
+            cx,
+        );
     }
 
     pub(super) fn file_menu_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -444,14 +425,80 @@ impl Root {
         )
     }
 
+    /// The dialog's text: Markdown drawn by the message markup, else the lines of the file in a list that draws only
+    /// the lines in view, each one selectable (`file_text.rs`), then what is left of the file (`d + S`).
+    fn file_expanded_text(
+        &self,
+        attachment: &Attachment,
+        language: &str,
+        wrap: bool,
+        markdown: bool,
+    ) -> AnyElement {
+        let key = super::files::text_key(attachment);
+        let text = self.texts.get(&key).cloned().unwrap_or_default();
+        let notice = super::file_text::bytes_left_notice(
+            self.text_bytes_left.get(&key).copied().unwrap_or(0),
+        );
+        let max_height = px((self.viewport.1 - 150.).clamp(160., 560.));
+        if markdown {
+            return div()
+                .id("file-expanded-text")
+                .max_h(max_height)
+                .min_h(px(122.))
+                .overflow_y_scroll()
+                .p(px(8.))
+                .child(self.markdown_preview(attachment, &text, notice))
+                .into_any_element();
+        }
+        let language = (!language.is_empty()).then_some(language);
+        let spans = super::file_text::spans(attachment.id, language, &text);
+        let ranges: Rc<Vec<(usize, usize)>> = Rc::new(
+            super::file_text::lines(&text)
+                .iter()
+                .scan(0usize, |at, line| {
+                    let start = *at;
+                    *at += line.len() + 1;
+                    Some((start, start + line.len()))
+                })
+                .collect(),
+        );
+        let state = self.file_viewer_list(
+            attachment.id,
+            ranges.len(),
+            wrap,
+            language.unwrap_or_default(),
+        );
+        let style = super::file_text::LineStyle::new(language, wrap);
+        let selection = self.selection.clone();
+        let id = attachment.id;
+        let text = Rc::new(text);
+        let count = ranges.len();
+        gpui::list(state, move |index, _, _| {
+            let (start, end) = ranges[index];
+            let tail = if index + 1 == count {
+                notice.as_deref()
+            } else {
+                None
+            };
+            style.line(
+                &text[start..end],
+                spans.get(index).map_or(&[][..], Vec::as_slice),
+                tail,
+                (id, crate::inline::FILE_VIEWER_BLOCK_OFFSET + index as u32),
+                selection.clone(),
+            )
+        })
+        .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+        .w_full()
+        .max_h(max_height)
+        .min_h(px(122.))
+        .p(px(8.))
+        .into_any_element()
+    }
+
     /// Expand: the file in a 1024px dialog over a dark scrim, its name and size under it.
     pub(super) fn file_expanded_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let attachment = self.file_expanded.as_ref()?;
-        let text = self
-            .texts
-            .get(&super::files::text_key(attachment))
-            .cloned()
-            .unwrap_or_default();
         let language = self.file_language.get(&attachment.id).map(String::as_str);
         let resolved_lang = super::files::file_language(language, &attachment.filename);
         let wrap = !self.file_unwrapped.contains(&attachment.id);
@@ -475,7 +522,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.file_expanded = None;
+                        this.close_file_viewer();
                         cx.notify();
                     }))
                     .child(
@@ -490,27 +537,12 @@ impl Root {
                             .bg(color("--background-base-lower"))
                             .overflow_hidden()
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .id("file-expanded-text")
-                                    .max_h(px((self.viewport.1 - 150.).clamp(160., 560.)))
-                                    .min_h(px(122.))
-                                    .overflow_y_scroll()
-                                    .p(px(8.))
-                                    .text_size(px(14.))
-                                    .line_height(px(16.))
-                                    .when(!wrap, |this| this.whitespace_nowrap())
-                                    .when(markdown, |this| {
-                                        this.child(self.markdown_preview(attachment, &text, None))
-                                    })
-                                    .when(!markdown, |this| {
-                                        this.children(super::code_lines(
-                                            (!resolved_lang.is_empty())
-                                                .then_some(resolved_lang.as_str()),
-                                            &text,
-                                        ))
-                                    }),
-                            )
+                            .child(self.file_expanded_text(
+                                attachment,
+                                &resolved_lang,
+                                wrap,
+                                markdown,
+                            ))
                             .child(
                                 div()
                                     .h(px(67.))
@@ -581,7 +613,9 @@ impl Root {
                                                 attachment.id
                                             )))
                                             .flex_none()
+                                            // `.overflowIcon_BOOBu-`: 16px before, 4px after.
                                             .ml(px(16.))
+                                            .mr(px(4.))
                                             .cursor_pointer()
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, window, cx| {

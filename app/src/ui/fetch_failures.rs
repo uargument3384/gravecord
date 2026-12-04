@@ -116,4 +116,17 @@ mod tests {
         assert!(reads_own_failure("content-inventory:feed"));
         assert!(!reads_own_failure("guild-nav:events:1"));
     }
+
+    #[test]
+    fn a_failed_onboarding_fetch_never_reaches_the_prompts_store() {
+        // The flow's cover completes onboarding by itself for a server with nothing to ask; a failed
+        // `GET /guilds/{id}/onboarding` is taken here, so it can never be read as an empty onboarding.
+        let key = format!("{}1", super::super::onboarding_prompts::FETCH_PREFIX);
+        assert!(!reads_own_failure(&key));
+        assert!(is_fetch_failure(&serde_json::json!({
+            "fetch_failed": true,
+            "status": 500,
+            "body": {}
+        })));
+    }
 }

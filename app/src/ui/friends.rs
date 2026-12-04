@@ -6,7 +6,7 @@
 
 use super::motion::{self, Transitions as _};
 use super::tooltip::{Side, Tip};
-use super::{Root, avatar_source, color, editor_style, icon, status_dot, status_label};
+use super::{Root, avatar_source, color, editor_style, icon, status_label};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -570,8 +570,6 @@ impl Root {
         probe: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (avatar_key, _) = avatar_source(user);
-        let avatar = self.images.get(&avatar_key).cloned();
         if let Some((key, url)) = missing_person_avatar(user, &self.images) {
             self.want_image(key, url, cx);
         }
@@ -769,26 +767,27 @@ impl Root {
                             this.open_full_profile(id, window, cx)
                         }))
                     })
-                    .child({
-                        let picture = self
-                            .live_avatar(user, 32., self.avatar_hovered(&group), cx)
-                            .or_else(|| {
-                                avatar.map(|image| {
-                                    img(image).size(px(32.)).rounded_full().into_any_element()
-                                })
-                            });
-                        let loading_avatar = picture.is_none();
-                        div()
-                            .relative()
-                            .size(px(32.))
-                            .when(loading_avatar, |this| {
-                                this.rounded_full().bg(color("--background-mod-subtle"))
-                            })
-                            .children(picture)
-                            .when(kind == RELATIONSHIP_FRIEND, |this| {
-                                this.child(status_dot(&status, "--background-base-lower"))
-                            })
-                    })
+                    .child(self.decorated_avatar_custom(
+                        user,
+                        super::member_avatars::AvatarOptions {
+                            guild: None,
+                            status: if kind == RELATIONSHIP_FRIEND {
+                                &status
+                            } else {
+                                super::member_avatars::HIDDEN_STATUS
+                            },
+                            size: super::member_avatars::Size::Member,
+                            probe: false,
+                            hovered: self.avatar_hovered(&group),
+                            only_animate_decoration_on_hover: true,
+                            typing: false,
+                            avatar_override: None,
+                            decoration_override: None,
+                            speaking_ring: None,
+                            tile_scope: "friend-row",
+                        },
+                        cx,
+                    ))
                     .child(
                         div()
                             .ml(px(12.))
@@ -866,6 +865,11 @@ impl Root {
             let active = current == which;
             div()
                 .id(id)
+                // `item_6zZYhF`: `flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap`.
+                .flex_none()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .mx(px(8.))
                 .h(px(32.))
                 .px(px(12.))
@@ -912,7 +916,7 @@ impl Root {
             .pr(px(8.))
             .flex()
             .items_center()
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::header_bar_background())
             .child(icon("friends_header", 20., "--channels-default"))
             .child(
                 div()
@@ -962,12 +966,12 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .when(adding, |this| {
-                        this.bg(gpui::rgba(0x5865f229))
+                        this.bg(color("--opacity-blurple-16"))
                             .text_color(color("--text-brand"))
                     })
                     // `.tabBar .addFriend:hover` and `:active` (599618); `[aria-selected=true]` keeps its tint on hover.
                     .when(!adding, |this| {
-                        this.bg(color("--background-brand"))
+                        this.bg(color("--control-primary-background-default"))
                             .text_color(color("--white"))
                             .hover(|style| {
                                 style
@@ -1255,9 +1259,9 @@ impl Root {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .bg(color("--background-surface-high"))
+                        .bg(super::settings::client_theme::solid("--background-base-lower"))
                         .cursor_pointer()
-                        .hover(|style| style.bg(color("--background-mod-subtle")))
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
                         .flex()
                         .items_center()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1269,7 +1273,7 @@ impl Root {
                                 .size(px(36.))
                                 .flex_none()
                                 .rounded(px(8.))
-                                .bg(gpui::rgb(0x3d9e60))
+                                .bg(color("--green-360"))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1551,15 +1555,9 @@ impl Root {
                             .p(px(8.))
                             .rounded(px(8.))
                             .border_1()
-                            .border_color(color("--border-subtle"))
+                            .border_color(color(super::settings::client_theme::menu_border()))
                             .bg(color("--background-surface-higher"))
-                            .shadow(vec![gpui::BoxShadow {
-                                color: gpui::hsla(0., 0., 0., 0.24),
-                                offset: gpui::point(px(0.), px(12.)),
-                                blur_radius: px(24.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
+                            .shadow(vec![super::shadow_high()])
                             .on_mouse_down_out(cx.listener(
                                 |this, event: &gpui::MouseDownEvent, _, cx| {
                                     if this.press_outside(super::keyboard::Layer::FriendMenu, cx)

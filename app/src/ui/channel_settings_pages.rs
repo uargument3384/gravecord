@@ -6,6 +6,7 @@ use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Transitions as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::permissions::{self, Overwrite, VIEW_CHANNEL};
 use dc_state::{Channel, Id, User};
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px};
@@ -1481,7 +1482,7 @@ impl Root {
                 } else if on {
                     color("--background-mod-strong")
                 } else {
-                    color("--background-base-low")
+                    solid("--background-base-low")
                 })
                 .child(icon(
                     glyph,
@@ -1925,7 +1926,7 @@ impl Root {
                     .top(anchor.bottom() + px(14.))
                     .w(px(250.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .shadow(vec![gpui::BoxShadow {
                         color: gpui::hsla(0., 0., 0., 0.24),
                         offset: gpui::point(px(0.), px(12.)),

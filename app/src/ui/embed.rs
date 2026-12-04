@@ -695,13 +695,26 @@ impl Root {
         }
         let suppress = self.can_suppress_embeds(message);
         // A `/quests/{id}` link's card is a coded link (`QUESTS_EMBED`, `coded_link_cards.rs`).
-        let cards: Vec<AnyElement> = message
+        let mut cards: Vec<AnyElement> = message
             .embeds
             .iter()
             .enumerate()
             .filter(|(_, embed)| !embed_layout::left_out(embed))
             .filter_map(|(index, embed)| self.embed(message, index, embed, suppress, cx))
             .collect();
+        if message.flags & SUPPRESS_EMBEDS == 0 {
+            for (index, (url, height)) in
+                super::web_frames::spotify_fallback_frames(&message.content, &message.embeds)
+                    .into_iter()
+                    .enumerate()
+            {
+                cards.push(self.web_frame_box(
+                    format!("{}:spotify:{index}", message.id),
+                    url,
+                    height,
+                ));
+            }
+        }
         (!cards.is_empty()).then(|| {
             div()
                 .parity("embeds")
@@ -1144,10 +1157,18 @@ impl Root {
                     .into_any_element(),
             );
         }
-        let player_src = super::provider_player::player_url(
-            &video.url,
-            embed.provider.as_deref().unwrap_or_default(),
-        );
+        let provider = embed.provider.as_deref().unwrap_or_default();
+        let player_source = match embed.url.as_deref() {
+            Some(page)
+                if provider == "YouTube"
+                    && dc_webhost::youtube::embed_url(&video.url).is_none()
+                    && dc_webhost::youtube::embed_url(page).is_some() =>
+            {
+                page
+            }
+            _ => video.url.as_str(),
+        };
+        let player_src = super::provider_player::player_url(player_source, provider);
         let play_icon = || {
             gpui::svg()
                 .path("icons/clips_play.svg")
@@ -1478,7 +1499,7 @@ impl Root {
         let limit = embed
             .inline_max_width()
             .map_or(520., |width| width.min(520.) as f32)
-            .min(self.content_width.max(1.));
+            .min(self.effective_content_width());
         let visible = reason.is_none_or(|_| is_embed_revealed(message.id, index));
         let media = self.embed_media(message, index, embed, (slot, limit, visible), cx)?;
         let Some(reason) = reason else {
@@ -1620,15 +1641,18 @@ impl Root {
             && !super::voice_video::client_unfocused(cx);
         let max_width = embed.max_width().map(|width| width as f32);
         let fixed = embed_layout::fixed_width(embed)
-            .map(|width| (width as f32).min(self.content_width.max(1.)));
+            .map(|width| (width as f32).min(self.effective_content_width()));
         let outer = fixed
             .or(max_width)
             .unwrap_or(GRID_MAX + BORDERS)
             .min(GRID_MAX + BORDERS)
-            .min(self.content_width.max(1.));
+            .min(self.effective_content_width());
         let content_width = (outer - BORDERS - PADDING_X).max(1.);
         // Text keys start past the message's own blocks so selections never collide.
-        let text_key = (message_id, 1000 + index as u32 * 100);
+        let text_key = (
+            message_id,
+            self.block_offset_override.get() + 1000 + (index as u32).min(140) * 100,
+        );
         let edge = match embed.color {
             Some(value) if value != 0x00ff_ffff => rgba((value << 8) | 0xff),
             _ => color("--border-normal"),

@@ -250,7 +250,7 @@ impl PowerupPerkModal {
             SKU_GUILD_THEME => Self {
                 guild_id,
                 sku_id,
-                title: "Server Theme".to_owned(),
+                title: dc_intl::tr("Server Theme").to_owned(),
                 description: "Give your server a custom gradient theme visible to all members."
                     .to_owned(),
                 cost: 3,
@@ -267,7 +267,7 @@ impl PowerupPerkModal {
             SKU_SERVER_TAG => Self {
                 guild_id,
                 sku_id,
-                title: "Server Tag".to_owned(),
+                title: dc_intl::tr("Server Tag").to_owned(),
                 description: "Let your members represent your server everywhere on Discord."
                     .to_owned(),
                 cost: 3,
@@ -284,7 +284,7 @@ impl PowerupPerkModal {
             SKU_VANITY_URL => Self {
                 guild_id,
                 sku_id,
-                title: "Custom Invite Link".to_owned(),
+                title: dc_intl::tr("Custom Invite Link").to_owned(),
                 description: "Create a memorable custom invite link for your server.".to_owned(),
                 cost: 14,
                 is_active: false,
@@ -430,7 +430,7 @@ impl PowerupMultiPerkModal {
     pub(super) fn badge_packs(guild_id: Id, can_manage: bool) -> Self {
         Self {
             guild_id,
-            title: "Server Tag Badge Packs".to_owned(),
+            title: dc_intl::tr("Server Tag Badge Packs").to_owned(),
             subtitle: "Unlock themed icon packs for your server's members to wear everywhere."
                 .to_owned(),
             can_manage,
@@ -1005,7 +1005,8 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(gpui::rgb(0x000000))
-                    .child("Boost This Server"),
+                    .whitespace_nowrap()
+                    .child(dc_intl::t("oPAx73")),
             )
             .on_click(cx.listener(|this, _, _, cx| this.boost_page_boost(cx)))
     }
@@ -1019,11 +1020,8 @@ impl Root {
         let name = guild.name.clone();
         let acronym = guild.acronym();
         let boosts = guild.premium_subscription_count;
-        let count_text = match boosts {
-            0 => "No Boosts".to_owned(),
-            1 => "1 Boost".to_owned(),
-            n => format!("{n} Boosts"),
-        };
+        // `pob/cL`: "No Boosts", "1 Boost", "{n} Boosts".
+        let count_text = dc_intl::t!("pob/cL", subscriptions = boosts);
         let faq_open = page.faq_open;
 
         // The server's picture when it has one (the rail has loaded it), its initials otherwise.
@@ -1207,9 +1205,9 @@ impl Root {
                                                             .child(icon("gift", 20., "--white"))
                                                     })
                                                     .child(if gift {
-                                                        "Gift Nitro"
+                                                        dc_intl::tr("Gift Nitro")
                                                     } else {
-                                                        "Get Nitro with 2 Free Boosts"
+                                                        dc_intl::tr("Get Nitro with 2 Free Boosts")
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -1301,7 +1299,7 @@ impl Root {
                     .gap(px(4.))
                     .child(
                         text(32., 40., 600., "--text-default")
-                            .child("Boost this server with additional perks"),
+                            .child(dc_intl::tr("Boost this server with additional perks")),
                     )
                     .child(
                         div()
@@ -1312,7 +1310,11 @@ impl Root {
                             .line_height(px(20.))
                             .text_color(rgba(0xaaaab1ff))
                             .child("Unlock these perks individually - no Boost Level required.")
-                            .child(div().text_color(rgba(0x5197edff)).child("Learn More")),
+                            .child(
+                                div()
+                                    .text_color(rgba(0x5197edff))
+                                    .child(dc_intl::tr("Learn More")),
+                            ),
                     ),
             )
             .child(
@@ -1325,13 +1327,13 @@ impl Root {
                             "Enhanced Role Styles",
                             "Make certain roles stand out with animated, vibrant gradients.",
                             3u32,
-                            Some("NEW"),
+                            Some(dc_intl::tr("NEW")),
                         ),
                         (
                             "boost-perk-tag",
                             SKU_SERVER_TAG,
                             "boost:tag",
-                            "Server Tag",
+                            dc_intl::tr("Server Tag"),
                             "Let your members represent your server everywhere on Discord.",
                             3u32,
                             Some("BETA"),
@@ -1475,7 +1477,7 @@ impl Root {
                                                         600.,
                                                         "--text-feedback-positive",
                                                     )
-                                                    .child("Active"),
+                                                    .child(dc_intl::tr("Active")),
                                                 ),
                                         )
                                     })
@@ -1568,7 +1570,7 @@ impl Root {
             .gap(px(32.))
             .child(
                 text(32., 40., 600., "--text-default")
-                    .child("Give your community a Boost & be recognized"),
+                    .child(dc_intl::tr("Give your community a Boost & be recognized")),
             )
             .child(
                 div()
@@ -1600,7 +1602,7 @@ impl Root {
                             .child(
                                 text(16., 20., 500., "--text-muted")
                                     .text_center()
-                                    .child(line),
+                                    .child(dc_intl::tr(line)),
                             )
                     })),
             );
@@ -1616,7 +1618,7 @@ impl Root {
                     text(32., 40., 600., "--text-default")
                         .w_full()
                         .text_center()
-                        .child("Boosting FAQ"),
+                        .child(dc_intl::tr("Boosting FAQ")),
                 )
                 .child(
                     div()
@@ -1672,7 +1674,7 @@ impl Root {
                                                     .text_size(px(16.))
                                                     .line_height(px(20.))
                                                     .font_weight(FontWeight(600.))
-                                                    .child(*question),
+                                                    .child(dc_intl::tr(question)),
                                             )
                                             .child(
                                                 icon(
@@ -1698,7 +1700,9 @@ impl Root {
                                                 .font_weight(FontWeight(500.))
                                                 .text_color(color("--text-muted"))
                                                 .child(match link {
-                                                    None => gpui::StyledText::new(*answer),
+                                                    None => {
+                                                        gpui::StyledText::new(dc_intl::tr(answer))
+                                                    }
                                                     Some((text, rest)) => {
                                                         let start = answer.len();
                                                         gpui::StyledText::new(format!(
@@ -1943,7 +1947,7 @@ impl Root {
                                                     } else {
                                                         rgba(0x94959cff)
                                                     })
-                                                    .child(*title),
+                                                    .child(dc_intl::tr(title)),
                                             )
                                             .child(
                                                 div()
@@ -1962,7 +1966,7 @@ impl Root {
                                                     .child(
                                                         div()
                                                             .text_color(color("--text-default"))
-                                                            .child(*count),
+                                                            .child(dc_intl::tr(count)),
                                                     ),
                                             ),
                                     )
@@ -1980,13 +1984,13 @@ impl Root {
                                                     .child(icon(art, 20., "--text-muted"))
                                                     .child(
                                                         text(16., 20., 500., "--text-default")
-                                                            .child(*line),
+                                                            .child(dc_intl::tr(line)),
                                                     )
                                             }))
                                             .child(
                                                 text(16., 20., 500., "--text-default")
                                                     .text_color(rgba(0x94959cff))
-                                                    .child("...and more!"),
+                                                    .child(dc_intl::tr("...and more!")),
                                             ),
                                     ),
                             )
@@ -2010,14 +2014,18 @@ impl Root {
                 .child(content)
         };
         // `heading-lg/semibold` (20/24) and `body-sm/medium` (14/18).
-        let head = |title: &'static str, sub: &'static str| {
+        let head = |title: &'static str, boosts: u32| {
             cell(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .child(text(20., 24., 600., "--text-strong").child(title))
-                    .child(text(14., 18., 500., "--text-muted").child(sub))
+                    // `pob/cL`: "No Boosts", "{n} Boosts".
+                    .child(
+                        text(14., 18., 500., "--text-muted")
+                            .child(dc_intl::t!("pob/cL", subscriptions = boosts)),
+                    )
                     .into_any_element(),
             )
         };
@@ -2033,12 +2041,12 @@ impl Root {
                     .flex_1()
                     .min_w(px(0.))
                     .px(px(16.))
-                    .child(text(20., 24., 600., "--text-strong").child("Perks")),
+                    .child(text(20., 24., 600., "--text-strong").child(dc_intl::tr("Perks"))),
             )
-            .child(head("Unboosted", "No Boosts"))
-            .child(head("Level 1", "2 Boosts"))
-            .child(head("Level 2", "7 Boosts"))
-            .child(head("Level 3", "14 Boosts"));
+            .child(head(dc_intl::tr("Unboosted"), 0))
+            .child(head(dc_intl::tr("Level 1"), 2))
+            .child(head(dc_intl::tr("Level 2"), 7))
+            .child(head(dc_intl::tr("Level 3"), 14));
         let rows = TABLE.iter().enumerate().map(|(index, (label, cells))| {
             let last = index == TABLE.len() - 1;
             let has_icon = cells.iter().any(|cell| !matches!(cell, Cell::Text(_)));
@@ -2058,7 +2066,7 @@ impl Root {
                         .flex_1()
                         .min_w(px(0.))
                         .px(px(16.))
-                        .child(text(16., 20., 400., "--text-muted").child(*label)),
+                        .child(text(16., 20., 400., "--text-muted").child(dc_intl::tr(label))),
                 )
                 .children(cells.iter().enumerate().map(|(tier, value)| {
                     let content: AnyElement = match value {
@@ -2072,7 +2080,7 @@ impl Root {
                                 "--text-strong"
                             },
                         )
-                        .child(*value)
+                        .child(dc_intl::tr(value))
                         .into_any_element(),
                         Cell::Yes => {
                             icon("checkmark_large", 24., "--text-strong").into_any_element()
@@ -2094,7 +2102,7 @@ impl Root {
             .gap(px(48.))
             .child(
                 text(32., 40., 600., "--text-default")
-                    .child("Uplevel this server with the best perks"),
+                    .child(dc_intl::tr("Uplevel this server with the best perks")),
             )
             .child(
                 div()
@@ -2481,7 +2489,8 @@ impl Root {
                                             "--guild-boosting-pink-refresh",
                                         ))
                                         .child(
-                                            text(14., 18., 700., "--white").child("Server Theme"),
+                                            text(14., 18., 700., "--white")
+                                                .child(dc_intl::tr("Server Theme")),
                                         ),
                                 )
                                 .child(
@@ -2969,7 +2978,7 @@ impl Root {
                                                     .text_size(px(15.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(rgb(c1))
-                                                    .child("Cherry"),
+                                                    .child(dc_intl::tr("Cherry")),
                                             )
                                             .child(div().h(px(10.)).w(px(36.)).rounded_full().bg(
                                                 linear_gradient(
@@ -3058,10 +3067,10 @@ impl Root {
                         )
                     })
                     .when(sku_id == SKU_VANITY_URL, |col| {
-                        col.child(
-                            text(12., 16., 400., "--text-muted")
-                                .child(dc_intl::format("NAFGkH", &[("level", "Level 3".into())])),
-                        )
+                        col.child(text(12., 16., 400., "--text-muted").child(dc_intl::format(
+                            "NAFGkH",
+                            &[("level", dc_intl::tr("Level 3").into())],
+                        )))
                         .child(
                             div()
                                 .id("powerup-vanity-learn-more")
@@ -3069,7 +3078,7 @@ impl Root {
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-link"))
-                                .child("Learn More")
+                                .child(dc_intl::tr("Learn More"))
                                 .on_click(|_, _, cx| cx.open_url(VANITY_HELP_URL)),
                         )
                     })
@@ -3328,7 +3337,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-default"))
-                                .child(*label),
+                                .child(dc_intl::tr(label)),
                         )
                 }));
             let level_confirm = div()
@@ -3536,7 +3545,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(*label),
+                            .child(dc_intl::tr(label)),
                     )
             }));
 
@@ -3875,7 +3884,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--status-positive"))
-                                    .child("Active"),
+                                    .child(dc_intl::tr("Active")),
                             ),
                     )
                     .when(can_manage, |row| {
@@ -3912,7 +3921,7 @@ impl Root {
                     .text_size(px(12.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--status-warning"))
-                    .child("Expiring Soon")
+                    .child(dc_intl::tr("Expiring Soon"))
                     .into_any_element(),
                 MultiPerkStatus::Removing => div()
                     .text_size(px(12.))
@@ -4010,7 +4019,7 @@ impl Root {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--white"))
-                                    .child("NEW"),
+                                    .child(dc_intl::tr("NEW")),
                             )
                         }),
                 )
@@ -4253,14 +4262,8 @@ pub(crate) struct PowerupCoachmarkState {
     pub kind: PowerupCoachmarkKind,
 }
 
-fn pc_copy(key: &str, fallback: &str) -> String {
-    if dc_intl::has_key(key) {
-        let s = dc_intl::t(key);
-        if !s.trim().is_empty() {
-            return s.to_owned();
-        }
-    }
-    fallback.to_owned()
+fn pc_copy(key: &str) -> String {
+    dc_intl::t(key).to_owned()
 }
 
 /// Module 148700: resolves `(title, body, primary_cta)` for each of the 11 official coachmarks.
@@ -4269,127 +4272,62 @@ pub(crate) fn powerup_coachmark_copy(kind: &PowerupCoachmarkKind) -> (String, St
     use std::borrow::Cow;
     match kind {
         PowerupCoachmarkKind::LevelUp { perk_name } => (
-            if dc_intl::has_key("Zg/m9K") {
-                dc_intl::format(
-                    "Zg/m9K",
-                    &[("perkName", Arg::Str(Cow::Borrowed(perk_name)))],
-                )
-            } else {
-                format!("You've reached {perk_name}")
-            },
-            if dc_intl::has_key("1EGXSK") {
-                dc_intl::format(
-                    "1EGXSK",
-                    &[("perkName", Arg::Str(Cow::Borrowed(perk_name)))],
-                )
-            } else {
-                format!(
-                    "Congrats! Your server now has full access to all of the {perk_name} perks."
-                )
-            },
-            pc_copy("RzWDqY", "Check it out"),
-        ),
-        PowerupCoachmarkKind::NewPerks => (
-            pc_copy("QpQBPQ", "New Perks. New Possibilities."),
-            pc_copy(
-                "6hn0xF",
-                "Use Boosts to unlock a Server Tag and Enhanced Role Styles!",
+            dc_intl::format(
+                "Zg/m9K",
+                &[("perkName", Arg::Str(Cow::Borrowed(perk_name)))],
             ),
-            pc_copy("RzWDqY", "Check it out"),
+            dc_intl::format(
+                "1EGXSK",
+                &[("perkName", Arg::Str(Cow::Borrowed(perk_name)))],
+            ),
+            pc_copy("RzWDqY"),
         ),
+        PowerupCoachmarkKind::NewPerks => (pc_copy("QpQBPQ"), pc_copy("6hn0xF"), pc_copy("RzWDqY")),
         PowerupCoachmarkKind::PurchasablePerks {
             guild_name,
             perk_names,
             single_sku_id,
         } => {
-            let title = if dc_intl::has_key("LmpChE") {
-                dc_intl::format(
-                    "LmpChE",
-                    &[("guildName", Arg::Str(Cow::Borrowed(guild_name)))],
-                )
-            } else {
-                format!("{guild_name} has available Boosts!")
-            };
+            let title = dc_intl::format(
+                "LmpChE",
+                &[("guildName", Arg::Str(Cow::Borrowed(guild_name)))],
+            );
             let body = match perk_names.as_slice() {
-                [p] => {
-                    if dc_intl::has_key("ZF8NT6") {
-                        dc_intl::format("ZF8NT6", &[("perk", Arg::Str(Cow::Borrowed(p)))])
-                    } else {
-                        format!("Use them to unlock {p}!")
-                    }
-                }
-                [p1, p2, p3, ..] => {
-                    if dc_intl::has_key("6Sv+3M") {
-                        dc_intl::format(
-                            "6Sv+3M",
-                            &[
-                                ("perk", Arg::Str(Cow::Borrowed(p1))),
-                                ("perk2", Arg::Str(Cow::Borrowed(p2))),
-                                ("perk3", Arg::Str(Cow::Borrowed(p3))),
-                            ],
-                        )
-                    } else {
-                        format!("Use them to unlock perks like {p1}, {p2}, and {p3}!")
-                    }
-                }
+                [p] => dc_intl::format("ZF8NT6", &[("perk", Arg::Str(Cow::Borrowed(p)))]),
+                [p1, p2, p3, ..] => dc_intl::format(
+                    "6Sv+3M",
+                    &[
+                        ("perk", Arg::Str(Cow::Borrowed(p1))),
+                        ("perk2", Arg::Str(Cow::Borrowed(p2))),
+                        ("perk3", Arg::Str(Cow::Borrowed(p3))),
+                    ],
+                ),
                 _ => {
                     let joined = perk_names.join(", ");
-                    if dc_intl::has_key("wcQOqC") {
-                        dc_intl::format("wcQOqC", &[("perks", Arg::Str(Cow::Borrowed(&joined)))])
-                    } else {
-                        format!("Use them to unlock perks like {joined}!")
-                    }
+                    dc_intl::format("wcQOqC", &[("perks", Arg::Str(Cow::Borrowed(&joined)))])
                 }
             };
             let cta = if single_sku_id.is_some() {
-                pc_copy("gSxlHf", "Enable")
+                pc_copy("gSxlHf")
             } else {
-                pc_copy("RzWDqY", "Check it out")
+                pc_copy("RzWDqY")
             };
             (title, body, cta)
         }
         PowerupCoachmarkKind::NewPerkAvailable { sku_id } => match sku_id.as_str() {
-            SKU_GUILD_THEME => (
-                pc_copy("RK6NbY", "This server could have its own look"),
-                pc_copy(
-                    "xlAqGk",
-                    "Admins can now use Boosts to give this server a custom theme.",
-                ),
-                pc_copy("RzWDqY", "Check it out"),
-            ),
-            SKU_VANITY_URL => (
-                pc_copy("Ygpx4Q", "Customize This Server's URL!"),
-                pc_copy(
-                    "mmNkUA",
-                    "Get a Custom Invite Link with Boosts - no level required! Perfect for growing your server.",
-                ),
-                pc_copy("RzWDqY", "Check it out"),
-            ),
-            SKU_UPLOADS_250MB => (
-                pc_copy("rp0Ff1", "Unlock 250MB uploads"),
-                pc_copy(
-                    "3L/DZq",
-                    "Use Boosts to unlock bigger file sharing for the whole server.",
-                ),
-                pc_copy("RzWDqY", "Check it out"),
-            ),
-            _ => (
-                pc_copy("kA2c+n", "New Badge Packs!"),
-                pc_copy(
-                    "TUilLj",
-                    "Use Boosts to unlock special, themed badge packs for your Server Tag!",
-                ),
-                pc_copy("RzWDqY", "Check it out"),
-            ),
+            SKU_GUILD_THEME => (pc_copy("RK6NbY"), pc_copy("xlAqGk"), pc_copy("RzWDqY")),
+            SKU_VANITY_URL => (pc_copy("Ygpx4Q"), pc_copy("mmNkUA"), pc_copy("RzWDqY")),
+            SKU_UPLOADS_250MB => (pc_copy("rp0Ff1"), pc_copy("3L/DZq"), pc_copy("RzWDqY")),
+            _ => (pc_copy("kA2c+n"), pc_copy("TUilLj"), pc_copy("RzWDqY")),
         },
         PowerupCoachmarkKind::GameServerHosting { available_boosts } => (
-            pc_copy("wXLChx", "Host your own game server"),
-            if *available_boosts > 0 && dc_intl::has_key("IQ1E+d") {
+            pc_copy("wXLChx"),
+            if *available_boosts > 0 {
                 dc_intl::format(
                     "IQ1E+d",
                     &[("boostCount", Arg::Num(f64::from(*available_boosts)))],
                 )
-            } else if dc_intl::has_key("7KXp9J") {
+            } else {
                 dc_intl::format(
                     "7KXp9J",
                     &[
@@ -4397,85 +4335,57 @@ pub(crate) fn powerup_coachmark_copy(kind: &PowerupCoachmarkKind) -> (String, St
                         ("gameName2", Arg::Str(Cow::Borrowed(FEATURED_GAME_2))),
                     ],
                 )
-            } else {
-                format!(
-                    "Spin up a server and start playing in seconds using Boosts! Pick from titles like {FEATURED_GAME_1}, {FEATURED_GAME_2}, and more."
-                )
             },
-            pc_copy("RzWDqY", "Check it out"),
+            pc_copy("RzWDqY"),
         ),
-        PowerupCoachmarkKind::GameServersEnabled => (
-            pc_copy("eX64+z", "Game servers enabled"),
-            pc_copy(
-                "NpgfEB",
-                "Visit the Game Servers tab to jump in and start playing together!",
-            ),
-            pc_copy("RzWDqY", "Check it out"),
-        ),
+        PowerupCoachmarkKind::GameServersEnabled => {
+            (pc_copy("eX64+z"), pc_copy("NpgfEB"), pc_copy("RzWDqY"))
+        }
         PowerupCoachmarkKind::BoostForGameServers => (
-            pc_copy("t3LNW1", "Boost for Game Servers"),
-            if dc_intl::has_key("V9qFAU") {
-                dc_intl::format(
-                    "V9qFAU",
-                    &[
-                        ("gameName", Arg::Str(Cow::Borrowed(FEATURED_GAME_1))),
-                        ("gameName2", Arg::Str(Cow::Borrowed(FEATURED_GAME_2))),
-                    ],
-                )
-            } else {
-                format!(
-                    "Pitch in to help unlock a game server for {FEATURED_GAME_1}, {FEATURED_GAME_2}, or other supported games."
-                )
-            },
-            pc_copy("oPAx73", "Boost This Server"),
-        ),
-        PowerupCoachmarkKind::GuildThemeMember { needed_boosts } => (
-            pc_copy("RK6NbY", "This server could have its own look"),
-            format!(
-                "Add {} more Boost(s) to help unlock Server Theme.",
-                needed_boosts
+            pc_copy("t3LNW1"),
+            dc_intl::format(
+                "V9qFAU",
+                &[
+                    ("gameName", Arg::Str(Cow::Borrowed(FEATURED_GAME_1))),
+                    ("gameName2", Arg::Str(Cow::Borrowed(FEATURED_GAME_2))),
+                ],
             ),
-            pc_copy("oPAx73", "Boost This Server"),
+            pc_copy("oPAx73"),
         ),
+        // Module coachmark `GUILD_THEME_MEMBER`: the boost count only feeds the
+        // purchase flow; the body is the plain `xlAqGk` string.
+        PowerupCoachmarkKind::GuildThemeMember { .. } => {
+            (pc_copy("RK6NbY"), pc_copy("xlAqGk"), pc_copy("oPAx73"))
+        }
         PowerupCoachmarkKind::NewTitlesGameServers { is_admin } => (
-            pc_copy("wy+j5s", "New titles for Game Servers"),
-            if dc_intl::has_key("7OETrT") {
-                dc_intl::format(
-                    "7OETrT",
-                    &[
-                        ("gameName", Arg::Str(Cow::Borrowed(FEATURED_GAME_1))),
-                        ("gameName2", Arg::Str(Cow::Borrowed(FEATURED_GAME_2))),
-                        ("gameName3", Arg::Str(Cow::Borrowed(FEATURED_GAME_3))),
-                    ],
-                )
-            } else {
-                format!(
-                    "Spin up game servers for {FEATURED_GAME_1}, {FEATURED_GAME_2}, {FEATURED_GAME_3} and other titles using Boosts."
-                )
-            },
+            pc_copy("wy+j5s"),
+            dc_intl::format(
+                "7OETrT",
+                &[
+                    ("gameName", Arg::Str(Cow::Borrowed(FEATURED_GAME_1))),
+                    ("gameName2", Arg::Str(Cow::Borrowed(FEATURED_GAME_2))),
+                    ("gameName3", Arg::Str(Cow::Borrowed(FEATURED_GAME_3))),
+                ],
+            ),
             if *is_admin {
-                pc_copy("k0Y0BE", "Check it out")
+                pc_copy("k0Y0BE")
             } else {
-                pc_copy("oPAx73", "Boost This Server")
+                pc_copy("oPAx73")
             },
         ),
         PowerupCoachmarkKind::BoostToUnlock {
             perk_name,
             needed_boosts,
         } => (
-            pc_copy("n37JhA", "You're almost there!"),
-            if dc_intl::has_key("Yr1ogl") {
-                dc_intl::format(
-                    "Yr1ogl",
-                    &[
-                        ("boostCount", Arg::Num(f64::from(*needed_boosts))),
-                        ("perkName", Arg::Str(Cow::Borrowed(perk_name))),
-                    ],
-                )
-            } else {
-                format!("Just {needed_boosts} more Boost(s) to unlock {perk_name} for everyone.")
-            },
-            pc_copy("oPAx73", "Boost This Server"),
+            pc_copy("n37JhA"),
+            dc_intl::format(
+                "Yr1ogl",
+                &[
+                    ("boostCount", Arg::Num(f64::from(*needed_boosts))),
+                    ("perkName", Arg::Str(Cow::Borrowed(perk_name))),
+                ],
+            ),
+            pc_copy("oPAx73"),
         ),
         PowerupCoachmarkKind::ExpiringPerk {
             perk_name,
@@ -4484,21 +4394,17 @@ pub(crate) fn powerup_coachmark_copy(kind: &PowerupCoachmarkKind) -> (String, St
             days_until_expiry,
         } => {
             let title = if *is_game_server {
-                pc_copy("9L0pAN", "A game server is expiring soon")
+                pc_copy("9L0pAN")
             } else {
                 let name = perk_name.as_deref().unwrap_or("Perk");
-                if dc_intl::has_key("gG8bI8") {
-                    dc_intl::format("gG8bI8", &[("perkName", Arg::Str(Cow::Borrowed(name)))])
-                } else {
-                    format!("{name} expiring soon")
-                }
+                dc_intl::format("gG8bI8", &[("perkName", Arg::Str(Cow::Borrowed(name)))])
             };
-            let body = if *days_until_expiry == 0 && dc_intl::has_key("BNS5zl") {
+            let body = if *days_until_expiry == 0 {
                 dc_intl::format(
                     "BNS5zl",
                     &[("boostCount", Arg::Num(f64::from(*expiring_boosts)))],
                 )
-            } else if dc_intl::has_key("Xla/TL") {
+            } else {
                 dc_intl::format(
                     "Xla/TL",
                     &[
@@ -4506,12 +4412,8 @@ pub(crate) fn powerup_coachmark_copy(kind: &PowerupCoachmarkKind) -> (String, St
                         ("days", Arg::Num(f64::from(*days_until_expiry))),
                     ],
                 )
-            } else {
-                format!(
-                    "Add {expiring_boosts} Boost(s) before it expires in {days_until_expiry} day(s) to keep it active."
-                )
             };
-            (title, body, pc_copy("oPAx73", "Boost This Server"))
+            (title, body, pc_copy("oPAx73"))
         }
     }
 }
@@ -4999,15 +4901,15 @@ impl Root {
         }
         let kind = match arg.trim() {
             "level-up" => PowerupCoachmarkKind::LevelUp {
-                perk_name: "Level 2".to_owned(),
+                perk_name: dc_intl::tr("Level 2").to_owned(),
             },
             "purchasable" => PowerupCoachmarkKind::PurchasablePerks {
                 guild_name: "gravecord fixture".to_owned(),
-                perk_names: vec!["Server Theme".to_owned()],
+                perk_names: vec![dc_intl::tr("Server Theme").to_owned()],
                 single_sku_id: Some(SKU_GUILD_THEME.to_owned()),
             },
             "expiring" => PowerupCoachmarkKind::ExpiringPerk {
-                perk_name: Some("Server Tag".to_owned()),
+                perk_name: Some(dc_intl::tr("Server Tag").to_owned()),
                 is_game_server: false,
                 expiring_boosts: 2,
                 days_until_expiry: 3,

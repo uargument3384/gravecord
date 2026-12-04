@@ -357,6 +357,43 @@ impl Root {
         self.forum_id().filter(|forum| self.channel != Some(*forum))
     }
 
+    pub(super) fn forum_post_in_split_width(&self, window_width: f32) -> bool {
+        self.open_post_forum().is_some()
+            && match self.forum_post_full_view {
+                Some(true) => false,
+                Some(false) => post_sidebar_fits(window_width),
+                None => post_beside_list(self.threads_split_view(), window_width),
+            }
+    }
+
+    pub(super) fn forum_post_in_split(&self, window: &Window) -> bool {
+        self.forum_post_in_split_width(f32::from(window.viewport_size().width))
+    }
+
+    pub(super) fn forum_post_in_split_viewport(&self) -> bool {
+        self.forum_post_in_split_width(self.viewport.0)
+    }
+
+    pub(super) fn forum_post_can_split(&self) -> bool {
+        post_sidebar_fits(self.viewport.0)
+    }
+
+    pub(super) fn open_forum_post_full_view(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some(guild) = self.guild_of_channel(id).or(self.guild) {
+            self.select(guild, Some(id));
+        }
+        self.forum_post_full_view = Some(true);
+        cx.notify();
+    }
+
+    pub(super) fn open_forum_post_split_view(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some(guild) = self.guild_of_channel(id).or(self.guild) {
+            self.select(guild, Some(id));
+        }
+        self.forum_post_full_view = Some(false);
+        cx.notify();
+    }
+
     pub(super) fn forum_menu_is_open(&self) -> bool {
         self.forum_id()
             .and_then(|id| self.forums.get(&id))
@@ -1169,12 +1206,25 @@ impl Root {
                     })
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(guild) = guild {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.modifiers().shift {
+                    this.open_forum_post_full_view(id, cx);
+                } else if let Some(guild) = guild {
                     this.select(guild, Some(id));
+                    cx.notify();
                 }
-                cx.notify();
             }))
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.open_context_menu(
+                        super::context_menu::Target::Thread(id),
+                        event.position,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .flex()
             .gap(px(12.))
             .child(
@@ -1649,12 +1699,25 @@ impl Root {
             .bg(color("--background-base-low"))
             .overflow_hidden()
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(guild) = guild {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.modifiers().shift {
+                    this.open_forum_post_full_view(id, cx);
+                } else if let Some(guild) = guild {
                     this.select(guild, Some(id));
+                    cx.notify();
                 }
-                cx.notify();
             }))
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.open_context_menu(
+                        super::context_menu::Target::Thread(id),
+                        event.position,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .px(px(12.))
@@ -1890,13 +1953,6 @@ impl Root {
     /// 450px minimum (module 743898); a floating sidebar overlays the chat, which is not built, so the whole chat view
     /// stands in for it. The member list does not count: `getSection` (module 799704) answers `SIDEBAR_CHAT`
     /// whenever a sidebar is open, so the member list is hidden beside an open post.
-    pub(super) fn forum_split_fits(&self, window: &Window) -> bool {
-        post_beside_list(
-            self.threads_split_view(),
-            f32::from(window.viewport_size().width),
-        )
-    }
-
     /// "Open threads in split view" (`useThreadSidebar`, settings proto `text_and_images.use_thread_sidebar`, on by
     /// default). Off, `openThreadSidebarForViewing` (module 747926 `JA`) closes the sidebar and opens the thread as
     /// its own channel, so a post fills the chat view instead of opening beside its forum's list.
@@ -1965,6 +2021,7 @@ impl Root {
             div()
                 .id(id)
                 .group(id)
+                .relative()
                 .size(px(32.))
                 // `toolbar_ybUK7Z` (pt-forum-post-open): the 32px buttons sit at y 41, one pixel under the 48px
                 // bar's centre.
@@ -1995,6 +2052,7 @@ impl Root {
             .gap(px(8.))
             .child(
                 div()
+                    .id("forum-post-panel-title")
                     .flex_1()
                     .min_w(px(0.))
                     .overflow_hidden()
@@ -2004,12 +2062,46 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
+                    .when_some(thread, |el, id| {
+                        el.cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_forum_post_full_view(id, cx);
+                            }))
+                    })
                     .child(title),
             )
+            .children(thread.map(|id| {
+                let slashed = self.thread_bell_slashed(id);
+                self.with_tip(
+                    "forum-post-notifications",
+                    super::tooltip::Tip::text(
+                        dc_intl::tr("Notification Settings"),
+                        super::tooltip::Side::Bottom,
+                    ),
+                    button(
+                        "forum-post-notifications",
+                        if slashed { "bell_muted" } else { "bell" },
+                    )
+                    .child(self.anchor_probe("forum-post-notifications")),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.tip = None;
+                    this.toggle_thread_notify_menu(
+                        id,
+                        "forum-post-notifications",
+                        event.modifiers().shift,
+                        cx,
+                    );
+                }))
+            }))
             .child(
                 button("forum-post-more", "more_horizontal").on_click(cx.listener(
                     move |this, event: &gpui::ClickEvent, _, cx| {
                         if let Some(thread) = thread {
+                            this.context.thread_surface =
+                                super::context_menu::ThreadMenuSurface::Toolbar;
                             this.open_context_menu(
                                 super::context_menu::Target::Thread(thread),
                                 event.position(),

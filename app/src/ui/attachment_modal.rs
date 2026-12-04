@@ -40,6 +40,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_channel_attachments();
         let Some(pending) = self.pending_files.get(index) else {
             return;
         };
@@ -99,6 +100,7 @@ impl Root {
     }
 
     fn save_modify_attachment(&mut self, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         let Some(open) = self.modify_attachment.take() else {
             return;
         };
@@ -117,6 +119,22 @@ impl Root {
             .iter()
             .flat_map(|open| [open.name.clone(), open.description.clone()])
             .collect()
+    }
+
+    pub(super) fn on_pending_file_removed(&mut self, removed: usize) {
+        if let Some(open) = self.modify_attachment.as_mut() {
+            if open.index == removed {
+                self.modify_attachment = None;
+            } else if open.index > removed {
+                open.index -= 1;
+            }
+        }
+    }
+
+    pub(super) fn modify_attachment_valid(&self) -> bool {
+        self.modify_attachment
+            .as_ref()
+            .is_some_and(|open| open.index < self.pending_files.len())
     }
 
     pub(super) fn modify_attachment_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

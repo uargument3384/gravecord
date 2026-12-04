@@ -617,13 +617,23 @@ pub(super) enum Act {
     PluginRemixImage,
     /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
     PluginFileUpload,
+    /// Open a thread or forum post in Full View (`IxVmZi`).
+    OpenThreadFullView,
+    /// Open a thread or forum post in Split View (`bX7EaG`).
+    OpenThreadSplitView,
+    /// Search inside the active thread (`5h0QOP`).
+    ThreadSearch,
+    /// Show pinned messages for the active thread (`2BSH7n`).
+    ThreadPins,
+    /// Jump to the earliest message of the active thread (`nFP4oa`).
+    ThreadJumpToTop,
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 254] = [
+    pub(super) const ALL: [Act; 259] = [
         Act::InventoryAbout,
         Act::InventoryHide,
         Act::ReportApp,
@@ -878,6 +888,11 @@ impl Act {
         Act::PluginSidebarChatPopout,
         Act::PluginRemixImage,
         Act::PluginFileUpload,
+        Act::OpenThreadFullView,
+        Act::OpenThreadSplitView,
+        Act::ThreadSearch,
+        Act::ThreadPins,
+        Act::ThreadJumpToTop,
     ];
 
     #[cfg(test)]
@@ -1137,6 +1152,11 @@ impl Act {
             Act::PluginSidebarChatPopout => 251,
             Act::PluginRemixImage => 252,
             Act::PluginFileUpload => 253,
+            Act::OpenThreadFullView => 254,
+            Act::OpenThreadSplitView => 255,
+            Act::ThreadSearch => 256,
+            Act::ThreadPins => 257,
+            Act::ThreadJumpToTop => 258,
         }
     }
 }
@@ -1400,7 +1420,12 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PinChannelTab
         | Act::CloseChannelTab
         | Act::SetVoiceStatus
-        | Act::ViewAsRole => Wired,
+        | Act::ViewAsRole
+        | Act::OpenThreadFullView
+        | Act::OpenThreadSplitView
+        | Act::ThreadSearch
+        | Act::ThreadPins
+        | Act::ThreadJumpToTop => Wired,
     }
 }
 
@@ -3010,6 +3035,14 @@ pub(super) fn category_items(
     tidy(out)
 }
 
+/// Where a thread menu opened so view-switching and utility rows appear on the right surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ThreadMenuSurface {
+    #[default]
+    Sidebar,
+    Toolbar,
+}
+
 /// What the thread menu (`thread-context`, module 949488) depends on.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ThreadFacts {
@@ -3034,6 +3067,14 @@ pub(super) struct ThreadFacts {
     pub invitable: bool,
     /// Edit Tags shows (module 565846): see `can_edit_tags`.
     pub edit_tags: bool,
+    /// Surface that opened the menu (`None` in unit tests covering base rows).
+    pub surface: Option<ThreadMenuSurface>,
+    /// Whether this thread or post is currently shown in split view.
+    pub in_split: bool,
+    /// Whether this thread or post is currently shown in full view.
+    pub in_full: bool,
+    /// Whether opening in split view is supported right now.
+    pub can_split: bool,
 }
 
 /// Module 565846: a forum post whose forum offers tags the account may use (`OT` of module 691060: the moderated ones
@@ -3125,6 +3166,10 @@ pub(super) fn thread_items(facts: ThreadFacts, level: &str) -> Vec<Entry> {
         owner,
         joined,
         developer,
+        surface,
+        in_split,
+        in_full,
+        can_split,
         ..
     } = facts;
     let mut out = vec![Entry::Row(
@@ -3135,6 +3180,14 @@ pub(super) fn thread_items(facts: ThreadFacts, level: &str) -> Vec<Entry> {
         vec![Row::new(Act::Favorite, dc_intl::tr("Add to Favorites")).icon("clips_star")],
     );
     let mut own = Vec::new();
+    if let Some(surface) = surface {
+        if !in_full && (surface == ThreadMenuSurface::Sidebar || in_split) {
+            own.push(Row::new(Act::OpenThreadFullView, dc_intl::t("IxVmZi")));
+        }
+        if !in_split && can_split {
+            own.push(Row::new(Act::OpenThreadSplitView, dc_intl::t("bX7EaG")));
+        }
+    }
     if !joined {
         // Module 660273: "Follow Post" for a forum post.
         own.push(Row::new(
@@ -3193,6 +3246,16 @@ pub(super) fn thread_items(facts: ThreadFacts, level: &str) -> Vec<Entry> {
     }
     own.push(Row::new(Act::CopyLink, dc_intl::tr("Copy Link")));
     group(&mut out, own);
+    if surface == Some(ThreadMenuSurface::Toolbar) {
+        group(
+            &mut out,
+            vec![
+                Row::new(Act::ThreadSearch, dc_intl::t("5h0QOP")),
+                Row::new(Act::ThreadPins, dc_intl::t("2BSH7n")),
+                Row::new(Act::ThreadJumpToTop, dc_intl::t("nFP4oa")),
+            ],
+        );
+    }
     let mute = post_or(facts, dc_intl::tr("Mute Post"), dc_intl::tr("Mute Thread"));
     group(
         &mut out,
@@ -4325,6 +4388,8 @@ pub(super) struct State {
     pub game_shop_sku: Option<String>,
     /// Module 468389 (`useActivityMenuItems`): queued activity actions indexed by `Act::ActivityAction(idx)`.
     pub activity_actions: Vec<super::live_activity::ActivityMenuAction>,
+    /// Which UI surface opened the next `Target::Thread` context menu.
+    pub thread_surface: ThreadMenuSurface,
 }
 
 const MUTE_FOR: [(i64, &str); 6] = [
@@ -5229,6 +5294,7 @@ impl Root {
         let omit_mention = std::mem::take(&mut self.context.omit_mention);
         let activity_voice = std::mem::take(&mut self.context.activity_voice);
         let title_menu = self.context.title_menu.take();
+        let thread_surface = std::mem::take(&mut self.context.thread_surface);
         let items = match target {
             Target::AccountPanel => self.account_panel_items(),
             Target::Role { role, guild } => self.better_role_items(role, guild),
@@ -5788,6 +5854,20 @@ impl Root {
                     private_thread: thread.kind == 12,
                     invitable: thread.invitable,
                     edit_tags: false,
+                    surface: Some(thread_surface),
+                    in_split: if parent.as_ref().is_some_and(Channel::is_forum) {
+                        self.channel == Some(id) && self.forum_post_in_split_viewport()
+                    } else {
+                        self.thread_side.as_ref().is_some_and(|s| s.thread == id)
+                    },
+                    in_full: self.channel == Some(id)
+                        && (!parent.as_ref().is_some_and(Channel::is_forum)
+                            || !self.forum_post_in_split_viewport()),
+                    can_split: if parent.as_ref().is_some_and(Channel::is_forum) {
+                        self.forum_post_can_split()
+                    } else {
+                        true
+                    },
                 };
                 let tags = parent.as_ref().map_or(0, |parent| {
                     usable_tags(&parent.available_tags, manage).len()
@@ -7697,8 +7777,7 @@ impl Root {
                     if let Some(guild) = next.guild_id {
                         self.select(guild, Some(next.channel_id));
                     } else {
-                        self.guild = None;
-                        self.channel = Some(next.channel_id);
+                        self.select_home(Some(next.channel_id));
                     }
                 }
             }
@@ -8149,6 +8228,39 @@ impl Root {
                     route: format!("/channels/{thread}"),
                     body: Some(serde_json::json!({ "invitable": !invitable })),
                 });
+            }
+            (Act::OpenThreadFullView, Target::Thread(thread)) => {
+                self.open_thread_full_view(thread, cx);
+            }
+            (Act::OpenThreadSplitView, Target::Thread(thread)) => {
+                self.open_thread_in_split_view(thread, cx);
+            }
+            (Act::ThreadJumpToTop, Target::Thread(thread)) => {
+                if let Some(side) = self.thread_side.as_ref().filter(|s| s.thread == thread)
+                    && !self.stores.window(thread).has_more_before
+                {
+                    side.list.scroll_to(gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                } else {
+                    self.jump_to_top(thread);
+                }
+            }
+            (Act::ThreadPins, Target::Thread(thread)) => {
+                if self.channel != Some(thread) {
+                    self.open_thread_full_view(thread, cx);
+                }
+                if self.pins_open.is_none() {
+                    self.toggle_pins("pins", cx);
+                }
+            }
+            (Act::ThreadSearch, Target::Thread(thread)) => {
+                if self.channel != Some(thread) {
+                    self.open_thread_full_view(thread, cx);
+                }
+                self.focus_search(window, cx);
             }
             // `joinThread` (module 7909): `POST /channels/:id/thread-members/@me?location=Context Menu`; the gateway's
             // THREAD_MEMBER_UPDATE puts the account into the joined-threads store.
@@ -9791,7 +9903,7 @@ impl Root {
                         .rounded(px(8.))
                         .bg(color("--background-surface-higher"))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -10158,15 +10270,9 @@ impl Root {
                         .w(px(width))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .bg(color("--background-surface-higher"))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::hsla(0., 0., 0., 0.24),
-                            offset: gpui::point(px(0.), px(12.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![super::shadow_high()])
                         .p(px(8.))
                         .flex()
                         .flex_col()
@@ -11920,6 +12026,50 @@ mod tests {
         ));
         let at = rows.iter().position(|label| label == "Edit Tags").unwrap();
         assert_eq!(rows[at + 1], "Copy Link");
+    }
+
+    #[test]
+    fn thread_menu_surface_adds_view_switch_and_toolbar_items() {
+        let base = ThreadFacts {
+            joined: true,
+            can_split: true,
+            ..ThreadFacts::default()
+        };
+        let sidebar = labels(&thread_items(
+            ThreadFacts {
+                surface: Some(ThreadMenuSurface::Sidebar),
+                ..base
+            },
+            "x",
+        ));
+        assert!(sidebar.contains(&"Open in Full View".to_owned()));
+        assert!(sidebar.contains(&"Open in Split View".to_owned()));
+        assert!(!sidebar.contains(&"Jump To Top".to_owned()));
+
+        let split_toolbar = labels(&thread_items(
+            ThreadFacts {
+                surface: Some(ThreadMenuSurface::Toolbar),
+                in_split: true,
+                ..base
+            },
+            "x",
+        ));
+        assert!(split_toolbar.contains(&"Open in Full View".to_owned()));
+        assert!(!split_toolbar.contains(&"Open in Split View".to_owned()));
+        assert!(split_toolbar.contains(&"Search".to_owned()));
+        assert!(split_toolbar.contains(&"Pins".to_owned()));
+        assert!(split_toolbar.contains(&"Jump To Top".to_owned()));
+
+        let full_toolbar = labels(&thread_items(
+            ThreadFacts {
+                surface: Some(ThreadMenuSurface::Toolbar),
+                in_full: true,
+                ..base
+            },
+            "x",
+        ));
+        assert!(!full_toolbar.contains(&"Open in Full View".to_owned()));
+        assert!(full_toolbar.contains(&"Open in Split View".to_owned()));
     }
 
     #[test]

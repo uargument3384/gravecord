@@ -246,6 +246,20 @@ impl Root {
                 }
                 None => format!("no participant {name}"),
             },
+            // The focus on a stream tile without watching it (the tile's Focus): its preview and Watch Stream, large.
+            ["focus", name] => match user_of(name) {
+                Some(owner) => {
+                    self.vv.focus.tile = Some((owner, super::video_tiles::TileKind::Stream));
+                    cx.notify();
+                    format!("focused the stream of {name}")
+                }
+                None => format!("no participant {name}"),
+            },
+            // Where the stream tile of a participant stands: preview, connecting, loading or picture.
+            ["tile", name] => match user_of(name) {
+                Some(owner) => format!("stream tile of {name}: {}", self.stream_tile_phase_name(owner)),
+                None => format!("no participant {name}"),
+            },
             ["unwatch", name] => match user_of(name) {
                 Some(owner) => {
                     self.unwatch_stream_of(owner, cx);

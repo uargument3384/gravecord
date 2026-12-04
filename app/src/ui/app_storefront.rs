@@ -660,6 +660,20 @@ impl Root {
         )
     }
 
+    pub(in crate::ui) fn app_storefront_visible(&self) -> bool {
+        let Some(open) = self.app_storefront.as_ref() else {
+            return false;
+        };
+        if open.from_button && open.detail.is_none() {
+            return false;
+        }
+        open.detail.is_some()
+            || self
+                .fetched
+                .get(&key("app", &open.app))
+                .is_some_and(|app| app["name"].is_string())
+    }
+
     /// The modal (module 719847).
     pub(super) fn app_storefront_layer(
         &mut self,

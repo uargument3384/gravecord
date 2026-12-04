@@ -131,6 +131,8 @@ pub(crate) struct Activities {
     pub(super) oauth_title_active: bool,
     /// Application names the shelf has told, for rows of activities running in other channels.
     pub(super) names: std::collections::HashMap<String, String>,
+    /// Each application's bot user as the authorize GET named it (`bot.id`), `None` for an application without one.
+    pub(super) bot_users: std::collections::HashMap<String, Option<Id>>,
     /// The call view painted the stage this frame.
     pub(super) stage_seen: bool,
     /// The whole seconds the panel last showed, so a tick repaints it.
@@ -141,6 +143,8 @@ pub(crate) struct Activities {
     pub(super) pip_muted: bool,
     /// Module 677793: whether the floating Activity PiP overlay was minimized/hidden by the user.
     pub(super) pip_hidden: bool,
+    /// User minimized an active inline text-channel Activity stage into PiP mode.
+    pub(super) text_stage_minimized: bool,
     /// Capture helper: forces the 40px Activity PiP hover toolbar visible for visual verification.
     #[cfg(feature = "capture")]
     pub(super) pip_controls_pinned: bool,
@@ -263,6 +267,7 @@ pub(crate) fn activity_url(instance: &Instance, ticket: Option<&str>, frame_id: 
     }
     query.push(("frame_id", frame_id.to_owned()));
     query.push(("platform", "desktop".to_owned()));
+    query.push(("discord_shim", "1".to_owned()));
     let query: Vec<String> = query
         .into_iter()
         .map(|(name, value)| format!("{name}={}", percent_encode(&value)))
@@ -353,30 +358,112 @@ fn mark_launched(app: &str) {
     }
 }
 
+fn collection_application(body: &Value, app: &str) -> Option<(ShelfCard, u64, bool)> {
+    for collection in body.as_array().into_iter().flatten() {
+        for item in collection["application_directory_collection_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let application = &item["application"];
+            if application["id"].as_str() != Some(app) {
+                continue;
+            }
+            let flags = match &application["flags"] {
+                Value::Number(n) => n.as_u64().unwrap_or(0),
+                Value::String(s) => s.parse().unwrap_or(0),
+                _ => 0,
+            };
+            let card = ShelfCard {
+                app_id: app.to_owned(),
+                name: application["name"].as_str().unwrap_or(app).to_owned(),
+                description: application["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                icon: application["icon"].as_str().map(str::to_owned),
+                banner: None,
+                promoted: false,
+                label: 0,
+                requires_age_gate: false,
+            };
+            return Some((
+                card,
+                flags,
+                application["is_verified"].as_bool().unwrap_or(false),
+            ));
+        }
+    }
+    None
+}
+
 impl Root {
+    fn activity_target(&self) -> Option<(Id, Id)> {
+        if let Some(call) = &self.call
+            && (self.activity_shelf.is_some()
+                || self.channel == Some(call.channel)
+                || self.channel.is_none())
+        {
+            return Some((call.guild, call.channel));
+        }
+        self.channel.map(|ch| (self.guild.unwrap_or(0), ch))
+    }
+
     fn shelf_application(&self, app: &str) -> Option<(ShelfCard, u64, bool)> {
         let guild = self
-            .call
-            .as_ref()
-            .map(|call| call.guild)
+            .activity_target()
+            .map(|(g, _)| g)
             .filter(|g| *g != 0);
-        let body = self.fetched.get(&shelf_key(guild))?;
-        let card = parse_shelf(body, chrono::Utc::now())
-            .into_iter()
-            .find(|card| card.app_id == app)?;
-        let application = body["applications"]
-            .as_array()?
-            .iter()
-            .find(|a| a["id"].as_str() == Some(app))?;
-        let flags = match &application["flags"] {
-            Value::Number(n) => n.as_u64().unwrap_or(0),
-            Value::String(s) => s.parse().unwrap_or(0),
-            _ => 0,
-        };
+        for key in [shelf_key(guild), shelf_key(None)] {
+            if let Some(body) = self.fetched.get(&key)
+                && let Some(card) = parse_shelf(body, chrono::Utc::now())
+                    .into_iter()
+                    .find(|card| card.app_id == app)
+                && let Some(application) = body["applications"]
+                    .as_array()
+                    .and_then(|apps| apps.iter().find(|a| a["id"].as_str() == Some(app)))
+            {
+                let flags = match &application["flags"] {
+                    Value::Number(n) => n.as_u64().unwrap_or(0),
+                    Value::String(s) => s.parse().unwrap_or(0),
+                    _ => 0,
+                };
+                return Some((
+                    card,
+                    flags,
+                    application["is_verified"].as_bool().unwrap_or(false),
+                ));
+            }
+        }
+        for key in [
+            super::launcher_home::COLLECTIONS_KEY,
+            super::activity_shelf::MINI_SHELF_COLLECTIONS_KEY,
+        ] {
+            if let Some(body) = self.fetched.get(key)
+                && let Some(found) = collection_application(body, app)
+            {
+                return Some(found);
+            }
+        }
+        let fallback_name = self
+            .activities
+            .names
+            .get(app)
+            .cloned()
+            .unwrap_or_else(|| app.to_owned());
         Some((
-            card,
-            flags,
-            application["is_verified"].as_bool().unwrap_or(false),
+            ShelfCard {
+                app_id: app.to_owned(),
+                name: fallback_name,
+                description: String::new(),
+                icon: None,
+                banner: None,
+                promoted: false,
+                label: 0,
+                requires_age_gate: false,
+            },
+            0,
+            true,
         ))
     }
 
@@ -384,13 +471,13 @@ impl Root {
     pub(super) fn launch_activity(&mut self, app: &str, cx: &mut Context<Self>) {
         tracing::info!(
             in_call = self.call.is_some(),
+            has_channel = self.channel.is_some(),
             launching = self.activities.launching.is_some(),
             "activity card chosen"
         );
-        if self.call.is_none() {
-            // The shelf opens from the call; without one there is no voice channel to start it in.
+        if self.activity_target().is_none() {
             self.activities.dialog = Some(Dialog::Failed {
-                text: "Join a voice channel to start an Activity.".to_owned(),
+                text: "Select a channel or join a voice channel to start an Activity.".to_owned(),
             });
             cx.notify();
             return;
@@ -451,11 +538,12 @@ impl Root {
 
     /// Join the running instance, or start one.
     fn launch_go(&mut self, app: &str, cx: &mut Context<Self>) {
-        let Some(call) = &self.call else {
+        let Some((guild, channel)) = self.activity_target() else {
             return;
         };
-        let (guild, channel) = (call.guild, call.channel);
         let session = self.stores.session_id.clone().unwrap_or_default();
+        self.activities.text_stage_minimized = false;
+        self.activities.pip_hidden = false;
         self.activities.launching = Some(Launching {
             app: app.to_owned(),
             channel,
@@ -626,6 +714,8 @@ impl Root {
                     .map(|(card, _, _)| card.name)
                     .unwrap_or_default();
                 let app = instance.application_id.clone();
+                self.activities.text_stage_minimized = false;
+                self.activities.pip_hidden = false;
                 self.activities.running = Some(Running {
                     application_id: app.clone(),
                     name,
@@ -703,9 +793,13 @@ impl Root {
         }
     }
 
-    /// The call ended: an open activity is left (`handleRTCConnectionState`).
+    /// The call ended: an open voice-channel activity is left (`handleRTCConnectionState`), while text/DM activities stay open.
     pub(super) fn leave_activity_on_call_end(&mut self, cx: &mut Context<Self>) {
-        self.leave_activity(cx);
+        if let (Some(call), Some(running)) = (self.call.as_ref(), self.activities.running.as_ref())
+            && running.channel == call.channel
+        {
+            self.leave_activity(cx);
+        }
     }
 
     /// The question or notice that is up, if any.
@@ -988,7 +1082,7 @@ mod tests {
         assert!(url.starts_with(
             "https://880.discordsays.com/?instance_id=C1&location_id=LOC&launch_id=L1&"
         ));
-        assert!(url.contains("&discord_proxy_ticket=tk%20en&guild_id=44&channel_id=55&frame_id=frame&platform=desktop"));
+        assert!(url.contains("&discord_proxy_ticket=tk%20en&guild_id=44&channel_id=55&frame_id=frame&platform=desktop&discord_shim=1"));
         assert!(!url.contains("session_id") && !url.contains("token="));
         let bare = activity_url(&instance(), None, "f");
         assert!(!bare.contains("discord_proxy_ticket"));

@@ -4,7 +4,7 @@
 
 use super::plaintext_extensions::PLAINTEXT;
 use super::tooltip::{Side, Tip};
-use super::{MONO, Root, color, icon};
+use super::{Root, color, icon};
 use crate::parity::Parity;
 use dc_state::{Attachment, Message};
 use gpui::{
@@ -142,12 +142,12 @@ impl Root {
     }
 
     fn plaintext_card(&self, attachment: &Attachment, cx: &mut Context<Self>) -> AnyElement {
-        let text = self
-            .texts
-            .get(&text_key(attachment))
-            .cloned()
-            .unwrap_or_default();
-        let shown: Vec<&str> = text.lines().take(COLLAPSED_LINES).collect();
+        let key = text_key(attachment);
+        let text = self.texts.get(&key).cloned().unwrap_or_default();
+        let shown: Vec<&str> = super::file_text::lines(&text)
+            .into_iter()
+            .take(COLLAPSED_LINES)
+            .collect();
         let language = self.file_language.get(&attachment.id).cloned();
         let resolved_lang = file_language(language.as_deref(), &attachment.filename);
         let wrap = !self.file_unwrapped.contains(&attachment.id);
@@ -156,14 +156,42 @@ impl Root {
             &resolved_lang,
             !self.file_markdown_off.contains(&attachment.id),
         );
-        // `eE`: past the lines shown, "..." and how many lines are left (`DQnFp2`).
-        let left = text.lines().count().saturating_sub(COLLAPSED_LINES);
-        let notice = (left > 0).then(|| format!("... {}", dc_intl::t!("DQnFp2", lines = left)));
+        // `eE` collapsed: the whole file says nothing past its lines (the box clips them); a file read in part ends
+        // in "..." and how much of it is left (`1+gGcK`), right after the text.
+        let notice = super::file_text::bytes_left_notice(
+            self.text_bytes_left.get(&key).copied().unwrap_or(0),
+        );
         let (for_language, for_expand, for_more) =
             (attachment.clone(), attachment.clone(), attachment.clone());
-        // `max(lines * 16px, 100px) + 26px`.
-        let height =
-            (shown.len() as f32 * 16.).max(100.) + 26. + if notice.is_some() { 20. } else { 0. };
+        // `.collapsedTextContainer_BOOBu-`: `max(lines * 16px, 100px) + 26px`.
+        let height = (COLLAPSED_LINES as f32 * 16.).max(100.) + 26.;
+        let line_style = super::file_text::LineStyle::new(
+            (!resolved_lang.is_empty()).then_some(resolved_lang.as_str()),
+            wrap,
+        );
+        let spans = super::file_text::spans(
+            attachment.id,
+            (!resolved_lang.is_empty()).then_some(resolved_lang.as_str()),
+            &shown_text,
+        );
+        let lines: Vec<AnyElement> = shown
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                line_style.line(
+                    line,
+                    spans.get(index).map_or(&[][..], Vec::as_slice),
+                    (index + 1 == shown.len())
+                        .then_some(notice.as_deref())
+                        .flatten(),
+                    (
+                        attachment.id,
+                        crate::inline::FILE_PREVIEW_BLOCK_OFFSET + index as u32,
+                    ),
+                    self.selection.clone(),
+                )
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -186,24 +214,8 @@ impl Root {
                                 .mt(px(8.))
                                 .mx(px(8.))
                                 .p(px(8.))
-                                .font_family(MONO)
-                                .text_size(px(14.))
-                                .line_height(px(16.))
-                                .text_color(color("--text-code"))
-                                .when(!wrap, |this| this.whitespace_nowrap())
-                                .children(super::code_lines(
-                                    (!resolved_lang.is_empty()).then_some(resolved_lang.as_str()),
-                                    &shown_text,
-                                ))
-                                .children(notice.clone().map(|notice| {
-                                    div()
-                                        .mt(px(4.))
-                                        .font_family(super::SANS)
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .text_color(color("--text-muted"))
-                                        .child(notice)
-                                })),
+                                .overflow_hidden()
+                                .children(lines),
                         )
                     }),
             )

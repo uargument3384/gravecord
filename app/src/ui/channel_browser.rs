@@ -1,4 +1,5 @@
 //! Member channel browser: 624186, 406997, 543465 and 816662.
+mod customize;
 mod preview;
 use super::{Root, color, editor_style, icon};
 use crate::ui::motion::Transitions as _;
@@ -7,6 +8,7 @@ use crate::{
     net::Request,
     parity::Parity,
 };
+pub(in crate::ui) use customize::Section;
 use dc_state::{Channel, ChannelKind, Guild, Id, permissions};
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, IntoElement, ScrollHandle, SharedString,
@@ -35,6 +37,13 @@ pub(super) struct Browser {
     preview_width: f32,
     resize_from: Option<(f32, f32)>,
     action_focus: BTreeMap<Id, gpui::FocusHandle>,
+    /// The tab of Channels & Roles (`nb`'s `selectedSection`).
+    pub(super) section: Section,
+    /// `nf`'s `o`: the options picked on this visit, per prompt, for the help line.
+    picked: BTreeMap<Id, Vec<Id>>,
+    /// `nf`'s `s`: prompts whose last answer was refused removal (the asterisk is underlined).
+    refused: std::collections::BTreeSet<Id>,
+    customize_scroll: ScrollHandle,
 }
 
 fn has_prompts(guild: &Guild) -> bool {
@@ -50,6 +59,42 @@ fn label(guild: &Guild) -> &'static str {
     } else {
         dc_intl::tr("Browse Channels")
     }
+}
+
+/// `nv`: the page header, the channel list icon and the page's name.
+fn browser_header(guild: &Guild) -> gpui::Div {
+    div()
+        .parity_below("browser-header", 1.)
+        .h(px(50.))
+        .flex_none()
+        .relative()
+        .pt(px(1.))
+        // `.header_xTP3zy` (`container_ybUK7Z`): a 1px `--app-frame-border` top border over the page's background.
+        .child(super::settings::client_theme::frame_border_overlay(
+            super::settings::client_theme::BorderOver::Painted,
+        ))
+        .px(px(20.))
+        .border_b_1()
+        .border_color(color("--border-subtle"))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("channel_browse", 20., "--icon-muted")),
+        )
+        .child(
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .child(label(guild)),
+        )
 }
 
 fn follows(flags: u64) -> bool {
@@ -77,7 +122,10 @@ fn follow_flags(flags: u64, on: bool) -> u64 {
     }
 }
 
-fn legacy_selection(guild: &Guild, settings: &dc_state::guild_settings::GuildSettings) -> bool {
+pub(super) fn legacy_selection(
+    guild: &Guild,
+    settings: &dc_state::guild_settings::GuildSettings,
+) -> bool {
     settings.flags & OPT_IN_GUILD == 0
         && guild.my_flags & 2 == 0
         && !settings
@@ -426,7 +474,15 @@ impl Root {
         }
     }
 
+    /// The sidebar's Channels & Roles row: `CUSTOMIZE_COMMUNITY` when the server has prompts, `CHANNEL_BROWSER`
+    /// otherwise (`h` of the row in module 616740); both open `nb` on its matching tab.
     pub(super) fn open_channel_browser(&mut self, cx: &mut Context<Self>) {
+        self.open_channels_and_roles(Section::Customize, cx);
+    }
+
+    /// Channels & Roles on `section` (`selectedSection` of the route; Customize falls back to Browse Channels
+    /// without prompts).
+    pub(super) fn open_channels_and_roles(&mut self, section: Section, cx: &mut Context<Self>) {
         if !self.has_channel_browser() {
             return;
         }
@@ -442,8 +498,14 @@ impl Root {
         self.guild_guide_open = false;
         self.channel_browser_open = true;
         self.member_view = None;
+        // Another route: the onboarding flow (`GUILD_ONBOARDING`) is left.
+        self.onboarding_flow = None;
         self.dismiss_browser_content(NEW_BADGE);
         self.prepare_channel_browser(cx);
+        let prompts = self.current_guild().is_some_and(has_prompts);
+        if let Some(browser) = self.channel_browser.as_mut() {
+            browser.section = if prompts { section } else { Section::Browse };
+        }
         cx.notify();
     }
 
@@ -501,6 +563,14 @@ impl Root {
                     .map_or(480., |width| (width as f32).clamp(450., 600.)),
                 resize_from: None,
                 action_focus: BTreeMap::new(),
+                section: if self.current_guild().is_some_and(has_prompts) {
+                    Section::Customize
+                } else {
+                    Section::Browse
+                },
+                picked: BTreeMap::new(),
+                refused: Default::default(),
+                customize_scroll: ScrollHandle::new(),
             });
         }
         if !self.stores.content_dismissed(INTRO) {
@@ -531,13 +601,7 @@ impl Root {
                     .unwrap_or_default(),
             )
         }) {
-            let key = format!("{ONBOARDING}{guild}");
-            if self.requested.insert(key.clone()) {
-                let _ = self.requests.send(Request::Fetch {
-                    key,
-                    route: format!("/guilds/{guild}/onboarding"),
-                });
-            }
+            self.fetch_onboarding_prompts(guild);
         }
     }
 
@@ -1097,6 +1161,21 @@ impl Root {
             return div().into_any_element();
         };
         let guild_id = guild.id;
+        // `nb`: with prompts, the tab bar sits under the header and the Customize tab replaces the list.
+        let tabs = has_prompts(guild).then(|| self.channels_roles_tabs(guild, browser.section, cx));
+        if tabs.is_some() && browser.section == Section::Customize {
+            return div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(color("--background-base-lower"))
+                .child(browser_header(guild))
+                .children(tabs)
+                .child(self.customize_tab(guild, window, cx))
+                .into_any_element();
+        }
         let mut groups: Vec<(Option<&Channel>, Vec<&Channel>)> = vec![(None, Vec::new())];
         for channel in guild.sidebar_rows() {
             if channel.kind == ChannelKind::Category {
@@ -1119,9 +1198,6 @@ impl Root {
         let mut list = div().px(px(8.)).pb(px(4.)).flex().flex_col();
         if !self.stores.content_dismissed(INTRO) {
             list = list.child(self.browser_intro(cx));
-        }
-        if let Some(connections) = self.onboarding_connections_section(guild_id, cx) {
-            list = list.child(connections);
         }
         let mut first_heading = true;
         let mut first_row = true;
@@ -1219,34 +1295,8 @@ impl Root {
             .flex()
             .flex_col()
             .bg(color("--background-base-lower"))
-            .child(
-                div()
-                    .parity_below("browser-header", 1.)
-                    .h(px(50.))
-                    .flex_none()
-                    .px(px(20.))
-                    .border_b_1()
-                    .border_color(color("--border-subtle"))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("channel_browse", 20., "--icon-muted")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child(label(guild)),
-                    ),
-            )
+            .child(browser_header(guild))
+            .children(tabs)
             .child(
                 div()
                     .flex_1()

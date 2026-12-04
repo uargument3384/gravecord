@@ -95,6 +95,7 @@ impl Root {
         self.cancel_pending(cx);
         let _ = self.sticker_ui.take_staged();
         self.pending_files.clear();
+        self.composer_draft.clear_attachments();
         self.logout_confirm = false;
         self.notify_open = false;
         self.plus_menu = false;

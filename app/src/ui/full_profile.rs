@@ -914,44 +914,6 @@ fn wishlist_is_private(profile_body: Option<&Value>, list: Option<&Value>) -> bo
         .is_some_and(check_val)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CustomStatus {
-    text: Option<String>,
-    emoji_name: Option<String>,
-    emoji_id: Option<String>,
-    emoji_animated: bool,
-}
-
-fn parse_custom_status(activities: &[Value]) -> Option<CustomStatus> {
-    let activity = activities
-        .iter()
-        .find(|entry| entry["type"].as_u64() == Some(4))?;
-    let text = activity["state"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let emoji = &activity["emoji"];
-    let emoji_id = emoji["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let emoji_name = emoji["name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let emoji_animated = emoji["animated"] == true;
-    if text.is_none() && emoji_id.is_none() && emoji_name.is_none() {
-        return None;
-    }
-    Some(CustomStatus {
-        text,
-        emoji_name,
-        emoji_id,
-        emoji_animated,
-    })
-}
-
 impl Root {
     /// Module 927071 `onOpenAvatar` (`"read-only"` only) through module 718019: the 120px avatar is a button
     /// that shows the picture in the media viewer (module 305385: `getAvatarURL(guildId, 1024, !reducedMotion)` drawn
@@ -1465,17 +1427,22 @@ impl Root {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let games: Vec<String> = entries
+            let mut games: Vec<String> = Vec::new();
+            let mut seen_games = std::collections::HashSet::new();
+            for app in entries
                 .iter()
-                .filter_map(|entry| entry["extra"]["application_id"].as_str().map(str::to_owned))
-                .collect();
-            // 692969 reads each game's record (`shouldOpenGameProfile`) for the cards' badges and links.
-            for game in &games {
-                self.request_game_record(game);
+                .filter_map(|entry| entry["extra"]["application_id"].as_str())
+            {
+                if seen_games.insert(app) {
+                    games.push(app.to_owned());
+                }
             }
+            // 692969 reads each game's record (`shouldOpenGameProfile`) for the cards' badges and links.
+            self.request_game_records_batch(&games);
             if !games.is_empty() {
                 let query: Vec<String> = games
                     .iter()
+                    .take(20)
                     .map(|id| format!("application_ids={id}"))
                     .collect();
                 let _ = self.requests.send(Request::Fetch {
@@ -1719,7 +1686,8 @@ impl Root {
                 },
             );
         }
-        let ename = name?;
+        let name = name?;
+        let ename = dc_tokens::emoji_by_name(name).map_or(name, |emoji| emoji.surrogates);
         let Some(file) = dc_tokens::emoji_file(ename) else {
             return Some(characters(ename));
         };
@@ -1757,12 +1725,7 @@ impl Root {
         let strong: Hsla = palette.token("--text-strong").into();
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.token("--text-subtle").into();
-        let status = self
-            .stores
-            .presence
-            .get(user, guild)
-            .or_else(|| self.stores.presence.get(user, None))
-            .and_then(|presence| parse_custom_status(&presence.activities));
+        let status = self.resolve_custom_status_in(user, guild);
         if status.is_none() && !me {
             return None;
         }
@@ -1828,12 +1791,13 @@ impl Root {
                 }))
                 .into_any_element(),
             Some(status) => {
-                let emoji_only = status.text.is_none();
+                let emoji_only = status.text.is_empty();
+                // `statusEmoji_rmCN9_`: 32px alone, 16px and a 4px margin before the text.
                 let emoji_px = if emoji_only { 32. } else { 16. };
                 let emoji_el = self.status_emoji(
                     status.emoji_id.as_deref(),
                     status.emoji_name.as_deref(),
-                    status.emoji_animated,
+                    status.animated,
                     emoji_px,
                     cx,
                 );
@@ -1855,9 +1819,10 @@ impl Root {
                                 .justify_center()
                                 .children(emoji_el)
                         } else {
-                            let text = status.text.clone().unwrap_or_default();
+                            let text = status.text;
                             let line = || {
                                 div()
+                                    .cursor_text()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(default)
@@ -1905,10 +1870,8 @@ impl Root {
                         }
                     })
                     .when(me, |d| {
-                        d.cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_custom_status(window, cx);
-                            }))
+                        d.group("profile-custom-status")
+                            .child(self.custom_status_actions("profile-custom-status", palette, cx))
                     });
                 body.into_any_element()
             }
@@ -3023,6 +2986,35 @@ impl Root {
             )
     }
 
+    fn full_profile_user(&self, user: Id) -> dc_state::User {
+        if let Some(known) = self.stores.users.get(&user) {
+            return known.clone();
+        }
+        if let Some(body) = self.fetched.get(&format!("profile:{user}"))
+            && let Some(parsed) = dc_state::User::from_value(&body["user"])
+        {
+            return parsed;
+        }
+        for (key, body) in &self.fetched {
+            if key.starts_with("profile:")
+                && let Some(friends) = body["mutual_friends"].as_array()
+            {
+                for entry in friends {
+                    if let Some(parsed) = super::dm_profile::mutual_user(entry)
+                        && parsed.id == user
+                    {
+                        return parsed;
+                    }
+                }
+            }
+        }
+        dc_state::User {
+            id: user,
+            username: user.to_string(),
+            ..dc_state::User::default()
+        }
+    }
+
     pub(super) fn full_profile_modal(
         &mut self,
         window: &mut Window,
@@ -3030,8 +3022,10 @@ impl Root {
     ) -> Option<AnyElement> {
         // `iN` of module 148540: restricted blocked/ignored profile -> `ip`, non-user bot -> `is`, app bot -> `e8`,
         // regular user -> `ig` (`UserProfileModalV2`).
-        if let Some(open) = self.full_profile.as_ref() {
-            let open_user = open.user;
+        let open_user = self.full_profile.as_ref()?.user;
+        let resolved_user = self.full_profile_user(open_user);
+        {
+            let open = self.full_profile.as_ref()?;
             let revealed = open.restricted_revealed;
             let is_restricted = !revealed
                 && (self.is_blocked(open_user) || self.stores.is_ignored(open_user))
@@ -3039,13 +3033,11 @@ impl Root {
             if is_restricted {
                 return self.restricted_profile_modal(window, cx);
             }
-            if let Some(user) = self.stores.users.get(&open_user) {
-                if user.non_user_bot() {
-                    return self.non_user_bot_modal(window, cx);
-                }
-                if super::profile_bot::app_bot(user) {
-                    return self.bot_profile_modal(window, cx);
-                }
+            if resolved_user.non_user_bot() {
+                return self.non_user_bot_modal(window, cx);
+            }
+            if super::profile_bot::app_bot(&resolved_user) {
+                return self.bot_profile_modal(window, cx);
             }
         }
         let (open_user, open_guild, open_tab, explicit, note_entity) = {
@@ -3114,7 +3106,7 @@ impl Root {
         let wishlist_panel = (tab == Tab::Wishlist)
             .then(|| self.full_profile_wishlist(open_user, me, &palette, window, cx));
         let open = self.full_profile.as_ref()?;
-        let user = self.stores.users.get(&open.user)?.clone();
+        let user = resolved_user;
         let id = user.id;
         let body = self.fetched.get(&format!("profile:{id}"));
         let light_theme = palette.theme.is_some_and(|t| t.light());
@@ -3262,8 +3254,6 @@ impl Root {
                     .child(self.modal_avatar_button(&user, open_guild, &presence, !me, cx)),
             )
             .children(status_bubble);
-        let platform = self.platform_icons(id, super::plugin_hooks::PlatformPlace::Profile, cx);
-        let has_platform = platform.is_some();
         let has_pronouns = pronouns.is_some();
         let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
         let names = div()
@@ -3299,11 +3289,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(if has_pronouns || has_platform || has_tag {
-                        6.
-                    } else {
-                        9.33
-                    }))
+                    .gap_x(px(if has_pronouns || has_tag { 6. } else { 9.33 }))
                     .gap_y(px(2.))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -3317,10 +3303,6 @@ impl Root {
                             cx,
                         )
                     })
-                    .when_some(platform, |this, icons| {
-                        this.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            .child(icons)
-                    })
                     .when_some(pronouns, |this, pronouns| {
                         let tip = super::tooltip::Tip::text(
                             dc_intl::t!("GI2A8C"),
@@ -3331,9 +3313,14 @@ impl Root {
                             .id(SharedString::from(format!("full-profile-pronouns-{id}")))
                             .mr(px(2.))
                             .child(pronouns);
-                        this.when(!has_platform, |row| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                        })
+                        this.child(
+                            div()
+                                .mx(px(1.))
+                                .flex_none()
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(default),
+                        )
                         .child(self.with_tip(
                             format!("full-profile-pronouns-tip-{id}"),
                             tip,
@@ -3632,13 +3619,12 @@ impl Root {
             // 240,160 is the card's 208,80 plus 32 and 80).
             .bg(card_bg)
             .children(palette.card_backdrop(140.))
-            .shadow(vec![gpui::BoxShadow {
-                color: hsla(0., 0., 0., 0.16),
-                offset: gpui::point(px(0.), px(4.)),
-                blur_radius: px(8.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(vec![super::shadow_medium_in(
+                palette.theme.as_ref().map_or(
+                    super::theme() == dc_tokens::Theme::Light,
+                    super::profile_theme::ProfileTheme::light,
+                ),
+            )])
             .child(
                 div()
                     .relative()
@@ -3875,8 +3861,7 @@ impl Root {
                     }
                     let status = self
                         .stores
-                        .presences
-                        .get(&friend.id)
+                        .known_status(friend.id)
                         .cloned()
                         .unwrap_or_else(|| "offline".to_owned());
                     let mobile = super::plugin_hooks::mobile_status(
@@ -3892,6 +3877,7 @@ impl Root {
                         .child(super::status_dot_40_mobile(&status, mobile, dot_cutout))
                         .into_any_element();
                     let friend_id = friend.id;
+                    let friend_user = friend.clone();
                     let tag = friend.tag.clone();
                     // Module 503062: "{name}, {presence}, view profile" (no presence for a bot that is not a user).
                     let label = mutual_friend_label(
@@ -3917,6 +3903,7 @@ impl Root {
                             .map(|tag| self.profile_server_tag_pill(tag, &palette)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.stores.users.entry(friend_id).or_insert_with(|| friend_user.clone());
                         this.open_full_profile(friend_id, window, cx);
                     }))
                     .on_mouse_down(
@@ -4272,7 +4259,7 @@ mod tests {
         ConnectionMeta, STEAM_DOTA2_ICON, STEAM_TF2_ICON, Tab, activity_empty_text,
         connection_metadata, full_profile_modal_geometry, initial_tab, mutual_counts,
         mutual_empty_text, mutual_friend_label, mutual_friends_label, mutual_servers_label,
-        parse_connected_accounts, parse_custom_status, profile_date, profile_route, profile_tabs,
+        parse_connected_accounts, profile_date, profile_route, profile_tabs,
         should_apply_guild_member, status_label, wishlist_is_private,
     };
 
@@ -4555,21 +4542,6 @@ mod tests {
         assert_eq!(custom.len(), 3);
         assert_eq!(custom[1], tag("Pro Tier"));
         assert_eq!(custom[2], text("42 Wins"));
-    }
-
-    #[test]
-    fn custom_status_extracts_emoji_only_and_text_states() {
-        let activities = vec![
-            json!({"type": 0, "name": "Hades"}),
-            json!({"type": 4, "state": "shipping features", "emoji": {"name": "🚀"}}),
-        ];
-        let status = parse_custom_status(&activities).unwrap();
-        assert_eq!(status.text.as_deref(), Some("shipping features"));
-        assert_eq!(status.emoji_name.as_deref(), Some("🚀"));
-        assert_eq!(
-            parse_custom_status(&[json!({"type": 4, "state": "   "})]),
-            None
-        );
     }
 
     #[test]

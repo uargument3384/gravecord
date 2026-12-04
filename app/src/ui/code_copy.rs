@@ -35,6 +35,10 @@ fn code_container_cap(viewport_width: f32) -> f32 {
     viewport_width * 0.5
 }
 
+/// `.markup_ku1OHH code { border: 1px solid var(--border-normal) }` (stylesheet 44141): the block's frame, the same
+/// token as inline code's.
+const CODE_BORDER: &str = "--border-normal";
+
 /// `xs` icons are 16px (module 27989's size table).
 const ICON: f32 = 16.;
 
@@ -141,7 +145,7 @@ impl Root {
                     .p(px(7.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(color("--background-mod-subtle"))
+                    .border_color(color(CODE_BORDER))
                     .bg(bg_color)
                     .font_family(code_font)
                     .text_size(px(14.))
@@ -171,6 +175,13 @@ mod tests {
         assert_eq!(code_container_cap(1280.), 640.);
         assert_eq!(code_container_cap(940.), 470.);
         assert_eq!(code_container_cap(1920.), 960.);
+    }
+
+    #[test]
+    fn the_block_frame_is_border_normal() {
+        // `oklab(0.678923 0.00325415 -0.0111644 / 0.2)` in the darker capture (channel/after-upload), not the
+        // 0.12 of `--background-mod-subtle`.
+        assert_eq!(CODE_BORDER, "--border-normal");
     }
 
     #[test]

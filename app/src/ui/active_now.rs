@@ -113,7 +113,7 @@ fn elapsed(activity: &Activity, time: u64) -> String {
     .unwrap_or_default()
 }
 
-fn game_icon_url(game: &Value) -> Option<String> {
+pub(super) fn game_icon_url(game: &Value) -> Option<String> {
     let icon = &game["media"]["icon"];
     let value = icon["value"].as_str().filter(|value| !value.is_empty())?;
     match icon["type"].as_str()? {
@@ -415,11 +415,14 @@ impl Root {
         for id in feed.missing_applications {
             self.overlay_request_game_icon(&id);
         }
-        self.active_now.avatars = feed
-            .parties
-            .iter()
-            .filter_map(|party| party.priority.first().copied())
-            .collect();
+        self.active_now.avatars.clear();
+        for party in &feed.parties {
+            for &id in party.priority.iter().chain(party.members.iter()) {
+                if !self.active_now.avatars.contains(&id) {
+                    self.active_now.avatars.push(id);
+                }
+            }
+        }
         let empty = feed.parties.is_empty();
         let cards = feed
             .parties
@@ -449,7 +452,7 @@ impl Root {
             .max_w(px(420.))
             .h_full()
             .border_l_1()
-            .border_color(color("--background-mod-subtle"))
+            .border_color(color("--border-subtle"))
             .child(
                 div()
                     .id("active-now-scroller")
@@ -490,6 +493,7 @@ impl Root {
         user: Id,
         size: f32,
         status: bool,
+        interactive: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(person) = self.stores.users.get(&user) else {
@@ -498,17 +502,27 @@ impl Root {
         let (key, url) = super::avatar_source(person);
         self.want_image(key, url, cx);
         let art = if status {
-            self.member_avatar(person, self.stores.status(user), false, false, cx)
-                .into_any_element()
+            if size <= 24. {
+                self.member_avatar_small(person, self.stores.status(user), cx)
+                    .into_any_element()
+            } else {
+                self.member_avatar(person, self.stores.status(user), false, false, cx)
+                    .into_any_element()
+            }
         } else {
             self.event_avatar(Some(person), size)
         };
-        self.profile_trigger(
-            format!("active-now-avatar-{user}-{size}-{status}"),
-            user,
-            art,
-            cx,
-        )
+        if interactive {
+            self.profile_trigger_side(
+                format!("active-now-avatar-{user}-{size}-{status}"),
+                user,
+                art,
+                true,
+                cx,
+            )
+        } else {
+            art
+        }
     }
 
     fn active_now_art(
@@ -531,7 +545,7 @@ impl Root {
             if let Some(image) = self.images.get(url) {
                 return img(image.clone())
                     .size(px(size))
-                    .rounded(px(if size == 24. { 4. } else { 0. }))
+                    .rounded(px(if size == 24. || size == 32. { 4. } else { 0. }))
                     .into_any_element();
             }
         }
@@ -584,7 +598,9 @@ impl Root {
                                     .bottom(px(-4.))
                                     .size(px(20.))
                                     .rounded_full()
-                                    .bg(color("--background-base-low")),
+                                    .bg(super::settings::client_theme::solid(
+                                        "--background-base-low",
+                                    )),
                             )
                             .into_any_element()
                     }),
@@ -684,6 +700,28 @@ impl Root {
             dc_intl::t!("grGyaf").into()
         };
         let priority = party.priority[0];
+        let header_game_id = activity
+            .filter(|activity| {
+                party.activities.len() == 1 && activity.value["type"].as_u64() == Some(0)
+            })
+            .and_then(|activity| self.active_now_game_id(&activity.application.id));
+        let subtitle_view = if let Some(game_id) = header_game_id.clone() {
+            div()
+                .id(SharedString::from(format!(
+                    "active-now-subtitle-{}",
+                    party.id
+                )))
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .child(text(subtitle, 14., 18., 400., "--text-muted"))
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    cx.stop_propagation();
+                    root.open_game_profile(game_id.clone(), cx);
+                }))
+                .into_any_element()
+        } else {
+            text(subtitle, 14., 18., 400., "--text-muted").into_any_element()
+        };
         let header = div()
             .id(SharedString::from(format!(
                 "active-now-header-{}",
@@ -715,7 +753,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(self.active_now_avatar(party.priority[0], 32., true, cx))
+                    .child(self.active_now_avatar(party.priority[0], 32., true, false, cx))
                     .child(
                         div()
                             .flex_1()
@@ -727,40 +765,66 @@ impl Root {
                                 600.,
                                 "--text-strong",
                             ))
-                            .child(text(subtitle, 14., 18., 400., "--text-muted")),
+                            .child(subtitle_view),
                     )
                     .when_some(activity, |row, activity| {
-                        row.child(
-                            if activity.application.id == "spotify" && party.members.len() == 1 {
-                                icon("active_now_spotify", 24., "--platform-spotify")
+                        row.child(if party.activities.len() > 1 {
+                            div()
+                                .size(px(24.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(color("--background-mod-subtle"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    "system_game_controller",
+                                    14.,
+                                    "--interactive-text-default",
+                                ))
+                                .into_any_element()
+                        } else if activity.application.id == "spotify" && party.members.len() == 1 {
+                            icon("active_now_spotify", 24., "--platform-spotify").into_any_element()
+                        } else if super::platform_presence::is_xbox(&activity.value) {
+                            // `_w.Header.Icon.Src.XBOX` (module 266080 in `PRIMARY_300`) for one person, the
+                            // platform's `lightPNG` for a group.
+                            if party.members.len() == 1 {
+                                icon("activity_connect_xbox", 24., "--primary-300")
                                     .into_any_element()
-                            } else if super::platform_presence::is_xbox(&activity.value)
-                                && party.activities.len() == 1
-                            {
-                                // `_w.Header.Icon.Src.XBOX` (module 266080 in `PRIMARY_300`) for one person, the
-                                // platform's `lightPNG` for a group.
-                                if party.members.len() == 1 {
-                                    icon("activity_connect_xbox", 24., "--primary-300")
-                                        .into_any_element()
-                                } else {
-                                    let file = "8cea2073e188eabe.png";
-                                    let key = super::platform_presence::asset_key(file);
-                                    self.want_image(
-                                        key.clone(),
-                                        super::platform_presence::asset_url(file),
-                                        cx,
-                                    );
-                                    match self.images.get(&key) {
-                                        Some(picture) => {
-                                            img(picture.clone()).size(px(24.)).into_any_element()
-                                        }
-                                        None => div().size(px(24.)).into_any_element(),
-                                    }
-                                }
                             } else {
-                                self.active_now_art(&activity.application, 24., cx)
-                            },
-                        )
+                                let file = "8cea2073e188eabe.png";
+                                let key = super::platform_presence::asset_key(file);
+                                self.want_image(
+                                    key.clone(),
+                                    super::platform_presence::asset_url(file),
+                                    cx,
+                                );
+                                match self.images.get(&key) {
+                                    Some(picture) => {
+                                        img(picture.clone()).size(px(24.)).into_any_element()
+                                    }
+                                    None => div().size(px(24.)).into_any_element(),
+                                }
+                            }
+                        } else {
+                            let art = self.active_now_art(&activity.application, 24., cx);
+                            if let Some(game_id) = header_game_id.clone() {
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "active-now-header-icon-{}",
+                                        party.id
+                                    )))
+                                    .cursor_pointer()
+                                    .child(art)
+                                    .on_click(cx.listener(move |root, _, _, cx| {
+                                        cx.stop_propagation();
+                                        root.open_game_profile(game_id.clone(), cx);
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                art
+                            }
+                        })
                     }),
             );
         let mut sections = Vec::new();
@@ -829,8 +893,13 @@ impl Root {
                 .child(self.active_now_members(&voice.members, false, cx));
             sections.push(row.into_any_element());
         }
+        let playing_game = party
+            .activities
+            .iter()
+            .find(|activity| activity.value["type"].as_u64() == Some(0))
+            .map(|activity| activity.application.name.as_str());
         for stream in &party.streams {
-            sections.push(self.active_now_stream(stream, cx));
+            sections.push(self.active_now_stream(stream, playing_game, cx));
         }
         for (index, activity) in party.activities.iter().enumerate() {
             sections.push(self.active_now_activity(
@@ -842,6 +911,7 @@ impl Root {
         }
         let last = sections.len().saturating_sub(1);
         let party_id = party.id.clone();
+        let menu_open = self.active_now.menu.as_deref() == Some(party.id.as_str());
         div()
             .id(SharedString::from(format!("active-now-party-{}", party.id)))
             .when(first, |card| card.parity_with_border("active-now-card", 1.))
@@ -859,7 +929,21 @@ impl Root {
             .border_color(color("--border-subtle"))
             .rounded(px(16.))
             .overflow_hidden()
-            .bg(color("--background-base-low"))
+            .bg(super::settings::client_theme::solid(if menu_open {
+                "--background-surface-higher"
+            } else {
+                "--background-base-low"
+            }))
+            .when(!menu_open, |card| {
+                card.hover(|style| style.bg(color("--background-surface-higher")))
+            })
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::rgba(0x00000024).into(),
+                offset: gpui::point(px(0.), px(1.)),
+                blur_radius: px(4.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .child(header)
             .children(sections.into_iter().enumerate().map(|(index, section)| {
                 div()
@@ -891,14 +975,15 @@ impl Root {
                     .and_then(|user| self.images.get(&super::avatar_source(user).0))
                     .filter(|_| index + 1 < shown || members.len() > 3)
                     .map(|image| {
-                        self.profile_trigger(
+                        self.profile_trigger_side(
                             format!("active-party-avatar-{id}"),
                             *id,
                             masked_art(image.clone(), false, 24.),
+                            true,
                             cx,
                         )
                     })
-                    .unwrap_or_else(|| self.active_now_avatar(*id, 24., false, cx));
+                    .unwrap_or_else(|| self.active_now_avatar(*id, 24., false, true, cx));
                 div().ml(px(if index == 0 { 0. } else { -2. })).child(art)
             }))
             .when(members.len() > 3, |row| {
@@ -932,12 +1017,18 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let music = now_playing::is_spotify(&activity.value);
-        let rich = activity.value["assets"].is_object() || music;
-        let game = (!rich && activity.value["type"] == 0)
+        let rich = super::now_playing_menu::has_rich_presence(&activity.value)
+            || activity.value["assets"].is_object()
+            || music;
+        let game = (activity.value["type"] == 0)
             .then(|| self.active_now_game(&activity.application.id))
             .flatten();
-        let profile = game.is_some_and(|game| game["game_flags"].as_u64().unwrap_or(0) & 1 == 0);
-        let canonical = game.map(|game| Application {
+        let profile =
+            !rich && game.is_some_and(|game| game["game_flags"].as_u64().unwrap_or(0) & 1 == 0);
+        let clickable_game_id = (activity.value["type"] == 0)
+            .then(|| self.active_now_game_id(&activity.application.id))
+            .flatten();
+        let canonical = (!rich).then_some(game).flatten().map(|game| Application {
             id: game["id"]
                 .as_str()
                 .unwrap_or(&activity.application.id)
@@ -959,20 +1050,116 @@ impl Root {
             application.name.clone()
         };
         let subtitle = if rich {
-            activity.value["state"]
-                .as_str()
-                .unwrap_or_default()
-                .replace("; ", ", ")
+            let state = activity.value["state"].as_str().unwrap_or_default();
+            if music {
+                state.replace("; ", ", ")
+            } else {
+                state.to_owned()
+            }
         } else {
             dc_intl::format(
                 "C4WXvc",
                 &[("memberCount", (activity.members.len() as i64).into())],
             )
         };
+        let time_line = (rich && !music && activity.value["timestamps"].is_object())
+            .then(|| super::live_activity::elapsed(&activity.value, now() as i64))
+            .flatten();
         let art = super::live_activity::asset_url(&activity.value, "large_image").and_then(|url| {
             self.want_image(url.clone(), url.clone(), cx);
             self.images.get(&url).cloned()
         });
+        let small = (!music && !super::platform_presence::is_crunchyroll(&activity.value))
+            .then(|| super::live_activity::asset_url(&activity.value, "small_image"))
+            .flatten()
+            .and_then(|url| {
+                self.want_image(url.clone(), url.clone(), cx);
+                self.images.get(&url).cloned()
+            });
+        let art_element = div()
+            .w(px(32.))
+            .h(px(if profile && application.icon.is_some() {
+                35.
+            } else {
+                32.
+            }))
+            .relative()
+            .child(
+                div()
+                    .size(px(32.))
+                    .when(probe, |art| art.parity("active-now-art"))
+                    .child(
+                        art.map(|art| {
+                            img(art)
+                                .size(px(32.))
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(px(if music { 0. } else { 4. }))
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| self.active_now_art(application, 32., cx)),
+                    ),
+            )
+            .when(music && !solo, |art| {
+                art.child(div().absolute().right(px(-4.)).bottom(px(-4.)).child(icon(
+                    "active_now_spotify",
+                    16.,
+                    "--platform-spotify",
+                )))
+            })
+            .when_some(small, |art, small| {
+                art.child(
+                    div()
+                        .absolute()
+                        .right(px(-4.))
+                        .bottom(px(-4.))
+                        .size(px(16.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(super::settings::client_theme::solid(
+                            "--background-base-low",
+                        ))
+                        .bg(super::settings::client_theme::solid(
+                            "--background-base-low",
+                        ))
+                        .overflow_hidden()
+                        .child(img(small).size_full().object_fit(ObjectFit::Cover)),
+                )
+            });
+        let art_node = if let Some(gid) = clickable_game_id.clone() {
+            art_element
+                .id(SharedString::from(format!(
+                    "active-now-activity-art-{}",
+                    activity.application.id
+                )))
+                .cursor_pointer()
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    cx.stop_propagation();
+                    root.open_game_profile(gid.clone(), cx);
+                }))
+                .into_any_element()
+        } else {
+            art_element.into_any_element()
+        };
+        let title_node = {
+            let label = text(title, 14., 18., 600., "--text-strong")
+                .when(probe, |title| title.parity("active-now-activity-title"));
+            if let Some(gid) = clickable_game_id {
+                label
+                    .id(SharedString::from(format!(
+                        "active-now-activity-title-{}",
+                        activity.application.id
+                    )))
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        cx.stop_propagation();
+                        root.open_game_profile(gid.clone(), cx);
+                    }))
+                    .into_any_element()
+            } else {
+                label.into_any_element()
+            }
+        };
         div()
             .when(probe, |row| row.parity("active-now-activity"))
             .flex()
@@ -984,49 +1171,22 @@ impl Root {
             } else {
                 34.
             }))
-            .child(
-                div()
-                    .w(px(32.))
-                    .h(px(if profile && application.icon.is_some() {
-                        35.
-                    } else {
-                        32.
-                    }))
-                    .relative()
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .when(probe, |art| art.parity("active-now-art"))
-                            .child(
-                                art.map(|art| {
-                                    img(art)
-                                        .size(px(32.))
-                                        .object_fit(ObjectFit::Cover)
-                                        .rounded(px(if music { 0. } else { 4. }))
-                                        .into_any_element()
-                                })
-                                .unwrap_or_else(|| self.active_now_art(application, 32., cx)),
-                            ),
-                    )
-                    .when(music && !solo, |art| {
-                        art.child(div().absolute().right(px(-4.)).bottom(px(-4.)).child(icon(
-                            "active_now_spotify",
-                            16.,
-                            "--platform-spotify",
-                        )))
-                    }),
-            )
+            .child(art_node)
             .child(
                 div()
                     .flex_1()
                     .min_w(px(20.))
-                    .child(
-                        text(title, 14., 18., 600., "--text-strong")
-                            .when(probe, |title| title.parity("active-now-activity-title")),
-                    )
-                    .child(text(subtitle, 12., 16., 400., "--text-muted")),
+                    .child(title_node)
+                    .when(!subtitle.is_empty(), |col| {
+                        col.child(text(subtitle, 12., 16., 400., "--text-muted"))
+                    })
+                    .when_some(time_line, |col, time| {
+                        col.child(text(time, 12., 16., 400., "--text-muted"))
+                    }),
             )
-            .child(self.active_now_members(&activity.members, music && solo, cx))
+            .when(!rich || music, |row| {
+                row.child(self.active_now_members(&activity.members, music && solo, cx))
+            })
             .into_any_element()
     }
 
@@ -1073,7 +1233,12 @@ impl Root {
             ))
     }
 
-    fn active_now_stream(&self, stream: &Stream, cx: &mut Context<Self>) -> AnyElement {
+    fn active_now_stream(
+        &self,
+        stream: &Stream,
+        playing_game: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let allowed = self.active_now_can_watch(stream);
         let key = super::stream_previews::key_of(stream.guild, stream.channel, stream.owner);
         let preview = allowed
@@ -1094,6 +1259,11 @@ impl Root {
             .get(&owner)
             .map(|user| self.dm_display_name(user))
             .unwrap_or_default();
+        let subtitle = playing_game
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| dc_intl::t!("eXan7B").to_owned());
+        let stream_group = SharedString::from(format!("active-now-stream-tile-{owner}"));
         let destination = stream.clone();
         div()
             .child(
@@ -1101,30 +1271,25 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(self.active_now_avatar(owner, 32., false, cx))
+                    .child(self.active_now_avatar(owner, 32., false, true, cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .child(text(name, 14., 18., 600., "--text-strong"))
-                            .child(text(dc_intl::t!("eXan7B"), 12., 16., 400., "--text-muted")),
+                            .child(text(subtitle, 12., 16., 400., "--text-muted")),
                     )
                     .child(
-                        text(
-                            dc_intl::t("dI3q4h").to_uppercase(),
-                            12.,
-                            16.,
-                            600.,
-                            "--white",
-                        )
-                        .px(px(6.))
-                        .rounded(px(8.))
-                        .bg(color("--status-danger")),
+                        text(dc_intl::t("dI3q4h"), 12., 16., 600., "--white")
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .bg(color("--status-danger")),
                     ),
             )
             .child(
                 div()
                     .id(SharedString::from(format!("active-now-stream-{owner}")))
+                    .group(stream_group.clone())
                     .mt(px(12.))
                     .w_full()
                     .aspect_ratio(16. / 9.)
@@ -1134,6 +1299,32 @@ impl Root {
                     .bg(color("--background-mod-normal"))
                     .when_some(preview.clone(), |tile, preview| {
                         tile.child(img(preview).size_full().object_fit(ObjectFit::Contain))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .invisible()
+                                    .group_hover(stream_group, |style| style.visible())
+                                    .child(
+                                        div()
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded_full()
+                                            .bg(color("--opacity-black-60"))
+                                            .text_size(px(14.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--white"))
+                                            .child(if allowed {
+                                                dc_intl::t!("uQZTBV")
+                                            } else {
+                                                dc_intl::t!("pgUTZC")
+                                            }),
+                                    ),
+                            )
                     })
                     .when(preview.is_none(), |tile| {
                         tile.child(

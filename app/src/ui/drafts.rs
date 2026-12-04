@@ -8,6 +8,7 @@ use super::Root;
 use dc_state::Id;
 use dc_state::draft::{DraftType, PERSIST_KEY};
 use gpui::{Context, Task};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// `throttle(this.saveCurrentText, 500)`.
@@ -23,6 +24,102 @@ pub(super) struct ComposerDraft {
     last_save: Option<Instant>,
     /// The throttle's trailing call.
     pending: Option<Task<()>>,
+    /// The channel and user the composer's staged files and sticker belong to, once synced.
+    attachments_synced: Option<(Option<Id>, Option<Id>)>,
+    /// Staged upload cards saved for channels that are not currently open.
+    pending_files_by_channel: HashMap<Id, Vec<super::uploads::Pending>>,
+    /// Staged stickers saved for channels that are not currently open.
+    staged_stickers_by_channel: HashMap<Id, Id>,
+}
+
+impl ComposerDraft {
+    /// Synchronizes active composer attachments and staged sticker when the open channel or account changes.
+    /// Returns `true` when the active channel's attachment state was swapped or reset.
+    pub(super) fn sync_attachments(
+        &mut self,
+        active_files: &mut Vec<super::uploads::Pending>,
+        active_sticker: &mut Option<Id>,
+        next_channel: Option<Id>,
+        next_user: Option<Id>,
+    ) -> bool {
+        let key = (next_channel, next_user);
+        let previous = self.attachments_synced;
+        if previous == Some(key) {
+            return false;
+        }
+        self.attachments_synced = Some(key);
+        if previous.is_some_and(|(_, was_user)| was_user.is_some() && was_user != next_user) {
+            active_files.clear();
+            *active_sticker = None;
+            self.pending_files_by_channel.clear();
+            self.staged_stickers_by_channel.clear();
+            return true;
+        }
+        let changed = if let Some((prev_channel, _)) = previous {
+            if prev_channel == next_channel {
+                // Account became known on READY after a cached start: keep the composer's staged items.
+                return false;
+            }
+            let outgoing_files = std::mem::take(active_files);
+            let outgoing_sticker = active_sticker.take();
+            if let Some(prev) = prev_channel {
+                if outgoing_files.is_empty() {
+                    self.pending_files_by_channel.remove(&prev);
+                } else {
+                    self.pending_files_by_channel.insert(prev, outgoing_files);
+                }
+                if let Some(sticker) = outgoing_sticker {
+                    self.staged_stickers_by_channel.insert(prev, sticker);
+                } else {
+                    self.staged_stickers_by_channel.remove(&prev);
+                }
+            }
+            true
+        } else {
+            false
+        };
+        if let Some(ch) = next_channel {
+            if active_files.is_empty()
+                && let Some(saved) = self.pending_files_by_channel.remove(&ch)
+            {
+                *active_files = saved;
+            }
+            if active_sticker.is_none()
+                && let Some(saved) = self.staged_stickers_by_channel.remove(&ch)
+            {
+                *active_sticker = Some(saved);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn pending_files_for(&self, channel: Id) -> &[super::uploads::Pending] {
+        self.pending_files_by_channel
+            .get(&channel)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn pending_files_for_mut(
+        &mut self,
+        channel: Id,
+    ) -> Option<&mut Vec<super::uploads::Pending>> {
+        self.pending_files_by_channel.get_mut(&channel)
+    }
+
+    pub(super) fn pending_files_entry(
+        &mut self,
+        channel: Id,
+    ) -> &mut Vec<super::uploads::Pending> {
+        self.pending_files_by_channel.entry(channel).or_default()
+    }
+
+    #[cfg(feature = "capture")]
+    pub(super) fn clear_attachments(&mut self) {
+        self.pending_files_by_channel.clear();
+        self.staged_stickers_by_channel.clear();
+        self.attachments_synced = None;
+    }
 }
 
 /// lodash `throttle` with its default leading and trailing edges: `None` saves now, `Some(wait)` waits that long for
@@ -65,9 +162,28 @@ impl Root {
         self.persist_drafts();
     }
 
+    /// Synchronizes staged files and staged sticker with `self.channel` and the signed-in account.
+    pub(super) fn sync_channel_attachments(&mut self) {
+        let user = self.stores.current_user.as_ref().map(|user| user.id);
+        let mut staged = self.sticker_ui.take_staged();
+        let changed = self.composer_draft.sync_attachments(
+            &mut self.pending_files,
+            &mut staged,
+            self.channel,
+            user,
+        );
+        self.sticker_ui.set_staged(staged);
+        if changed {
+            self.modify_attachment = None;
+            self.upload_scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        }
+    }
+
     /// Each frame: when the open channel (or the account) changed, the text so far is saved for the channel it was
     /// typed in, and the box shows the new channel's draft.
     pub(super) fn drafts_frame(&mut self, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let key = (self.channel, user);
         let previous = self.composer_draft.synced;
@@ -157,6 +273,11 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sample_pending(name: &str) -> super::super::uploads::Pending {
+        super::super::uploads::Pending::new(PathBuf::from(name)).expect("pending sample")
+    }
 
     #[test]
     fn the_save_throttle_has_a_leading_and_a_trailing_edge() {
@@ -170,5 +291,125 @@ mod tests {
             throttle_wait(Some(start), start + Duration::from_millis(500)),
             None
         );
+    }
+
+    #[test]
+    fn attachments_and_stickers_stay_isolated_per_channel() {
+        let mut draft = ComposerDraft::default();
+        let mut files = Vec::new();
+        let mut sticker = None;
+        let me = Some(1);
+        let dm_a: Id = 10;
+        let dm_b: Id = 20;
+
+        assert!(!draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), me));
+        files.push(sample_pending("clip_a.mp4"));
+        sticker = Some(101);
+
+        assert!(draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), me));
+        assert!(files.is_empty());
+        assert_eq!(sticker, None);
+        assert_eq!(draft.pending_files_for(dm_a).len(), 1);
+        assert_eq!(draft.pending_files_for(dm_a)[0].name, "clip_a.mp4");
+
+        files.push(sample_pending("doc_b.pdf"));
+        sticker = Some(202);
+
+        assert!(draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), me));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "clip_a.mp4");
+        assert_eq!(sticker, Some(101));
+
+        assert!(draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), me));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "doc_b.pdf");
+        assert_eq!(sticker, Some(202));
+    }
+
+    #[test]
+    fn switching_to_home_hides_and_returning_restores_attachments() {
+        let mut draft = ComposerDraft::default();
+        let mut files = Vec::new();
+        let mut sticker = None;
+        let me = Some(1);
+        let dm_a: Id = 10;
+
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), me);
+        files.push(sample_pending("clip_a.mp4"));
+        sticker = Some(101);
+
+        assert!(draft.sync_attachments(&mut files, &mut sticker, None, me));
+        assert!(files.is_empty());
+        assert_eq!(sticker, None);
+
+        assert!(draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), me));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "clip_a.mp4");
+        assert_eq!(sticker, Some(101));
+    }
+
+    #[test]
+    fn account_becoming_known_on_same_channel_keeps_attachments() {
+        let mut draft = ComposerDraft::default();
+        let mut files = vec![sample_pending("clip_a.mp4")];
+        let mut sticker = Some(101);
+        let dm_a: Id = 10;
+
+        assert!(!draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), None));
+        assert!(!draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), Some(1)));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "clip_a.mp4");
+        assert_eq!(sticker, Some(101));
+    }
+
+    #[test]
+    fn account_switch_and_logout_clear_active_and_stored_attachments() {
+        let mut draft = ComposerDraft::default();
+        let mut files = Vec::new();
+        let mut sticker = None;
+        let u1 = Some(1);
+        let u2 = Some(2);
+        let dm_a: Id = 10;
+        let dm_b: Id = 20;
+
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), u1);
+        files.push(sample_pending("clip_a.mp4"));
+        sticker = Some(101);
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), u1);
+        files.push(sample_pending("doc_b.pdf"));
+        sticker = Some(202);
+
+        assert!(draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), u2));
+        assert!(files.is_empty());
+        assert_eq!(sticker, None);
+        assert!(draft.pending_files_for(dm_a).is_empty());
+        assert!(draft.pending_files_for(dm_b).is_empty());
+
+        files.push(sample_pending("u2_file.mp4"));
+        sticker = Some(303);
+        assert!(draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), None));
+        assert!(files.is_empty());
+        assert_eq!(sticker, None);
+    }
+
+    #[test]
+    fn emptying_channel_attachments_removes_stored_entry() {
+        let mut draft = ComposerDraft::default();
+        let mut files = Vec::new();
+        let mut sticker = None;
+        let me = Some(1);
+        let dm_a: Id = 10;
+        let dm_b: Id = 20;
+
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), me);
+        files.push(sample_pending("clip_a.mp4"));
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), me);
+        assert!(draft.pending_files_for_mut(dm_a).is_some());
+
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_a), me);
+        files.clear();
+        draft.sync_attachments(&mut files, &mut sticker, Some(dm_b), me);
+        assert!(draft.pending_files_for(dm_a).is_empty());
+        assert!(draft.pending_files_for_mut(dm_a).is_none());
     }
 }

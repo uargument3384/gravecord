@@ -78,6 +78,17 @@ pub(crate) fn popout_top(above: f32, below: f32, height: f32, gap: f32, window: 
 }
 
 /// "Microphone (H2015 Pro)" reads as "H2015 Pro" over "Microphone", as the official list shows it.
+/// The first row of a device list, the system's default device: "Windows Default" on Windows, "Default" elsewhere, as
+/// the official clients name it.
+pub(crate) fn default_device_label() -> String {
+    dc_intl::tr(if cfg!(windows) {
+        "Windows Default"
+    } else {
+        "Default"
+    })
+    .to_owned()
+}
+
 pub(crate) fn split_device(name: &str) -> (String, Option<String>) {
     match (name.find(" ("), name.ends_with(')')) {
         (Some(open), true) => (
@@ -358,7 +369,7 @@ impl Root {
                     ),
                 };
                 let mut list = vec![(
-                    dc_intl::tr("Windows Default").to_owned(),
+                    default_device_label(),
                     default.map(|name| split_device(&name).0),
                     None,
                     chosen.is_none(),
@@ -534,7 +545,7 @@ impl Root {
         let device_name = |chosen: Option<String>| {
             chosen
                 .map(|name| split_device(&name).0)
-                .unwrap_or_else(|| dc_intl::tr("Windows Default").to_owned())
+                .unwrap_or_else(default_device_label)
         };
         let mut items: Vec<AnyElement> = Vec::new();
         match side {

@@ -124,7 +124,6 @@ impl Root {
         // Module 891522 `a_`: a system DM is `sh` with the official line (`Rzvnig`) as its description, and no
         // username line, mutual servers or buttons.
         let system = self.stores.is_system_dm(channel);
-        let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let mutual = self
             .fetched
             .get(&format!("profile:{}", user.id))
@@ -165,8 +164,22 @@ impl Root {
                         .mr(px(32.))
                         .flex()
                         .flex_col()
-                        .child(div().size(px(80.)).rounded_full().children(
-                            avatar.map(|picture| img(picture).size(px(80.)).rounded_full()),
+                        .child(self.decorated_avatar_custom(
+                            &user,
+                            super::member_avatars::AvatarOptions {
+                                guild: None,
+                                status: super::member_avatars::HIDDEN_STATUS,
+                                size: super::member_avatars::Size::Profile,
+                                probe: false,
+                                hovered: self.hovered_welcome,
+                                only_animate_decoration_on_hover: true,
+                                typing: false,
+                                avatar_override: None,
+                                decoration_override: None,
+                                speaking_ring: None,
+                                tile_scope: "dm-welcome",
+                            },
+                            cx,
                         ))
                         .child(
                             div()

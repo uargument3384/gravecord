@@ -77,8 +77,14 @@ pub struct CallButtons {
 }
 
 impl Root {
-    /// After every dispatch: what the call store now owes the service.
-    pub(super) fn calls_after_dispatch(&mut self, name: &str, cx: &mut Context<Self>) {
+    /// After every dispatch: what the call store now owes the service, then a redraw unless `redraw` says the event
+    /// changed nothing on screen.
+    pub(super) fn calls_after_dispatch(
+        &mut self,
+        name: &str,
+        redraw: bool,
+        cx: &mut Context<Self>,
+    ) {
         // `CONNECTION_OPEN` and `CONNECTION_RESUMED`: the open DM asks for its call again.
         if name == "READY" {
             // `CONNECTION_OPEN` of `ApplicationStreamPreviewStore`.
@@ -102,7 +108,9 @@ impl Root {
         self.calls_after_dispatch_effects();
         self.ring_reconcile(cx);
         self.sync_dm_call_idle_timer(cx);
-        cx.notify();
+        if redraw {
+            cx.notify();
+        }
     }
 
     pub(super) fn calls_after_dispatch_effects(&mut self) {
@@ -1093,7 +1101,7 @@ impl Root {
 
     fn inject_call(&mut self, name: &str, data: Value, cx: &mut Context<Self>) -> String {
         self.stores.dispatch(name, &data);
-        self.calls_after_dispatch(name, cx);
+        self.calls_after_dispatch(name, true, cx);
         format!("injected {name}")
     }
 }

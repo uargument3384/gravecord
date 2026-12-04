@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 /// The status as spans when it holds an emoji, with everything else plain text; `None` when it holds none (or there is
 /// no status).
-fn emoji_spans(status: Option<&str>) -> Option<Vec<dc_markdown::Span>> {
+pub(super) fn emoji_spans(status: Option<&str>) -> Option<Vec<dc_markdown::Span>> {
     use dc_markdown::{Kind, Span, Style};
     let spans: Vec<Span> = dc_markdown::inline(status?)
         .into_iter()

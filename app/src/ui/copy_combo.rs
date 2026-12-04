@@ -120,11 +120,12 @@ impl CopyComboState {
 /// Full Discord-style build version string copied by Settings footer (`276530.js` `eJ`).
 pub fn build_version_copy_text() -> String {
     format!(
-        "{} {} ({}) Host {} Build Override: N/A Windows",
+        "{} {} ({}) Host {} Build Override: N/A {}",
         dc_proto::pin::RELEASE_CHANNEL,
         dc_proto::pin::CLIENT_BUILD_NUMBER,
         &dc_proto::pin::VERSION_HASH[..7],
         host_version(),
+        if cfg!(windows) { "Windows" } else { "Linux" },
     )
 }
 

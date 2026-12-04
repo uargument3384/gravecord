@@ -420,32 +420,16 @@ impl Root {
             .filter(|name| !name.is_empty())
             .unwrap_or("image.png")
             .to_owned();
-        let directory = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
         log_effect(
             "Save Image",
             "save dialog then file write",
             image.bytes().len(),
         );
-        let chosen = super::native_dialog::save_path(
-            &directory,
-            Some(&name),
-            super::native_dialog::ALL_FILTERS,
+        self.save_bytes_as(
+            image.bytes().to_vec(),
+            &name,
+            super::save_as::SaveKind::Image,
             cx,
         );
-        cx.spawn(async move |this, cx| {
-            let saved = match chosen.await {
-                Ok(Ok(Some(path))) => Some(std::fs::write(path, image.bytes()).is_ok()),
-                _ => None,
-            };
-            let _ = this.update(cx, |this, cx| match saved {
-                Some(true) => this.show_success_toast("Image Saved".into(), cx),
-                Some(false) => this.show_app_toast("Unable to save image", cx),
-                None => {}
-            });
-        })
-        .detach();
     }
 }

@@ -110,7 +110,11 @@ impl Root {
             return None;
         }
         let tab = self.friends_popout.tab;
-        let pending_count = pending_incoming_friend_count(&self.stores.relationships);
+        let pending_count = if super::plugin_hooks::hide_friend_request_count() {
+            0
+        } else {
+            pending_incoming_friend_count(&self.stores.relationships)
+        };
         let popout_h = (self.viewport.1 * 0.80).clamp(260., 560.);
 
         let mut rows_data: Vec<_> = self
@@ -120,8 +124,7 @@ impl Root {
             .filter_map(|(&uid, &kind)| {
                 let status = self
                     .stores
-                    .presences
-                    .get(&uid)
+                    .known_status(uid)
                     .map(String::as_str)
                     .unwrap_or("offline");
                 let keep = match tab {

@@ -275,6 +275,7 @@ impl Root {
         // The minimum layout keeps its controls (golden `in-call-alone` without hover shows them); the video
         // layouts hide them after the idle time.
         let shown = !video || self.controls_shown();
+        self.watch_call_idle(cx);
         self.dmc.video = video;
         self.dmc.pulsing = people.iter().any(|person| person.ringing);
         if self.dmc.pulsing {
@@ -384,15 +385,23 @@ impl Root {
                 .child(body)
                 // The DM's header is the call's `topControls` (`renderExternalHeader`, module 540462): with video in the
                 // call it fades out and 8px up when idle (`idle: !forceShowControls && inCall && layout != MINIMUM`).
-                .child({
-                    let t = self.call_idle_t(!(video && in_call) || self.controls_shown());
-                    div()
-                        .absolute()
-                        .top(px(-8. * (1. - t)))
-                        .left_0()
-                        .right_0()
-                        .opacity(t)
-                        .child(header)
+                // `NO_CHAT` has no external header: the call view draws its own (module 681281).
+                .when(!no_chat, |this| {
+                    this.child({
+                        let t = self.call_idle_t(!(video && in_call) || self.controls_shown());
+                        div()
+                            .id("dm-call-header")
+                            // Module 447404 around `renderExternalHeader`: hovered, it holds the idle off.
+                            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                                this.set_control_hover("call-header", *inside, cx);
+                            }))
+                            .absolute()
+                            .top(px(-8. * (1. - t)))
+                            .left_0()
+                            .right_0()
+                            .opacity(t)
+                            .child(header)
+                    })
                 })
                 // `renderBottomCenter`: outside the call the tray of module 105225 is the join buttons, in the voice
                 // and the video mode alike.

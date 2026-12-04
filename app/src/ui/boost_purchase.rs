@@ -51,6 +51,7 @@ pub(crate) struct BoostPurchaseModal {
     pub uncertain: bool,
     pub error: Option<String>,
     pub purchase_token: String,
+    pub last_submit_request: Option<(reqwest::Method, String, Value)>,
 }
 
 /// A subscription item as the server sends it: its id when it has one, its plan and quantity.
@@ -322,12 +323,14 @@ impl Root {
             uncertain: false,
             error: None,
             purchase_token: super::settings::billing::purchase_token(),
+            last_submit_request: None,
         });
         self.boost_purchase_fetch_preview(cx);
         cx.notify();
     }
 
     pub(super) fn close_boost_purchase(&mut self) {
+        self.cancel_rest_captcha_if(&super::rest_captcha::CaptchaContext::BoostPurchase);
         self.boost_purchase = None;
     }
 
@@ -444,9 +447,19 @@ impl Root {
                 &token,
             ),
         };
+        let saved_req = match &req {
+            Request::Rest {
+                method,
+                route,
+                body: Some(req_body),
+                ..
+            } => Some((method.clone(), route.clone(), req_body.clone())),
+            _ => None,
+        };
         if let Some(m) = self.boost_purchase.as_mut() {
             m.submitting = true;
             m.error = None;
+            m.last_submit_request = saved_req;
         }
         let _ = self.requests.send(req);
         cx.notify();
@@ -499,6 +512,36 @@ impl Root {
         }
 
         if key == BUY_KEY {
+            if !ok
+                && let Some((challenge, invalid_retry)) =
+                    super::rest_captcha::parse_captcha_response(report)
+                && let Some((method, route, req_body)) = self
+                    .boost_purchase
+                    .as_ref()
+                    .and_then(|m| m.last_submit_request.clone())
+            {
+                if let Some(m) = self.boost_purchase.as_mut() {
+                    m.submitting = true;
+                    m.error = None;
+                }
+                self.open_rest_captcha(
+                    challenge,
+                    super::rest_captcha::PendingRestRequest {
+                        key: BUY_KEY.to_owned(),
+                        method,
+                        route,
+                        body: Some(req_body),
+                        rest_context: None,
+                        context: super::rest_captcha::CaptchaContext::BoostPurchase,
+                    },
+                    super::rest_captcha::invalid_retry_note(invalid_retry),
+                    cx,
+                );
+                return true;
+            }
+            if let Some(m) = self.boost_purchase.as_mut() {
+                m.last_submit_request = None;
+            }
             if ok {
                 let guild = self.boost_purchase.take().map(|m| m.guild);
                 self.refresh_boost_slots();

@@ -92,7 +92,7 @@ pub(super) fn switch(on: bool) -> gpui::Div {
 /// A disabled switch. `switchIndicator_9AraPt` at half opacity holds a 16px knob and dims it as one group; `gpui`'s opacity
 /// dims each paint apart, so the knob is drawn solid in the colour that group gives over `behind`.
 pub(super) fn switch_dimmed(on: bool, behind: &str) -> gpui::Div {
-    let under = color(behind);
+    let under = crate::ui::settings::client_theme::solid(behind);
     let knob = gpui::Rgba {
         r: (1. + under.r) / 2.,
         g: (1. + under.g) / 2.,

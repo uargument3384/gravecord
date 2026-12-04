@@ -152,6 +152,7 @@ impl Root {
         self.nitro_open = false;
         self.guild_guide_open = false;
         self.channel_browser_open = false;
+        self.clear_navigation_overlays();
         self.discover.open = true;
         self.stop_lurking_elsewhere();
         self.discover.place = place;
@@ -554,7 +555,12 @@ impl Root {
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .relative()
             .pt(px(1.))
+            // `.container_I4BhVZ` (228393): the 1px top border with no background of its own.
+            .child(super::settings::client_theme::frame_border_overlay(
+                super::settings::client_theme::BorderOver::Frame,
+            ))
             .child(
                 div()
                     .parity("discover-page")

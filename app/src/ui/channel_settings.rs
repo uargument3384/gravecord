@@ -4,6 +4,9 @@
 //! "Careful — you have unsaved changes!" with Reset and Save Changes (`PATCH /channels/{id}`). Measured in
 //! `design/dom/settings/channel-*-darker-cozy.json`.
 
+use super::server_settings::{
+    SIDEBAR_TOTAL_WIDTH, SidebarView, close_tools, content_region, sidebar_region, solid,
+};
 use super::{Root, color, icon, window_controls};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -1405,18 +1408,16 @@ impl Root {
         } else {
             dc_intl::t("8D8Rsb")
         };
-        let sidebar = div()
-            .flex_grow(1.)
-            .flex_shrink_0()
-            .flex_basis(px(264.))
-            .min_w(px(264.))
-            .h_full()
+        let view = SidebarView::of(self.viewport.0);
+        let sidebar = sidebar_region(view)
+            .bg(solid("--background-base-lowest"))
             .pr(px(8.))
             .flex()
             .justify_end()
             .child(
                 div()
-                    .w(px(264.))
+                    .when(view.narrow, |this| this.w_full())
+                    .when(!view.narrow, |this| this.w(px(SIDEBAR_TOTAL_WIDTH)))
                     .pt(px(60.))
                     .pl(px(20.))
                     .pr(px(6.))
@@ -1489,40 +1490,15 @@ impl Root {
             Section::Invites => self.channel_invites_page(channel_id, cx),
             Section::Integrations => self.channel_integrations_page(channel_id, cx),
         };
-        let close = div()
-            .pt(px(60.))
-            .w(px(36.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .id("channel-settings-close")
-                    .size(px(36.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(color("--icon-subtle"))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("settings_esc_close", 18., "--icon-subtle"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.channel_settings_dirty(cx) {
-                            this.channel_settings = None;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(color("--icon-subtle"))
-                    .child("ESC"),
-            );
+        let close = close_tools(
+            "channel-settings-close",
+            cx.listener(|this, _, _, cx| {
+                if !this.channel_settings_dirty(cx) {
+                    this.channel_settings = None;
+                }
+                cx.notify();
+            }),
+        );
         let notice = dirty.then(|| {
             div()
                 .absolute()
@@ -1602,14 +1578,7 @@ impl Root {
                         ),
                 )
         });
-        let content = div()
-            .relative()
-            .flex_grow(1.)
-            .flex_shrink(1.)
-            .flex_basis(px(800.))
-            .min_w(px(0.))
-            .h_full()
-            .bg(color("--background-base-low"))
+        let content = content_region(view)
             .child(
                 div()
                     .id("channel-settings-scroller")
@@ -1622,9 +1591,10 @@ impl Root {
                     // Stretched, the page would be exactly as tall as the scroller and never scroll.
                     .items_start()
                     .child(
+                        // `contentColumn_jnk11m contentColumnDefault_jnk11m`.
                         div()
-                            .w_full()
-                            .max_w(px(740.))
+                            .flex_none()
+                            .w(px(view.column))
                             .pt(px(60.))
                             .px(px(40.))
                             .pb(px(80.))
@@ -1632,11 +1602,11 @@ impl Root {
                     ),
             )
             .child(super::scrollbar::auto_vertical_fade(open.scroll.clone()))
-            // ESC holds its place while the page scrolls, clamped inside the right pane on narrow windows.
+            // ESC holds its place while the page scrolls (`tools_jnk11m` is `position: fixed`).
             .child(
                 div()
                     .absolute()
-                    .left(px(740_f32.min((self.viewport.0 - 264. - 60.).max(16.))))
+                    .left(px(view.tools_left))
                     .top(px(32.))
                     .child(close),
             )
@@ -1655,7 +1625,7 @@ impl Root {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .child(sidebar)
                     .child(content)

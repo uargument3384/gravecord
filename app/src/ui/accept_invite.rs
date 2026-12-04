@@ -308,6 +308,9 @@ impl Root {
                     modal.error = Some(accept_error_message(err_code, cap));
                 }
             } else {
+                if let Some(code) = key.strip_prefix(ACCEPT_KEY_PREFIX) {
+                    self.onboarding_invite_accepted(code, payload);
+                }
                 let joined_guild = payload["guild"]["id"]
                     .as_str()
                     .and_then(|s| s.parse::<u64>().ok());
