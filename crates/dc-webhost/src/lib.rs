@@ -42,12 +42,14 @@ use wry::{Rect, WebContext, WebView, WebViewBuilder};
 /// passes messages both ways. Nothing else runs here; every decision is made in Rust.
 pub const RELAY_PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
+<link rel="icon" href="data:,">
 <style>html,body,iframe{margin:0;border:0;width:100%;height:100%;background:transparent;overflow:hidden}iframe{color-scheme:dark}</style>
 <iframe id="frame" sandbox="allow-pointer-lock allow-scripts allow-same-origin allow-forms" allow="autoplay; encrypted-media" referrerpolicy="origin"></iframe>"#;
 
-/// The relay's script, installed as the page's initialization script (it runs in the relay page only, before any
-/// page script, and again after each navigation of the top frame).
+/// The relay's script, installed as the page's initialization script (it runs in the top relay frame only, before
+/// any page script, and again after each navigation of the top frame).
 pub const RELAY_SCRIPT: &str = r#"(function(){
+if(window!==window.top)return;
 if(window.relay)return;
 const ipc=m=>window.chrome.webview.postMessage(JSON.stringify(m));
 let fr=null;
@@ -61,6 +63,35 @@ window.addEventListener('message',e=>{if(fr&&e.source===fr.contentWindow)ipc({t:
 window.relay={open:s=>{fr.src=s},post:(d,o)=>{if(fr&&fr.contentWindow)fr.contentWindow.postMessage(d,o)},close:()=>{if(fr)fr.src='about:blank'}};
 if(document.getElementById('frame'))start();else document.addEventListener('DOMContentLoaded',start);
 })();"#;
+
+/// The frame attributes the official client gives a provider's player (`Z` of module 265705, `PE` of module 693942),
+/// with fullscreen allowed as its `allowFullScreen` default does. `referrerpolicy` is the browser default the official
+/// iframe runs under: the request for the player carries the framing page's origin as its `Referer`, which is how
+/// YouTube identifies the embedder (without it the player stops with error 153).
+const PLAYER_FRAME_ATTRIBUTES: &str = r#"sandbox="allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts allow-fullscreen" allow="autoplay; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin""#;
+
+/// The page a provider's player is framed in, as the official list frames it: a document of `discord.com` holding one
+/// iframe, so the player's request names `https://discord.com/` as its referrer and its parent is `discord.com`. No
+/// script of its own; `src` is escaped for the attribute.
+pub fn player_page(src: &str) -> String {
+    let mut escaped = String::with_capacity(src.len());
+    for c in src.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            c => escaped.push(c),
+        }
+    }
+    format!(
+        "<!doctype html>
+<meta charset=\"utf-8\">
+<link rel=\"icon\" href=\"data:,\">
+<style>html,body,iframe{{margin:0;border:0;width:100%;height:100%;background:transparent;overflow:hidden}}</style>
+<iframe src=\"{escaped}\" {PLAYER_FRAME_ATTRIBUTES}></iframe>"
+    )
+}
 
 /// Ensures top-level embedded player documents (e.g. Spotify's 12px rounded card) keep a
 /// transparent canvas backdrop instead of inheriting an opaque white user-agent background.
@@ -240,8 +271,11 @@ pub fn captcha_event(event: &HostEvent) -> Option<CaptchaEvent> {
 /// What the surface shows first: a page of its own, or a web address loaded as the top page (a provider's player),
 /// with the `Referer` the official client's frame would send.
 enum Page {
-    /// A page of its own; with a colour, an opaque one ([`Page::opaque`]).
-    Html(String, Option<Rgb>, YoutubeEmbedPolicy),
+    /// The Embedded Activity relay page, served at [`ACTIVITY_RELAY_URL`] so its top-frame origin is `discord.com`.
+    ActivityRelay {
+        html: String,
+        youtube: YoutubeEmbedPolicy,
+    },
     /// The captcha page, served at [`CAPTCHA_URL`] so its origin is discord.com, with the user agent of the client
     /// that sends the token back.
     Captcha {
@@ -250,6 +284,11 @@ enum Page {
     },
     /// A page loaded from its address as it is, nothing injected but the IPC bridge every view has.
     Site(String),
+    /// A provider's player inside a `discord.com` frame page ([`player_page`], served at [`PLAYER_URL`]).
+    Framed {
+        html: String,
+        youtube: YoutubeEmbedPolicy,
+    },
     Url {
         url: String,
         referer: Option<String>,
@@ -263,8 +302,11 @@ impl Page {
     /// only what WebView2 composites through DirectComposition.
     fn opaque(&self) -> Option<Rgb> {
         match self {
-            Self::Html(_, background, _) => *background,
-            Self::Captcha { .. } | Self::Site(_) | Self::Url { .. } => None,
+            Self::ActivityRelay { .. }
+            | Self::Captcha { .. }
+            | Self::Site(_)
+            | Self::Framed { .. }
+            | Self::Url { .. } => None,
         }
     }
 }
@@ -273,15 +315,28 @@ impl Page {
 #[cfg(windows)]
 const PROBE_SCRIPT: &str = "JSON.stringify({bridge:typeof (window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage),hcaptcha:typeof window.hcaptcha,ready:document.readyState,frames:document.getElementsByTagName('iframe').length,origin:location.origin,webdriver:navigator.webdriver,agent:navigator.userAgent,brands:(navigator.userAgentData&&navigator.userAgentData.brands||[]).map(b=>b.brand+' '+b.version),plugins:navigator.plugins.length,languages:navigator.languages,chrome:Object.keys(window.chrome||{}),scripts:[...document.scripts].map(s=>s.src?new URL(s.src).host:'inline'),loads:performance.getEntriesByType('resource').map(e=>new URL(e.name).host+' '+Math.round(e.duration)+'ms '+e.responseStatus)})";
 
+/// Where the activity relay page is served: a path of `discord.com` answered locally so the Embedded App SDK
+/// accepts its parent origin in `ALLOWED_ORIGINS` and CSP `frame-ancestors` checks pass.
+pub const ACTIVITY_RELAY_URL: &str = "https://discord.com/__gravecord/activity";
+
 /// Where the captcha page is served: a path of discord.com that answers nothing there, answered by the view itself
 /// and never sent to the network. The page's origin is the official login page's own, so the token hCaptcha issues is
 /// bound to the host Discord expects.
 pub const CAPTCHA_URL: &str = "https://discord.com/__gravecord/captcha";
 
-/// Answers [`CAPTCHA_URL`] with `html` in `view` and opens it. Only that exact address (a `GET`) is answered here;
-/// every other request, discord.com's included, goes to the network as usual.
+/// Where a provider player's frame page is served: a path of discord.com answered by the view itself ([`player_page`]).
+pub const PLAYER_URL: &str = "https://discord.com/__gravecord/player";
+
+/// Answers `target_url` with `html` in `view` and opens it. Only that exact address (`GET`) is answered locally;
+/// every other request to `discord.com` goes to the network as usual.
 #[cfg(windows)]
-fn serve_captcha(view: &WebView, html: String) -> windows::core::Result<()> {
+fn serve_discord_html(
+    view: &WebView,
+    target_url: &str,
+    html: String,
+    label: &'static str,
+    navigate: bool,
+) -> windows::core::Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
     use webview2_com::WebResourceRequestedEventHandler;
     use windows::Win32::System::Com::STREAM_SEEK_SET;
@@ -291,10 +346,11 @@ fn serve_captcha(view: &WebView, html: String) -> windows::core::Result<()> {
     let core = view.webview();
     let environment = view.environment();
     let html = html.into_bytes();
+    let match_url = target_url.to_owned();
     // SAFETY: COM calls on the thread that made the view; every pointer outlives its call.
     unsafe {
         core.AddWebResourceRequestedFilter(
-            &HSTRING::from(format!("{CAPTCHA_URL}*")),
+            &HSTRING::from(format!("{target_url}*")),
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         )?;
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -308,7 +364,7 @@ fn serve_captcha(view: &WebView, html: String) -> windows::core::Result<()> {
             let mut method = PWSTR::null();
             request.Method(&mut method)?;
             let method = webview2_com::take_pwstr(method);
-            if uri != CAPTCHA_URL || method != "GET" {
+            if uri != match_url || method != "GET" {
                 return Ok(());
             }
             let stream = CreateStreamOnHGlobal(Default::default(), true)?;
@@ -326,12 +382,14 @@ Cache-Control: no-store",
                 ),
             )?;
             args.SetResponse(&response)?;
-            tracing::debug!("webhost: captcha page served");
+            tracing::debug!("webhost: {label} page served");
             Ok(())
         }));
         let mut token = 0i64;
         core.add_WebResourceRequested(&handler, &mut token)?;
-        core.Navigate(&HSTRING::from(CAPTCHA_URL))?;
+        if navigate {
+            core.Navigate(&HSTRING::from(target_url))?;
+        }
     }
     Ok(())
 }
@@ -479,6 +537,7 @@ fn install_youtube_cdp(
     view: &WebView,
     policy: YoutubeEmbedPolicy,
     initial_url: Option<(String, Option<String>)>,
+    attach_frames: bool,
 ) -> windows::core::Result<()> {
     use std::cell::RefCell;
     use std::collections::HashSet;
@@ -652,7 +711,7 @@ fn install_youtube_cdp(
         let mut paused_tok = 0i64;
         paused_rx.add_DevToolsProtocolEventReceived(&paused_handler, &mut paused_tok)?;
 
-        if initial_url.is_none() {
+        if attach_frames {
             let attach_rx =
                 core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Target.attachedToTarget"))?;
             let core_attach = core.clone();
@@ -736,41 +795,6 @@ fn install_youtube_cdp(
         );
     }
     Ok(())
-}
-
-/// The scheme the app's own pages are served under. WebView2 shows them at `https://gravecord-page.localhost/`.
-#[cfg(windows)]
-const PAGE_SCHEME: &str = "gravecord-page";
-
-/// Loads `html` as the top page from a scheme of the app's own, at the one path `/`.
-///
-/// Not `NavigateToString` (wry's `with_html`): a page loaded that way is `about:blank`, and wry drops every IPC
-/// message whose source address does not parse as a URI with a host, so nothing such a page posts ever arrives.
-#[cfg(windows)]
-fn serve_page(builder: WebViewBuilder<'_>, html: String) -> WebViewBuilder<'_> {
-    use wry::WebViewBuilderExtWindows;
-    let html = Arc::new(html.into_bytes());
-    builder
-        .with_https_scheme(true)
-        .with_custom_protocol(PAGE_SCHEME.to_owned(), move |_, request| {
-            let found = request.method() == wry::http::Method::GET && request.uri().path() == "/";
-            tracing::debug!(
-                "webhost: page request {} {}",
-                request.method(),
-                if found { "served" } else { "refused" }
-            );
-            wry::http::Response::builder()
-                .status(if found { 200 } else { 404 })
-                .header("Content-Type", "text/html; charset=utf-8")
-                .header("Cache-Control", "no-store")
-                .body(std::borrow::Cow::Owned(if found {
-                    html.as_ref().clone()
-                } else {
-                    Vec::new()
-                }))
-                .unwrap_or_else(|_| wry::http::Response::new(std::borrow::Cow::Owned(Vec::new())))
-        })
-        .with_url(format!("{PAGE_SCHEME}://localhost/"))
 }
 
 /// What the surface reports.
@@ -984,6 +1008,19 @@ fn wait(waker: &Waker, timeout: Duration) {
 const RECHECK: Duration = Duration::from_millis(250);
 /// How often a provider player on screen takes a picture of itself ([`WebHost::take_still`]).
 pub const STILL_EVERY: Duration = Duration::from_secs(2);
+
+/// The WebView2 browser process behind `view`, whose process tree plays its sound.
+#[cfg(windows)]
+fn browser_process(view: &WebView) -> Option<u32> {
+    use wry::WebViewExtWindows;
+    let mut pid = 0u32;
+    // SAFETY: COM calls on the thread that made the view; `pid` outlives the call.
+    unsafe {
+        let core = view.controller().CoreWebView2().ok()?;
+        core.BrowserProcessId(&mut pid).ok()?;
+    }
+    Some(pid)
+}
 
 /// Asks the view for a PNG of what it shows; the picture replaces the one in `slot` when WebView2 has made it (on this
 /// thread, from its message pump). Nothing changes when it cannot.
@@ -1415,7 +1452,7 @@ fn run(
     (waker, shown, still): (Arc<Waker>, Arc<Mutex<Shown>>, StillSlot),
 ) {
     #[cfg(windows)]
-    let stills = matches!(page, Page::Url { .. });
+    let stills = matches!(page, Page::Url { .. } | Page::Framed { .. });
     #[cfg(windows)]
     // SAFETY: once per thread, before any COM use.
     unsafe {
@@ -1465,12 +1502,16 @@ fn run(
         }))
         .with_transparent(background.is_none())
         .with_autoplay(true);
-    let captcha_html = match &page {
-        Page::Captcha { html, .. } => Some(html.clone()),
+    let discord_html = match &page {
+        Page::ActivityRelay { html, .. } => Some((ACTIVITY_RELAY_URL, html.clone(), "activity relay")),
+        Page::Captcha { html, .. } => Some((CAPTCHA_URL, html.clone(), "captcha")),
+        Page::Framed { html, .. } => Some((PLAYER_URL, html.clone(), "player frame")),
         _ => None,
     };
     let youtube_policy = match &page {
-        Page::Html(_, _, yt) | Page::Url { youtube: yt, .. } => *yt,
+        Page::ActivityRelay { youtube: yt, .. }
+        | Page::Framed { youtube: yt, .. }
+        | Page::Url { youtube: yt, .. } => *yt,
         Page::Captcha { .. } | Page::Site(_) => YoutubeEmbedPolicy::default(),
     };
     let deferred_url = match &page {
@@ -1479,16 +1520,16 @@ fn run(
             referer,
             youtube,
         } if youtube.any_enabled() => Some((url.clone(), referer.clone())),
+        // The frame page is answered locally; it opens once the interception is on, so the player's own request is
+        // never missed.
+        Page::Framed { youtube, .. } if youtube.any_enabled() => Some((PLAYER_URL.to_owned(), None)),
         _ => None,
     };
+    let attach_frames = matches!(page, Page::ActivityRelay { .. } | Page::Framed { .. });
+    let navigate_now = deferred_url.is_none();
     let builder = match page {
-        Page::Html(html, _, _) => {
-            let builder = match background {
-                Some(Rgb(r, g, b)) => builder.with_background_color((r, g, b, 255)),
-                None => builder,
-            };
-            serve_page(builder, html)
-        }
+        Page::ActivityRelay { .. } => builder,
+        Page::Framed { .. } => builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT),
         Page::Captcha { user_agent, .. } => match user_agent {
             Some(user_agent) => builder.with_user_agent(user_agent),
             None => builder,
@@ -1571,15 +1612,15 @@ fn run(
                 "webhost: web view up after {}ms",
                 building.elapsed().as_millis()
             );
-            if let Some(html) = captcha_html
-                && let Err(error) = serve_captcha(&view, html)
+            if let Some((target_url, html, label)) = discord_html
+                && let Err(error) = serve_discord_html(&view, target_url, html, label, navigate_now)
             {
-                tracing::warn!("webhost: the captcha page could not be served: {error}");
+                tracing::warn!("webhost: the {label} page could not be served: {error}");
                 let _ = sender.send(HostEvent::Failed(error.to_string()));
                 return;
             }
             if youtube_policy.any_enabled()
-                && let Err(error) = install_youtube_cdp(&view, youtube_policy, deferred_url)
+                && let Err(error) = install_youtube_cdp(&view, youtube_policy, deferred_url, attach_frames)
             {
                 tracing::warn!("webhost: youtube cdp setup failed: {error}");
             }
@@ -1591,6 +1632,10 @@ fn run(
             return;
         }
     };
+    // The view plays its sound from the WebView2 browser process, which gravecord started: a share of the screen
+    // leaves gravecord's process tree out, so it captures this one on its own while the view lives.
+    let _heard_on_shares =
+        browser_process(&view).and_then(dc_media::screen::EmbeddedProcess::register);
     let mut dirty = true;
     // What the page looks like a few seconds in, for the debug log: whether the IPC bridge exists, whether a script
     // it loaded defined its global, and how far the document got.
@@ -1699,7 +1744,10 @@ impl WebHost {
             window,
             data_dir,
             placement,
-            Page::Html(RELAY_PAGE.to_owned(), None, youtube),
+            Page::ActivityRelay {
+                html: RELAY_PAGE.to_owned(),
+                youtube,
+            },
         )
     }
 
@@ -1737,7 +1785,7 @@ impl WebHost {
         Self::with_page_kind(window, data_dir, placement, Page::Site(url.to_owned()))
     }
 
-    /// A surface loading `url` as its top page, for a provider's embedded player (YouTube, TikTok, Twitch, Spotify).
+    /// A surface loading `url` as its top page, for a frame the app draws itself (the Spotify embed).
     /// `referer` is sent with the first request, as the page that frames the player in the official client would.
     pub fn player(
         window: &impl HasWindowHandle,
@@ -1746,24 +1794,6 @@ impl WebHost {
         url: &str,
         referer: Option<&str>,
     ) -> Result<Self, Error> {
-        Self::player_with_youtube(
-            window,
-            data_dir,
-            placement,
-            url,
-            referer,
-            YoutubeEmbedPolicy::default(),
-        )
-    }
-
-    pub fn player_with_youtube(
-        window: &impl HasWindowHandle,
-        data_dir: PathBuf,
-        placement: Placement,
-        url: &str,
-        referer: Option<&str>,
-        youtube: YoutubeEmbedPolicy,
-    ) -> Result<Self, Error> {
         Self::with_page_kind(
             window,
             data_dir,
@@ -1771,6 +1801,27 @@ impl WebHost {
             Page::Url {
                 url: url.to_owned(),
                 referer: referer.map(str::to_owned),
+                youtube: YoutubeEmbedPolicy::default(),
+            },
+        )
+    }
+
+    /// A provider's player (YouTube, TikTok, Twitch) framed the way the official list frames it: `url` is the source
+    /// of an iframe in a page served as `discord.com`, so the player's request carries `https://discord.com/` as its
+    /// `Referer`.
+    pub fn player_with_youtube(
+        window: &impl HasWindowHandle,
+        data_dir: PathBuf,
+        placement: Placement,
+        url: &str,
+        youtube: YoutubeEmbedPolicy,
+    ) -> Result<Self, Error> {
+        Self::with_page_kind(
+            window,
+            data_dir,
+            placement,
+            Page::Framed {
+                html: player_page(url),
                 youtube,
             },
         )
@@ -2049,5 +2100,36 @@ mod tests {
             Some(CaptchaEvent::Challenge(false))
         );
         assert_eq!(captcha_event(&HostEvent::Ready), None);
+    }
+
+    #[test]
+    fn activity_relay_url_and_top_frame_guard_hold() {
+        assert_eq!(
+            ACTIVITY_RELAY_URL,
+            "https://discord.com/__gravecord/activity"
+        );
+        assert!(RELAY_SCRIPT.contains("if(window!==window.top)return;"));
+        assert!(RELAY_PAGE.contains("<link rel=\"icon\" href=\"data:,\">"));
+    }
+
+    #[test]
+    fn player_page_frames_the_player_with_a_referrer_and_the_official_attributes() {
+        let page = player_page("https://www.youtube.com/embed/abc?autoplay=1&auto_play=1&pageType=2");
+        assert_eq!(PLAYER_URL, "https://discord.com/__gravecord/player");
+        assert!(page.contains(
+            "<iframe src=\"https://www.youtube.com/embed/abc?autoplay=1&amp;auto_play=1&amp;pageType=2\""
+        ));
+        assert!(page.contains("referrerpolicy=\"strict-origin-when-cross-origin\""));
+        assert!(page.contains("allow=\"autoplay; fullscreen\""));
+        assert!(page.contains("allow-same-origin allow-scripts allow-fullscreen"));
+        assert!(!page.contains("no-referrer"));
+        assert!(!page.contains("<script"));
+    }
+
+    #[test]
+    fn player_page_escapes_the_address() {
+        let page = player_page("https://x.example/\"><script>alert(1)</script>");
+        assert!(!page.contains("<script"));
+        assert!(page.contains("&quot;&gt;&lt;script&gt;"));
     }
 }

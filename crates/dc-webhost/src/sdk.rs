@@ -33,6 +33,13 @@ pub mod code {
 #[derive(Debug, Clone, Default)]
 pub struct Context {
     pub application_id: String,
+    /// The application's name: the `name` of a `SET_ACTIVITY` that leaves it out.
+    pub application_name: String,
+    /// The two party privacy settings (friends, voice channel) an embedded activity's flags carry (182892 `o`).
+    pub party_privacy: (bool, bool),
+    /// Whether the application's bot is a member of the activity's guild, which grants the `bot` scope: `None` when
+    /// that cannot be told.
+    pub bot_member: Option<bool>,
     /// `https://{app}.discordsays.com`, the only origin that may talk.
     pub origin: String,
     pub frame_id: String,
@@ -47,6 +54,20 @@ pub struct Context {
     pub api_endpoint: String,
     pub custom_id: Option<String>,
     pub referrer_id: Option<String>,
+    /// Current channel metadata for `GET_CHANNEL`.
+    pub channel: Option<Value>,
+    /// Current guild metadata for `GET_GUILD`.
+    pub guild: Option<Value>,
+    /// Channels in the current guild for `GET_CHANNELS`.
+    pub guild_channels: Vec<Value>,
+    /// Serialized channel permission bitmask string for `GET_CHANNEL_PERMISSIONS`.
+    pub channel_permissions: String,
+    /// Current user's guild member object for `GET_CURRENT_USER_GUILD_MEMBER`.
+    pub current_guild_member: Option<Value>,
+    /// Known guild member objects for `GET_GUILD_MEMBER`.
+    pub guild_members: Vec<Value>,
+    /// Relationships list for `GET_RELATIONSHIPS`.
+    pub relationships: Vec<Value>,
 }
 
 /// A command that cannot be answered from local state.
@@ -74,6 +95,12 @@ pub enum Ask {
     ShareContent { nonce: String, args: Value },
     /// `OPEN_SHARE_MOMENT_DIALOG` (module 190930): open the Activity Share Moment modal for a Discord CDN media URL.
     ShareMoment { nonce: String, media_url: String },
+    /// `GET_ENTITLEMENTS` / `GET_ENTITLEMENTS_EMBEDDED`.
+    GetEntitlements { nonce: String, cmd: String },
+    /// `GET_SKUS` / `GET_SKUS_EMBEDDED`.
+    GetSkus { nonce: String, cmd: String },
+    /// `OPEN_INVITE_DIALOG`.
+    OpenInviteDialog { nonce: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,13 +141,233 @@ fn dispatch(evt: &str, data: Value) -> Value {
     json!([FRAME, {"cmd": "DISPATCH", "data": data, "evt": evt, "nonce": null}])
 }
 
-/// The events a page may subscribe to from here: (name, needs authentication).
-const EVENTS: &[(&str, bool)] = &[
-    ("ACTIVITY_LAYOUT_MODE_UPDATE", false),
-    ("ACTIVITY_PIP_MODE_UPDATE", false),
-    ("ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE", true),
-    ("THERMAL_STATE_UPDATE", true),
+/// Who may run a command or subscribe to an event: the `scope` of its handler in module 596339.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    /// No scope, or `RPC_EMBEDDED_APP_SCOPE`, which every page has from its handshake on.
+    Open,
+    /// `RPC_AUTHENTICATED_SCOPE`, given by a successful `AUTHENTICATE`.
+    Authenticated,
+    /// `$any`: one of these OAuth2 scopes of the authenticated token.
+    Any(&'static [&'static str]),
+    /// `$all`: every one of them.
+    All(&'static [&'static str]),
+}
+
+/// The events a page may subscribe to from here, with their scopes.
+const EVENTS: &[(&str, Scope)] = &[
+    ("ACTIVITY_LAYOUT_MODE_UPDATE", Scope::Open),
+    ("ACTIVITY_PIP_MODE_UPDATE", Scope::Open),
+    ("ORIENTATION_UPDATE", Scope::Authenticated),
+    ("THERMAL_STATE_UPDATE", Scope::Authenticated),
+    (
+        "ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE",
+        Scope::Authenticated,
+    ),
+    ("CURRENT_USER_UPDATE", Scope::Any(&["identify"])),
+    (
+        "CURRENT_GUILD_MEMBER_UPDATE",
+        Scope::All(&["identify", "guilds.members.read"]),
+    ),
+    ("RELATIONSHIP_UPDATE", Scope::Any(&["relationships.read"])),
+    ("ENTITLEMENT_CREATE", Scope::Authenticated),
 ];
+
+/// The scope of a command's handler (module 596339). `bot` is held while the application's bot is a member of the
+/// guild ([`Context::bot_member`]).
+fn command_scope(cmd: &str) -> Scope {
+    match cmd {
+        "USER_SETTINGS_GET_LOCALE" => Scope::Any(&["identify"]),
+        "GET_CHANNEL" => Scope::Any(&[
+            "rpc",
+            "guilds",
+            "guilds.channels.read",
+            "bot",
+            "sdk.social_layer",
+        ]),
+        "GET_CHANNELS" => Scope::Any(&["rpc", "bot", "sdk.social_layer"]),
+        "GET_GUILD" => Scope::Any(&["rpc", "bot"]),
+        "GET_CHANNEL_PERMISSIONS" => {
+            Scope::Any(&["guilds.members.read", "guilds.channels.read", "bot"])
+        }
+        "GET_CURRENT_USER_GUILD_MEMBER" => Scope::Any(&["guilds.members.read", "bot"]),
+        "GET_RELATIONSHIPS" => Scope::Any(&["relationships.read"]),
+        "GET_GUILD_MEMBER" => Scope::Any(&["bot"]),
+        "GET_ACTIVITY_INSTANCE_CONNECTED_PARTICIPANTS"
+        | "REQUEST_PROXY_TICKET_REFRESH"
+        | "SET_CONFIG"
+        | "GET_ENTITLEMENTS"
+        | "GET_ENTITLEMENTS_EMBEDDED"
+        | "GET_SKUS"
+        | "GET_SKUS_EMBEDDED"
+        | "OPEN_INVITE_DIALOG"
+        | "OPEN_EXTERNAL_LINK"
+        | "SHARE_LINK"
+        | "OPEN_SHARE_MOMENT_DIALOG" => Scope::Authenticated,
+        _ => Scope::Open,
+    }
+}
+
+/// The user as READY carries it to a page (223769 `handleConnect`): without `avatar` when there is none, since the
+/// SDK's READY schema takes a string or nothing there and drops a READY with `null`.
+fn ready_user(user: &Value) -> Value {
+    let mut user = user.clone();
+    if let Some(fields) = user.as_object_mut()
+        && fields.get("avatar").is_some_and(Value::is_null)
+    {
+        fields.remove("avatar");
+    }
+    user
+}
+
+/// The participant list (596339 `Rb`): `nickname` only for a participant who has one (`r ?? void 0`).
+fn participants(ctx: &Context) -> Value {
+    let list: Vec<Value> = ctx
+        .participants
+        .iter()
+        .map(|participant| {
+            let mut participant = participant.clone();
+            if let Some(fields) = participant.as_object_mut()
+                && fields.get("nickname").is_some_and(Value::is_null)
+            {
+                fields.remove("nickname");
+            }
+            participant
+        })
+        .collect();
+    json!({ "participants": list })
+}
+
+/// `ActivityFlags` (module 652215).
+mod activity_flags {
+    pub const INSTANCE: u64 = 1;
+    pub const JOIN: u64 = 2;
+    pub const PARTY_PRIVACY_FRIENDS: u64 = 64;
+    pub const PARTY_PRIVACY_VOICE_CHANNEL: u64 = 128;
+    pub const EMBEDDED: u64 = 256;
+}
+
+/// `INVALID_ACTIVITY_SECRET` of `Lw6`.
+const INVALID_ACTIVITY_SECRET: u32 = 5005;
+
+/// Applications whose secrets may equal the party id (`LZ`).
+const SECRETS_MAY_MATCH_PARTY: &[&str] = &["1402418171662569542"];
+
+/// What the `SET_ACTIVITY` handler (module 596339) makes of an embedded page's activity and answers with: `name` and
+/// `type` filled in, the application and the `embedded` platform, `instance` and the party's privacy turned into
+/// flags, buttons split into labels and `metadata.button_urls`, second timestamps made milliseconds. `None` for a
+/// `null` activity. Image keys go out as sent; the official client swaps them for the application's asset ids.
+fn embedded_activity(
+    ctx: &Context,
+    activity: &Value,
+    now_ms: u64,
+) -> Result<Option<Value>, (u32, String)> {
+    let Some(sent) = activity.as_object() else {
+        return Ok(None);
+    };
+    let mut activity = sent.clone();
+    let buttons = activity.remove("buttons");
+    if activity.get("name").is_none_or(Value::is_null) {
+        activity.insert("name".into(), json!(ctx.application_name));
+    }
+    if activity.get("type").is_none_or(Value::is_null) {
+        activity.insert("type".into(), json!(0));
+    }
+    activity.insert("application_id".into(), json!(ctx.application_id));
+    activity.insert("platform".into(), json!("embedded"));
+    let instance = activity
+        .remove("instance")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if let Some(party) = activity.get_mut("party").and_then(Value::as_object_mut) {
+        party.remove("privacy");
+    }
+    let has_join = activity
+        .get("secrets")
+        .is_some_and(|secrets| !secrets["join"].is_null());
+    // 182892 `E` for an embedded page: `EMBEDDED` and both privacy settings, whatever the party's privacy.
+    let mut flags = activity_flags::EMBEDDED;
+    if instance {
+        flags |= activity_flags::INSTANCE;
+    }
+    if has_join {
+        flags |= activity_flags::JOIN;
+    }
+    if ctx.party_privacy.0 {
+        flags |= activity_flags::PARTY_PRIVACY_FRIENDS;
+    }
+    if ctx.party_privacy.1 {
+        flags |= activity_flags::PARTY_PRIVACY_VOICE_CHANNEL;
+    }
+    activity.insert("flags".into(), json!(flags));
+    if let Some(secrets) = activity.get("secrets").and_then(Value::as_object) {
+        let values: Vec<&str> = secrets
+            .values()
+            .filter_map(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .collect();
+        let party_id = activity.get("party").and_then(|party| party["id"].as_str());
+        let exempt = SECRETS_MAY_MATCH_PARTY.contains(&ctx.application_id.as_str());
+        if party_id.is_some_and(|id| values.contains(&id)) && !exempt {
+            return Err((
+                INVALID_ACTIVITY_SECRET,
+                "secrets cannot match the party id".to_owned(),
+            ));
+        }
+        let mut unique = values.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() < values.len() {
+            return Err((INVALID_ACTIVITY_SECRET, "secrets must be unique".to_owned()));
+        }
+        if buttons.is_some() {
+            return Err((
+                INVALID_ACTIVITY_SECRET,
+                "secrets cannot currently be sent with buttons".to_owned(),
+            ));
+        }
+    }
+    let mut metadata = serde_json::Map::new();
+    if let Some(buttons) = &buttons {
+        let list = buttons.as_array().cloned().unwrap_or_default();
+        metadata.insert(
+            "button_urls".into(),
+            Value::Array(list.iter().map(|button| button["url"].clone()).collect()),
+        );
+        activity.insert(
+            "buttons".into(),
+            Value::Array(list.iter().map(|button| button["label"].clone()).collect()),
+        );
+    }
+    activity.insert("metadata".into(), Value::Object(metadata));
+    // A number more than two digits shorter than the clock is in seconds.
+    let clock_digits = now_ms.to_string().len() as i64;
+    if let Some(stamps) = activity
+        .get_mut("timestamps")
+        .and_then(Value::as_object_mut)
+    {
+        for key in ["start", "end"] {
+            let Some(stamp) = stamps.get(key).filter(|stamp| stamp.is_number()) else {
+                continue;
+            };
+            let digits = match stamp.as_i64() {
+                Some(whole) => whole.to_string().len(),
+                None => stamp.as_f64().unwrap_or(0.0).to_string().len(),
+            } as i64;
+            if clock_digits - digits > 2 {
+                let millis = (stamp.as_f64().unwrap_or(0.0) * 1000.0).floor();
+                stamps.insert(key.into(), json!(millis as u64));
+            }
+        }
+    }
+    Ok(Some(Value::Object(activity)))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
 
 impl Bridge {
     pub fn new() -> Self {
@@ -134,6 +381,29 @@ impl Bridge {
 
     pub fn authenticated(&self) -> bool {
         self.authenticated
+    }
+
+    /// Whether the connection holds the OAuth2 scope `name`. `bot` is the official client's own grant while the
+    /// application's bot is a member of the guild, given from the handshake on (596339 `handleHandshake`); when the
+    /// membership is not known it counts as held, so nothing the official client would allow is refused.
+    fn holds(&self, name: &str, ctx: &Context) -> bool {
+        self.scopes.contains(name) || (name == "bot" && ctx.bot_member != Some(false))
+    }
+
+    /// Whether the connection holds `scope` (722306 `A`).
+    fn permits(&self, scope: Scope, ctx: &Context) -> bool {
+        match scope {
+            Scope::Open => true,
+            Scope::Authenticated => self.authenticated,
+            Scope::Any(list) => list.iter().any(|name| self.holds(name, ctx)),
+            Scope::All(list) => list.iter().all(|name| self.holds(name, ctx)),
+        }
+    }
+
+    /// `layout_mode` of `ACTIVITY_LAYOUT_MODE_UPDATE` (596339 `ys`): `PIP` 1 in the picture-in-picture window, else
+    /// `FOCUSED` 0.
+    fn layout_mode(&self) -> u8 {
+        u8::from(self.pip)
     }
 
     /// What the host posts when the frame has loaded (358415 `em`): the query parameters and the frame id.
@@ -236,7 +506,7 @@ impl Bridge {
                     "api_endpoint": ctx.api_endpoint,
                     "environment": "production",
                 },
-                "user": ctx.user,
+                "user": ready_user(&ctx.user),
             }
         }]))]
     }
@@ -285,16 +555,14 @@ impl Bridge {
         }
         let args = &payload["args"];
         let post = |value: Value| vec![Action::Post(value)];
-        let need_auth = |this: &Self| -> Option<Vec<Action>> {
-            (!this.authenticated).then(|| {
-                vec![Action::Post(error(
-                    cmd,
-                    nonce,
-                    code::INVALID_PERMISSIONS,
-                    "Not authenticated or invalid scope",
-                ))]
-            })
-        };
+        if !self.permits(command_scope(cmd), ctx) {
+            return post(error(
+                cmd,
+                nonce,
+                code::INVALID_PERMISSIONS,
+                "Not authenticated or invalid scope",
+            ));
+        }
         match cmd {
             "AUTHORIZE" => {
                 // Module 596339 `[AUTHORIZE]` handler, in its order.
@@ -353,7 +621,7 @@ impl Bridge {
                     return post(error(
                         cmd,
                         nonce,
-                        code::INVALID_TOKEN,
+                        code::INVALID_COMMAND,
                         "Already authenticated",
                     ));
                 }
@@ -388,40 +656,128 @@ impl Bridge {
             "GET_PLATFORM_BEHAVIORS" => {
                 post(reply(cmd, nonce, json!({"iosKeyboardResizesView": true})))
             }
-            "USER_SETTINGS_GET_LOCALE" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
-                }
-                post(reply(cmd, nonce, json!({"locale": ctx.locale})))
-            }
+            "USER_SETTINGS_GET_LOCALE" => post(reply(cmd, nonce, json!({"locale": ctx.locale}))),
             "ENCOURAGE_HW_ACCELERATION" => vec![Action::Ask(Ask::EncourageHardwareAcceleration {
                 nonce: nonce.to_owned(),
             })],
             "CAPTURE_LOG" | "SEND_ANALYTICS_EVENT" => post(reply(cmd, nonce, Value::Null)),
             "SET_ORIENTATION_LOCK_STATE" => post(reply(cmd, nonce, Value::Null)),
-            "SET_CONFIG" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
-                }
-                post(reply(
-                    cmd,
-                    nonce,
-                    json!({"use_interactive_pip": args["use_interactive_pip"].as_bool().unwrap_or(false)}),
-                ))
-            }
+            "SET_CONFIG" => post(reply(
+                cmd,
+                nonce,
+                json!({"use_interactive_pip": args["use_interactive_pip"].as_bool().unwrap_or(false)}),
+            )),
             "GET_ACTIVITY_INSTANCE_CONNECTED_PARTICIPANTS" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
-                }
-                post(reply(cmd, nonce, json!({"participants": ctx.participants})))
+                post(reply(cmd, nonce, participants(ctx)))
             }
-            // The activity's presence is accepted and answered as the official client answers; this client does not
-            // publish it.
-            "SET_ACTIVITY" => post(reply(cmd, nonce, args["activity"].clone())),
-            "REQUEST_PROXY_TICKET_REFRESH" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
+            "GET_CHANNEL" => {
+                let requested = args["channel_id"].as_str().or(ctx.channel_id.as_deref());
+                let Some(wanted_id) = requested else {
+                    return post(error(
+                        cmd,
+                        nonce,
+                        code::INVALID_PAYLOAD,
+                        "No channel_id provided",
+                    ));
+                };
+                if let Some(channel) = ctx
+                    .channel
+                    .as_ref()
+                    .filter(|c| c["id"].as_str() == Some(wanted_id))
+                {
+                    post(reply(cmd, nonce, channel.clone()))
+                } else if let Some(found) = ctx
+                    .guild_channels
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some(wanted_id))
+                {
+                    // A channel of the list carries only its id, name and type; the SDK's channel schema also
+                    // wants its guild and the voice state and message arrays.
+                    let mut channel = found.clone();
+                    if let Some(fields) = channel.as_object_mut() {
+                        fields
+                            .entry("guild_id")
+                            .or_insert_with(|| json!(ctx.guild_id));
+                        fields.entry("voice_states").or_insert_with(|| json!([]));
+                        fields.entry("messages").or_insert_with(|| json!([]));
+                    }
+                    post(reply(cmd, nonce, channel))
+                } else {
+                    post(reply(
+                        cmd,
+                        nonce,
+                        json!({
+                            "id": wanted_id,
+                            "guild_id": ctx.guild_id,
+                            "type": 0,
+                            "voice_states": [],
+                            "messages": [],
+                        }),
+                    ))
                 }
+            }
+            "GET_CHANNEL_PERMISSIONS" => {
+                let perms = if ctx.channel_permissions.is_empty() {
+                    "0"
+                } else {
+                    ctx.channel_permissions.as_str()
+                };
+                post(reply(cmd, nonce, json!({ "permissions": perms })))
+            }
+            "GET_GUILD" => post(reply(cmd, nonce, ctx.guild.clone().unwrap_or(Value::Null))),
+            "GET_CHANNELS" => post(reply(cmd, nonce, json!({ "channels": ctx.guild_channels }))),
+            "GET_CURRENT_USER_GUILD_MEMBER" => post(reply(
+                cmd,
+                nonce,
+                ctx.current_guild_member.clone().unwrap_or(Value::Null),
+            )),
+            "GET_GUILD_MEMBER" => {
+                let user_id = args["user_id"]
+                    .as_str()
+                    .or_else(|| args["id"].as_str())
+                    .unwrap_or_default();
+                let found = ctx
+                    .guild_members
+                    .iter()
+                    .find(|m| m["user"]["id"].as_str() == Some(user_id))
+                    .cloned()
+                    .or_else(|| {
+                        ctx.current_guild_member
+                            .as_ref()
+                            .filter(|_| ctx.user["id"].as_str() == Some(user_id))
+                            .cloned()
+                    })
+                    .unwrap_or(Value::Null);
+                post(reply(cmd, nonce, found))
+            }
+            "GET_RELATIONSHIPS" => post(reply(
+                cmd,
+                nonce,
+                json!({ "relationships": ctx.relationships }),
+            )),
+            "GET_ENTITLEMENTS" | "GET_ENTITLEMENTS_EMBEDDED" => {
+                vec![Action::Ask(Ask::GetEntitlements {
+                    nonce: nonce.to_owned(),
+                    cmd: cmd.to_owned(),
+                })]
+            }
+            "GET_SKUS" | "GET_SKUS_EMBEDDED" => {
+                vec![Action::Ask(Ask::GetSkus {
+                    nonce: nonce.to_owned(),
+                    cmd: cmd.to_owned(),
+                })]
+            }
+            "OPEN_INVITE_DIALOG" => {
+                vec![Action::Ask(Ask::OpenInviteDialog {
+                    nonce: nonce.to_owned(),
+                })]
+            }
+            // The activity's presence is answered as the official client answers; this client does not publish it.
+            "SET_ACTIVITY" => match embedded_activity(ctx, &args["activity"], now_ms()) {
+                Ok(activity) => post(reply(cmd, nonce, activity.unwrap_or(Value::Null))),
+                Err((code, message)) => post(error(cmd, nonce, code, &message)),
+            },
+            "REQUEST_PROXY_TICKET_REFRESH" => {
                 vec![Action::Ask(Ask::ProxyTicket {
                     nonce: nonce.to_owned(),
                 })]
@@ -438,9 +794,6 @@ impl Bridge {
                 })]
             }
             "SHARE_LINK" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
-                }
                 vec![Action::Ask(Ask::ShareLink {
                     nonce: nonce.to_owned(),
                     message: args["message"].as_str().unwrap_or_default().to_owned(),
@@ -455,18 +808,12 @@ impl Bridge {
                 })]
             }
             "SHARE_CONTENT" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
-                }
                 vec![Action::Ask(Ask::ShareContent {
                     nonce: nonce.to_owned(),
                     args: args.clone(),
                 })]
             }
             "OPEN_SHARE_MOMENT_DIALOG" => {
-                if let Some(denied) = need_auth(self) {
-                    return denied;
-                }
                 let media_url = args["mediaUrl"]
                     .as_str()
                     .or_else(|| args["media_url"].as_str())
@@ -490,7 +837,7 @@ impl Bridge {
             }
             "SUBSCRIBE" | "UNSUBSCRIBE" => {
                 let evt = payload["evt"].as_str().unwrap_or_default();
-                let Some(&(_, authed)) = EVENTS.iter().find(|(name, _)| *name == evt) else {
+                let Some(&(_, scope)) = EVENTS.iter().find(|(name, _)| *name == evt) else {
                     return vec![
                         Action::Post(error(
                             cmd,
@@ -501,7 +848,7 @@ impl Bridge {
                         Action::Unhandled(format!("{cmd} {evt}")),
                     ];
                 };
-                if authed && !self.authenticated {
+                if !self.permits(scope, ctx) {
                     return post(error(
                         cmd,
                         nonce,
@@ -512,18 +859,24 @@ impl Bridge {
                 let mut out = vec![Action::Post(reply(cmd, nonce, json!({"evt": evt})))];
                 if cmd == "SUBSCRIBE" {
                     self.subscriptions.insert(evt.to_owned());
-                    // The state is pushed at once for these (596339 `yd.SUBSCRIBE`).
+                    // The state is pushed at once for these (596339 `yd.SUBSCRIBE` and the first run of the
+                    // participants and current user handlers). A desktop has no thermal state and no screen
+                    // orientation to tell, so those two wait for a change that never comes.
                     match evt {
-                        "ACTIVITY_LAYOUT_MODE_UPDATE" => {
-                            out.push(Action::Post(dispatch(evt, json!({"layout_mode": 0}))))
-                        }
+                        "ACTIVITY_LAYOUT_MODE_UPDATE" => out.push(Action::Post(dispatch(
+                            evt,
+                            json!({"layout_mode": self.layout_mode()}),
+                        ))),
                         "ACTIVITY_PIP_MODE_UPDATE" => out.push(Action::Post(dispatch(
                             evt,
                             json!({"is_pip_mode": self.pip}),
                         ))),
-                        "ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE" => out.push(Action::Post(
-                            dispatch(evt, json!({"participants": ctx.participants})),
-                        )),
+                        "ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE" => {
+                            out.push(Action::Post(dispatch(evt, participants(ctx))))
+                        }
+                        "CURRENT_USER_UPDATE" => {
+                            out.push(Action::Post(dispatch(evt, ctx.user.clone())))
+                        }
                         _ => {}
                     }
                 } else {
@@ -575,14 +928,21 @@ impl Bridge {
             return Vec::new();
         }
         self.pip = pip;
+        let mut out = Vec::new();
         if self.subscriptions.contains("ACTIVITY_PIP_MODE_UPDATE") {
-            vec![Action::Post(dispatch(
+            out.push(Action::Post(dispatch(
                 "ACTIVITY_PIP_MODE_UPDATE",
                 json!({"is_pip_mode": pip}),
-            ))]
-        } else {
-            Vec::new()
+            )));
         }
+        // 449571 dispatches `ACTIVITY_LAYOUT_MODE_UPDATE` (PIP or FOCUSED) whenever the frame moves.
+        if self.subscriptions.contains("ACTIVITY_LAYOUT_MODE_UPDATE") {
+            out.push(Action::Post(dispatch(
+                "ACTIVITY_LAYOUT_MODE_UPDATE",
+                json!({"layout_mode": self.layout_mode()}),
+            )));
+        }
+        out
     }
 
     /// Pushes the participant list to a page that subscribed to it.
@@ -593,7 +953,7 @@ impl Bridge {
         {
             vec![Action::Post(dispatch(
                 "ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE",
-                json!({"participants": ctx.participants}),
+                participants(ctx),
             ))]
         } else {
             Vec::new()
@@ -962,6 +1322,7 @@ mod tests {
     #[test]
     fn external_links_must_be_http() {
         let (mut bridge, ctx) = shaken();
+        bridge.answer("AUTHENTICATE", "a", Ok(json!({"scopes": ["identify"]})));
         let out = command(
             &mut bridge,
             &ctx,
@@ -979,5 +1340,394 @@ mod tests {
             json!({"url": "https://example.com"}),
         );
         assert!(matches!(&out[0], Action::Ask(Ask::OpenExternalLink { .. })));
+    }
+
+    #[test]
+    fn authenticated_activity_sdk_commands_and_subscriptions_succeed() {
+        let (mut bridge, mut ctx) = shaken();
+        ctx.channel = Some(json!({"id": "55", "guild_id": "44", "name": "general", "type": 0}));
+        ctx.channel_permissions = "1024".into();
+        ctx.current_guild_member = Some(json!({"user": {"id": "9"}, "nick": "MeNick"}));
+        ctx.relationships = vec![json!({"type": 1, "user": {"id": "77", "username": "pal"}})];
+
+        bridge.answer(
+            "AUTHENTICATE",
+            "auth1",
+            Ok(json!({"scopes": ["identify", "guilds", "guilds.members.read", "relationships.read"]})),
+        );
+
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "GET_CHANNEL",
+            json!({"channel_id": "55"}),
+        );
+        let Action::Post(ch) = &out[0] else { panic!() };
+        assert_eq!(ch[1]["data"]["name"], "general");
+
+        let out = command(&mut bridge, &ctx, "GET_CHANNEL_PERMISSIONS", json!({}));
+        let Action::Post(perms) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(perms[1]["data"]["permissions"], "1024");
+
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "GET_CURRENT_USER_GUILD_MEMBER",
+            json!({}),
+        );
+        let Action::Post(member) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(member[1]["data"]["nick"], "MeNick");
+
+        let out = command(&mut bridge, &ctx, "GET_RELATIONSHIPS", json!({}));
+        let Action::Post(rels) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(rels[1]["data"]["relationships"][0]["user"]["id"], "77");
+
+        let out = command(&mut bridge, &ctx, "GET_ENTITLEMENTS_EMBEDDED", json!({}));
+        assert!(matches!(
+            &out[0],
+            Action::Ask(Ask::GetEntitlements { cmd, .. }) if cmd == "GET_ENTITLEMENTS_EMBEDDED"
+        ));
+
+        let out = command(&mut bridge, &ctx, "GET_SKUS_EMBEDDED", json!({}));
+        assert!(matches!(
+            &out[0],
+            Action::Ask(Ask::GetSkus { cmd, .. }) if cmd == "GET_SKUS_EMBEDDED"
+        ));
+
+        // A desktop has neither a thermal state nor a screen orientation: the subscription is answered, nothing is
+        // pushed (596339 `OY` is UNHANDLED, ORIENTATION_UPDATE is for the phone lens preview only).
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "THERMAL_STATE_UPDATE");
+        assert_eq!(out.len(), 1);
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "ORIENTATION_UPDATE");
+        assert_eq!(out.len(), 1);
+        let Action::Post(answer) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(answer[1]["data"]["evt"], "ORIENTATION_UPDATE");
+
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "CURRENT_USER_UPDATE");
+        let Action::Post(user_evt) = &out[1] else {
+            panic!()
+        };
+        assert_eq!(user_evt[1]["data"]["id"], "9");
+
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "RELATIONSHIP_UPDATE");
+        assert_eq!(out.len(), 1);
+    }
+
+    fn post_of(out: &[Action]) -> &Value {
+        match out.first() {
+            Some(Action::Post(message)) => message,
+            other => panic!("expected a post, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ready_leaves_out_an_avatar_the_user_does_not_have() {
+        // The SDK's READY schema has `avatar: string().optional()`: a null there and the page never sees READY.
+        let mut ctx = ctx();
+        ctx.user = json!({"id": "9", "username": "me", "discriminator": "0", "avatar": null, "global_name": null});
+        let out = Bridge::new().handle(
+            ORIGIN,
+            &json!([0, {"v": 1, "encoding": "json", "client_id": "880", "frame_id": "frame-1", "sdk_version": "1.7.0"}]),
+            &ctx,
+        );
+        let ready = post_of(&out);
+        assert_eq!(
+            ready[1],
+            json!({
+                "cmd": "DISPATCH",
+                "evt": "READY",
+                "nonce": null,
+                "data": {
+                    "v": 1,
+                    "config": {
+                        "cdn_host": "cdn.discordapp.com",
+                        "api_endpoint": "//discord.com/api",
+                        "environment": "production",
+                    },
+                    "user": {"id": "9", "username": "me", "discriminator": "0", "global_name": null},
+                }
+            })
+        );
+        ctx.user["avatar"] = json!("a_1");
+        let out = Bridge::new().handle(
+            ORIGIN,
+            &json!([0, {"v": 1, "client_id": "880", "frame_id": "frame-1"}]),
+            &ctx,
+        );
+        assert_eq!(post_of(&out)[1]["data"]["user"]["avatar"], "a_1");
+        // GET_CURRENT_USER keeps the null, as 639621 makes it.
+        ctx.user["avatar"] = Value::Null;
+        let (mut bridge, _) = shaken();
+        let out = command(&mut bridge, &ctx, "GET_CURRENT_USER", json!({}));
+        assert_eq!(post_of(&out)[1]["data"].get("avatar"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn participants_carry_a_nickname_only_when_there_is_one() {
+        let (mut bridge, mut ctx) = shaken();
+        ctx.participants = vec![
+            json!({"id": "9", "username": "me", "discriminator": "0", "flags": 0, "bot": false, "nickname": null}),
+            json!({"id": "7", "username": "pal", "discriminator": "0", "flags": 0, "bot": false, "nickname": "Pal"}),
+        ];
+        bridge.answer("AUTHENTICATE", "a", Ok(json!({"scopes": ["identify"]})));
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "GET_ACTIVITY_INSTANCE_CONNECTED_PARTICIPANTS",
+            json!({}),
+        );
+        let list = &post_of(&out)[1]["data"]["participants"];
+        assert!(list[0].get("nickname").is_none());
+        assert_eq!(list[1]["nickname"], "Pal");
+        let out = command_evt(
+            &mut bridge,
+            &ctx,
+            "SUBSCRIBE",
+            "ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE",
+        );
+        let Action::Post(pushed) = &out[1] else {
+            panic!()
+        };
+        assert!(
+            pushed[1]["data"]["participants"][0]
+                .get("nickname")
+                .is_none()
+        );
+        let Action::Post(changed) = &bridge.participants_changed(&ctx)[0] else {
+            panic!()
+        };
+        assert!(
+            changed[1]["data"]["participants"][0]
+                .get("nickname")
+                .is_none()
+        );
+        assert_eq!(changed[1]["data"]["participants"][1]["nickname"], "Pal");
+    }
+
+    #[test]
+    fn set_activity_answers_the_activity_the_official_handler_makes() {
+        let (mut bridge, mut ctx) = shaken();
+        ctx.application_name = "Wordle".into();
+        ctx.party_privacy = (true, false);
+        // What an embedded game sends: no name, no type, a join secret and a private party.
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "SET_ACTIVITY",
+            json!({"activity": {
+                "state": "Playing",
+                "timestamps": {"start": 1_700_000_000},
+                "assets": {"large_image": "servericon"},
+                "secrets": {"join": "inst-1"},
+                "party": {"id": "party-1", "privacy": 1, "size": [1, 4]},
+                "instance": true,
+            }}),
+        );
+        let answer = post_of(&out);
+        assert_eq!(answer[1]["cmd"], "SET_ACTIVITY");
+        assert!(answer[1]["evt"].is_null());
+        let activity = &answer[1]["data"];
+        assert_eq!(activity["name"], "Wordle");
+        assert_eq!(activity["type"], 0);
+        assert_eq!(activity["application_id"], "880");
+        assert_eq!(activity["platform"], "embedded");
+        assert_eq!(activity["state"], "Playing");
+        assert_eq!(activity["timestamps"]["start"], 1_700_000_000_000u64);
+        assert!(activity.get("instance").is_none());
+        assert!(activity["party"].get("privacy").is_none());
+        assert_eq!(activity["party"]["size"], json!([1, 4]));
+        // EMBEDDED | INSTANCE | JOIN | PARTY_PRIVACY_FRIENDS.
+        assert_eq!(activity["flags"], 256 + 1 + 2 + 64);
+        assert_eq!(activity["metadata"], json!({}));
+        // A name and a type of its own are kept; buttons become labels and urls.
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "SET_ACTIVITY",
+            json!({"activity": {"name": "Own", "type": 3, "buttons": [{"label": "Go", "url": "https://x.example"}]}}),
+        );
+        let activity = &post_of(&out)[1]["data"];
+        assert_eq!(activity["name"], "Own");
+        assert_eq!(activity["type"], 3);
+        assert_eq!(activity["buttons"], json!(["Go"]));
+        assert_eq!(
+            activity["metadata"]["button_urls"],
+            json!(["https://x.example"])
+        );
+        // A null activity clears it and answers null.
+        let out = command(&mut bridge, &ctx, "SET_ACTIVITY", json!({"activity": null}));
+        assert!(post_of(&out)[1]["data"].is_null());
+        // Secrets must differ from the party id.
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "SET_ACTIVITY",
+            json!({"activity": {"secrets": {"join": "p"}, "party": {"id": "p"}}}),
+        );
+        assert_eq!(post_of(&out)[1]["data"]["code"], 5005);
+    }
+
+    #[test]
+    fn commands_need_the_scopes_their_handlers_name() {
+        let (mut bridge, mut ctx) = shaken();
+        // An application without a bot in the guild.
+        ctx.bot_member = Some(false);
+        ctx.channel = Some(
+            json!({"id": "55", "guild_id": "44", "name": "general", "type": 0, "voice_states": [], "messages": []}),
+        );
+        // The scopes an embedded game such as Wordle authorizes.
+        bridge.answer(
+            "AUTHENTICATE",
+            "a",
+            Ok(json!({"scopes": ["identify", "rpc.activities.write", "guilds.members.read", "applications.commands"]})),
+        );
+        let locale = command(&mut bridge, &ctx, "USER_SETTINGS_GET_LOCALE", json!({}));
+        assert_eq!(post_of(&locale)[1]["data"], json!({"locale": "en-US"}));
+        let perms = command(&mut bridge, &ctx, "GET_CHANNEL_PERMISSIONS", json!({}));
+        assert_eq!(post_of(&perms)[1]["data"]["permissions"], "0");
+        // GET_CHANNEL wants rpc, guilds, guilds.channels.read, bot or sdk.social_layer.
+        let channel = command(
+            &mut bridge,
+            &ctx,
+            "GET_CHANNEL",
+            json!({"channel_id": "55"}),
+        );
+        assert_eq!(post_of(&channel)[1]["evt"], "ERROR");
+        assert_eq!(post_of(&channel)[1]["data"]["code"], 4006);
+        let relationships = command(&mut bridge, &ctx, "GET_RELATIONSHIPS", json!({}));
+        assert_eq!(post_of(&relationships)[1]["data"]["code"], 4006);
+        // Before AUTHENTICATE even an `identify` command is refused; the embedded scope commands are not.
+        let (mut fresh, _) = shaken();
+        let locale = command(&mut fresh, &ctx, "USER_SETTINGS_GET_LOCALE", json!({}));
+        assert_eq!(post_of(&locale)[1]["data"]["code"], 4006);
+        let activity = command(&mut fresh, &ctx, "SET_ACTIVITY", json!({"activity": null}));
+        assert!(post_of(&activity)[1]["evt"].is_null());
+        let link = command(
+            &mut fresh,
+            &ctx,
+            "OPEN_EXTERNAL_LINK",
+            json!({"url": "https://example.com"}),
+        );
+        assert_eq!(post_of(&link)[1]["data"]["code"], 4006);
+        // With `guilds` the channel comes back in the SDK's shape.
+        let (mut wider, _) = shaken();
+        wider.answer(
+            "AUTHENTICATE",
+            "a",
+            Ok(json!({"scopes": ["identify", "guilds"]})),
+        );
+        let channel = command(&mut wider, &ctx, "GET_CHANNEL", json!({"channel_id": "55"}));
+        assert_eq!(post_of(&channel)[1]["data"]["name"], "general");
+        // Another channel of the guild comes back with the arrays the SDK's channel schema requires.
+        ctx.guild_channels = vec![json!({"id": "56", "name": "voice", "type": 2})];
+        let channel = command(&mut wider, &ctx, "GET_CHANNEL", json!({"channel_id": "56"}));
+        assert_eq!(
+            post_of(&channel)[1]["data"],
+            json!({"id": "56", "name": "voice", "type": 2, "guild_id": "44", "voice_states": [], "messages": []})
+        );
+    }
+
+    #[test]
+    fn the_bot_scope_follows_the_bot_s_membership_and_is_held_when_unknown() {
+        let bot_commands = [
+            "GET_CHANNEL",
+            "GET_CHANNELS",
+            "GET_GUILD",
+            "GET_CHANNEL_PERMISSIONS",
+            "GET_CURRENT_USER_GUILD_MEMBER",
+            "GET_GUILD_MEMBER",
+        ];
+        let refused = |bridge: &mut Bridge, ctx: &Context, cmd: &str| {
+            let out = command(
+                bridge,
+                ctx,
+                cmd,
+                json!({"channel_id": "55", "user_id": "9"}),
+            );
+            post_of(&out)[1]["data"]["code"] == 4006
+        };
+        // Only `identify`: every one of these is refused when the bot is known not to be in the guild.
+        let (mut bridge, mut ctx) = shaken();
+        bridge.answer("AUTHENTICATE", "a", Ok(json!({"scopes": ["identify"]})));
+        ctx.bot_member = Some(false);
+        for cmd in bot_commands {
+            assert!(refused(&mut bridge, &ctx, cmd), "{cmd} should be refused");
+        }
+        // A bot in the guild grants them, before AUTHENTICATE too, as the official handshake does.
+        ctx.bot_member = Some(true);
+        let (mut fresh, _) = shaken();
+        for cmd in bot_commands {
+            assert!(!refused(&mut bridge, &ctx, cmd), "{cmd} should be allowed");
+            assert!(!refused(&mut fresh, &ctx, cmd), "{cmd} should be allowed");
+        }
+        // When the membership cannot be told, nothing the official client might allow is refused.
+        ctx.bot_member = None;
+        for cmd in bot_commands {
+            assert!(!refused(&mut bridge, &ctx, cmd), "{cmd} should be allowed");
+        }
+        // Commands that never take `bot` are unaffected.
+        let (mut fresh, _) = shaken();
+        assert!(refused(&mut fresh, &ctx, "GET_RELATIONSHIPS"));
+        assert!(refused(&mut fresh, &ctx, "USER_SETTINGS_GET_LOCALE"));
+    }
+
+    #[test]
+    fn a_second_authenticate_is_an_invalid_command() {
+        let (mut bridge, ctx) = shaken();
+        bridge.answer("AUTHENTICATE", "a", Ok(json!({"scopes": ["identify"]})));
+        let out = command(
+            &mut bridge,
+            &ctx,
+            "AUTHENTICATE",
+            json!({"access_token": "t"}),
+        );
+        assert_eq!(post_of(&out)[1]["data"]["code"], 4002);
+        assert_eq!(post_of(&out)[1]["data"]["message"], "Already authenticated");
+    }
+
+    #[test]
+    fn the_layout_mode_follows_the_picture_in_picture_window() {
+        let (mut bridge, ctx) = shaken();
+        let out = command_evt(
+            &mut bridge,
+            &ctx,
+            "SUBSCRIBE",
+            "ACTIVITY_LAYOUT_MODE_UPDATE",
+        );
+        let Action::Post(pushed) = &out[1] else {
+            panic!()
+        };
+        assert_eq!(pushed[1]["data"], json!({"layout_mode": 0}));
+        let out = bridge.set_pip(true);
+        assert_eq!(out.len(), 1);
+        let Action::Post(pushed) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(pushed[1]["evt"], "ACTIVITY_LAYOUT_MODE_UPDATE");
+        assert_eq!(pushed[1]["data"], json!({"layout_mode": 1}));
+        let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", "ACTIVITY_PIP_MODE_UPDATE");
+        let Action::Post(pushed) = &out[1] else {
+            panic!()
+        };
+        assert_eq!(pushed[1]["data"], json!({"is_pip_mode": true}));
+        // Both subscribers hear the way back.
+        assert_eq!(bridge.set_pip(false).len(), 2);
+    }
+
+    #[test]
+    fn orientation_and_thermal_state_need_authentication() {
+        let (mut bridge, ctx) = shaken();
+        for evt in ["ORIENTATION_UPDATE", "THERMAL_STATE_UPDATE"] {
+            let out = command_evt(&mut bridge, &ctx, "SUBSCRIBE", evt);
+            assert_eq!(post_of(&out)[1]["data"]["code"], 4006);
+        }
     }
 }

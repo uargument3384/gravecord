@@ -21,6 +21,107 @@ pub struct CdpHeader {
     pub value: String,
 }
 
+/// The player address (`https://www.youtube.com/embed/<id>`) for any YouTube video address: a watch, Shorts, live,
+/// `youtu.be` or embed link. A start time given as `t=` or `start=` (`90`, `90s`, `1m30s`) becomes `start=<seconds>`.
+/// An address that is already an embed address is returned as it is.
+pub fn embed_url(url: &str) -> Option<String> {
+    let parsed = split_url(url)?;
+    let (host, path, query) = parsed;
+    let host = host.to_ascii_lowercase();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let valid = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 32
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let param = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    };
+    let id = match host.as_str() {
+        "youtu.be" => segments.first().copied(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+            match segments.as_slice() {
+                ["watch"] => param("v"),
+                ["shorts" | "live" | "embed" | "v", id, ..] => Some(*id),
+                _ => None,
+            }
+        }
+        "youtube-nocookie.com" | "www.youtube-nocookie.com" => match segments.as_slice() {
+            ["embed", id, ..] => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    if !valid(id) {
+        return None;
+    }
+    let already = matches!(segments.as_slice(), ["embed", ..])
+        && matches!(host.as_str(), "www.youtube.com" | "www.youtube-nocookie.com");
+    if already {
+        return Some(url.to_owned());
+    }
+    let mut out = format!("https://www.youtube.com/embed/{id}");
+    if let Some(start) = param("start")
+        .and_then(parse_start)
+        .or_else(|| param("t").and_then(parse_start))
+        .filter(|seconds| *seconds > 0)
+    {
+        out.push_str(&format!("?start={start}"));
+    }
+    Some(out)
+}
+
+/// A `t=` value in seconds: `90`, `90s`, `1m30s`, `1h2m3s`.
+fn parse_start(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let mut total = 0u64;
+    let mut number = String::new();
+    for c in value.chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        let n: u64 = number.parse().ok()?;
+        number.clear();
+        total += n * match c.to_ascii_lowercase() {
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+    }
+    if number.is_empty() { Some(total) } else { None }
+}
+
+/// Splits `https://host/path?query#fragment` into host, path and query. Only http(s) with no credentials or port.
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let rest = rest.split('#').next()?;
+    let (authority, tail) = match rest.find(['/', '?']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains(['@', ':']) {
+        return None;
+    }
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (tail, ""),
+    };
+    Some((authority, path, query))
+}
+
 const AD_FIELDS: [&str; 3] = ["adPlacements", "playerAds", "adSlots"];
 
 /// Removes `adPlacements`, `playerAds`, and `adSlots` from a YouTube `/youtubei/v1/player` JSON payload.
@@ -299,6 +400,66 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn embed_url_maps_every_youtube_form() {
+        let id = "dQw4w9WgXcQ";
+        let want = format!("https://www.youtube.com/embed/{id}");
+        for url in [
+            format!("https://www.youtube.com/watch?v={id}"),
+            format!("https://youtube.com/watch?feature=share&v={id}"),
+            format!("https://m.youtube.com/watch?v={id}&list=x"),
+            format!("https://music.youtube.com/watch?v={id}"),
+            format!("https://www.youtube.com/shorts/{id}"),
+            format!("https://www.youtube.com/shorts/{id}?feature=share"),
+            format!("https://www.youtube.com/live/{id}"),
+            format!("https://youtu.be/{id}"),
+            format!("https://youtu.be/{id}?si=abc"),
+        ] {
+            assert_eq!(embed_url(&url).as_deref(), Some(want.as_str()), "{url}");
+        }
+        let nocookie = format!("https://www.youtube-nocookie.com/embed/{id}");
+        assert_eq!(embed_url(&nocookie).as_deref(), Some(nocookie.as_str()));
+        let kept = format!("https://www.youtube.com/embed/{id}?feature=oembed");
+        assert_eq!(embed_url(&kept).as_deref(), Some(kept.as_str()));
+    }
+
+    #[test]
+    fn embed_url_carries_the_start_time() {
+        let base = "https://www.youtube.com/embed/dQw4w9WgXcQ";
+        for (url, start) in [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90", "90"),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90s", "90"),
+            ("https://youtu.be/dQw4w9WgXcQ?t=1m30s", "90"),
+            ("https://youtu.be/dQw4w9WgXcQ?t=1h2m3s", "3723"),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&start=42", "42"),
+            ("https://www.youtube.com/shorts/dQw4w9WgXcQ?t=5#x", "5"),
+        ] {
+            assert_eq!(embed_url(url), Some(format!("{base}?start={start}")), "{url}");
+        }
+        assert_eq!(
+            embed_url("https://youtu.be/dQw4w9WgXcQ?t=0").as_deref(),
+            Some(base)
+        );
+        assert_eq!(embed_url("https://youtu.be/dQw4w9WgXcQ?t=zz").as_deref(), Some(base));
+    }
+
+    #[test]
+    fn embed_url_refuses_other_addresses() {
+        for url in [
+            "https://www.youtube.com/",
+            "https://www.youtube.com/watch",
+            "https://www.youtube.com/channel/UC123",
+            "https://www.youtube.com/shorts/",
+            "https://evil.example/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com.evil.example/shorts/dQw4w9WgXcQ",
+            "https://user@www.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://www.youtube.com/shorts/a%2Fb",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(embed_url(url), None, "{url}");
+        }
     }
 
     #[test]
