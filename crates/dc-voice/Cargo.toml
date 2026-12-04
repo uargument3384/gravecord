@@ -54,3 +54,8 @@ openmls_rust_crypto = "=0.5.1"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# PulseAudio's client (PipeWire's pulse server too): the real devices by their names, where ALSA lists "default"
+# and "pipewire".
+cpal = { workspace = true, features = ["pulseaudio"] }
