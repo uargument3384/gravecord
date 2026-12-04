@@ -393,7 +393,10 @@ impl Def {
 }
 
 pub(crate) fn def(id: &str) -> Option<&'static Def> {
-    DEFS.iter().find(|def| def.id == id)
+    static BY_ID: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static Def>> =
+        std::sync::OnceLock::new();
+    let map = BY_ID.get_or_init(|| DEFS.iter().map(|def| (def.id, def)).collect());
+    map.get(id).copied()
 }
 
 const RPC_ACTIVITY_TYPES: &[(&str, Lit)] = &[
@@ -972,11 +975,6 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "showGithubOrgs",
         "the original asks api.github.com for the organisations of a GitHub account; plugin code sends nothing, so \
          only the accounts Discord lists show",
-    ),
-    (
-        "NoPendingCount",
-        "hidePremiumOffersCount",
-        "the app's Home badge does not count unseen Nitro offers yet (`getUnacknowledgedOffers`), so there is no count to hide",
     ),
     (
         "ShowBadgesInChat",
