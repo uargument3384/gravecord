@@ -301,7 +301,7 @@ impl Root {
         let logo = category
             .hero_logo_url
             .as_deref()
-            .and_then(|url| self.shop_img(url));
+            .and_then(|url| self.shop_img_box(url, 175., 92.));
         // Module 812760: LimitedTimeBadge (<= 60 days) + View Collection (`o1ol+T`) round arrow button.
         let limited_badge = catalog_limited_time_badge_label(
             category.unpublished_at.as_deref(),

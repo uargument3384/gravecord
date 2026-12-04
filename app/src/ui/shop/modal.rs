@@ -645,7 +645,7 @@ impl Root {
             .as_ref()
             .filter(|_| !orbs_only)
             .and_then(|category| category.pdp_bg_url.clone())
-            .and_then(|url| self.shop_img(&url));
+            .and_then(|url| self.shop_img_box(&url, 640., 640.));
         let collection_info = category.map(|category| (category.sku_id, category.name));
         let wished = self.shop.wishlist.contains(&action_sku);
         let variant_purchased = product.kind == data::KIND_VARIANTS_GROUP
@@ -1267,11 +1267,11 @@ impl Root {
         );
         let mut badge_art: Vec<std::sync::Arc<gpui::Image>> = badge_urls
             .iter()
-            .filter_map(|url| self.shop_img(url))
+            .filter_map(|url| self.shop_img_box(url, 32., 32.))
             .collect();
         let orb_badge_shown = product.sku_id == data::ORB_BADGE;
         if orb_badge_shown {
-            badge_art.extend(self.shop_img(data::ORB_BADGE_PNG));
+            badge_art.extend(self.shop_img_box(data::ORB_BADGE_PNG, 32., 32.));
         }
         let frame_art: Vec<_> = if kind == data::KIND_PROFILE_FRAME {
             view.items
@@ -1289,7 +1289,7 @@ impl Root {
                 })
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|url| self.shop_img(url))
+                .filter_map(|url| self.shop_img_box(url, 302., 224.))
                 .collect()
         } else {
             Vec::new()
@@ -1764,7 +1764,7 @@ impl Root {
                 (Some(thumb), data::KIND_PROFILE_EFFECT) => thumb.clone(),
                 _ => item_static(&item.sku_id),
             };
-            let art = self.shop_img(&url);
+            let art = self.shop_img_box(&url, 48., 48.);
             let on = at == selected;
             row = row.child(
                 div()
@@ -1844,7 +1844,7 @@ impl Root {
                 user.default_avatar_index()
             ),
         };
-        self.shop_img(&url)
+        self.shop_img_box(&url, side as f32, side as f32)
     }
 
     /// The nameplate's right pane (`eB` of module 355735): a member list of five other members with the shopper's own
@@ -1959,8 +1959,10 @@ impl Root {
 
     /// The Nitro credit's right pane (`eW` of module 355735): the Nitro artwork, the wordmark and the perks.
     fn shop_nitro_perks(&mut self) -> impl IntoElement {
-        let header = self.shop_img(
+        let header = self.shop_img_box(
             "https://cdn.discordapp.com/assets/content/81644099db353c3ea7cefa334f8d298d06b768a68a349de663d2151fd01eddc7.png",
+            211.,
+            157.,
         );
         div()
             .parity("shop-nitro-perks")
@@ -1995,7 +1997,8 @@ impl Root {
 
     /// The right pane of an external product that has no mock (`externalProductProfilePreview`): its art, 350px wide.
     fn shop_external_preview(&mut self, product: &Product) -> impl IntoElement {
-        let art = data::external_art_url(&product.sku_id).and_then(|url| self.shop_img(&url));
+        let art = data::external_art_url(&product.sku_id)
+            .and_then(|url| self.shop_img_box(&url, 350., 252.));
         div()
             .w(px(350.))
             .h(px(252.))
@@ -2045,7 +2048,7 @@ impl Root {
         let working = stage == ClaimStage::Working;
         let art = match data::external_art_url(&product.sku_id) {
             Some(url) => {
-                let art = self.shop_img(&url);
+                let art = self.shop_img_box(&url, 64., 64.);
                 div()
                     .size_full()
                     .children(art.map(|art| img(art).size_full().object_fit(ObjectFit::Contain)))

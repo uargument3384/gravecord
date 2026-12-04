@@ -51,6 +51,17 @@ pub(in crate::ui) struct Listing {
     pub orb_price: Option<u64>,
     /// Module 783481: optional coupon discount percent (`discount_percent` / `coupon_discount_percent`).
     pub discount_percent: Option<u32>,
+    /// A `DISCOUNT` reward on the self purchase (`ou` of module 993046): `price` is then the discounted price.
+    pub reward_discount: Option<RewardDiscount>,
+}
+
+/// The card's sale price (`normalPrice`, `discountPercent` of module 993046 `ou`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::ui) struct RewardDiscount {
+    /// `prices[BASE][NORMAL]`, struck through before the price; `None` when the answer lists none.
+    pub normal: Option<String>,
+    /// The reward's `amount`, the percent off.
+    pub percent: u32,
 }
 
 /// Surface that opened the coupon flow (module 783481 & 787844).
@@ -399,6 +410,52 @@ fn listing_orb_price(listing: &Value, pricing: &Value) -> Option<u64> {
         .and_then(|price| price["amount"].as_u64())
 }
 
+/// `SELF_PURCHASE` (`QK` of module 288106), `BASE` (`FBC` of module 652215) and `NORMAL` (`v8` of module 288106)
+/// as the keys of the pricing maps, and the `DISCOUNT` reward type (`Ns`).
+const SELF_PURCHASE: &str = "0";
+const BASE_PRICES: &str = "0";
+const NORMAL_PRICE: &str = "0";
+const REWARD_DISCOUNT: i64 = 1;
+
+/// Module 993046 `ou`: the first `DISCOUNT` reward of the sku with an amount, over a user price, and the normal
+/// price of the self purchase it was taken off.
+fn listing_reward_discount(listing: &Value, pricing: &Value) -> Option<RewardDiscount> {
+    let id = listing["sku"]["id"].as_str()?;
+    let entry = &pricing["sku_price_map"][id];
+    let percent = entry["reward_result_ids"]
+        .as_array()?
+        .iter()
+        .filter_map(|rid| rid.as_str())
+        .map(|rid| &pricing["reward_result_id_map"][rid][SELF_PURCHASE])
+        .find(|reward| {
+            reward["type"].as_i64() == Some(REWARD_DISCOUNT)
+                && reward["amount"].as_i64().is_some_and(|amount| amount > 0)
+        })?["amount"]
+        .as_i64()?;
+    let result =
+        &pricing["pricing_result_id_map"][entry["pricing_result_id"].as_str()?][SELF_PURCHASE];
+    let fiat = |prices: &Value| {
+        prices.as_array().and_then(|prices| {
+            prices
+                .iter()
+                .find(|price| price["currency"].as_str() != Some("discord_orb"))
+                .and_then(|price| {
+                    Some(format_price(
+                        price["amount"].as_i64()?,
+                        price["currency"].as_str()?,
+                        price["exponent"].as_u64()? as u32,
+                    ))
+                })
+        })
+    };
+    // `discountedPrice` is the user price: without one there is no sale to show.
+    fiat(&result["user_price"])?;
+    Some(RewardDiscount {
+        normal: fiat(&result["prices"][BASE_PRICES][NORMAL_PRICE]),
+        percent: percent as u32,
+    })
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -461,6 +518,7 @@ pub(super) fn parse_storefront(body: &Value) -> Option<Storefront> {
                         .as_u64()
                         .or_else(|| sku["discount_percent"].as_u64())
                         .map(|n| n as u32),
+                    reward_discount: listing_reward_discount(listing, &body["storefront_pricing"]),
                 },
             ))
         })
@@ -528,7 +586,7 @@ pub(super) fn grid_columns(width: f32) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Variant {
+pub(super) enum Variant {
     Small,
     FullWidth,
 }
@@ -1033,6 +1091,38 @@ impl Root {
         )
     }
 
+    /// A card of the game promotion banner (`bannerCard_YuplL1`, module 869099 at its default `cardSmall_RGwqSL`
+    /// height), in view as soon as the banner is; the empty card frame until the storefront answered.
+    pub(super) fn shop_banner_card(
+        &mut self,
+        app: &str,
+        sku: &str,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.shop.storefronts.get(app).cloned() {
+            Some(store) if store.listings.contains_key(sku) => self.game_shop_card(
+                &store,
+                sku,
+                Variant::Small,
+                width,
+                SMALL_HEIGHT,
+                0.,
+                0.,
+                f32::MAX,
+                cx,
+            ),
+            _ => div()
+                .w(px(width))
+                .h(px(SMALL_HEIGHT))
+                .rounded(px(8.))
+                .border(px(BORDER))
+                .border_color(color("--border-subtle"))
+                .bg(color("--background-base-low"))
+                .into_any_element(),
+        }
+    }
+
     /// `card_RGwqSL`: the picture over its blurred background, a gradient, the item label, the name with its icon and
     /// the price, and the wishlist heart in the corner. A card still outside the view shows the placeholder.
     #[allow(clippy::too_many_arguments)]
@@ -1220,9 +1310,41 @@ impl Root {
                         .justify_between()
                         .gap(px(8.))
                         .child(
-                            text(14., 20., 600., "--white")
-                                .truncate()
-                                .child(listing.price.clone().unwrap_or_default()),
+                            match listing
+                                .reward_discount
+                                .as_ref()
+                                .filter(|_| listing.orb_price.is_none())
+                            {
+                                // `priceContainer_RGwqSL`: the normal price struck through (`body-md/medium`,
+                                // `text-muted`), the sale price (`body-md/semibold`) and the percent off in
+                                // `text-feedback-positive`, 4px apart.
+                                Some(sale) => div()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .children(sale.normal.clone().map(|normal| {
+                                        text(16., 20., 500., "--text-muted")
+                                            .truncate()
+                                            .line_through()
+                                            .child(normal)
+                                    }))
+                                    .child(
+                                        text(16., 20., 600., "--text-overlay-light")
+                                            .truncate()
+                                            .child(listing.price.clone().unwrap_or_default()),
+                                    )
+                                    .child(
+                                        text(16., 20., 600., "--text-feedback-positive")
+                                            .flex_none()
+                                            .child(format!("(-{}%)", sale.percent)),
+                                    )
+                                    .into_any_element(),
+                                None => text(14., 20., 600., "--white")
+                                    .truncate()
+                                    .child(listing.price.clone().unwrap_or_default())
+                                    .into_any_element(),
+                            },
                         )
                         .children(listing.orb_price.map(|orb_price| {
                             self.game_shop_orb_coupon_cta(
@@ -1850,6 +1972,26 @@ impl Root {
         )
     }
 
+    pub(in crate::ui) fn game_shop_popover_active(&self) -> bool {
+        let Some(pop) = self.shop.game_shop_popover.as_ref() else {
+            return false;
+        };
+        !(self.guild.is_some_and(|g| g != pop.guild_id)
+            || self.member_view.is_some()
+            || self.join_request_modal.is_some()
+            || self.template_accept.is_some()
+            || self.shop_checkout_review_modal.is_some()
+            || self.shop.open)
+    }
+
+    pub(in crate::ui) fn prune_game_shop_popover(&mut self) {
+        if let Some(pop) = self.shop.game_shop_popover.as_ref()
+            && (self.guild.is_none_or(|g| g != pop.guild_id) || self.shop.open)
+        {
+            self.shop.game_shop_popover = None;
+        }
+    }
+
     /// Module 849134 (`SocialLayerStorefrontPopover`): floating purple-gradient coachmark anchored
     /// to the guild sidebar's `"Game Shop"` row (`size="lg"`, `gradientColor="purple"`, `NEW` badge,
     /// `6/4` graphic preview `ulQB+t`, and `"Check it out"` `RzWDqY` CTA).
@@ -1858,13 +2000,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pop = self.shop.game_shop_popover.as_ref()?;
-        if self.guild.is_some_and(|g| g != pop.guild_id)
-            || self.member_view.is_some()
-            || self.join_request_modal.is_some()
-            || self.template_accept.is_some()
-            || self.shop_checkout_review_modal.is_some()
-            || self.shop.open
-        {
+        if !self.game_shop_popover_active() {
             return None;
         }
         let app_id = pop.app_id.clone();
@@ -2159,6 +2295,38 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_discount_reward_strikes_the_normal_price() {
+        let listing = json!({ "sku": { "id": "1" } });
+        let pricing = json!({
+            "sku_price_map": { "1": { "pricing_result_id": "p", "reward_result_ids": ["a", "b"] } },
+            "pricing_result_id_map": { "p": { "0": {
+                "user_price": [
+                    { "currency": "discord_orb", "amount": 900, "exponent": 0 },
+                    { "currency": "usd", "amount": 799, "exponent": 2 }
+                ],
+                "prices": { "0": { "0": [{ "currency": "usd", "amount": 999, "exponent": 2 }] } }
+            } } },
+            "reward_result_id_map": {
+                "a": { "0": { "type": 3, "amount": 50 } },
+                "b": { "0": { "type": 1, "amount": 20 } }
+            }
+        });
+        assert_eq!(
+            listing_reward_discount(&listing, &pricing),
+            Some(RewardDiscount {
+                normal: Some("$9.99".to_owned()),
+                percent: 20
+            })
+        );
+        let mut no_reward = pricing.clone();
+        no_reward["reward_result_id_map"]["b"]["0"]["amount"] = json!(0);
+        assert_eq!(listing_reward_discount(&listing, &no_reward), None);
+        let mut no_user_price = pricing;
+        no_user_price["pricing_result_id_map"]["p"]["0"]["user_price"] = json!([]);
+        assert_eq!(listing_reward_discount(&listing, &no_user_price), None);
+    }
 
     #[test]
     fn the_storefront_is_read_from_the_application_route() {

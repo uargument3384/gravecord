@@ -723,7 +723,7 @@ pub enum Block {
         banner: Option<String>,
         logo: Option<String>,
     },
-    /// Social Layer / Game Promotion banner block (`type == 9`, module 504262 `In Game Items`).
+    /// Social Layer / Game Promotion banner block (`type == 9`, `SOCIAL_LAYER_STOREFRONT_PROMOTIONAL_BANNER`).
     SocialLayerPromoBanner {
         application_id: String,
         header_text: String,
@@ -732,7 +732,8 @@ pub enum Block {
         gradient_angle: Option<f32>,
         sku_ids: Vec<String>,
         end_time: Option<String>,
-        cta_type: i64,
+        /// `ctaType`: `"storefront"` (the default), `"nitro"` or `"none"`.
+        cta_type: String,
         logo_url: Option<String>,
         terms_url: Option<String>,
         background_image_url: Option<String>,
@@ -858,7 +859,10 @@ fn parse_block(block: &serde_json::Value) -> Option<Block> {
             gradient_angle: block["gradient_angle"].as_f64().map(|v| v as f32),
             sku_ids: ids(&block["sku_ids"]),
             end_time: string(block, "end_time"),
-            cta_type: block["cta_type"].as_i64().unwrap_or(0),
+            cta_type: block["cta_type"]
+                .as_str()
+                .unwrap_or("storefront")
+                .to_owned(),
             logo_url: string(block, "logo_url"),
             terms_url: string(block, "terms_url"),
             background_image_url: string(block, "background_image_url"),
@@ -1043,6 +1047,8 @@ pub struct Filters {
     pub orbs_eligible: bool,
     /// The "Collabs" checkbox (`thirdPartyOnly`): sends `is_first_party=false`.
     pub collabs: bool,
+    /// The "Offer Eligible" page (`offerEligible`): sends `promotion_filter=true`.
+    pub offer_eligible: bool,
     /// Colour enum names such as `COLLECTIBLES_COLOR_PURPLE`.
     pub colors: Vec<String>,
     /// Theme enum names such as `COLLECTIBLES_THEME_ANIME`.
@@ -1100,6 +1106,9 @@ pub fn search_route(filters: &Filters, sort: Sort, offset: u32, limit: u32) -> S
     }
     if filters.collabs {
         query.push("is_first_party=false".to_owned());
+    }
+    if filters.offer_eligible {
+        query.push("promotion_filter=true".to_owned());
     }
     query.push(format!("offset={offset}"));
     query.push(format!("limit={limit}"));
@@ -1881,6 +1890,7 @@ pub(crate) fn sku_purchase_preview_route(
     if let Some(curr) = currency.filter(|c| !c.is_empty()) {
         route.push_str(&format!("&currency={}", curr.to_ascii_lowercase()));
     }
+    route.push_str("&apply_wallet_balance=false");
     route
 }
 
@@ -1892,6 +1902,24 @@ pub(crate) struct OtpInvoicePreview {
     pub currency: String,
     pub tax_inclusive: bool,
     pub available_currencies: Vec<String>,
+    pub item_base_amount: Option<i64>,
+    pub discount: Option<(String, i64)>,
+}
+
+impl OtpInvoicePreview {
+    /// Subtotal shown in Order Summary (matches modules `516106` and `319820` on tax-inclusive
+    /// and discounted OTP previews).
+    pub(crate) fn display_subtotal(&self) -> i64 {
+        if self.discount.is_some() {
+            self.item_base_amount.unwrap_or(self.subtotal)
+        } else if self.tax_inclusive {
+            self.total
+        } else if self.subtotal > 0 || self.total == 0 {
+            self.subtotal
+        } else {
+            (self.total - self.tax).max(0)
+        }
+    }
 }
 
 pub(crate) fn parse_otp_invoice_preview(body: &serde_json::Value) -> Option<OtpInvoicePreview> {
@@ -1900,7 +1928,10 @@ pub(crate) fn parse_otp_invoice_preview(body: &serde_json::Value) -> Option<OtpI
         .is_some_and(serde_json::Value::is_object)
     {
         &body["invoice_preview"]
-    } else if body.get("currency").is_some() || body.get("total").is_some() {
+    } else if body.get("currency").is_some()
+        || body.get("amount").is_some()
+        || body.get("total").is_some()
+    {
         body
     } else {
         return None;
@@ -1911,10 +1942,15 @@ pub(crate) fn parse_otp_invoice_preview(body: &serde_json::Value) -> Option<OtpI
         .to_ascii_lowercase();
     let subtotal = preview["subtotal"].as_i64().unwrap_or(0);
     let tax = preview["tax"].as_i64().unwrap_or(0);
-    let total = preview["total"].as_i64().unwrap_or(subtotal + tax);
+    let total = preview["amount"]
+        .as_i64()
+        .or_else(|| preview["total"].as_i64())
+        .unwrap_or(subtotal + tax);
     let tax_inclusive = preview["tax_inclusive"].as_bool().unwrap_or(false);
-    let available_currencies = body["available_currencies"]
+    let available_currencies = preview["checkout_context"]["allowed_currencies"]
         .as_array()
+        .or_else(|| body["checkout_context"]["allowed_currencies"].as_array())
+        .or_else(|| body["available_currencies"].as_array())
         .or_else(|| preview["available_currencies"].as_array())
         .map(|items| {
             items
@@ -1925,6 +1961,32 @@ pub(crate) fn parse_otp_invoice_preview(body: &serde_json::Value) -> Option<OtpI
         })
         .filter(|list| !list.is_empty())
         .unwrap_or_else(|| vec![currency.clone()]);
+    let first_item = preview["invoice_items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .or_else(|| {
+            body["invoice_items"]
+                .as_array()
+                .and_then(|items| items.first())
+        });
+    let item_base_amount = first_item.and_then(|item| {
+        item["unit_price"]["amount"]
+            .as_i64()
+            .or_else(|| item["amount"].as_i64())
+    });
+    let discount = first_item
+        .and_then(|item| item["discounts"].as_array())
+        .and_then(|discounts| {
+            discounts.iter().find_map(|d| {
+                let amount = d["amount"].as_i64().filter(|&a| a != 0)?;
+                let description = d["description"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Discount")
+                    .to_owned();
+                Some((description, amount.abs()))
+            })
+        });
     Some(OtpInvoicePreview {
         subtotal,
         tax,
@@ -1932,6 +1994,8 @@ pub(crate) fn parse_otp_invoice_preview(body: &serde_json::Value) -> Option<OtpI
         currency,
         tax_inclusive,
         available_currencies,
+        item_base_amount,
+        discount,
     })
 }
 
@@ -2036,25 +2100,70 @@ pub(crate) enum PurchaseError {
     Message(String),
 }
 
+fn extract_first_error(value: &serde_json::Value) -> Option<String> {
+    if let Some(arr) = value.get("_errors").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(msg) = item["message"].as_str().filter(|s| !s.is_empty()) {
+                return Some(msg.to_owned());
+            }
+        }
+    }
+    if let Some(map) = value.as_object() {
+        for (k, v) in map {
+            if k == "_errors" {
+                continue;
+            }
+            if let Some(msg) = extract_first_error(v) {
+                return Some(msg);
+            }
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        for item in arr {
+            if let Some(msg) = extract_first_error(item) {
+                return Some(msg);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_purchase_error(status: u16, body: &serde_json::Value) -> PurchaseError {
     let code = body["code"].as_u64().unwrap_or(0);
-    if code == 100027 {
+    if code == 100056 {
         return PurchaseError::EmailVerificationRequired;
     }
-    let redirect_url = body["redirect_url"]
+    let redirect_url = body["adyen_redirect_url"]
         .as_str()
+        .or_else(|| body["redirect_url"].as_str())
         .or_else(|| body["payment_gateway_url"].as_str())
         .or_else(|| body["confirmation_url"].as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if code == 100029 || (body.get("payment_id").is_some() && redirect_url.is_some()) {
+    if code == 100029 || code == 100047 || (body.get("payment_id").is_some() && redirect_url.is_some())
+    {
         return PurchaseError::RequiresAuthentication { redirect_url };
     }
-    let msg = body["message"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("Purchase failed (HTTP {status})."));
+    if status == 400 && body.get("captcha_key").is_some() {
+        let invalid = body["captcha_key"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("invalid-response")));
+        let msg = if invalid {
+            dc_intl::t("3s/vDN").to_owned()
+        } else {
+            "CAPTCHA verification is required. Please try again.".to_owned()
+        };
+        return PurchaseError::Message(msg);
+    }
+    let top_msg = body["message"].as_str().filter(|s| !s.is_empty());
+    let nested = extract_first_error(&body["errors"]);
+    let msg = if top_msg == Some("Invalid Form Body") {
+        nested.or_else(|| top_msg.map(str::to_owned))
+    } else {
+        top_msg.map(str::to_owned).or(nested)
+    }
+    .or_else(|| crate::ui::rest_captcha::extract_flat_field_error(body))
+    .unwrap_or_else(|| format!("Purchase failed (HTTP {status})."));
     PurchaseError::Message(msg)
 }
 
@@ -2257,11 +2366,17 @@ mod tests {
             themes: vec!["COLLECTIBLES_THEME_ANIME".to_owned()],
             collabs: true,
             search: "dead pool".to_owned(),
+            offer_eligible: false,
         };
         assert_eq!(
             search_route(&filters, Sort::PriceLow, 0, 24),
             "/shop/search?item_types=AVATAR_DECORATION&item_types=NAMEPLATE&colors=COLLECTIBLES_COLOR_PURPLE&themes=COLLECTIBLES_THEME_ANIME&orbs_eligible=true&is_first_party=false&offset=0&limit=24&sort_type=price&sort_direction=asc&search=dead%20pool&published_collections_only=true"
         );
+        let offers = Filters {
+            offer_eligible: true,
+            ..Filters::default()
+        };
+        assert!(search_route(&offers, Sort::PriceLow, 0, 24).contains("promotion_filter=true"));
         assert!(!filters.is_empty());
         assert!(Filters::default().is_empty());
     }
@@ -2913,7 +3028,7 @@ mod tests {
         );
         assert_eq!(
             sku_purchase_preview_route("123", true, Some("ps1"), Some("USD")),
-            "/store/skus/123/purchase?gift=true&payment_source_id=ps1&currency=usd"
+            "/store/skus/123/purchase?gift=true&payment_source_id=ps1&currency=usd&apply_wallet_balance=false"
         );
         let preview = parse_otp_invoice_preview(&json!({
             "invoice_preview": {
@@ -3034,8 +3149,12 @@ mod tests {
             json!({ "purchase_token": "pt_1" })
         );
         assert_eq!(
-            parse_purchase_error(400, &json!({ "code": 100027 })),
+            parse_purchase_error(400, &json!({ "code": 100056 })),
             PurchaseError::EmailVerificationRequired
+        );
+        assert_eq!(
+            parse_purchase_error(400, &json!({ "code": 100027, "message": "Negative invoice amount" })),
+            PurchaseError::Message("Negative invoice amount".to_owned())
         );
         assert_eq!(
             parse_purchase_error(
@@ -3047,8 +3166,107 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_purchase_error(
+                400,
+                &json!({ "code": 100047, "adyen_redirect_url": "https://adyen.test/3ds" })
+            ),
+            PurchaseError::RequiresAuthentication {
+                redirect_url: Some("https://adyen.test/3ds".to_owned()),
+            }
+        );
+        assert_eq!(
             parse_purchase_error(402, &json!({ "message": "Card declined" })),
             PurchaseError::Message("Card declined".to_owned())
+        );
+    }
+
+    #[test]
+    fn otp_preview_uses_amount_tax_inclusive_subtotal_and_allowed_currencies() {
+        let try_preview = parse_otp_invoice_preview(&json!({
+            "amount": 5299,
+            "subtotal": 4239,
+            "tax": 0,
+            "tax_inclusive": true,
+            "currency": "try",
+            "checkout_context": {
+                "allowed_currencies": ["try", "usd"]
+            }
+        }))
+        .expect("tax-inclusive otp preview");
+        assert_eq!(try_preview.total, 5299);
+        assert_eq!(try_preview.display_subtotal(), 5299);
+        assert_eq!(try_preview.available_currencies, vec!["try", "usd"]);
+
+        let promo_preview = parse_otp_invoice_preview(&json!({
+            "amount": 4239,
+            "subtotal": 4239,
+            "tax": 0,
+            "tax_inclusive": true,
+            "currency": "try",
+            "invoice_items": [{
+                "unit_price": { "amount": 5299, "currency": "try" },
+                "discounts": [{ "description": "Promo", "amount": 1060 }]
+            }]
+        }))
+        .expect("discounted otp preview");
+        assert_eq!(promo_preview.total, 4239);
+        assert_eq!(promo_preview.display_subtotal(), 5299);
+        assert_eq!(promo_preview.discount, Some(("Promo".to_owned(), 1060)));
+
+        let body_no_country = sku_purchase_body(&SkuPurchaseParams {
+            gift: false,
+            payment_source_id: "ps_1",
+            expected_amount: 5299,
+            expected_currency: "try",
+            purchase_token: "pt_1",
+            load_id: "ld_1",
+            country_code: None,
+            gift_info: None,
+        });
+        assert!(body_no_country.get("country_code").is_none());
+    }
+
+    #[test]
+    fn parse_purchase_error_handles_flat_field_arrays_invalid_form_body_and_captcha() {
+        assert_eq!(
+            parse_purchase_error(
+                400,
+                &json!({ "expected_amount": ["Expected amount does not match."] })
+            ),
+            PurchaseError::Message("Expected amount does not match.".to_owned())
+        );
+        assert_eq!(
+            parse_purchase_error(400, &json!({ "payment_source_id": ["invalid"] })),
+            PurchaseError::Message("payment_source_id: invalid".to_owned())
+        );
+        assert_eq!(
+            parse_purchase_error(
+                400,
+                &json!({
+                    "code": 50035,
+                    "message": "Invalid Form Body",
+                    "errors": {
+                        "expected_amount": {
+                            "_errors": [{ "code": "NUMBER_TYPE_MIN", "message": "Must be at least 1." }]
+                        }
+                    }
+                })
+            ),
+            PurchaseError::Message("Must be at least 1.".to_owned())
+        );
+        assert_eq!(
+            parse_purchase_error(
+                400,
+                &json!({ "captcha_key": ["captcha-required"], "captcha_sitekey": "sitekey-1" })
+            ),
+            PurchaseError::Message("CAPTCHA verification is required. Please try again.".to_owned())
+        );
+        assert_eq!(
+            parse_purchase_error(
+                400,
+                &json!({ "captcha_key": ["invalid-response"], "captcha_sitekey": "sitekey-1" })
+            ),
+            PurchaseError::Message(dc_intl::t("3s/vDN").to_owned())
         );
     }
 }

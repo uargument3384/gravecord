@@ -131,22 +131,27 @@ impl Root {
                     *gradient_angle,
                     sku_ids,
                     end_time.as_deref(),
-                    *cta_type,
+                    cta_type,
                     logo_url.as_deref(),
                     terms_url.as_deref(),
                     background_image_url.as_deref(),
                     section,
+                    window,
                     cx,
                 ),
             };
             if let Some(element) = element {
-                page = page.child(block_container(index == 0, element));
+                // The promotion banner sits in no `blockContainer`: only its own `centeredSection_YuplL1`, 32px at the
+                // sides and nothing above or below.
+                let bare = matches!(block, Block::SocialLayerPromoBanner { .. });
+                page = page.child(block_container(index == 0 || bare, element));
             }
         }
         if self.shop.feed_visible >= super::FEED_MAX {
             page = page.child(self.shop_end_of_feed(cx));
         }
         self.shop_grow_feed(window);
+        self.shop_log_progress(true);
         page.into_any_element()
     }
 
@@ -185,11 +190,10 @@ impl Root {
         }
     }
 
-    /// Collectibles Shop Game Promotion Banner (`type == 9`, module 504262 `"In Game Items"`):
-    /// fetches the application's storefront (`GET /partner-sdk/applications/{app}/application-storefront`),
-    /// renders the promo banner with gradient/background, 32px logo, header/subheader, Game Shop (`apFNLU`)
-    /// or Get Nitro (`pj0XBN`) CTA, optional countdown pill, `"Terms Apply."` (`mYS7uY`), 1/2/3+ SKU cards
-    /// (`aria_label("kocF+6")`), and `"© 2026 MARVEL"` legal footer for Marvel Rivals (`1346069614634864772`).
+    /// The game promotion banner (`type == 9`, module 873297 under module 700444): the storefront is read for its
+    /// cards; the copy (logo, header, subheader) and the meta row (the "Go to <game> Shop" or Get Nitro button, the
+    /// time-left pill, "Terms Apply.") beside one card or above two in a grid or more in a sideways row, over the
+    /// banner's background picture and gradient, in the dark theme (`theme: DARK`).
     #[allow(clippy::too_many_arguments)]
     fn shop_social_layer_promo_banner(
         &mut self,
@@ -200,11 +204,12 @@ impl Root {
         gradient_angle: Option<f32>,
         sku_ids: &[String],
         end_time: Option<&str>,
-        cta_type: i64,
+        cta_type: &str,
         logo_url: Option<&str>,
         terms_url: Option<&str>,
         background_image_url: Option<&str>,
         section: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !application_id.is_empty() {
@@ -212,277 +217,384 @@ impl Root {
             let route = super::game_shop::storefront_route(application_id);
             self.shop_request(&key, route);
         }
-        let app_id = application_id.to_owned();
-        let storefront = self.shop.storefronts.get(application_id).cloned();
-        let bg_img = background_image_url.and_then(|u| self.shop_img(u));
-        let logo_img = logo_url.and_then(|u| self.shop_img(u));
-        let parsed_grad = (gradient_colors.len() >= 2)
-            .then(|| {
-                let parse_hex = |s: &str| -> Option<gpui::Rgba> {
-                    let h = s.trim().trim_start_matches('#');
-                    let v = u32::from_str_radix(h, 16).ok()?;
-                    Some(if h.len() == 6 {
-                        gpui::rgba((v << 8) | 0xff)
-                    } else {
-                        gpui::rgba(v)
-                    })
-                };
-                let first = parse_hex(&gradient_colors[0])?;
-                let last = parse_hex(gradient_colors.last()?)?;
-                Some(linear_gradient(
-                    gradient_angle.unwrap_or(135.),
-                    linear_color_stop(first, 0.),
-                    linear_color_stop(last, 1.),
-                ))
-            })
-            .flatten();
-        let countdown = end_time.and_then(|ts| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_secs() as i64;
-            let days = data::days_left(ts, now)?;
-            Some(if days > 1 {
-                dc_intl::t!("Io7ozn", days = days).to_string()
-            } else {
-                dc_intl::tr("Last day to buy").to_owned()
-            })
-        });
-        let cta_label = if cta_type == 1 {
-            dc_intl::t("pj0XBN")
-        } else {
-            dc_intl::t("apFNLU")
+        let dark = |name: &str| gpui::rgba(dc_tokens::Theme::Dark.color(name));
+        let store = self.shop.storefronts.get(application_id).cloned();
+        // `resolvedSkuIds`: the listed skus the storefront carries; four placeholders while it loads.
+        let skus: Vec<String> = match &store {
+            Some(store) => sku_ids
+                .iter()
+                .filter(|sku| store.listings.contains_key(*sku))
+                .cloned()
+                .collect(),
+            None if sku_ids.is_empty() => (0..4).map(|i| format!("loading-{i}")).collect(),
+            None => sku_ids.to_vec(),
         };
-        let terms_href = terms_url.map(str::to_owned);
-        let cards: Vec<AnyElement> = sku_ids
-            .iter()
-            .take(4)
-            .enumerate()
-            .map(|(i, sku)| {
-                let listing = storefront.as_ref().and_then(|sf| sf.listings.get(sku));
-                let title = listing
-                    .map(|l| l.name.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| dc_intl::t("kocF+6").to_owned());
-                let price = listing.and_then(|l| l.price.clone());
-                let art = listing
-                    .and_then(|l| l.card_image.as_deref())
-                    .map(|asset| super::game_shop::asset_url(application_id, asset, 512))
-                    .and_then(|u| self.shop_img(&u));
-                let open_app = app_id.clone();
-                div()
-                    .id(SharedString::from(format!("shop-sl-promo-sku-{i}-{sku}")))
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(164.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .hover(|s| s.border_color(color("--border-normal")))
-                    .bg(color("--background-base-lower"))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !open_app.is_empty() {
-                            this.shop_open_game_shop(&open_app, 0, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .bg(color("--background-base-lowest"))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .overflow_hidden()
-                            .child(match art {
-                                Some(image) => img(image)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element(),
-                                None => {
-                                    icon("storefront_store", 28., "--icon-muted").into_any_element()
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                text(13., 18., 600., "--text-strong")
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .when_some(price, |row, p| {
-                                row.child(text(12., 16., 600., "--text-muted").child(p))
-                            }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        if skus.is_empty() {
+            return None;
+        }
+        let single = skus.len() == 1;
+        let border = if single { 1. } else { 2. };
+        // `container_YuplL1`: 24px padding inside the border; the content box is the container queries' width.
+        let inner = (section - 2. * border - 48.).max(0.);
+        let stacked = single && inner <= 850.;
 
-        let is_marvel = application_id == "1346069614634864772";
-        let cta_app = app_id.clone();
-        let banner = div()
-            .id(SharedString::from(format!(
-                "shop-sl-promo-{application_id}"
-            )))
-            .relative()
-            .w(px(section))
-            .rounded(px(16.))
-            .border_2()
-            .border_color(color("--border-normal"))
-            .bg(color("--background-base-lowest"))
-            .overflow_hidden()
-            .when_some(parsed_grad, |d, grad| d.bg(grad))
-            .when_some(bg_img, |d, image| {
-                d.child(
-                    img(image)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.35),
+        let bg_img = background_image_url.and_then(|url| self.shop_img_box(url, section, 280.));
+        let logo_img = logo_url.and_then(|url| self.shop_img_box(url, 256., 32.));
+        // `linear-gradient(${gradientAngle}deg, ${gradientColors.join(", ")})`, the colours spread evenly.
+        let stops: Vec<gpui::Rgba> = gradient_colors
+            .iter()
+            .filter_map(|c| parse_hex(c))
+            .collect();
+        // `ur` of module 421108: days, else hours, else minutes (at least one) left.
+        let time_left = end_time.and_then(|at| {
+            let end = chrono::DateTime::parse_from_rfc3339(at).ok()?.timestamp();
+            let left = end - chrono::Utc::now().timestamp();
+            if left <= 0 {
+                return None;
+            }
+            let (days, hours, minutes) = (left / 86_400, left % 86_400 / 3_600, left % 3_600 / 60);
+            Some(if days > 0 {
+                dc_intl::format("BXpdIg", &[("days", dc_intl::Arg::Num(days as f64))])
+            } else if hours > 0 {
+                dc_intl::format("PPaJSw", &[("hours", dc_intl::Arg::Num(hours as f64))])
+            } else {
+                dc_intl::format(
+                    "7Z+aIf",
+                    &[("minutes", dc_intl::Arg::Num(minutes.max(1) as f64))],
                 )
             })
+        });
+        // Module 700444: the Nitro offer while the viewer has no Nitro, else the game shop's button, named after
+        // the game once its application is known.
+        let nitro = cta_type == "nitro" && self.premium() != dc_state::premium::PremiumType::Nitro;
+        let cta = (cta_type != "none").then(|| {
+            let app = application_id.to_owned();
+            let label = if nitro {
+                dc_intl::t("pj0XBN").to_owned()
+            } else {
+                match self
+                    .shop
+                    .game_shops
+                    .iter()
+                    .find(|shop| shop.id == application_id)
+                {
+                    Some(shop) => dc_intl::format(
+                        "8OFeFD",
+                        &[(
+                            "applicationName",
+                            dc_intl::Arg::Str(shop.name.clone().into()),
+                        )],
+                    ),
+                    None => dc_intl::t("apFNLU").to_owned(),
+                }
+            };
+            // `Button size="sm"`: 30px inside a 1px border, 3px by 11px of padding, `body-sm/medium`.
+            let button = div()
+                .id(SharedString::from(format!(
+                    "shop-sl-promo-cta-{application_id}"
+                )))
+                .flex_none()
+                .h(px(32.))
+                .px(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if nitro {
+                        this.open_purchase(false, cx);
+                    } else if !app.is_empty() {
+                        this.shop_open_game_shop(&app, 0, cx);
+                    }
+                }));
+            if nitro {
+                // `variant: "expressive"` with `NitroWheelIcon`.
+                button
+                    .border_color(dark("--control-expressive-border-default"))
+                    .bg(dark("--control-expressive-background-default"))
+                    .child(icon(
+                        "nitro_wheel",
+                        16.,
+                        "--control-expressive-text-default",
+                    ))
+                    .child(text(14., 18., 500., "--control-expressive-text-default").child(label))
+            } else {
+                button
+                    .border_color(dark("--control-overlay-primary-border-default"))
+                    .bg(dark("--control-overlay-primary-background-default"))
+                    .hover(|b| {
+                        b.border_color(dark("--control-overlay-primary-border-hover"))
+                            .bg(dark("--control-overlay-primary-background-hover"))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(dark("--control-overlay-primary-text-default"))
+                            .child(label),
+                    )
+            }
+        });
+        let terms = terms_url.map(|href| {
+            let href = href.to_owned();
+            let mut copy = String::new();
+            let mut links = Vec::new();
+            let mut highlights = Vec::new();
+            for (run, tag) in
+                dc_intl::format_runs("mYS7uY", &[("helpCenterLink", href.clone().into())])
+            {
+                let start = copy.len();
+                copy.push_str(&run);
+                if tag.as_deref() == Some("$link") {
+                    links.push(start..copy.len());
+                    highlights.push((
+                        start..copy.len(),
+                        gpui::HighlightStyle {
+                            color: Some(dark("--text-link").into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            let open = cx.listener(move |this, _: &usize, _, cx| this.follow_link(&href, "", cx));
+            div()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .text_color(dark("--text-default"))
+                .child(
+                    gpui::InteractiveText::new(
+                        SharedString::from(format!("shop-sl-promo-terms-{application_id}")),
+                        gpui::StyledText::new(copy).with_highlights(highlights),
+                    )
+                    .on_click(links, move |index, window, cx| open(&index, window, cx)),
+                )
+        });
+        let meta = (cta.is_some() || time_left.is_some() || terms.is_some()).then(|| {
+            // `metaRow_YuplL1`: wrapping, 12px apart.
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .children(cta)
+                .children(time_left.map(|left| {
+                    // `timeLeft_YuplL1`.
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(dark("--border-subtle"))
+                        .bg(dark("--background-mod-subtle"))
+                        .child(icon("webhook_clock", 16., "--control-primary-text-default"))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(dark("--control-primary-text-default"))
+                                .whitespace_nowrap()
+                                .child(left),
+                        )
+                }))
+                .children(terms)
+        });
+        let overlay_text = |size: f32, line: f32, weight: f32, copy: &str| {
+            div()
+                .text_size(px(size))
+                .line_height(px(line))
+                .font_weight(FontWeight(weight))
+                .text_color(dark("--text-overlay-light"))
+                .child(copy.to_owned())
+        };
+        let has_sub = !subheader_text.is_empty();
+        // `copy_YuplL1` (24px apart) holding the logo and `promoSection_YuplL1` (16px apart).
+        let copy = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .children(logo_img.map(|image| img(image).h(px(32.)).object_fit(ObjectFit::Contain)))
             .child(
                 div()
-                    .relative()
-                    .p(px(24.))
                     .flex()
                     .flex_col()
                     .gap(px(16.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(16.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .when_some(logo_img, |col, image| {
-                                        col.child(
-                                            img(image).h(px(32.)).object_fit(ObjectFit::Contain),
-                                        )
-                                    })
-                                    .child(
-                                        text(24., 30., 700., "--text-strong")
-                                            .child(header_text.to_owned()),
-                                    )
-                                    .when(!subheader_text.is_empty(), |col| {
-                                        col.child(
-                                            text(14., 20., 400., "--text-default")
-                                                .child(subheader_text.to_owned()),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .when_some(countdown, |row, pill| {
-                                        row.child(
-                                            div()
-                                                .px(px(10.))
-                                                .py(px(5.))
-                                                .rounded(px(999.))
-                                                .bg(color("--background-surface-high"))
-                                                .border_1()
-                                                .border_color(color("--border-subtle"))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.))
-                                                .child(icon("webhook_clock", 13., "--text-strong"))
-                                                .child(
-                                                    text(12., 16., 600., "--text-strong")
-                                                        .child(pill),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "shop-sl-promo-cta-{application_id}"
-                                            )))
-                                            .h(px(38.))
-                                            .px(px(16.))
-                                            .rounded(px(8.))
-                                            .bg(color("--control-primary-background-default"))
-                                            .hover(|s| {
-                                                s.bg(color("--control-primary-background-hover"))
-                                            })
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(text(14., 18., 600., "--white").child(cta_label))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if cta_type == 1 {
-                                                    this.open_purchase(false, cx);
-                                                } else if !cta_app.is_empty() {
-                                                    this.shop_open_game_shop(&cta_app, 0, cx);
-                                                }
-                                            })),
-                                    ),
-                            ),
+                            .child(if has_sub {
+                                overlay_text(24., 32., 600., header_text)
+                            } else {
+                                overlay_text(20., 24., 500., header_text)
+                            })
+                            .when(has_sub, |copy| {
+                                copy.child(overlay_text(20., 24., 400., subheader_text))
+                            }),
                     )
-                    .when(!cards.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "shop-sl-promo-grid-{application_id}"
-                                )))
-                                .aria_label(dc_intl::t("kocF+6"))
-                                .flex()
-                                .gap(px(12.))
-                                .children(cards),
-                        )
-                    })
-                    .when(terms_href.is_some() || is_marvel, |col| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().children(terms_href.map(|href| {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "shop-sl-promo-terms-{application_id}"
-                                        )))
-                                        .cursor_pointer()
-                                        .text_size(px(12.))
-                                        .text_color(color("--text-link"))
-                                        .hover(|s| s.underline())
-                                        .child(dc_intl::t("mYS7uY"))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.open_url(&href);
-                                        }))
-                                })))
-                                .when(is_marvel, |row| {
-                                    row.child(
-                                        text(11., 14., 500., "--text-muted")
-                                            .child("\u{00a9} 2026 MARVEL"),
-                                    )
-                                }),
-                        )
-                    }),
+                    .children(meta),
             );
-        Some(centered(banner.into_any_element()))
+
+        // `cardSection_YuplL1`: one card fills the section, two share the `cardGrid_YuplL1` (auto-fit, 220px at
+        // least, 24px apart), more scroll sideways at 246px (`scrollCardItem_YuplL1`).
+        let cards_width = if single && !stacked {
+            // `singleLayout_YuplL1 > copy_YuplL1`: `flex: 0 1 478px` plus 8px of padding, 48px before the card.
+            (inner - (478. + 16.) - 48.).max(0.)
+        } else {
+            inner
+        };
+        let cards = if single {
+            let sku = skus[0].clone();
+            self.shop_banner_card(application_id, &sku, cards_width, cx)
+        } else if skus.len() == 2 {
+            let columns = (((cards_width + 24.) / (220. + 24.)).floor() as usize).clamp(1, 2);
+            let width = (cards_width - 24. * (columns - 1) as f32) / columns as f32;
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(24.))
+                .children(
+                    skus.iter()
+                        .map(|sku| {
+                            div().w(px(width)).child(self.shop_banner_card(
+                                application_id,
+                                sku,
+                                width,
+                                cx,
+                            ))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .into_any_element()
+        } else {
+            let items: Vec<AnyElement> = skus
+                .iter()
+                .map(|sku| {
+                    div()
+                        .flex_none()
+                        .w(px(CARD))
+                        .child(self.shop_banner_card(application_id, sku, CARD, cx))
+                        .into_any_element()
+                })
+                .collect();
+            let key = format!("shop-sl-promo-row-{application_id}");
+            self.shop_scroll_row(&key, items, cards_width, true, 20., window, cx)
+        };
+        let cards = div()
+            .id(SharedString::from(format!(
+                "shop-sl-promo-grid-{application_id}"
+            )))
+            .aria_label(dc_intl::t("kocF+6"))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .when(single && !stacked, |section| section.flex_1())
+            .child(cards)
+            // `marvelRivalsCopyright_YuplL1`.
+            .when(application_id == "1346069614634864772", |section| {
+                section.child(
+                    div().flex().justify_end().my(px(-12.)).child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(dark("--text-muted"))
+                            .child("\u{00a9} 2026 MARVEL"),
+                    ),
+                )
+            });
+        let content = if single && !stacked {
+            // `singleLayout_YuplL1`: a row, centred, 48px apart.
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(48.))
+                .child(div().flex_none().w(px(478. + 16.)).p(px(8.)).child(copy))
+                .child(cards)
+        } else {
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(24.))
+                .child(if single {
+                    div().p(px(8.)).child(copy)
+                } else {
+                    copy
+                })
+                .child(cards)
+        };
+        // The dark theme's shadows (`theme: DARK`).
+        let shadow = if single {
+            super::super::shadow_medium_in(false)
+        } else {
+            super::super::shadow_high_in(false)
+        };
+        let mut banner = div()
+            .id(SharedString::from(format!(
+                "shop-sl-promo-{application_id}"
+            )))
+            .parity("shop-sl-promo")
+            .relative()
+            .w(px(section))
+            .rounded(px(16.))
+            .border(px(border))
+            .border_color(dark("--border-normal"))
+            .bg(dark("--background-base-lowest"))
+            .shadow(vec![shadow])
+            .overflow_hidden()
+            .p(px(24.))
+            // `backgroundImage_YuplL1`: covering the banner, centred.
+            .children(bg_img.map(|image| {
+                img(image)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+            }));
+        // `gradient_YuplL1` over the picture: `linear-gradient(${gradientAngle}deg, ${gradientColors})`, which CSS
+        // drops without an angle. Two colours are one gradient; more, on an axis-aligned angle, are one band per pair
+        // of neighbouring colours along the axis.
+        if let (Some(angle), true) = (gradient_angle, stops.len() >= 2) {
+            let turn = angle.rem_euclid(360.);
+            let layer = if stops.len() == 2 || turn % 90. != 0. {
+                div().absolute().inset_0().bg(linear_gradient(
+                    angle,
+                    linear_color_stop(stops[0], 0.),
+                    linear_color_stop(stops[stops.len() - 1], 1.),
+                ))
+            } else {
+                let quarter = (turn / 90.) as i32;
+                let mut order = stops.clone();
+                // 0deg runs to the top and 270deg to the left: the bands are laid out the other way.
+                if quarter == 0 || quarter == 3 {
+                    order.reverse();
+                }
+                let across = quarter % 2 == 1;
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .when(!across, |layer| layer.flex_col())
+                    .children(order.windows(2).map(|pair| {
+                        div().flex_1().bg(linear_gradient(
+                            if across { 90. } else { 180. },
+                            linear_color_stop(pair[0], 0.),
+                            linear_color_stop(pair[1], 1.),
+                        ))
+                    }))
+            };
+            banner = banner.child(layer);
+        }
+        Some(banner.child(content).into_any_element())
     }
 
     /// The loading page of `tK`: the hero with no art and four skeleton cards, the two skeleton tiles of the featured
@@ -578,7 +690,21 @@ impl Root {
                 .find(|entry| entry.sku_id == hero.category)
                 .and_then(|entry| entry.hero_logo_url.clone())
         });
-        // `heroHeaderLogo_XBXDcd`: at most 90 tall (or the configured height) and 540 wide, its own proportions.
+        // Module 686471 takes the hero over while the collection has a live sale or sequenced offer: its countdown
+        // banner replaces the button and, with the calendar, the day row replaces the cards.
+        let promotion = if orbs {
+            None
+        } else {
+            self.shop_hero_promotion(hero)
+        };
+        let calendar = if promotion.is_some() {
+            self.shop_daily_deals(hero, section, window, cx)
+        } else {
+            None
+        };
+        let with_calendar = matches!(calendar, Some(Some(_)));
+        // `heroHeaderLogo_XBXDcd`: at most 90 tall (or the configured height) and 540 wide, its own proportions;
+        // no gap below it over the calendar.
         let logo = logo_url.and_then(|url| {
             let (aspect, image) = self.shop_img_aspect(&url)?;
             let max_height = hero.logo_max_height.unwrap_or(90.);
@@ -587,7 +713,7 @@ impl Root {
                 img(image)
                     .w(px(height * aspect))
                     .h(px(height))
-                    .mb(px(12.))
+                    .when(!with_calendar, |logo| logo.mb(px(12.)))
                     .object_fit(ObjectFit::Contain),
             )
         });
@@ -684,16 +810,59 @@ impl Root {
             );
         }
         left = left.child(names);
-        let header = div()
-            .parity("shop-hero-header")
-            .w_full()
-            .h(px(header_height + 3.))
-            .pt(px(3.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(left)
-            .child(div().flex().justify_end().child(button));
+        let header = match &promotion {
+            None => div()
+                .parity("shop-hero-header")
+                .w_full()
+                .h(px(header_height + 3.))
+                .pt(px(3.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(left)
+                .child(div().flex().justify_end().child(button)),
+            Some(promotion) => {
+                let collection_name = self
+                    .shop
+                    .home
+                    .categories
+                    .iter()
+                    .find(|entry| entry.sku_id == hero.category)
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_default();
+                let banner =
+                    self.shop_countdown_banner(promotion, &collection_name, &hero.category, cx);
+                // `collectionSaleHeroHeader_XBXDcd`: wraps, 16px between rows, 19px above and 16px below, at least
+                // 223 tall (`max(18vw, 130px) - 32px` when responsive); over the calendar none of that but 41px
+                // above and 23px in from the left, and 10px between the logo and the countdown.
+                let left = left.h_auto().gap(px(if with_calendar { 10. } else { 16. }));
+                let (left, right) = if promotion.left {
+                    (left.child(banner), None)
+                } else {
+                    (left, Some(div().flex().justify_end().child(banner)))
+                };
+                let header = div()
+                    .parity("shop-hero-header")
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_y(px(16.))
+                    .child(left)
+                    .children(right);
+                if with_calendar {
+                    header.pt(px(41.)).pl(px(23.))
+                } else {
+                    let min = if hero.responsive {
+                        (0.18 * vw).max(130.) - 32.
+                    } else {
+                        223.
+                    };
+                    header.min_h(px(min)).pt(px(19.)).pb(px(16.))
+                }
+            }
+        };
         // Module 60140 (`HP8LNG` "Featured products"): filter out SKUs without a category / absent,
         // showing 4 skeleton cards while resolving.
         let _featured_label = dc_intl::t("HP8LNG");
@@ -708,7 +877,10 @@ impl Root {
             })
             .cloned()
             .collect();
-        let cards: AnyElement = if valid_skus.is_empty() && !hero.skus.is_empty() {
+        let calendar_loading = matches!(calendar, Some(None));
+        let cards: AnyElement = if let Some(Some(calendar)) = calendar {
+            calendar
+        } else if calendar_loading || (valid_skus.is_empty() && !hero.skus.is_empty()) {
             let skeletons: Vec<AnyElement> = (0..4)
                 .map(|index| skeleton_card(index, Some(CARD), window))
                 .collect();
@@ -863,16 +1035,41 @@ impl Root {
             .filter(|sku| !self.shop.absent.contains(*sku))
             .cloned()
             .collect();
+        let items: Vec<AnyElement> = skus
+            .iter()
+            .map(|sku| self.shop_card(sku, Some(CARD), window, cx))
+            .collect();
+        self.shop_scroll_row(key, items, width, with_background, 0., window, cx)
+    }
+
+    /// A sideways row of 246px items 24px apart (module 151869) with its arrows and edge fades. `inset` widens the
+    /// scroller past the row on every side and pads the items back in by as much, so glows and lifted cards are not
+    /// clipped (`sequencedOfferScroller_XBXDcd`: `margin: -20px`, items padded 20px).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shop_scroll_row(
+        &mut self,
+        key: &str,
+        items: Vec<AnyElement>,
+        width: f32,
+        with_background: bool,
+        inset: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let handle = self.shop.shelves.entry(key.to_owned()).or_default().clone();
         self.shop_glide_step(key, &handle, window);
         // The row is as wide as its cards: the scroller measures its overflow from its direct child, so a row that only
         // filled the viewport would leave the arrows and the sideways wheel nothing to move.
-        let count = skus.len();
-        let row_width = count as f32 * CARD + count.saturating_sub(1) as f32 * GAP;
-        let mut row = div().flex().gap(px(GAP)).flex_none().w(px(row_width));
-        for sku in &skus {
-            row = row.child(self.shop_card(sku, Some(CARD), window, cx));
-        }
+        let count = items.len();
+        let row_width = count as f32 * CARD + count.saturating_sub(1) as f32 * GAP + 2. * inset;
+        let row = div()
+            .flex()
+            .gap(px(GAP))
+            .flex_none()
+            .w(px(row_width))
+            .p(px(inset))
+            .children(items);
+        let width = width + 2. * inset;
         let max = f32::from(handle.max_offset().x);
         let offset = -f32::from(handle.offset().x);
         // `showActions`: the content is wider than the row.
@@ -914,9 +1111,9 @@ impl Root {
                     if at_left { "left" } else { "right" }
                 )))
                 .absolute()
-                .top(px((CARD - 40.) / 2.))
-                .when(at_left, |arrow| arrow.left(px(8.)))
-                .when(!at_left, |arrow| arrow.right(px(8.)))
+                .top(px(inset + (CARD - 40.) / 2.))
+                .when(at_left, |arrow| arrow.left(px(inset + 8.)))
+                .when(!at_left, |arrow| arrow.right(px(inset + 8.)))
                 .size(px(40.))
                 .rounded(px(8.))
                 .bg(gpui::rgba(0x0000008f))
@@ -955,7 +1152,8 @@ impl Root {
         div()
             .relative()
             .w(px(width))
-            .h(px(CARD))
+            .h(px(CARD + 2. * inset))
+            .when(inset > 0., |row| row.m(px(-inset)))
             .child(
                 div()
                     .id(id)
@@ -1042,15 +1240,20 @@ impl Root {
                 .as_deref()
                 .and_then(|at| data::days_left(at, now))
                 .is_some();
+            // `title: {variant: "heading-sm/medium", color: bannerTextColor, className: title_pwplSz}` over
+            // `color: "text-overlay-light"`, clamped to four lines.
             let body = sub.body_text.clone().map(|body| {
-                text(16., 20., 500., "--white")
+                text(16., 20., 500., "--text-overlay-light")
                     .max_w(px(300.))
+                    .line_clamp(4)
                     .when_some(
                         sub.text_color.as_deref().and_then(parse_hex),
                         |body, tint| body.text_color(tint),
                     )
                     .child(body)
             });
+            // `marketingBlock_nQ1zr7 fill_nQ1zr7` (module 454688): a column padded 32px above and 24px at the sides
+            // and below, holding the badge row, the title area and the button in the flow.
             grid = grid.child(
                 div()
                     .id(SharedString::from(format!("shop-marketing-{index}")))
@@ -1073,41 +1276,44 @@ impl Root {
                         this.shop_open_collection(&category, cx);
                     }))
                     .children(art)
-                    .when(limited, |tile| {
-                        tile.child(
-                            div()
-                                .absolute()
-                                .top(px(32.))
-                                .left(px(24.))
-                                .child(pill(dc_intl::tr("Limited time"))),
-                        )
-                    })
-                    .children(body.map(|body| {
+                    .child(
                         div()
                             .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(24.))
-                            .pt(px(54.))
-                            .pb(px(72.))
+                            .inset_0()
+                            .pt(px(32.))
+                            .px(px(24.))
+                            .pb(px(24.))
                             .flex()
                             .flex_col()
-                            .justify_center()
-                            .child(body)
-                    }))
-                    .child(
-                        div().absolute().bottom(px(24.)).left(px(24.)).child(
-                            overlay_button(
-                                SharedString::from(format!("shop-marketing-button-{index}")),
-                                dc_intl::tr("Take me there"),
+                            .items_start()
+                            // `marketingBlockBadge_nQ1zr7`: `display: flex; min-height: 16px`.
+                            .child(div().flex().min_h(px(16.)).when(limited, |badge| {
+                                badge.child(pill(dc_intl::tr("Limited time")))
+                            }))
+                            // `marketingBlockTitleArea_nQ1zr7`: the rest of the height, the title centred in it
+                            // 6px below the badge and 8px above the button.
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .items_center()
+                                    .pt(px(6.))
+                                    .pb(px(8.))
+                                    .children(body),
                             )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.shop_open_collection(&button_category, cx);
-                                },
-                            )),
-                        ),
+                            .child(
+                                overlay_button(
+                                    SharedString::from(format!("shop-marketing-button-{index}")),
+                                    dc_intl::tr("Take me there"),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.shop_open_collection(&button_category, cx);
+                                    },
+                                )),
+                            ),
                     ),
             );
         }
@@ -1125,7 +1331,7 @@ impl Root {
         section: f32,
     ) -> AnyElement {
         let art = self.shop_cover_at(banner, section, 141., (0., 0.5));
-        let logo = logo.and_then(|url| self.shop_img(url));
+        let logo = logo.and_then(|url| self.shop_img_box(url, 96., 96.));
         div()
             .parity("shop-wide-banner")
             .relative()

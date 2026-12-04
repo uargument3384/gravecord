@@ -46,6 +46,13 @@ pub(crate) enum RecipientValidity {
     Invalid,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingShopPurchase {
+    pub route: String,
+    pub body: Value,
+    pub rest_context: Value,
+}
+
 pub(crate) struct FiatCheckout {
     pub sku: String,
     pub gift: bool,
@@ -76,6 +83,7 @@ pub(crate) struct FiatCheckout {
     pub resent_notice: bool,
     pub gift_code: Option<String>,
     pub copied_gift_link: bool,
+    pub last_purchase_request: Option<PendingShopPurchase>,
     pub scroll: ScrollHandle,
 }
 
@@ -115,6 +123,7 @@ impl FiatCheckout {
             resent_notice: false,
             gift_code: None,
             copied_gift_link: false,
+            last_purchase_request: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -279,6 +288,7 @@ impl Root {
         let Some(checkout) = self.shop.fiat_checkout.as_mut() else {
             return;
         };
+        let prev_source = checkout.payment_source_id.clone();
         let current_valid = checkout
             .payment_source_id
             .as_ref()
@@ -286,11 +296,14 @@ impl Root {
         if !current_valid {
             checkout.payment_source_id = default_payment_source_id(&sources);
         }
-        let should_fetch_preview = checkout.step == FiatStep::AddPaymentHandoff
-            && checkout.payment_source_id.is_some();
-        if should_fetch_preview {
+        let should_fetch_preview = (checkout.step == FiatStep::AddPaymentHandoff
+            && checkout.payment_source_id.is_some())
+            || (checkout.step == FiatStep::Review && checkout.payment_source_id != prev_source);
+        if checkout.step == FiatStep::AddPaymentHandoff && checkout.payment_source_id.is_some() {
             checkout.step = FiatStep::Review;
             checkout.error = None;
+        }
+        if should_fetch_preview {
             self.shop_checkout_fetch_preview(cx);
         }
         cx.notify();
@@ -421,6 +434,9 @@ impl Root {
             None
         };
 
+        let load_id = checkout.load_id.clone();
+        let route = format!("/store/skus/{sku}/purchase");
+        let context = serde_json::json!({ "load_id": load_id });
         let body = data::sku_purchase_body(&SkuPurchaseParams {
             gift: checkout.gift,
             payment_source_id: &source.id,
@@ -428,18 +444,24 @@ impl Root {
             expected_currency: &expected_currency,
             purchase_token: &checkout.purchase_token,
             load_id: &checkout.load_id,
-            country_code: self.nitro.country_code.as_deref(),
+            country_code: None,
             gift_info: gift_info.as_ref(),
         });
         if let Some(checkout) = self.shop.fiat_checkout.as_mut() {
             checkout.submitting = true;
             checkout.error = None;
+            checkout.last_purchase_request = Some(PendingShopPurchase {
+                route: route.clone(),
+                body: body.clone(),
+                rest_context: context.clone(),
+            });
         }
-        let _ = self.requests.send(Request::Rest {
+        let _ = self.requests.send(Request::RestWithContext {
             key: Some("shop:checkout:purchase".to_owned()),
             method: reqwest::Method::POST,
-            route: format!("/store/skus/{sku}/purchase"),
+            route,
             body: Some(body),
+            context,
         });
         cx.notify();
     }
@@ -535,11 +557,41 @@ impl Root {
         }
 
         if key == "shop:checkout:purchase" {
+            if !ok
+                && let Some((challenge, invalid_retry)) =
+                    super::super::rest_captcha::parse_captcha_response(report)
+                && let Some(pending) = self
+                    .shop
+                    .fiat_checkout
+                    .as_ref()
+                    .and_then(|c| c.last_purchase_request.clone())
+            {
+                if let Some(checkout) = self.shop.fiat_checkout.as_mut() {
+                    checkout.submitting = true;
+                    checkout.error = None;
+                }
+                self.open_rest_captcha(
+                    challenge,
+                    super::super::rest_captcha::PendingRestRequest {
+                        key: "shop:checkout:purchase".to_owned(),
+                        method: reqwest::Method::POST,
+                        route: pending.route,
+                        body: Some(pending.body),
+                        rest_context: Some(pending.rest_context),
+                        context: super::super::rest_captcha::CaptchaContext::ShopPurchase,
+                    },
+                    super::super::rest_captcha::invalid_retry_note(invalid_retry),
+                    cx,
+                );
+                return;
+            }
             let mut open_url: Option<String> = None;
+            let mut browser_handoff_sku: Option<String> = None;
             let mut refresh_after_success = false;
             let mut bought_for_self = false;
             if let Some(checkout) = self.shop.fiat_checkout.as_mut() {
                 checkout.submitting = false;
+                checkout.last_purchase_request = None;
                 if ok {
                     checkout.error = None;
                     checkout.gift_code = body["gift_code"]
@@ -561,6 +613,9 @@ impl Root {
                             checkout.resent_notice = false;
                         }
                         PurchaseError::RequiresAuthentication { redirect_url } => {
+                            if redirect_url.is_none() {
+                                browser_handoff_sku = Some(checkout.sku.clone());
+                            }
                             open_url = redirect_url.clone();
                             checkout.auth_redirect_url = redirect_url;
                             checkout.step = FiatStep::AwaitingAuthentication;
@@ -570,6 +625,9 @@ impl Root {
                         }
                     }
                 }
+            }
+            if let Some(sku) = browser_handoff_sku {
+                self.open_billing_browser_handoff(&format!("/shop#itemSkuId={sku}"));
             }
             #[cfg(not(feature = "capture"))]
             if let Some(url) = open_url {
@@ -639,6 +697,7 @@ impl Root {
                 return true;
             }
         }
+        self.cancel_rest_captcha_if(&super::super::rest_captcha::CaptchaContext::ShopPurchase);
         self.shop.fiat_checkout = None;
         cx.notify();
         true
@@ -1661,7 +1720,7 @@ impl Root {
 
         let (subtotal_text, tax_text, total_text, total_cents) = if let Some(inv) = invoice.as_ref() {
             (
-                data::format_minor_amount(inv.subtotal, &inv.currency),
+                data::format_minor_amount(inv.display_subtotal(), &inv.currency),
                 if inv.tax_inclusive {
                     dc_intl::t("tq+6t/").to_owned()
                 } else {
@@ -1677,6 +1736,14 @@ impl Root {
         } else {
             ("—".to_owned(), "—".to_owned(), "—".to_owned(), None)
         };
+        let invoice_discount = invoice.as_ref().and_then(|inv| {
+            inv.discount.as_ref().map(|(label, amt)| {
+                (
+                    label.clone(),
+                    format!("-{}", data::format_minor_amount(*amt, &inv.currency)),
+                )
+            })
+        });
 
         let recipient_name = recipient_id
             .and_then(|uid| self.stores.users.get(&uid))
@@ -1809,17 +1876,23 @@ impl Root {
                                     card.child(
                                         div()
                                             .flex()
+                                            .items_start()
                                             .justify_between()
+                                            .gap(px(12.))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .child(icon(
-                                                        "nitro_wheel",
-                                                        14.,
-                                                        "--text-feedback-positive",
-                                                    ))
+                                                    .items_start()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div().flex_none().mt(px(2.)).child(icon(
+                                                            "nitro_wheel",
+                                                            14.,
+                                                            "--text-feedback-positive",
+                                                        )),
+                                                    )
                                                     .child(
                                                         text(
                                                             13.,
@@ -1827,11 +1900,15 @@ impl Root {
                                                             500.,
                                                             "--text-feedback-positive",
                                                         )
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .child(dc_intl::t("MPFyJ5")),
                                                     ),
                                             )
                                             .child(
                                                 text(13., 18., 600., "--text-feedback-positive")
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
                                                     .child(savings),
                                             ),
                                     )
@@ -1850,6 +1927,27 @@ impl Root {
                                             .child(subtotal_text),
                                     ),
                             )
+                            .when_some(invoice_discount, |card, (label, amount)| {
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            text(13., 18., 400., "--text-feedback-positive")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(label),
+                                        )
+                                        .child(
+                                            text(13., 18., 500., "--text-feedback-positive")
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .child(amount),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -2341,12 +2439,12 @@ impl Root {
     }
 
     fn shop_checkout_auth_step(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (redirect, error) = self
+        let (sku, redirect, error) = self
             .shop
             .fiat_checkout
             .as_ref()
-            .map(|c| (c.auth_redirect_url.clone(), c.error.clone()))
-            .unwrap_or((None, None));
+            .map(|c| (c.sku.clone(), c.auth_redirect_url.clone(), c.error.clone()))
+            .unwrap_or_default();
         let inner = render_awaiting_authentication_body(
             redirect.as_deref(),
             error.as_deref(),
@@ -2366,6 +2464,19 @@ impl Root {
                 cx.notify();
             },
         );
+        let open_browser = (redirect.is_none() && !sku.is_empty()).then(|| {
+            let sku = sku.clone();
+            small_button(
+                "shop-checkout-auth-browser",
+                dc_intl::t("4Qvmmj").to_owned(),
+                false,
+                false,
+                cx,
+                move |this, _, _| {
+                    this.open_billing_browser_handoff(&format!("/shop#itemSkuId={sku}"));
+                },
+            )
+        });
         let done = small_button(
             "shop-checkout-auth-done",
             dc_intl::tr("Done").to_owned(),
@@ -2383,7 +2494,13 @@ impl Root {
             .items_center()
             .justify_between()
             .child(back)
-            .child(done)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .children(open_browser)
+                    .child(done),
+            )
             .into_any_element();
 
         self.checkout_shell(

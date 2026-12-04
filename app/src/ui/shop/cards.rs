@@ -257,7 +257,11 @@ impl Root {
                     .absolute()
                     .inset_0()
                     // Keep alpha > 0 while waiting on frame 1 so canvas visibility probing runs immediately.
-                    .opacity(if ready || !live { anim_t } else { anim_t.max(0.004) })
+                    .opacity(if ready || !live {
+                        anim_t
+                    } else {
+                        anim_t.max(0.004)
+                    })
                     .child(self.media_tile(
                         tile_key,
                         art,
@@ -275,7 +279,7 @@ impl Root {
             None
         };
         let static_layer = if tile_layer.is_none() || anim_t < 0.99 {
-            self.shop_img(static_url).map(|art| {
+            self.shop_img_box(static_url, size.0, size.1).map(|art| {
                 div()
                     .absolute()
                     .inset_0()
@@ -394,7 +398,8 @@ impl Root {
                 )
                 .into_any_element()
         };
-        let no_footer_pad = brand || matches!(surface, "checkout-gift" | "collected" | "orb-checkout");
+        let no_footer_pad =
+            brand || matches!(surface, "checkout-gift" | "collected" | "orb-checkout");
         match product.kind {
             data::KIND_BUNDLE => {
                 self.shop_bundle_preview(product, surface, size, hovering, brand, window, cx)
@@ -452,9 +457,22 @@ impl Root {
                         .size_full()
                         .px(px(8. * scale))
                         .pb(px(56. * scale))
-                        .child(deco(self, window, cx, &id, label, 120. * scale, 144. * scale))
+                        .child(deco(
+                            self,
+                            window,
+                            cx,
+                            &id,
+                            label,
+                            120. * scale,
+                            144. * scale,
+                        ))
                         .into_any_element()
                 }
+            }
+            data::KIND_NAMEPLATE if surface == "card" => {
+                let id = item.map_or(product.sku_id.clone(), |item| item.sku_id.clone());
+                let label = item.map(|item| item.label.clone());
+                self.shop_card_nameplate_preview(&id, label.as_deref(), size, hovering, window, cx)
             }
             data::KIND_NAMEPLATE => {
                 let id = item.map_or(product.sku_id.clone(), |item| item.sku_id.clone());
@@ -530,8 +548,9 @@ impl Root {
                     .then_some(effect_sku)
                     .flatten()
                     .and_then(|sku| {
-                        let mut surface_cfg =
-                            crate::ui::profile_effects::Surface::shop_preview(size, hovering, false);
+                        let mut surface_cfg = crate::ui::profile_effects::Surface::shop_preview(
+                            size, hovering, false,
+                        );
                         if surface == "card" {
                             surface_cfg = surface_cfg.without_intro_delay();
                         }
@@ -546,7 +565,9 @@ impl Root {
                 let layers: Vec<_> = if effect.is_some() {
                     Vec::new()
                 } else {
-                    urls.iter().filter_map(|url| self.shop_img(url)).collect()
+                    urls.iter()
+                        .filter_map(|url| self.shop_img_box(url, size, size))
+                        .collect()
                 };
                 // Module 395744 on a frame (`role: img`): "Profile Frame Preview: {label}".
                 let frame_label = (product.kind == data::KIND_PROFILE_FRAME)
@@ -574,7 +595,7 @@ impl Root {
                     .into_any_element()
             }
             _ => {
-                let art = self.shop_img(&item_static(&product.sku_id));
+                let art = self.shop_img_box(&item_static(&product.sku_id), size * 0.5, size * 0.5);
                 div()
                     .size_full()
                     .flex()
@@ -586,6 +607,175 @@ impl Root {
                     .into_any_element()
             }
         }
+    }
+
+    /// A nameplate card's preview (module 761365): five member rows in `nameplatePreviewList_LUxk78` (column, 4px
+    /// apart), two placeholder rows (module 130147) above and below the shopper's row (module 872200), which wears the
+    /// plate. The row shows the placeholder user until the card is hovered (`showPlaceholderUser: !isHighlighted`), then
+    /// fades the shopper's avatar, status and name in over 0.4s (`avatarContainer_PaSpLC`). The list sits in the card's
+    /// preview box (`productPreviewContainer_UGbKo5`: 8px side padding, 56px foot) and is faded out at both ends by
+    /// `nameplatePreviewContainer_LUxk78`'s mask (20% at the edges, opaque from 30% to 70%), drawn here as the card's
+    /// own colour laid over the ends.
+    fn shop_card_nameplate_preview(
+        &mut self,
+        id: &str,
+        label: Option<&str>,
+        size: f32,
+        hovering: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scale = size / 242.;
+        // `.density-*` heights of `nameplatePreview_PaSpLC`: compact 38, default 42, spacious (`density-cozy`) 48.
+        let plate_height = [38., 42., 48.][self.pref_index("appearance_ui_density", 1).min(2)];
+        let width = (size - 16.).min(252.);
+        let art = self.shop_animated_media(
+            &format!("shop-plate-card-{id}"),
+            &item_animated(id),
+            &item_static(id),
+            hovering,
+            (width, plate_height),
+            8.,
+            true,
+            window,
+            cx,
+        );
+        let shown = crate::ui::motion::value(
+            crate::ui::motion::key(&("shop-plate-user", id)),
+            if hovering { 1. } else { 0. },
+            crate::ui::motion::Css::new(400., crate::ui::motion::Ease::Ease),
+        )
+        .clamp(0., 1.);
+        let user = self.stores.current_user.clone();
+        let mine = user.as_ref().filter(|_| shown > 0.005).map(|user| {
+            let status = self.stores.status(user.id).to_owned();
+            let avatar = self.member_avatar(user, &status, false, hovering, cx);
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .opacity(shown)
+                .child(div().flex_none().mr(px(12.)).child(avatar))
+                .child(
+                    text(16., 20., 500., "--text-strong")
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(user.display_name().to_owned()),
+                )
+        });
+        // The placeholder user: the gray default avatar with an online dot (`#706F74` on the dark themes) and the
+        // `placeholderUsername_PaSpLC` bar (66% wide, 14px, radius 8, 50% opacity, `#706f74`).
+        let placeholder = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .opacity(1. - shown)
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .mr(px(12.))
+                    .size(px(32.))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded_full()
+                            .bg(gpui::rgba(0x717177ff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                gpui::svg()
+                                    .path("icons/sb_discord.svg")
+                                    .size(px(20.))
+                                    .text_color(gpui::rgba(0xb1b1b4ff)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-1.))
+                            .bottom(px(-1.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(gpui::rgba(0x706f74ff)),
+                    ),
+            )
+            .child(
+                div()
+                    .w(gpui::relative(0.66))
+                    .h(px(14.))
+                    .rounded(px(8.))
+                    .opacity(0.5)
+                    .bg(gpui::rgba(0x706f74ff)),
+            );
+        let own = div()
+            .id(gpui::SharedString::from(format!(
+                "shop-card-nameplate-{id}"
+            )))
+            .aria_label(nameplate_preview_label(label))
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(plate_height))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .children(art)
+            .child(
+                // `overlayContainer_PaSpLC`: 8px in from the left, 32px from the right.
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(8.))
+                    .right(px(32.))
+                    .child(placeholder)
+                    .children(mine),
+            );
+        let page = color("--background-base-low");
+        let fade = |top: bool| {
+            let (from, to) = if top { (0.8, 0.) } else { (0., 0.8) };
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .when(top, |el| el.top_0())
+                .when(!top, |el| el.bottom_0())
+                .h(gpui::relative(0.3))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(gpui::Rgba { a: from, ..page }, 0.),
+                    linear_color_stop(gpui::Rgba { a: to, ..page }, 1.),
+                ))
+        };
+        div()
+            .size_full()
+            .px(px(8. * scale))
+            .pb(px(56. * scale))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .w(px(width))
+                    .max_h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(nameplate_placeholder_row(94., 0.7))
+                    .child(nameplate_placeholder_row(110., 0.85))
+                    .child(own)
+                    .child(nameplate_placeholder_row(110., 0.85))
+                    .child(nameplate_placeholder_row(94., 0.7))
+                    .child(fade(true))
+                    .child(fade(false)),
+            )
+            .into_any_element()
     }
 
     /// A bundle's preview (module 842385). With `fg_static` the art covers the card from its foot
@@ -606,10 +796,9 @@ impl Root {
         if brand {
             // The product modal: backdrop and foreground over the whole preview.
             let bg = self.shop_cover_at(product.bg_static.as_deref(), size, size, (0.5, 0.5));
-            let fg = if let (Some(anim), Some(stat)) = (
-                product.fg_animated.as_deref(),
-                product.fg_static.as_deref(),
-            ) {
+            let fg = if let (Some(anim), Some(stat)) =
+                (product.fg_animated.as_deref(), product.fg_static.as_deref())
+            {
                 self.shop_animated_media(
                     &format!("shop-bundle-fg-{surface}-{}", product.sku_id),
                     anim,
@@ -805,7 +994,8 @@ impl Root {
                         .child(skeleton_bar(80.)),
                 )
         });
-        let no_footer_pad = brand || matches!(surface, "checkout-gift" | "collected" | "orb-checkout");
+        let no_footer_pad =
+            brand || matches!(surface, "checkout-gift" | "collected" | "orb-checkout");
         div()
             .size_full()
             .when(!no_footer_pad, |el| el.pb(px(56. * scale)))
@@ -1417,9 +1607,7 @@ impl Root {
             && !data::use_now_writes(product).is_empty();
         let nitro_only_locked = !nitro
             && product.premium_type.is_some()
-            && product
-                .fiat_price(true)
-                .is_some_and(|p| p.amount == 0)
+            && product.fiat_price(true).is_some_and(|p| p.amount == 0)
             && product.fiat_price(false).is_none();
         let use_mode = owned && can_use_now;
         let orb_price = product.orb_price(nitro);
@@ -1926,13 +2114,9 @@ impl Root {
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--white"))
-                                                .child(
-                                                    embed_orbs.unwrap_or_else(|| {
-                                                        gpui::IntoElement::into_any_element(
-                                                            buy_label,
-                                                        )
-                                                    }),
-                                                ),
+                                                .child(embed_orbs.unwrap_or_else(|| {
+                                                    gpui::IntoElement::into_any_element(buy_label)
+                                                })),
                                         )
                                         .child(
                                             div()
@@ -2117,6 +2301,49 @@ fn skeleton_bar(width: f32) -> gpui::Div {
         .h(px(8.))
         .rounded(px(4.))
         .bg(color("--background-mod-strong"))
+}
+
+/// A placeholder member row of the nameplate preview (module 130147, `nameplatePlaceholderUserRow_NPXZOq`): 42px tall
+/// with 8px side padding, a 32px avatar disc with an online dot in `--border-subtle`, and a 14px bar (radius 8, 12px
+/// after the avatar) growing up to `width`; both in `--background-mod-subtle`, the row at `opacity`.
+fn nameplate_placeholder_row(width: f32, opacity: f32) -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(42.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .opacity(opacity)
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .size(px(32.))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .bg(color("--background-mod-subtle")),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(-1.))
+                        .bottom(px(-1.))
+                        .size(px(10.))
+                        .rounded_full()
+                        .bg(color("--border-subtle")),
+                ),
+        )
+        .child(
+            div()
+                .flex_grow(1.)
+                .max_w(px(width))
+                .h(px(14.))
+                .ml(px(12.))
+                .rounded(px(8.))
+                .bg(color("--background-mod-subtle")),
+        )
 }
 
 fn skeleton_row(opacity: f32) -> gpui::Div {
