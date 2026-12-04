@@ -199,6 +199,14 @@ pub struct InboundVideoStats {
     pub secure_frames_protocol_version: u32,
 }
 
+/// Active Go Live stream screenshare capture telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenshareStats {
+    pub screenshare_frames: u64,
+    pub hdr_frames: u64,
+    pub hdr_capable: bool,
+}
+
 /// Active Go Live stream connection telemetry (outbound when broadcasting, inbound when watching).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamStats {
@@ -209,6 +217,7 @@ pub struct StreamStats {
     pub paused: bool,
     pub outbound_loss_rate: Option<f32>,
     pub soundshare_failed: bool,
+    pub screenshare: Option<ScreenshareStats>,
     pub transport: TransportStats,
     pub outbound: OutboundStats,
     pub inbound: HashMap<u64, InboundUserStats>,

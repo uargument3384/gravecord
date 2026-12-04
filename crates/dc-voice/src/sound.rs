@@ -352,18 +352,14 @@ fn run(
     .ok_or("No speaker is available")?;
     let config = output_config(&device)?;
     let channels = usize::from(config.channels());
-    let samples = Arc::new(render(
-        sound,
-        config.sample_rate(),
-        channels,
-        gain_with_multiplier(prefs().output_gain(), volume, multiplier),
-    ));
+    let gain = gain_with_multiplier(prefs().output_gain(), volume, multiplier);
+    let samples = Arc::new(render(sound, config.sample_rate(), channels, gain));
     let total = samples.len();
     if looped && total == 0 {
         return Ok(());
     }
     let position = Arc::new(AtomicUsize::new(0));
-    let stream_config = config.config();
+    let stream_config = crate::audio::pulse_buffer(&host, config.config());
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => {
             stream::<f32>(&device, &stream_config, &samples, &position, looped)
@@ -382,9 +378,20 @@ fn run(
     stream
         .play()
         .map_err(|_| "Could not start speaker playback")?;
+    let mut mirror = shared_mirror(sound, output, gain);
+    let (mut last, mut played) = (0usize, 0u64);
+    let mut follow = |mirror: &mut Option<Mirror<_>>| {
+        if let Some(mirror) = mirror {
+            let now = position.load(Ordering::Acquire);
+            played += played_since(last, now, total, looped) as u64;
+            last = now;
+            mirror.follow(played, total);
+        }
+    };
     if looped {
         while !handle.is_stopped() {
             std::thread::sleep(Duration::from_millis(10));
+            follow(&mut mirror);
         }
     } else {
         let started = Instant::now();
@@ -394,13 +401,82 @@ fn run(
             && started.elapsed() < limit
         {
             std::thread::sleep(Duration::from_millis(10));
+            follow(&mut mirror);
         }
+        follow(&mut mirror);
         // What was handed to the device a moment ago is still in its buffer.
         if !handle.is_stopped() {
             std::thread::sleep(Duration::from_millis(120));
         }
     }
     Ok(())
+}
+
+/// A sound on the default speaker, mirrored to a share of the screen as the device takes it: the desktop client's UI
+/// sounds are the browser's and a whole-screen share hears them (`dc_media::screen::AppAudio`). Sounds on the VOICE
+/// speaker are left out, because the soundboard plays there and the desktop client's soundboard plays through its
+/// voice engine, which the share excludes. `None` while no share listens.
+fn shared_mirror(
+    sound: &Decoded,
+    output: Output,
+    gain: f32,
+) -> Option<Mirror<impl FnMut(&[f32]) + use<>>> {
+    if output != Output::Default {
+        return None;
+    }
+    let mut lane = dc_media::screen::AppAudio::new();
+    if !lane.listening() {
+        return None;
+    }
+    Some(Mirror::new(
+        render(sound, 48_000, 2, gain),
+        move |samples: &[f32]| lane.push_stereo(samples),
+    ))
+}
+
+/// Device samples handed over between two reads of the stream's position; a looped sound's position wraps.
+fn played_since(last: usize, now: usize, total: usize, looped: bool) -> usize {
+    if looped {
+        if total == 0 {
+            0
+        } else {
+            (now + total - last % total) % total
+        }
+    } else {
+        now.min(total).saturating_sub(last.min(total))
+    }
+}
+
+/// The sound rendered at 48 kHz stereo, written out as far as the device has taken the device-rate rendering.
+struct Mirror<W: FnMut(&[f32])> {
+    samples: Vec<f32>,
+    sent: u64,
+    write: W,
+}
+
+impl<W: FnMut(&[f32])> Mirror<W> {
+    fn new(samples: Vec<f32>, write: W) -> Self {
+        Self {
+            samples,
+            sent: 0,
+            write,
+        }
+    }
+
+    /// `played` device samples (counted across loops) of a rendering `total` long have gone to the device.
+    fn follow(&mut self, played: u64, total: usize) {
+        let len = self.samples.len();
+        if len < 2 || total == 0 {
+            return;
+        }
+        let target = (u128::from(played) * len as u128 / total as u128) as u64 / 2 * 2;
+        while self.sent < target {
+            let at = (self.sent % len as u64) as usize;
+            let count = ((target - self.sent) as usize).min(len - at);
+            (self.write)(&self.samples[at..at + count]);
+            self.sent += count as u64;
+        }
+    }
 }
 
 fn stream<T>(
@@ -449,6 +525,52 @@ mod tests {
             file.extend_from_slice(&frame);
         }
         file
+    }
+
+    /// A share gets the 48 kHz rendering as far as the device has taken its own (here 44.1 kHz stereo), whole frames
+    /// only, and all of it once the sound has played out; a looped sound keeps going round.
+    #[test]
+    fn a_shared_sound_follows_what_the_device_took() {
+        let shared: Vec<f32> = (0..9_600).map(|n| n as f32).collect();
+        let mut written = Vec::new();
+        let mut mirror = Mirror::new(shared.clone(), |samples: &[f32]| {
+            written.extend_from_slice(samples)
+        });
+        let device_total = 8_820;
+        mirror.follow(0, device_total);
+        mirror.follow(4_410, device_total);
+        mirror.follow(device_total as u64, device_total);
+        drop(mirror);
+        assert_eq!(written, shared);
+
+        let mut looped = Vec::new();
+        let mut mirror = Mirror::new(vec![1.0, 2.0, 3.0, 4.0], |samples: &[f32]| {
+            looped.extend_from_slice(samples)
+        });
+        mirror.follow(3, 4);
+        mirror.follow(10, 4);
+        drop(mirror);
+        assert_eq!(looped, [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_looped_position_wraps_and_a_finished_one_stops() {
+        assert_eq!(played_since(90, 10, 100, true), 20);
+        assert_eq!(played_since(10, 30, 100, true), 20);
+        assert_eq!(played_since(90, 150, 100, false), 10);
+        assert_eq!(played_since(150, 160, 100, false), 0);
+    }
+
+    /// The soundboard plays on the VOICE speaker, which a share never hears: the desktop client plays it through its
+    /// voice engine, whose process tree the share excludes.
+    #[test]
+    fn sounds_on_the_voice_speaker_are_not_shared() {
+        let sound = Decoded {
+            rate: 48_000,
+            channels: 1,
+            samples: vec![0.5; 480],
+        };
+        assert!(shared_mirror(&sound, Output::Voice, 1.0).is_none());
     }
 
     #[test]

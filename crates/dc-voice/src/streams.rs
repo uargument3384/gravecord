@@ -204,7 +204,12 @@ pub fn parse_dispatch(name: &str, data: &Value) -> Option<Dispatch> {
         }),
         "STREAM_SERVER_UPDATE" => Some(Dispatch::ServerUpdate {
             key,
-            endpoint: data["endpoint"].as_str()?.to_owned(),
+            // `endpoint: null` (or empty): the stream's server is not allocated yet; the next update names it.
+            endpoint: data["endpoint"]
+                .as_str()
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())?
+                .to_owned(),
             token: data["token"].as_str()?.to_owned(),
         }),
         "STREAM_UPDATE" => Some(Dispatch::Update {
@@ -638,6 +643,11 @@ mod tests {
         assert_eq!(ended(json!({"stream_key": "call:2:3"})), EndReason::Other);
         assert!(parse_dispatch("STREAM_CREATE", &json!({"stream_key": "call:2:3"})).is_none());
         assert!(parse_dispatch("STREAM_SERVER_UPDATE", &json!({"stream_key": "x"})).is_none());
+        // An endpoint that is null, empty or blank means the server is not allocated yet: no join, no failure.
+        for endpoint in [json!(null), json!(""), json!("  ")] {
+            let data = json!({"stream_key": "call:2:3", "endpoint": endpoint, "token": "t"});
+            assert!(parse_dispatch("STREAM_SERVER_UPDATE", &data).is_none());
+        }
         assert!(parse_dispatch("VOICE_STATE_UPDATE", &json!({"stream_key": "call:2:3"})).is_none());
     }
 

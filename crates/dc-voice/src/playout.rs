@@ -301,7 +301,14 @@ impl PlayoutCore {
                 .snapshot_speakers(&mut cache.voice_speakers);
             self.stream_mixer
                 .snapshot_speakers(&mut cache.stream_speakers);
-            cache.voice_report = self.voice_mixer.report();
+            // Counters add up until the call's log takes them (`take_voice_report`): this runs every 200 ms, the log
+            // every five seconds, and a plain copy showed only the last 200 ms of each interval.
+            let report = self.voice_mixer.report();
+            cache.voice_report = Report {
+                since: crate::mixer::add(cache.voice_report.since, report.since),
+                mix: cache.voice_report.mix.add(report.mix),
+                ..report
+            };
             cache.underruns = self.underruns;
             cache.stream_underruns = self.stream_underruns;
             if let Some(dropped) = dropped_ingress {
@@ -826,6 +833,15 @@ impl CallPlayout {
         snapshot
     }
 
+    /// The receive streams since the last call of this: counters over the whole interval, delays as they are now.
+    pub(crate) fn take_voice_report(&self) -> Report {
+        let mut cache = self.stats_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let report = cache.voice_report;
+        cache.voice_report.since = Default::default();
+        cache.voice_report.mix = Default::default();
+        report
+    }
+
     #[cfg(test)]
     pub(crate) fn publish_stats_now(&self) -> PlayoutStatsCache {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -853,6 +869,31 @@ mod tests {
                 out[..n].to_vec()
             })
             .collect()
+    }
+
+    /// The call's five-second log line counts every packet of its interval, though the playout publishes its
+    /// statistics every 200 ms; it showed only the last 200 ms (about ten packets) before.
+    #[test]
+    fn the_receive_report_counts_the_whole_interval() {
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        playout.announce(1, 11).unwrap();
+        let packets = opus_sine(0.05, 100);
+        for (n, packet) in packets.iter().enumerate() {
+            playout.push_packet(11, n as u16, (n * 960) as u32, packet);
+            let _ = playout.pull_20ms(true);
+        }
+        for _ in 0..20 {
+            let _ = playout.pull_20ms(true);
+        }
+        let report = playout.take_voice_report();
+        assert_eq!(report.since.packets_received, 100);
+        assert!(report.mix.samples > 0);
+        let level = report.mix.db();
+        // A sine at 0.25 is -15 dBFS RMS; the first packets wait in the buffer.
+        assert!((-19.0..-13.0).contains(&level), "mix level {level}");
+        let again = playout.take_voice_report();
+        assert_eq!(again.since.packets_received, 0);
+        assert_eq!(again.mix.samples, 0);
     }
 
     fn opus_stereo_sine(count: usize) -> Vec<Vec<u8>> {

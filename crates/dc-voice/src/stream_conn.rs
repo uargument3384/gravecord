@@ -11,7 +11,7 @@ use crate::{
     playout::CallPlayout,
     rtc_stats::{
         InboundAudioStats, InboundUserStats, InboundVideoStats, OutboundAudioStats, OutboundStats,
-        OutboundVideoStats, StreamStats, TransportStats,
+        OutboundVideoStats, ScreenshareStats, StreamStats, TransportStats,
     },
     rtp::{self, Mode, Transport},
     session::{
@@ -128,6 +128,9 @@ pub enum StreamEvent {
     Live { privacy_code: Option<String> },
     /// A JPEG thumbnail of the stream (at most 512 x 288) for `POST /streams/<key>/preview`.
     Preview { jpeg: Vec<u8> },
+    /// The watched stream's owner announced its video (op 12 on the stream connection): its picture has a stream id
+    /// now (`RTC_CONNECTION_VIDEO` of module 803301), though no frame may have arrived yet.
+    Video,
     /// What the watched stream says it sends at most (`max_resolution`, `max_framerate` of its op 12): the height,
     /// `None` for the source's own, and the frames per second.
     Quality { height: Option<u32>, fps: u32 },
@@ -260,6 +263,10 @@ impl Capture {
                 if worker.backend() == Some(dc_media::Backend::Hardware) {
                     return "MediaFoundation";
                 }
+                #[cfg(target_os = "linux")]
+                if worker.backend() == Some(dc_media::Backend::Hardware) {
+                    return "GStreamer";
+                }
                 let _ = worker;
                 "OpenH264"
             }
@@ -274,6 +281,19 @@ impl Capture {
             Self::Synthetic(..) => false,
             #[cfg(feature = "sim")]
             Self::Sim(_) => false,
+        }
+    }
+
+    fn screenshare_stats(&self) -> Option<ScreenshareStats> {
+        match self {
+            Self::Screen(worker) => Some(ScreenshareStats {
+                screenshare_frames: worker.captured(),
+                hdr_frames: worker.hdr_frames(),
+                hdr_capable: worker.hdr_capable(),
+            }),
+            Self::Synthetic(..) => None,
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => None,
         }
     }
     /// The owner's own tile shows what the encoder takes, every picture, as the native engine's local video sink does
@@ -395,9 +415,9 @@ fn start_capture(
                     )
                 },
             );
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let worker = screen::Worker::start_at(settings, start, video, sound);
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let worker = screen::Worker::start(settings, video, sound);
             worker
                 .map(|worker| {
@@ -1433,6 +1453,7 @@ pub(crate) async fn run(
                         paused: controls.borrow().paused,
                         outbound_loss_rate,
                         soundshare_failed: capture.as_ref().is_some_and(Capture::soundshare_failed),
+                        screenshare: capture.as_ref().and_then(Capture::screenshare_stats),
                         transport: TransportStats {
                             hostname: Some(diag_host.clone()),
                             local_address: udp
@@ -1818,6 +1839,7 @@ pub(crate) async fn run(
                             Some(VoiceOp::Video) => {
                                 let remote = signal::remote_video(data)?;
                                 if !sending && remote.user == owner {
+                                    let _ = events.send(StreamEvent::Video);
                                     if let Some((height, fps)) = remote.quality {
                                         let _ = events.send(StreamEvent::Quality { height, fps });
                                     }

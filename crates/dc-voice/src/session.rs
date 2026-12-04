@@ -9,8 +9,7 @@
 //! and app-facing events in place of Serein's `Status`.
 use crate::prefs;
 use crate::{
-    DisconnectReason, Event, Frame, RtcState,
-    activity::{self, LOCAL_THRESHOLD_DB},
+    DisconnectReason, Event, Frame, RtcState, activity,
     audio::Audio,
     capture::{Captured, SendPacer, Step},
     clock,
@@ -744,6 +743,11 @@ pub(crate) async fn run(
     // Where packets go, for the debug log every five seconds: received, opened by the transport, from a known user,
     // decrypted by DAVE; and sent.
     let mut tally = [0u32; 5];
+    // Per voice stream, the last packet's sequence and arrival; and, over the log's interval, the longest wait between
+    // two consecutive packets (20 ms when on time). Long waits followed by bursts are what makes the jitter buffer raise
+    // its delay; a local stall shows here as well as a network one.
+    let mut last_audio: HashMap<u32, (u16, Instant)> = HashMap::new();
+    let mut arrival_gap_max = Duration::ZERO;
     let mut tally_at = Instant::now() + Duration::from_secs(5);
     let mut udp: Option<UdpSocket> = None;
     let mut udp_peer: Option<SocketAddr> = None;
@@ -1198,7 +1202,7 @@ pub(crate) async fn run(
                     send_pacer.tick(&capture, enabled && !muted, now.into_std(), &mut send_steps)
                 };
                 local_activity = if (enabled || waiting) && !muted {
-                    activity::hold_at(latest.as_ref().map_or(0.0, activity::energy), local_activity, LOCAL_THRESHOLD_DB)
+                    activity::local_hold(latest.as_ref(), prefs().processing.push_to_talk(), local_activity)
                 } else {
                     0
                 };
@@ -1554,7 +1558,7 @@ pub(crate) async fn run(
                     );
                     tally = [0; 5];
                     let playout_snap = playout.stats_snapshot();
-                    let receive = &playout_snap.voice_report;
+                    let receive = &playout.take_voice_report();
                     debug!(
                         speakers = receive.speakers,
                         target_delay_ms = receive.target_delay_ms,
@@ -1569,10 +1573,14 @@ pub(crate) async fn run(
                         accelerated_ms = receive.since.accelerated_samples / 48,
                         expanded_ms = receive.since.expanded_samples / 48,
                         underrun_ms = receive.since.underrun_samples / 48,
+                        mix_db = receive.mix.db(),
+                        mix_clipped = receive.mix.clipped,
+                        arrival_gap_max_ms = arrival_gap_max.as_millis() as u64,
                         underruns = playout_snap.underruns,
                         dropped_ingress = playout_snap.dropped_ingress,
                         "voice receive"
                     );
+                    arrival_gap_max = Duration::ZERO;
                     tally_at = now + Duration::from_secs(5);
                 }
                 if now >= speakers_at {
@@ -1925,6 +1933,11 @@ pub(crate) async fn run(
                     continue;
                 }
                 receivers.observe_audio(rtp.ssrc, rtp.sequence, rtp.timestamp, arrived);
+                if let Some((sequence, at)) = last_audio.insert(rtp.ssrc, (rtp.sequence, arrived))
+                    && rtp.sequence == sequence.wrapping_add(1)
+                {
+                    arrival_gap_max = arrival_gap_max.max(arrived.saturating_duration_since(at));
+                }
                 *inbound_audio_packets.entry(rtp.ssrc).or_default() += 1;
                 *inbound_audio_bytes.entry(rtp.ssrc).or_default() += rtp.payload.len() as u64;
                 tally[1] += 1;

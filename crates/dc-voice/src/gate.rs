@@ -11,7 +11,8 @@
 //! Automatic sensitivity is native and opaque in the desktop client (`vadAutoThreshold: VERY_AGGRESSIVE`, or Krisp's
 //! voice model when Advanced Voice Activity is on, with an activation probability of 0.5, 0.8 while Automatic Gain
 //! Control is on). Here it is WebRTC's RNN voice detector (`sonora-agc2`, BSD-3-Clause), whose speech probability is
-//! held against that same activation threshold, with the same ten-frame hold.
+//! held against Krisp's default activation of 0.5, with the same ten-frame hold. The raise to 0.8 is Krisp's scale and
+//! is not carried over: this detector reads 0.7 to 0.9 on most clear speech, so 0.8 closed the gate inside sentences.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,9 +33,30 @@ const HISTORY: usize = 10;
 /// The level shown when nothing is measured: the official meters' floor.
 pub const FLOOR_DB: f32 = -100.0;
 
-/// The official `vadKrispActivationThreshold`, and what it becomes while Automatic Gain Control is on (754712 `t3`).
+/// The official default `vadKrispActivationThreshold` (754712 `t3`).
 const ACTIVATION: f32 = 0.5;
-const ACTIVATION_WITH_AGC: f32 = 0.8;
+
+/// The longest verdict history a [`Tuning`] may ask for.
+const MAX_HISTORY: usize = 64;
+
+/// How the gate decides: the speech probability that opens it, the frames of verdicts it keeps, and the frames it
+/// holds after they are all silent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Tuning {
+    pub activation: f32,
+    pub history: usize,
+    pub trailing: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            activation: ACTIVATION,
+            history: HISTORY,
+            trailing: HISTORY,
+        }
+    }
+}
 
 pub(crate) struct Gate {
     fft: Arc<dyn RealToComplex<f32>>,
@@ -43,7 +65,10 @@ pub(crate) struct Gate {
     spectrum: Vec<Complex32>,
     smoothed: [f32; BINS],
     vad: VoiceActivityDetectorWrapper,
-    history: [bool; HISTORY],
+    tuning: Tuning,
+    /// The speech detector's last probability (automatic sensitivity only), for the bench.
+    pub(crate) last_probability: f32,
+    history: [bool; MAX_HISTORY],
     index: usize,
     counter: usize,
     silent: usize,
@@ -63,6 +88,14 @@ fn loudest(bins: &[f32]) -> f32 {
 
 impl Gate {
     pub fn new() -> Self {
+        Self::with_tuning(Tuning::default())
+    }
+
+    pub(crate) fn with_tuning(tuning: Tuning) -> Self {
+        let tuning = Tuning {
+            history: tuning.history.clamp(1, MAX_HISTORY),
+            ..tuning
+        };
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
         // Web Audio's Blackman window (alpha 0.16).
         let window = std::array::from_fn(|index| {
@@ -76,10 +109,12 @@ impl Gate {
             window,
             smoothed: [0.0; BINS],
             vad: VoiceActivityDetectorWrapper::new(sonora_simd::detect_backend(), 48_000),
-            history: [false; HISTORY],
+            tuning,
+            last_probability: 0.0,
+            history: [false; MAX_HISTORY],
             index: 0,
             counter: 0,
-            silent: HISTORY,
+            silent: tuning.trailing,
             released_at: None,
             held_before: false,
         }
@@ -140,12 +175,8 @@ impl Gate {
             FLOOR_DB
         };
         let over = if prefs.auto_threshold() {
-            let activation = if prefs.automatic_gain_control() && prefs.advanced_voice_activity() {
-                ACTIVATION_WITH_AGC
-            } else {
-                ACTIVATION
-            };
-            self.speech(frame) >= activation
+            self.last_probability = self.speech(frame);
+            self.last_probability >= self.tuning.activation
         } else {
             level > prefs.threshold_db()
         };
@@ -157,13 +188,13 @@ impl Gate {
         if over {
             self.counter += 1;
         }
-        self.index = (self.index + 1) % HISTORY;
+        self.index = (self.index + 1) % self.tuning.history;
         if self.counter > 0 {
             self.silent = 0;
         } else {
             self.silent += 1;
         }
-        let voice = self.counter > 0 || self.silent < HISTORY;
+        let voice = self.counter > 0 || self.silent < self.tuning.trailing;
         if prefs.push_to_talk() {
             return (shown, self.push_to_talk(prefs));
         }

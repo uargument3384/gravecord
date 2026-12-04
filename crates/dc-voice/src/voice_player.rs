@@ -685,7 +685,7 @@ fn open_sink() -> Result<Sink, &'static str> {
     let shared = Arc::new(Shared::default());
     let opened = Instant::now();
     let mut feed = Feed::new(consumer, shared.clone(), RATE as f64 / device_rate);
-    let stream_config = config.config();
+    let stream_config = crate::audio::pulse_buffer(&host, config.config());
     let timing = shared.clone();
     let mut fill = move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
         feed.fill(data, channels);
@@ -774,9 +774,11 @@ fn heard_seconds(
 const FADE_SECONDS: f64 = 0.005;
 
 /// The callback's side of the ring: linear resampling to the device rate, dropping what a flush discarded and fading
-/// out over [`FADE_SECONDS`] what was sounding, so a pause or seek makes no click.
+/// out over [`FADE_SECONDS`] what was sounding, so a pause or seek makes no click. What it takes from the ring also
+/// goes to a share of the screen, as the desktop client's browser-side media does (`dc_media::screen::AppAudio`).
 struct Feed {
     consumer: rtrb::Consumer<f32>,
+    share: dc_media::screen::AppAudio,
     shared: Arc<Shared>,
     step: f64,
     phase: f64,
@@ -794,6 +796,7 @@ impl Feed {
     fn new(consumer: rtrb::Consumer<f32>, shared: Arc<Shared>, step: f64) -> Self {
         Self {
             consumer,
+            share: dc_media::screen::AppAudio::new(),
             shared,
             step,
             phase: 0.,
@@ -812,6 +815,7 @@ impl Feed {
         match self.consumer.pop() {
             Ok(sample) => {
                 self.taken += 1;
+                self.share.push_mono(sample);
                 sample
             }
             Err(_) => 0.,

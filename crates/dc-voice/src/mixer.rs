@@ -38,7 +38,7 @@ pub(crate) struct SpeakerStatsSnapshot {
 }
 
 /// What the receive streams did since the last report, for the call's debug log every five seconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Report {
     pub speakers: usize,
     /// The largest target delay and buffer level among the speakers now.
@@ -46,6 +46,34 @@ pub(crate) struct Report {
     pub buffer_level_ms: usize,
     /// Counters over the interval, all speakers together.
     pub since: Stats,
+    /// The mix over the interval while anyone was heard: its energy and samples (at the users' volumes, before the
+    /// clamp), and the samples the clamp cut.
+    pub mix: MixLevel,
+}
+
+/// The mix's loudness over an interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MixLevel {
+    pub energy: f64,
+    pub samples: u64,
+    pub clipped: u64,
+}
+
+impl MixLevel {
+    pub(crate) fn add(self, other: MixLevel) -> MixLevel {
+        MixLevel {
+            energy: self.energy + other.energy,
+            samples: self.samples + other.samples,
+            clipped: self.clipped + other.clipped,
+        }
+    }
+    /// RMS level in dBFS, or -100 when nothing was heard.
+    pub(crate) fn db(self) -> f32 {
+        if self.samples == 0 || self.energy <= 0.0 {
+            return -100.0;
+        }
+        (10.0 * (self.energy / self.samples as f64).log10()).max(-100.0) as f32
+    }
 }
 
 #[derive(Default)]
@@ -63,9 +91,11 @@ pub(crate) struct Mixer {
     /// Slot occupancy bitmask (`0..64`) for the lock-free speaking bitmask.
     slots_in_use: u64,
     next_slot_cursor: u8,
+    /// The mix's loudness since the last report.
+    mix_level: MixLevel,
 }
 
-fn add(a: Stats, b: Stats) -> Stats {
+pub(crate) fn add(a: Stats, b: Stats) -> Stats {
     Stats {
         packets_received: a.packets_received + b.packets_received,
         packets_lost: a.packets_lost + b.packets_lost,
@@ -400,8 +430,10 @@ impl Mixer {
                 .max()
                 .unwrap_or(0),
             since: since(total, self.reported),
+            mix: self.mix_level,
         };
         self.reported = total;
+        self.mix_level = MixLevel::default();
         report
     }
     /// Mix one 20 ms mono frame.
@@ -475,6 +507,17 @@ impl Mixer {
                 speaker.half_energy = energy;
                 speaker.half_ready = true;
             }
+        }
+        if active {
+            let mut energy = 0.0f64;
+            let mut clipped = 0u64;
+            for sample in output.iter() {
+                energy += f64::from(*sample) * f64::from(*sample);
+                clipped += u64::from(sample.abs() > 1.0);
+            }
+            self.mix_level.energy += energy;
+            self.mix_level.samples += output.len() as u64;
+            self.mix_level.clipped += clipped;
         }
         // Serein: hard limiting bounds simultaneous speakers.
         for sample in output.iter_mut() {
@@ -581,6 +624,79 @@ mod tests {
             together.announce(user, user as u32 + 100).unwrap();
         }
         assert!(together.announce(65, 165).is_err(), "decoder budget");
+    }
+
+    /// The volumes the engine takes are factors, as the desktop client hands its native engine `volume / 100`
+    /// (`setOutputVolume`, `setInputVolume`, module 31595): 100 % is 1.0, so the defaults are
+    /// unity. A person without a local volume is at 1.0, a muted one at 0, and a factor is held to
+    /// 0..[`crate::MAX_USER_GAIN`].
+    #[test]
+    fn volumes_are_unity_factors_at_the_defaults() {
+        let prefs = crate::audio::prefs();
+        assert_eq!(prefs.output_gain(), 1.0);
+        assert_eq!(prefs.input_gain(), 1.0);
+        let mix = [
+            (1, 0.5, false),
+            (2, 1.0, true),
+            (3, 9_999.0, false),
+            (4, -1.0, false),
+        ];
+        assert_eq!(gain_for(&mix, 1), 0.5);
+        assert_eq!(gain_for(&mix, 2), 0.0);
+        assert_eq!(gain_for(&mix, 3), crate::MAX_USER_GAIN);
+        assert_eq!(gain_for(&mix, 4), 0.0);
+        assert_eq!(gain_for(&mix, 5), 1.0);
+        // A UI sound at 100 % output and its own volume 1 plays at 1; output never boosts it past 1.
+        assert_eq!(crate::sound::gain(1.0, 1.0), 1.0);
+        assert_eq!(crate::sound::gain(2.0, 1.0), 1.0);
+        assert_eq!(crate::sound::gain(0.5, 0.4), 0.2);
+    }
+
+    /// One, two or six talkers at default volume: each reaches the mix at its decoded level and the mix is their
+    /// plain sum, with no scaling by the number of talkers.
+    #[test]
+    fn talkers_mix_at_unity_whatever_their_number() {
+        let encode = |frequency: f32| {
+            let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
+            let pcm: Frame = std::array::from_fn(|i| (i as f32 * frequency).sin() * 0.05);
+            let mut encoded = [0; 1275];
+            let length = encoder.encode_float(&pcm, &mut encoded).unwrap();
+            encoded[..length].to_vec()
+        };
+        let decode = |packet: &[u8]| {
+            let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
+            let mut pcm = [0.0f32; 960];
+            decoder.decode_float(packet, &mut pcm, false).unwrap();
+            pcm
+        };
+        let frequencies = [0.021, 0.034, 0.047, 0.059, 0.072, 0.088];
+        for count in [1usize, 2, 6] {
+            let mut mixer = Mixer::default();
+            let mut sum = [0.0f32; 960];
+            for (n, frequency) in frequencies.iter().take(count).enumerate() {
+                let packet = encode(*frequency);
+                let ssrc = 11 + n as u32;
+                mixer.announce(n as u64 + 1, ssrc).unwrap();
+                mixer.push(ssrc, 7, 6720, &packet);
+                for (total, sample) in sum.iter_mut().zip(decode(&packet)) {
+                    *total += sample;
+                }
+            }
+            let mixed = mixer.pop().unwrap();
+            assert!(sum.iter().any(|s| s.abs() > 0.01));
+            assert!(
+                sum.iter().all(|s| s.abs() < 1.0),
+                "the sum stays clear of the clamp"
+            );
+            for i in 0..960 {
+                assert!(
+                    (mixed[i] - sum[i]).abs() < 0.0001,
+                    "{count} talkers: sample {i} mixed {} against the sum {}",
+                    mixed[i],
+                    sum[i]
+                );
+            }
+        }
     }
 
     #[test]

@@ -202,28 +202,60 @@ impl Prefs {
     }
 }
 
+/// A PulseAudio stream gets 20 ms buffers: the server's default ones add a second or more of latency, and put the
+/// echo canceller's reference out of step with what is heard (as Serein found). Every output stream takes them, not
+/// only the call's: a video's sound, a voice message and the app's sounds would otherwise start, pause and change
+/// volume a second or more late. Other hosts keep theirs.
+pub(crate) fn pulse_buffer(host: &cpal::Host, config: cpal::StreamConfig) -> cpal::StreamConfig {
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::PulseAudio {
+        return cpal::StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(config.sample_rate / 50),
+            ..config
+        };
+    }
+    let _ = host;
+    config
+}
+
+/// Reads from the host the device lists come from. On Linux it is made once: a PulseAudio host opens a server
+/// connection and a thread, and the lists are read every two seconds (`devices.rs`). Elsewhere each read makes its own,
+/// as before (a WASAPI enumerator belongs to the thread that made it).
+fn with_listing_host<R>(read: impl FnOnce(&cpal::Host) -> R) -> R {
+    #[cfg(target_os = "linux")]
+    {
+        static HOST: std::sync::OnceLock<cpal::Host> = std::sync::OnceLock::new();
+        read(HOST.get_or_init(cpal::default_host))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read(&cpal::default_host())
+    }
+}
+
 /// The system's microphones and speakers by name, and the default ones.
 pub fn input_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    host.input_devices()
-        .map(|devices| devices.map(|device| device.to_string()).collect())
-        .unwrap_or_default()
+    with_listing_host(|host| {
+        host.input_devices()
+            .map(|devices| devices.map(|device| device.to_string()).collect())
+            .unwrap_or_default()
+    })
 }
 pub fn output_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    host.output_devices()
-        .map(|devices| devices.map(|device| device.to_string()).collect())
-        .unwrap_or_default()
+    with_listing_host(|host| {
+        host.output_devices()
+            .map(|devices| devices.map(|device| device.to_string()).collect())
+            .unwrap_or_default()
+    })
 }
 pub fn default_input_device() -> Option<String> {
-    cpal::default_host()
-        .default_input_device()
-        .map(|device| device.to_string())
+    with_listing_host(|host| host.default_input_device().map(|device| device.to_string()))
 }
 pub fn default_output_device() -> Option<String> {
-    cpal::default_host()
-        .default_output_device()
-        .map(|device| device.to_string())
+    with_listing_host(|host| {
+        host.default_output_device()
+            .map(|device| device.to_string())
+    })
 }
 
 /// The chosen device, or the default when none is chosen or it is gone.
@@ -415,6 +447,7 @@ fn run(
     // Every five seconds the debug log gets how many microphone frames came and how loud, and how many were played.
     let mut tally_at = Instant::now() + Duration::from_secs(5);
     let (mut captured, mut played, mut loudest) = (0u32, 0u32, 0f32);
+    let mut send = SendTally::default();
     // A live call keeps its place while a device is away: failures reopen, never end the call.
     while !gate.stopped.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -590,8 +623,12 @@ fn run(
             }
             let active_capture = gate.capture();
             let active_loopback = gate.loopback();
+            let before = frame;
             let gate_open = (active_capture || active_loopback)
                 && process_frame(&mut frame, &mut processor, &mut voice, &prefs().processing);
+            if active_capture {
+                send.frame(&before, &frame, gate_open);
+            }
             if let Some(recorder) = &mut recorder {
                 recorder.record(crate::recorder::Track::Sent, &frame);
             }
@@ -620,6 +657,7 @@ fn run(
                 playing = gate.playback(),
                 "voice audio tally"
             );
+            send.log(processor.take_suppressed_energy());
             (captured, played, loudest) = (0, 0, 0.0);
             tally_at = now + Duration::from_secs(5);
         }
@@ -666,6 +704,96 @@ fn run_simulated(
         }
     }
 }
+
+/// What the microphone chain did over the call log's five seconds, for the debug log: levels before and after the
+/// processors, the gate, the denoiser's misses and the microphone frames lost before the worker got them.
+#[derive(Default)]
+struct SendTally {
+    frames: u32,
+    /// Frames of exact digital silence from the device.
+    zero: u32,
+    open: u32,
+    /// Times the gate closed after being open.
+    closes: u32,
+    was_open: bool,
+    /// Energy before and after the processors: over every frame, and over the frames the gate let out.
+    input: f64,
+    output: f64,
+    open_input: f64,
+    open_output: f64,
+    /// The loudest frame after the processors, as a peak.
+    peak: f32,
+    fallbacks: u64,
+    dropped: u64,
+}
+
+fn energy(frame: &Frame) -> f64 {
+    frame.iter().map(|s| f64::from(*s) * f64::from(*s)).sum()
+}
+
+fn level_db(energy: f64, frames: u32) -> f32 {
+    if frames == 0 || energy <= 0.0 {
+        return -100.0;
+    }
+    (10.0 * (energy / (f64::from(frames) * 960.0)).log10()).max(-100.0) as f32
+}
+
+impl SendTally {
+    fn frame(&mut self, before: &Frame, after: &Frame, open: bool) {
+        self.frames += 1;
+        let input = energy(before);
+        self.zero += u32::from(input == 0.0);
+        self.input += input;
+        self.output += energy(after);
+        if open {
+            self.open += 1;
+            self.open_input += input;
+            self.open_output += energy(after);
+            self.peak = after.iter().fold(self.peak, |peak, s| peak.max(s.abs()));
+        } else if self.was_open {
+            self.closes += 1;
+        }
+        self.was_open = open;
+    }
+
+    fn log(&mut self, suppressed: f64) {
+        let fallbacks = crate::process::DEEP_FALLBACKS.load(Ordering::Relaxed);
+        let dropped = CAPTURE_DROPPED.load(Ordering::Relaxed);
+        if self.frames > 0 {
+            let open_in = level_db(self.open_input, self.open);
+            let open_out = level_db(self.open_output, self.open);
+            debug!(
+                frames = self.frames,
+                zero_frames = self.zero,
+                input_db = level_db(self.input, self.frames),
+                suppressed_db = level_db(suppressed, self.frames),
+                output_db = level_db(self.output, self.frames),
+                sent_input_db = open_in,
+                sent_db = open_out,
+                chain_gain_db = if self.open > 0 {
+                    open_out - open_in
+                } else {
+                    0.0
+                },
+                sent_peak = self.peak,
+                gate_open = self.open,
+                gate_closes = self.closes,
+                denoiser_late = fallbacks.saturating_sub(self.fallbacks),
+                capture_dropped = dropped.saturating_sub(self.dropped),
+                "voice microphone tally"
+            );
+        }
+        *self = SendTally {
+            was_open: self.was_open,
+            fallbacks,
+            dropped,
+            ..SendTally::default()
+        };
+    }
+}
+
+/// Microphone frames the device callback could not hand the worker (its ring was full), process-wide.
+static CAPTURE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// One microphone frame through the processors and the voice gate; the meter follows. True when it goes out.
 pub(crate) fn process_frame(
@@ -731,7 +859,7 @@ impl Streams {
         render: Playback,
         output: Option<rtrb::Producer<Stereo>>,
     ) -> Result<Self, &'static str> {
-        let stream_config = config.config();
+        let stream_config = pulse_buffer(&host, config.config());
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => output_stream::<f32>(&device, &stream_config, render, gate),
             cpal::SampleFormat::I16 => output_stream::<i16>(&device, &stream_config, render, gate),
@@ -775,7 +903,7 @@ fn open_input(
     );
     let (ring, read) = rtrb::RingBuffer::new(RING);
     let capture = Capture::new(config.sample_rate(), ring);
-    let stream_config = config.config();
+    let stream_config = pulse_buffer(host, config.config());
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => input_stream::<f32>(&device, &stream_config, capture, gate),
         cpal::SampleFormat::I16 => input_stream::<i16>(&device, &stream_config, capture, gate),
@@ -984,7 +1112,9 @@ impl Capture {
                 self.index += 1;
                 if self.index == 960 {
                     // A full ring drops this frame; the worker drains it every 5 ms.
-                    let _ = self.output.push(self.frame);
+                    if self.output.push(self.frame).is_err() {
+                        CAPTURE_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.index = 0;
                 }
                 self.phase += self.step;
@@ -1267,6 +1397,32 @@ impl Drop for Preview {
 /// The microphone of a voice message recording (a child module so it can use what this one keeps private).
 #[path = "voice_input.rs"]
 pub(crate) mod voice_input;
+
+/// A call's speaker callback without a device: what the OS buffer receives, for offline level measurements.
+#[cfg(test)]
+pub(crate) struct TestSpeaker {
+    playback: Playback,
+    gate: Gate,
+    channels: usize,
+}
+
+#[cfg(test)]
+impl TestSpeaker {
+    pub(crate) fn new(rate: u32, channels: usize, reader: PlayoutReader) -> Self {
+        let gate = Gate::default();
+        gate.ready.store(true, Ordering::Release);
+        Self {
+            playback: Playback::new_call(rate, reader),
+            gate,
+            channels,
+        }
+    }
+
+    /// Fills one interleaved device buffer.
+    pub(crate) fn render(&mut self, out: &mut [f32]) {
+        self.playback.render(out, self.channels, &self.gate);
+    }
+}
 
 #[cfg(test)]
 mod tests {

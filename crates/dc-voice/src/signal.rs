@@ -17,22 +17,65 @@ pub(crate) const DAVE_PROTOCOL_VERSION: u64 = 1;
 /// the pinned bundle's list in `voice_op::close`; taken from Serein, which stops on it.
 pub(crate) const CLOSE_DISCONNECTED: u16 = 4014;
 
-/// Validates a voice gateway endpoint string (`host` or `host:port`) and returns `(host, port)`.
-/// Only non-empty `*.discord.media` hostnames are accepted so secrets and tokens never leave Discord media hosts.
-pub(crate) fn validate_endpoint_host(raw: &str) -> Result<(String, u16), &'static str> {
-    if raw.is_empty()
-        || raw.len() > 256
-        || raw.contains('/')
-        || raw.contains('\\')
-        || raw.contains('@')
-        || raw.contains('?')
-        || raw.contains('#')
-        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+/// The longest stream id path segment accepted (a snowflake has at most 20 digits).
+const MAX_STREAM_PATH: usize = 24;
+
+/// The endpoint a gateway dispatch names (voice or stream), split into what the socket connects to and the one path
+/// segment a stream server may append (`host:443/<stream id>`).
+struct Endpoint {
+    host: String,
+    port: u16,
+    path: Option<String>,
+}
+
+/// Splits `raw` into `host[:port]` and an optional path. Surrounding whitespace, a `wss://` or `https://` scheme, a
+/// trailing `/` and a trailing dot after the host are not part of the name. The official `RTCConnection.endpoint`
+/// setter (module 921747) prefixes `wss://` to whatever the gateway sends and appends `/`, so it keeps a path.
+fn split_endpoint(raw: &str) -> (String, &str) {
+    let mut text = raw.trim();
+    for scheme in ["wss://", "https://"] {
+        if text.len() >= scheme.len()
+            && text.is_char_boundary(scheme.len())
+            && text[..scheme.len()].eq_ignore_ascii_case(scheme)
+        {
+            text = &text[scheme.len()..];
+            break;
+        }
+    }
+    let (authority, path) = text.split_once('/').unwrap_or((text, ""));
+    let authority = match authority.rsplit_once(':') {
+        Some((host, port)) => format!("{}:{port}", host.strip_suffix('.').unwrap_or(host)),
+        None => authority.strip_suffix('.').unwrap_or(authority).to_owned(),
+    };
+    (authority, path.strip_suffix('/').unwrap_or(path))
+}
+
+fn parse_endpoint(raw: &str) -> Result<Endpoint, &'static str> {
+    let (authority, path) = split_endpoint(raw);
+    let raw = authority.as_str();
+    if raw.is_empty() {
+        return Err("Voice endpoint is empty");
+    }
+    if raw.len() > 256 || path.len() > 256 {
+        return Err("Voice endpoint is too long");
+    }
+    if raw.contains(['\\', '?', '#']) || path.contains(['\\', '?', '#']) {
+        return Err("Voice endpoint has a query or backslash");
+    }
+    // One all-digit segment (the stream id) is allowed; nothing else.
+    if !path.is_empty()
+        && (path.len() > MAX_STREAM_PATH || !path.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Err("Invalid Discord voice endpoint");
+        return Err("Voice endpoint has an unexpected path");
+    }
+    if raw.contains('@') || path.contains('@') {
+        return Err("Voice endpoint has credentials");
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Voice endpoint has whitespace");
     }
     let url = url::Url::parse(&format!("wss://{raw}/?v=9"))
-        .map_err(|_| "Invalid Discord voice endpoint")?;
+        .map_err(|_| "Voice endpoint is not a host and port")?;
     let host = url.host_str().ok_or("Missing Discord voice host")?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("Voice endpoint is outside Discord media");
@@ -50,21 +93,38 @@ pub(crate) fn validate_endpoint_host(raw: &str) -> Result<(String, u16), &'stati
     if port == 0 {
         return Err("Invalid Discord voice endpoint");
     }
-    Ok((host.to_string(), port))
+    Ok(Endpoint {
+        host: host.to_string(),
+        port,
+        path: (!path.is_empty()).then(|| path.to_owned()),
+    })
 }
 
-/// `wss://<endpoint>/?v=9`. Like Serein, only `*.discord.media` hosts receive the token.
+/// Validates a voice gateway endpoint string (`host`, `host:port`, or for a stream `host:port/<stream id>`) and
+/// returns `(host, port)`. The call and the stream connection both use it. Only non-empty `*.discord.media`
+/// hostnames are accepted so secrets and tokens never leave Discord media hosts. Each rejection names its reason, so a
+/// log line says which shape the gateway sent.
+pub(crate) fn validate_endpoint_host(raw: &str) -> Result<(String, u16), &'static str> {
+    parse_endpoint(raw).map(|endpoint| (endpoint.host, endpoint.port))
+}
+
+/// `wss://<host>[:port]/[<stream id>/]?v=9`: the stream id segment stays before the query, as the official client
+/// builds `endpoint + "/"` and then `?v=`. Only `*.discord.media` hosts receive the token.
 pub(crate) fn endpoint_url(raw: &str) -> Result<String, &'static str> {
     #[cfg(feature = "sim")]
     if crate::sim::active() {
         return crate::sim::endpoint_url(raw);
     }
-    let (host, port) = validate_endpoint_host(raw)?;
-    if port == 443 {
-        Ok(format!("wss://{host}/?v=9"))
+    let Endpoint { host, port, path } = parse_endpoint(raw)?;
+    let authority = if port == 443 {
+        host
     } else {
-        Ok(format!("wss://{host}:{port}/?v=9"))
-    }
+        format!("{host}:{port}")
+    };
+    Ok(match path {
+        Some(id) => format!("wss://{authority}/{id}/?v=9"),
+        None => format!("wss://{authority}/?v=9"),
+    })
 }
 
 fn op(op: VoiceOp, d: Value) -> String {
@@ -626,11 +686,105 @@ mod tests {
             "x.discord.media/../",
             "user@x.discord.media",
             "x.discord.media?v=1",
-            "wss://x.discord.media",
+            "wss://evil.example",
+            "wss://x.discord.media/path",
+            "x.discord.media:443/123/456",
+            "x.discord.media:443/123?v=1",
+            "x.discord.media:443/12a",
+            "x.discord.media:443/1234567890123456789012345",
+            "evil.example:443/123",
+            "x.discord.media:99999",
+            "x.discord.media:abc",
+            "x.discord.media name",
+            "   ",
         ] {
             assert!(endpoint_url(bad).is_err(), "{bad}");
             assert!(validate_endpoint_host(bad).is_err(), "{bad}");
         }
+        // The shapes the gateway names for calls and streams; both paths parse them alike.
+        for (raw, host, port) in [
+            (
+                "c-otp01-abcd.discord.media:443",
+                "c-otp01-abcd.discord.media",
+                443,
+            ),
+            (
+                "c-otp02-abcd.discord.media:2096",
+                "c-otp02-abcd.discord.media",
+                2096,
+            ),
+            (
+                "c-mxp04-abcd.discord.media",
+                "c-mxp04-abcd.discord.media",
+                443,
+            ),
+            (
+                "c-lax05-abcd.discord.media:443",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+            (
+                "C-LAX05-ABCD.Discord.Media:443",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+            (
+                "c-lax05-abcd.discord.media.:443",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+            (
+                "c-lax05-abcd.discord.media.",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+            (
+                " c-lax05-abcd.discord.media:443 ",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+            (
+                "wss://c-lax05-abcd.discord.media:443",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+            (
+                "wss://c-lax05-abcd.discord.media/",
+                "c-lax05-abcd.discord.media",
+                443,
+            ),
+        ] {
+            assert_eq!(
+                validate_endpoint_host(raw).unwrap(),
+                (host.into(), port),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            validate_endpoint_host("").unwrap_err(),
+            "Voice endpoint is empty"
+        );
+        assert_eq!(
+            validate_endpoint_host("wss://x.discord.media/p").unwrap_err(),
+            "Voice endpoint has an unexpected path"
+        );
+        // A stream server may name the stream as one numeric path segment; it stays before the query.
+        for (raw, url) in [
+            (
+                "snam.discord.media:443/1234567890123456789",
+                "wss://snam.discord.media/1234567890123456789/?v=9",
+            ),
+            (
+                "c-otp01-abcd.discord.media:2096/42/",
+                "wss://c-otp01-abcd.discord.media:2096/42/?v=9",
+            ),
+        ] {
+            assert_eq!(endpoint_url(raw).unwrap(), url, "{raw}");
+        }
+        assert_eq!(
+            validate_endpoint_host("snam.discord.media:443/1234567890123456789").unwrap(),
+            ("snam.discord.media".into(), 443)
+        );
         assert_eq!(
             validate_endpoint_host("c-ams01-abcd.discord.media:443").unwrap(),
             ("c-ams01-abcd.discord.media".into(), 443)
