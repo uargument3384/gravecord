@@ -526,7 +526,10 @@ impl Root {
                             let _ = updates.send(Update::ClipSaveKey);
                         }
                     }) {
-                        Ok(hook) => self.clips.engine.hook = Some(hook),
+                        Ok(hook) => {
+                            hook.set_trigger_on_main(true);
+                            self.clips.engine.hook = Some(hook);
+                        }
                         Err(error) => tracing::warn!("clip keybind hook not started: {error}"),
                     }
                 }
@@ -586,6 +589,9 @@ impl Root {
         self.clips
             .engine
             .note("notification \"Saving clip\" (not drawn: no capture of it)");
+        if !crate::storage::is_capture_run() {
+            self.overlay_clip_notice("NBMK9m", cx);
+        }
         let me = self
             .stores
             .current_user
@@ -656,7 +662,6 @@ impl Root {
                 self.clips_after_save(cx);
                 if !crate::storage::is_capture_run() {
                     self.show_success_toast("Clip saved".to_owned(), cx);
-                    self.overlay_clip_notice("Clip saved".to_owned(), None, cx);
                 }
             }
             Err(SaveFailure::WarmingUp) => {
@@ -669,11 +674,6 @@ impl Root {
                 ));
                 if !crate::storage::is_capture_run() {
                     self.show_app_toast("Clip buffer is still warming up", cx);
-                    self.overlay_clip_notice(
-                        "Clip buffer is still warming up".to_owned(),
-                        None,
-                        cx,
-                    );
                 }
             }
             Err(SaveFailure::Error(message)) => {
@@ -690,11 +690,7 @@ impl Root {
                     .note("notification \"Unable to save clip\" (not drawn: no capture of it)");
                 if !crate::storage::is_capture_run() {
                     self.show_app_toast("Unable to save clip", cx);
-                    self.overlay_clip_notice(
-                        "Unable to save clip".to_owned(),
-                        Some(message.clone()),
-                        cx,
-                    );
+                    self.overlay_clip_notice("1ZbZuh", cx);
                 }
                 self.clips.engine.last_error = Some(message);
             }
