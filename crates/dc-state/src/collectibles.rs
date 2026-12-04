@@ -43,6 +43,31 @@ impl AvatarDecoration {
             self.sku_id
         )
     }
+
+    pub fn animated_url(&self) -> String {
+        format!(
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/{}/animated",
+            self.sku_id
+        )
+    }
+
+    /// Official decoration URL (modules 486020 `D` and 746002): collectibles shop media by default, with legacy
+    /// `avatar-decoration-presets` fallback when no SKU id is set.
+    pub fn asset_url(&self, can_animate: bool, size: u32) -> String {
+        if self.sku_id != 0 {
+            if can_animate {
+                self.animated_url()
+            } else {
+                self.static_url()
+            }
+        } else if let Some(asset) = &self.asset {
+            format!(
+                "https://cdn.discordapp.com/avatar-decoration-presets/{asset}.png?size={size}&passthrough={can_animate}"
+            )
+        } else {
+            self.static_url()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +144,31 @@ mod tests {
         assert_eq!(
             guild.static_url(),
             "https://cdn.discordapp.com/media/v1/collectibles-shop/43/static"
+        );
+        assert_eq!(
+            guild.animated_url(),
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/43/animated"
+        );
+        assert_eq!(
+            guild.asset_url(false, 80),
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/43/static"
+        );
+        assert_eq!(
+            guild.asset_url(true, 80),
+            "https://cdn.discordapp.com/media/v1/collectibles-shop/43/animated"
+        );
+        let legacy = AvatarDecoration {
+            sku_id: 0,
+            asset: Some("a_legacy_preset".into()),
+            expires_at: None,
+        };
+        assert_eq!(
+            legacy.asset_url(false, 96),
+            "https://cdn.discordapp.com/avatar-decoration-presets/a_legacy_preset.png?size=96&passthrough=false"
+        );
+        assert_eq!(
+            legacy.asset_url(true, 96),
+            "https://cdn.discordapp.com/avatar-decoration-presets/a_legacy_preset.png?size=96&passthrough=true"
         );
     }
 

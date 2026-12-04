@@ -706,7 +706,7 @@ impl Subscription {
                             | plan_id::SIX_MONTH_GUILD
                     )
                 })
-                .then_some("Boost"),
+                .then(|| dc_intl::t("Uj0md3")),
         }
     }
 
@@ -744,9 +744,10 @@ pub struct SubscribeCta {
     pub tooltip: Option<&'static str>,
 }
 
-/// `jXaaRk`.
-pub const MANAGE_SUBSCRIPTION_TIP: &str =
-    "To manage your Nitro subscription, go to the Subscriptions page in User Settings.";
+/// `jXaaRk`: "To manage your Nitro subscription, go to the Subscriptions page in User Settings."
+pub fn manage_subscription_tip() -> &'static str {
+    dc_intl::t("jXaaRk")
+}
 
 /// `Q8` of module 722178: why a plan cannot be switched now.
 fn switching_note(subscription: &Subscription) -> Option<&'static str> {
@@ -758,13 +759,13 @@ fn switching_note(subscription: &Subscription) -> Option<&'static str> {
             .find(|item| plan_premium_type(item.plan_id).is_some())
             .is_none_or(|item| item.plan_id != subscription.plan_id);
         note = Some(if changes_plan {
-            "You have to cancel your pending plan change before choosing another plan."
+            dc_intl::t("0rzJ4J")
         } else {
-            "You have a pending boost cancellation. You have to uncancel it before switching plans."
+            dc_intl::t("9dLQ0/")
         });
     }
     if subscription.trial_ends_at.is_some() {
-        note = Some("You cannot switch plans during your trial.");
+        note = Some(dc_intl::t("a9Mdb3"));
     }
     note
 }
@@ -783,7 +784,12 @@ pub fn subscribe_cta(
         .unwrap_or(user);
     let upgrade = cta_sku == Some(sku::TIER_2)
         && matches!(current, PremiumType::Basic | PremiumType::Classic);
-    let default_text = if upgrade { "Upgrade" } else { "Subscribe" };
+    // `IJI7yk` "Upgrade", `2pG5Ga` "Subscribe".
+    let default_text = if upgrade {
+        dc_intl::t("IJI7yk")
+    } else {
+        dc_intl::t("2pG5Ga")
+    };
     let switching = subscription.is_some_and(Subscription::switching_disabled);
     let locked = subscription.is_some_and(|sub| {
         sub.status != status::ACCOUNT_HOLD && !is_none_plan(sub.plan_id) && !upgrade
@@ -806,13 +812,13 @@ pub fn subscribe_cta(
         } else if let (Some(offered), Some(current)) = (tier_rank(offered), tier_rank(current))
             && offered < current
         {
-            text = "Subscribe";
-            tooltip = Some(MANAGE_SUBSCRIPTION_TIP);
+            text = dc_intl::t("2pG5Ga");
+            tooltip = Some(manage_subscription_tip());
         } else if offered.is_subscriber() && offered == current {
-            text = "Current Plan";
-            tooltip = Some(MANAGE_SUBSCRIPTION_TIP);
+            text = dc_intl::t("ymSxhy");
+            tooltip = Some(manage_subscription_tip());
         } else if !offered.is_subscriber() && current == PremiumType::Nitro {
-            tooltip = Some(MANAGE_SUBSCRIPTION_TIP);
+            tooltip = Some(manage_subscription_tip());
         }
     }
     SubscribeCta {
@@ -1349,7 +1355,7 @@ mod tests {
         // and the Basic card a disabled Subscribe.
         let hero = subscribe_cta(None, Some(&nitro), PremiumType::Nitro);
         assert_eq!((hero.text, hero.disabled), ("Subscribe", true));
-        assert_eq!(hero.tooltip, Some(MANAGE_SUBSCRIPTION_TIP));
+        assert_eq!(hero.tooltip, Some(manage_subscription_tip()));
         let card = subscribe_cta(Some(sku::TIER_2), Some(&nitro), PremiumType::Nitro);
         assert_eq!((card.text, card.disabled), ("Current Plan", true));
         let lower = subscribe_cta(Some(sku::TIER_0), Some(&nitro), PremiumType::Nitro);

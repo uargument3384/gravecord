@@ -106,13 +106,16 @@ impl Stores {
         if data.get("verified").is_none() {
             account.verified = before.verified;
         }
-        if data.get("nsfw_allowed").is_none() {
+        if data.get("nsfw_allowed").is_none_or(Value::is_null) {
             account.nsfw_allowed = before.nsfw_allowed;
         }
         if data.get("premium_type").is_none() {
             account.premium_type = before.premium_type;
         }
-        if data.get("age_verification_status").is_none() {
+        if data
+            .get("age_verification_status")
+            .is_none_or(Value::is_null)
+        {
             account.age_verification_status = before.age_verification_status;
         }
         account.age_gated_features = before.age_gated_features;
@@ -306,5 +309,35 @@ mod tests {
             &json!({"id": "10", "username": "renamed", "discriminator": "0", "collectibles": {"nameplate": null}}),
         );
         assert!(stores.current_user.as_ref().unwrap().nameplate.is_none());
+    }
+
+    #[test]
+    fn user_update_preserves_age_verification_status_when_omitted_or_null() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {
+                    "id": "10",
+                    "username": "adult",
+                    "discriminator": "0",
+                    "age_verification_status": 3
+                },
+                "guilds": [],
+                "private_channels": [],
+            }),
+        );
+        assert_eq!(stores.account.age_verification_status, Some(3));
+
+        stores.dispatch(
+            "USER_UPDATE",
+            &json!({
+                "id": "10",
+                "username": "adult",
+                "discriminator": "0",
+                "age_verification_status": null
+            }),
+        );
+        assert_eq!(stores.account.age_verification_status, Some(3));
     }
 }

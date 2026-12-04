@@ -447,6 +447,8 @@ pub struct QuestConfig {
     pub game_publisher: String,
     /// `config.application.id`, when present.
     pub application_id: Option<String>,
+    /// `config.application.linked_applications` / `linked_games` IDs, when present.
+    pub linked_applications: Vec<String>,
     /// `config.task_config_v2.join_operator` (`"or"` / `"and"`), when present.
     pub task_join_operator: Option<String>,
     /// The keys of `task_config_v2.tasks`.
@@ -511,6 +513,23 @@ impl QuestConfig {
             .map(|list| list.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
         let platforms = reward_platforms.len();
+        let mut linked_applications = Vec::new();
+        for key in ["linked_applications", "linked_games"] {
+            if let Some(items) = value["application"][key].as_array() {
+                for item in items {
+                    let id = item
+                        .as_str()
+                        .or_else(|| item["id"].as_str())
+                        .or_else(|| item["application_id"].as_str())
+                        .filter(|s| !s.is_empty());
+                    if let Some(id) = id
+                        && !linked_applications.iter().any(|existing: &String| existing == id)
+                    {
+                        linked_applications.push(id.to_owned());
+                    }
+                }
+            }
+        }
         Self {
             starts_at: text(&value["starts_at"]),
             expires_at: text(&value["expires_at"]),
@@ -518,6 +537,7 @@ impl QuestConfig {
             game_title: text(&value["messages"]["game_title"]),
             game_publisher: text(&value["messages"]["game_publisher"]),
             application_id: opt_text(&value["application"]["id"]),
+            linked_applications,
             task_join_operator: opt_text(&task_cfg["join_operator"])
                 .or_else(|| opt_text(&value["task_config"]["join_operator"])),
             tasks: task_details.keys().cloned().collect(),
@@ -574,9 +594,13 @@ impl QuestConfig {
         self.features.contains(&flag)
     }
 
-    /// Reward platform code sent on `POST /quests/{id}/claim-reward`: Desktop (`0`) when
-    /// allowed, else Console (`4`) when allowed, else the first listed reward platform.
+    /// Reward platform code sent on `POST /quests/{id}/claim-reward`:
+    /// Orbs (459624), Collectibles (651663), and Reward Codes (639852) always send `0` (CROSS_PLATFORM);
+    /// only In-Game rewards (529398 / 417404) use desktop/console platform codes.
     pub fn claim_platform(&self) -> u64 {
+        if !self.rewards.is_empty() && !self.has_reward(reward::IN_GAME) {
+            return 0;
+        }
         if self.reward_platforms.contains(&0) {
             0
         } else if self.reward_platforms.contains(&4) {
@@ -837,16 +861,23 @@ impl Quest {
     }
 
     fn task_application_ids(&self, task_key: &str) -> Vec<String> {
-        if let Some(apps) = self
+        let mut out = if let Some(apps) = self
             .config
             .task_details
             .get(task_key)
             .map(|t| &t.applications)
             .filter(|apps| !apps.is_empty())
         {
-            return apps.clone();
+            apps.clone()
+        } else {
+            self.config.application_id.iter().cloned().collect()
+        };
+        for linked in &self.config.linked_applications {
+            if !out.iter().any(|existing| existing == linked) {
+                out.push(linked.clone());
+            }
         }
-        self.config.application_id.iter().cloned().collect()
+        out
     }
 
     /// `pU` of module 792620 / 378187: desktop application IDs eligible for `PLAY_ON_DESKTOP`.
@@ -1591,6 +1622,148 @@ pub struct QuestRequest {
 /// `QuestContent.QUEST_HOME_DESKTOP` (module 696292): the `location` of requests made from this page.
 pub const QUEST_HOME_DESKTOP: u64 = 11;
 
+/// `GET /quests/decision` (`QUEST_FETCH_QUEST_TO_DELIVER`, `fetchQuestToDeliver` of module 343559): the server picks
+/// the one quest a placement shows, or none.
+pub const DECISION_ROUTE: &str = "/quests/decision";
+
+/// Ad placements (module 252313): where a decided quest is shown.
+pub mod placement {
+    /// The Quest Bar above the account panel.
+    pub const DESKTOP_ACCOUNT_PANEL_AREA: u64 = 1;
+    /// The hero of Quest Home on the desktop (`eD` of module 153229).
+    pub const QUEST_HOME_BANNER_DESKTOP: u64 = 3;
+}
+
+/// `QUESTS_GET_DECISIONS` (module 221596's routes).
+pub const GET_DECISIONS_ROUTE: &str = "/quests/get-decisions";
+
+/// The Quest Home hero's decision: one, for the desktop hero placement (`eD` of module 153229).
+pub fn home_hero_route() -> String {
+    format!(
+        "{GET_DECISIONS_ROUTE}?placement={}&num_decisions_requested=1",
+        placement::QUEST_HOME_BANNER_DESKTOP
+    )
+}
+
+/// The Quest Home hero (`V` of module 153229): its picture and, when it has one, its looping video.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HomeHero {
+    pub id: String,
+    pub hero_image: String,
+    pub hero_video: Option<String>,
+}
+
+impl HomeHero {
+    /// `decisions[0].creative` when its `creative_type` is 2 (`QUEST_HOME_HERO`, module 323889).
+    pub fn from_decisions(body: &Value) -> Option<Self> {
+        const QUEST_HOME_HERO: u64 = 2;
+        let creative = &body["decisions"][0]["creative"];
+        if creative["creative_type"].as_u64() != Some(QUEST_HOME_HERO) {
+            return None;
+        }
+        let content = &creative["creative_content"];
+        let asset = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(asset_url);
+        Some(Self {
+            id: content["id"].as_str().unwrap_or_default().to_owned(),
+            hero_image: asset(&content["hero_image"])?,
+            hero_video: asset(&content["hero_video"]),
+        })
+    }
+
+    /// The picture shown for the hero (`s4` of module 886328): the video's still (the media proxy's `format=webp`,
+    /// module 760914 `WV`) when there is a video, else the hero picture.
+    pub fn poster(&self) -> String {
+        match &self.hero_video {
+            Some(video) => with_query(video, "format", "webp"),
+            None => self.hero_image.clone(),
+        }
+    }
+}
+
+/// `C` of module 760914: an address as it is, a path under the CDN (`GD` of module 221596).
+fn asset_url(path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        path.to_owned()
+    } else {
+        format!("https://cdn.discordapp.com/{path}")
+    }
+}
+
+/// `url` with `name` set to `value` (`URLSearchParams.set`): replaced when present, added otherwise.
+fn with_query(url: &str, name: &str, value: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = base.split_once('?').unwrap_or((base, ""));
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(name))
+        .map(str::to_owned)
+        .collect();
+    pairs.push(format!("{name}={value}"));
+    let mut out = format!("{path}?{}", pairs.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// The decision route for `placement`, with the servers the rail shows (at most 50, as the official client sends).
+pub fn decision_route(placement: u64, visible_guild_ids: &[crate::Id]) -> String {
+    let mut route = format!("{DECISION_ROUTE}?placement={placement}");
+    for id in visible_guild_ids.iter().take(50) {
+        route.push_str(&format!("&visible_guild_ids={id}"));
+    }
+    route
+}
+
+/// The answer of [`DECISION_ROUTE`]: the quest to show, if any, and how long the answer holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decision {
+    pub quest: Option<Quest>,
+    pub ttl_seconds: Option<u64>,
+}
+
+impl Decision {
+    /// `creative.creative_type` 1 (`QUEST`) carries the quest's config in `creative_content` and the user's status
+    /// beside it; 4 (`NO_FILL`), a bounty or a playable shows no quest here. An answer without a creative may carry
+    /// the config as `quest`.
+    pub fn from_value(value: &Value) -> Self {
+        const QUEST: u64 = 1;
+        let config = match &value["creative"] {
+            Value::Null => &value["quest"],
+            creative if creative["creative_type"].as_u64() == Some(QUEST) => {
+                &creative["creative_content"]
+            }
+            _ => &Value::Null,
+        };
+        let opt_str = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let metadata_sealed = opt_str(&value["metadata_sealed"])
+            .or_else(|| opt_str(&value["config"]["metadata_sealed"]))
+            .or_else(|| opt_str(&value["creative"]["metadata_sealed"]));
+        let traffic_metadata_sealed = opt_str(&value["traffic_metadata_sealed"])
+            .or_else(|| opt_str(&value["config"]["traffic_metadata_sealed"]))
+            .or_else(|| opt_str(&value["creative"]["traffic_metadata_sealed"]));
+        let quest = config["id"].as_str().and_then(|id| {
+            let status = &value["user_status"];
+            let status = (status["quest_id"].as_str() == Some(id)).then(|| status.clone());
+            Quest::from_value(&serde_json::json!({
+                "id": id,
+                "config": config,
+                "user_status": status,
+                "metadata_sealed": metadata_sealed,
+                "traffic_metadata_sealed": traffic_metadata_sealed,
+            }))
+        });
+        Self {
+            quest,
+            ttl_seconds: value["response_ttl_seconds"].as_u64(),
+        }
+    }
+}
+
 /// Enrol in a quest: `POST /quests/{id}/enroll` (`enrollInQuest`, module 343559). The body is the location, the
 /// ad-decision fields (`Kc` of module 710969, `{is_targeted: false}` without a decision) and the two sealed blobs.
 pub fn enroll_request(quest_id: &str, location: u64) -> QuestRequest {
@@ -1789,6 +1962,39 @@ pub fn preview_complete_request(quest_id: &str, percent: f64) -> QuestRequest {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_home_hero_reads_its_picture_and_video_from_the_decision() {
+        let body = serde_json::json!({"decisions": [{"creative": {
+            "creative_type": 2,
+            "creative_content": {
+                "id": "9",
+                "hero_image": "quests/9/hero.png",
+                "hero_video": "https://cdn.discordapp.com/quests/9/hero.mp4?a=1",
+            },
+        }}]});
+        let hero = HomeHero::from_decisions(&body).unwrap();
+        assert_eq!(
+            hero.hero_image,
+            "https://cdn.discordapp.com/quests/9/hero.png"
+        );
+        assert_eq!(
+            hero.poster(),
+            "https://cdn.discordapp.com/quests/9/hero.mp4?a=1&format=webp"
+        );
+        assert_eq!(
+            home_hero_route(),
+            "/quests/get-decisions?placement=3&num_decisions_requested=1"
+        );
+        let quest = serde_json::json!({"decisions": [{"creative": {"creative_type": 1}}]});
+        assert_eq!(HomeHero::from_decisions(&quest), None);
+        let still = serde_json::json!({"decisions": [{"creative": {
+            "creative_type": 2,
+            "creative_content": {"id": "9", "hero_image": "quests/9/hero.png"},
+        }}]});
+        let still = HomeHero::from_decisions(&still).unwrap();
+        assert_eq!(still.poster(), still.hero_image);
+    }
+
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
@@ -2085,6 +2291,61 @@ mod tests {
         assert!(store.get_quest("q").unwrap().is_enrolled());
         store.apply_user_status(UserStatus::from_value(&json!({"quest_id": "other"})));
         assert_eq!(store.quests.len(), 1);
+    }
+
+    #[test]
+    fn a_decision_reads_the_quest_it_delivers_or_none() {
+        let config = quest(
+            "q",
+            "2026-01-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            &[],
+            &[4],
+        )["config"]
+            .clone();
+        let delivered = Decision::from_value(&json!({
+            "creative": {"creative_type": 1, "creative_content": config},
+            "user_status": {"quest_id": "q", "dismissed_quest_content": 2},
+            "response_ttl_seconds": 300,
+        }));
+        let quest = delivered.quest.unwrap();
+        assert_eq!(quest.id, "q");
+        assert!(quest.is_dismissed_for(dismiss_flag::QUEST_BAR));
+        assert_eq!(delivered.ttl_seconds, Some(300));
+
+        // Another quest's status is not this one's.
+        let other = Decision::from_value(&json!({
+            "creative": {"creative_type": 1, "creative_content": config},
+            "user_status": {"quest_id": "other", "dismissed_quest_content": 2},
+        }));
+        assert!(other.quest.unwrap().user_status.is_none());
+
+        let legacy = Decision::from_value(&json!({"quest": config}));
+        assert_eq!(legacy.quest.unwrap().id, "q");
+
+        let no_fill = Decision::from_value(&json!({
+            "creative": {"creative_type": 4, "creative_content": {"ad_content_id": "x"}},
+            "response_ttl_seconds": 60,
+        }));
+        assert_eq!(no_fill.quest, None);
+        assert_eq!(no_fill.ttl_seconds, Some(60));
+        assert_eq!(Decision::from_value(&json!({})).quest, None);
+    }
+
+    #[test]
+    fn the_decision_route_names_the_placement_and_up_to_50_servers() {
+        assert_eq!(decision_route(1, &[]), "/quests/decision?placement=1");
+        assert_eq!(
+            decision_route(1, &[5, 6]),
+            "/quests/decision?placement=1&visible_guild_ids=5&visible_guild_ids=6"
+        );
+        let many: Vec<crate::Id> = (0..80).collect();
+        assert_eq!(
+            decision_route(1, &many)
+                .matches("visible_guild_ids")
+                .count(),
+            50
+        );
     }
 
     #[test]
@@ -2387,5 +2648,94 @@ mod tests {
         hidden.config.features.push(feature::DO_NOT_DISPLAY);
         assert!(hidden.is_do_not_display());
         assert!(!hidden.allows_quest_bar());
+    }
+
+    #[test]
+    fn claim_platform_returns_zero_for_orbs_collectible_and_reward_code_and_platform_for_in_game() {
+        let make = |reward_type: u64, platforms: Value| -> Quest {
+            Quest::from_value(&json!({
+                "id": "q_plat",
+                "config": {
+                    "config_version": 2,
+                    "starts_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "rewards_config": {
+                        "rewards": [{"type": reward_type, "name": "Reward"}],
+                        "platforms": platforms
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(make(reward::VIRTUAL_CURRENCY, json!([4])).config.claim_platform(), 0);
+        assert_eq!(make(reward::COLLECTIBLE, json!([1, 4])).config.claim_platform(), 0);
+        assert_eq!(make(reward::REWARD_CODE, json!([4])).config.claim_platform(), 0);
+        assert_eq!(make(reward::IN_GAME, json!([4])).config.claim_platform(), 4);
+        assert_eq!(make(reward::IN_GAME, json!([2])).config.claim_platform(), 2);
+    }
+
+    #[test]
+    fn decision_from_value_preserves_sealed_metadata() {
+        let decision = Decision::from_value(&json!({
+            "creative": {
+                "creative_type": 1,
+                "metadata_sealed": "creative-meta",
+                "traffic_metadata_sealed": "creative-traffic",
+                "creative_content": {
+                    "id": "dec_1",
+                    "config_version": 2,
+                    "starts_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "messages": {"quest_name": "BarQuest", "game_title": "BarGame", "game_publisher": "Pub"},
+                    "task_config_v2": {"tasks": {}},
+                    "rewards_config": {"rewards": [], "platforms": [0]}
+                }
+            },
+            "user_status": {
+                "quest_id": "dec_1",
+                "enrolled_at": null
+            },
+            "response_ttl_seconds": 300
+        }));
+        let q = decision.quest.expect("decision quest parsed");
+        assert_eq!(q.metadata_sealed.as_deref(), Some("creative-meta"));
+        assert_eq!(
+            q.traffic_metadata_sealed.as_deref(),
+            Some("creative-traffic")
+        );
+        assert_eq!(decision.ttl_seconds, Some(300));
+    }
+
+    #[test]
+    fn quest_config_parses_linked_applications() {
+        let q = Quest::from_value(&json!({
+            "id": "q_linked",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {
+                    "id": "main_app",
+                    "linked_applications": [{"id": "linked_1"}, "linked_2"],
+                    "linked_games": [{"id": "linked_2"}, {"application_id": "linked_3"}]
+                },
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            q.config.linked_applications,
+            vec!["linked_1", "linked_2", "linked_3"]
+        );
+        assert_eq!(
+            q.play_on_desktop_application_ids(),
+            vec!["main_app", "linked_1", "linked_2", "linked_3"]
+        );
     }
 }

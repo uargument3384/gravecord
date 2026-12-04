@@ -2,7 +2,7 @@
 
 use crate::Id;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct Presence {
@@ -25,6 +25,11 @@ pub struct PresenceStore {
     /// The account's own presence from `SelfPresenceStore` (module 894768): 290863 ignores the server's updates
     /// for it and takes this one through `setCurrentUserOnConnectionOpen`.
     own: Option<Presence>,
+    /// Everyone whose presence was ever asked for. A presence of anyone else changes nothing on screen, so its update
+    /// needs no redraw (`Stores::unseen_by_views`). It only grows: a view that read someone once may show them again.
+    asked: std::sync::Mutex<HashSet<Id>>,
+    /// Set once everyone's presence was read at once (`all`): from then on every update may show.
+    asked_all: std::sync::atomic::AtomicBool,
 }
 
 fn id(value: &Value) -> Option<Id> {
@@ -77,6 +82,7 @@ impl PresenceStore {
     }
 
     pub fn get(&self, user: Id, guild: Option<Id>) -> Option<&Presence> {
+        self.mark_asked(user);
         if self.me == Some(user)
             && let Some(own) = &self.own
         {
@@ -90,6 +96,24 @@ impl PresenceStore {
             .iter()
             .filter_map(|scope| self.entries.get(&(*scope, user)))
             .max_by_key(|presence| (presence.revision, presence.activities.len()))
+    }
+
+    /// Remembers that a view asked for `user`'s presence, found or not.
+    pub fn mark_asked(&self, user: Id) {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user);
+    }
+
+    /// Whether anything ever asked for `user`'s presence.
+    pub fn was_asked(&self, user: Id) -> bool {
+        self.asked_all.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&user)
     }
 
     fn remove_entry(&mut self, scope: Option<Id>, user: Id) {
@@ -131,6 +155,8 @@ impl PresenceStore {
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Presence> {
+        self.asked_all
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.entries.values()
     }
 

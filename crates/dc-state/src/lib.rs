@@ -2336,6 +2336,14 @@ impl PrivateChannel {
 /// `T` in module 741961: how long a typing notice lasts.
 pub const TYPING_DURATION: Duration = Duration::from_secs(10);
 
+/// Age group derived from `user.age_verification_status` (modules `155718.Tk`, `36149`, `506775`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountAgeGroup {
+    Adult,
+    Teen,
+    Unverified,
+}
+
 /// The private half of the READY user, which only the account settings show.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Account {
@@ -2353,8 +2361,19 @@ pub struct Account {
 }
 
 impl Account {
+    /// Module `155718.Tk`: age verification status values.
+    pub const AGE_STATUS_UNVERIFIED: u64 = 1;
+    pub const AGE_STATUS_VERIFIED_TEEN: u64 = 2;
+    pub const AGE_STATUS_VERIFIED_ADULT: u64 = 3;
+    pub const AGE_STATUS_INFERRED_ADULT: u64 = 4;
+    pub const AGE_STATUS_INFERRED_TEEN: u64 = 5;
+    pub const AGE_STATUS_CLIENT_ONLY_PENDING: u64 = 99_999;
+
+    /// `687123.t`: regional `age_gated_features` bitmask flags.
+    pub const AGE_GATE_REACTIVE_CHECK: u64 = 64;
     /// `687123.t.STAGE_SPEAKING` (bit 7 of `READY.age_gated_features`).
     pub const AGE_GATE_STAGE_SPEAKING: u64 = 128;
+    pub const AGE_GATE_NOTICE: u64 = 512;
 
     fn from_value(value: &Value) -> Self {
         Self {
@@ -2371,12 +2390,63 @@ impl Account {
 
     /// Module `36149.uE` (`VERIFIED_ADULT = 3`, `INFERRED_ADULT = 4`).
     pub fn is_verified_or_inferred_adult(&self) -> bool {
-        matches!(self.age_verification_status, Some(3 | 4))
+        matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_VERIFIED_ADULT | Self::AGE_STATUS_INFERRED_ADULT)
+        )
     }
 
-    /// Module `36149.b8` (not `UNVERIFIED = 1` / `CLIENT_ONLY_PENDING = 5`).
+    /// Module `36149.yM` (`VERIFIED_TEEN = 2`, `INFERRED_TEEN = 5`).
+    pub fn is_verified_or_inferred_teen(&self) -> bool {
+        matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_VERIFIED_TEEN | Self::AGE_STATUS_INFERRED_TEEN)
+        )
+    }
+
+    /// True when the account completed explicit verification (`VERIFIED_TEEN` or `VERIFIED_ADULT`).
+    pub fn is_verified_age_group(&self) -> bool {
+        matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_VERIFIED_TEEN | Self::AGE_STATUS_VERIFIED_ADULT)
+        )
+    }
+
+    /// Module `36149.b8` (not `UNVERIFIED = 1` / `CLIENT_ONLY_PENDING = 99999`).
     pub fn has_completed_or_inferred_age_status(&self) -> bool {
-        matches!(self.age_verification_status, Some(2 | 3 | 4 | 6))
+        !matches!(
+            self.age_verification_status,
+            Some(Self::AGE_STATUS_UNVERIFIED | Self::AGE_STATUS_CLIENT_ONLY_PENDING)
+        )
+    }
+
+    /// Module `506775.ZP`: maps `age_verification_status` to `Adult`, `Teen`, or `Unverified`.
+    pub fn age_group(&self) -> AccountAgeGroup {
+        if self.is_verified_or_inferred_teen() {
+            AccountAgeGroup::Teen
+        } else if self.has_completed_or_inferred_age_status() {
+            AccountAgeGroup::Adult
+        } else {
+            AccountAgeGroup::Unverified
+        }
+    }
+
+    /// Module `766586.LH`/`Wt`: notice & settings NEW badge eligibility.
+    pub fn age_group_notice_eligible(&self) -> bool {
+        (self.age_gated_features & Self::AGE_GATE_NOTICE) != 0
+            && self.age_verification_status.is_some_and(|status| {
+                status != Self::AGE_STATUS_VERIFIED_ADULT
+                    && status != Self::AGE_STATUS_VERIFIED_TEEN
+            })
+    }
+
+    /// Module `36149.Y2`: true when `REACTIVE_CHECK` is gated and age group was inferred (`4` or `5`).
+    pub fn age_group_reactive_check(&self) -> bool {
+        (self.age_gated_features & Self::AGE_GATE_REACTIVE_CHECK) != 0
+            && matches!(
+                self.age_verification_status,
+                Some(Self::AGE_STATUS_INFERRED_ADULT | Self::AGE_STATUS_INFERRED_TEEN)
+            )
     }
 
     /// Module `418208.Vv`: true when `STAGE_SPEAKING` is age-gated and the user is not a confirmed adult.
@@ -2520,6 +2590,8 @@ pub struct Stores {
     pub users: HashMap<Id, User>,
     /// Channel to who is typing and when that notice ends.
     pub typing: HashMap<Id, Vec<(Id, Instant)>>,
+    /// Channels whose typing was ever asked for (`typing_users`); a notice anywhere else changes nothing on screen.
+    typing_asked: std::sync::Mutex<std::collections::HashSet<Id>>,
     /// User id to relationship type.
     pub relationships: HashMap<Id, u64>,
     pub relationship_nicknames: HashMap<Id, String>,
@@ -3333,6 +3405,14 @@ impl Stores {
         self.after_dispatch(name, data);
     }
 
+    /// Events that change only the counts of the guild they name (`guild_id`).
+    const GUILD_SCOPED: [&'static str; 4] = [
+        "MESSAGE_CREATE",
+        "MESSAGE_UPDATE",
+        "MESSAGE_DELETE",
+        "MESSAGE_DELETE_BULK",
+    ];
+
     /// Events that cannot change a guild's unread or mention counts.
     const COUNT_NEUTRAL: [&'static str; 12] = [
         "PRESENCE_UPDATE",
@@ -3394,7 +3474,16 @@ impl Stores {
             self.sync_thread_members();
         }
         if !Self::COUNT_NEUTRAL.contains(&name) {
-            self.invalidate_counts();
+            // A message of one server changes that server's counts and no other's.
+            match id(&data["guild_id"]) {
+                Some(guild) if Self::GUILD_SCOPED.contains(&name) => {
+                    self.counts_cache
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&guild);
+                }
+                _ => self.invalidate_counts(),
+            }
         }
     }
 
@@ -3597,6 +3686,23 @@ impl Stores {
         patch
     }
 
+    /// `textAndImages.diversitySurrogate.value` (`EmojiStore.diversitySurrogate`): `None` when the account never chose a
+    /// default skin tone, empty for the default tone.
+    pub fn diversity_surrogate(&self) -> Option<&str> {
+        settings::diversity_surrogate_in(&self.settings_raw)
+    }
+
+    /// Sets the default skin tone: the new value shows at once and the PATCH body value (the whole `text_and_images`
+    /// message) comes back, empty until the account's settings have arrived.
+    pub fn set_diversity_surrogate(&mut self, surrogate: &str) -> String {
+        if !self.settings_loaded {
+            return String::new();
+        }
+        let (patch, updated) = settings::set_diversity_surrogate(&self.settings_raw, surrogate);
+        self.settings_raw = updated;
+        patch
+    }
+
     /// `voiceAndVideo.videoBackgroundFilterDesktop` as the account holds it, `None` when no member is set.
     pub fn video_background(&self) -> Option<settings::VideoBackgroundFilter> {
         settings::video_background_in(&self.settings_raw)
@@ -3761,6 +3867,25 @@ impl Stores {
             return String::new();
         }
         let (patch, updated) = settings::dismiss_recurring(&self.settings_raw, content, now_ms);
+        self.settings_raw = updated;
+        patch
+    }
+
+    /// A versioned dismissible content still to show for `version` (the `versioned` kind of module 409145): with no
+    /// state for it, only once the settings have arrived; else while the dismissed version is below `version`.
+    pub fn versioned_content_visible(&self, content: u64, version: u32) -> bool {
+        self.settings_loaded
+            && settings::versioned_dismissed_version(&self.settings_raw, content)
+                .is_none_or(|dismissed| dismissed < version)
+    }
+
+    /// Dismisses a versioned content at `version` now (`$l` of module 543862); empty until the settings have arrived.
+    pub fn dismiss_versioned(&mut self, content: u64, version: u32, now_ms: u64) -> String {
+        if !self.settings_loaded {
+            return String::new();
+        }
+        let (patch, updated) =
+            settings::dismiss_versioned(&self.settings_raw, content, version, now_ms);
         self.settings_raw = updated;
         patch
     }
@@ -4543,15 +4668,20 @@ impl Stores {
     /// Who is typing in a channel right now, without this client's own user.
     pub fn typing_users(&self, channel: Id, now: Instant) -> Vec<Id> {
         let me = self.current_user.as_ref().map(|user| user.id);
-        self.typing
-            .get(&channel)
-            .map(|list| {
-                list.iter()
-                    .filter(|(user, ends)| *ends > now && Some(*user) != me)
-                    .map(|(user, _)| *user)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.typing_in(channel)
+            .filter(|(user, ends)| *ends > now && Some(*user) != me)
+            .map(|(user, _)| *user)
+            .collect()
+    }
+
+    /// Every typing notice of `channel`, ended or not, this client's own included; remembered as asked, so a later
+    /// notice there redraws (`unseen_by_views`).
+    pub fn typing_in(&self, channel: Id) -> impl Iterator<Item = &(Id, Instant)> {
+        self.typing_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(channel);
+        self.typing.get(&channel).into_iter().flatten()
     }
 
     /// Merges a user object into `UserStore` (`287809` `mergeUser` / `USER_PROFILE_FETCH_SUCCESS`), updating present
@@ -4602,12 +4732,53 @@ impl Stores {
             .collect()
     }
 
+    /// The status the last presence carried for `user`, if any (`presences`), remembered as asked like
+    /// `PresenceStore::get`.
+    pub fn known_status(&self, user: Id) -> Option<&String> {
+        self.presence.mark_asked(user);
+        self.presences.get(&user)
+    }
+
+    /// Whether every view that could show this gateway event has never asked for what it changes, so the stores take
+    /// it and nothing needs a redraw: a presence of someone whose presence nobody asked for (and that carries no more
+    /// of the user than the id), or a typing notice in a channel whose typing nobody asked for. Presences are read
+    /// through `PresenceStore::get` and `known_status`, typing through `typing_users`, which remember what was asked.
+    pub fn unseen_by_views(&self, event: &str, data: &Value) -> bool {
+        let me = self.current_user.as_ref().map(|user| user.id);
+        match event {
+            "PRESENCE_UPDATE" => {
+                let user = &data["user"];
+                if user
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|key| key != "id"))
+                {
+                    return false;
+                }
+                id(&user["id"])
+                    .or_else(|| id(&data["user_id"]))
+                    .is_some_and(|user| Some(user) != me && !self.presence.was_asked(user))
+            }
+            "TYPING_START" => {
+                id(&data["channel_id"]).is_some_and(|channel| !self.typing_was_asked(channel))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether anything ever asked who types in `channel`.
+    pub fn typing_was_asked(&self, channel: Id) -> bool {
+        self.typing_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&channel)
+    }
+
     /// `offline` when nothing says otherwise, as the official presence store answers.
     pub fn status(&self, user: Id) -> &str {
         self.presence
             .get(user, None)
             .map(|presence| presence.status.as_str())
-            .or_else(|| self.presences.get(&user).map(String::as_str))
+            .or_else(|| self.known_status(user).map(String::as_str))
             .unwrap_or("offline")
     }
 
@@ -6556,6 +6727,47 @@ mod tests {
     }
 
     #[test]
+    fn only_events_for_what_a_view_asked_for_need_a_redraw() {
+        let mut stores = Stores {
+            current_user: Some(User {
+                id: 10,
+                ..User::default()
+            }),
+            ..Stores::default()
+        };
+        let presence =
+            |user: &str| json!({"user": {"id": user}, "guild_id": "3", "status": "online"});
+        // Nobody asked for user 11 yet: the store takes the update, nothing redraws.
+        assert!(stores.unseen_by_views("PRESENCE_UPDATE", &presence("11")));
+        stores.dispatch("PRESENCE_UPDATE", &presence("11"));
+        assert!(stores.unseen_by_views("PRESENCE_UPDATE", &presence("11")));
+        // A view asks, even before anything is known for them: every later update of theirs redraws.
+        assert!(stores.presence.get(12, Some(3)).is_none());
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("12")));
+        assert_eq!(stores.status(13), "offline");
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("13")));
+        assert!(stores.known_status(14).is_none());
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("14")));
+        // The account itself, a user object that can rename someone, and other events always redraw.
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("10")));
+        let renamed = json!({"user": {"id": "15", "username": "new"}, "status": "online"});
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &renamed));
+        assert!(!stores.unseen_by_views("MESSAGE_CREATE", &message("5", "x")));
+        // Typing: unseen until a view asks who types in that channel.
+        let typing = json!({"channel_id": "23", "user_id": "11"});
+        assert!(stores.unseen_by_views("TYPING_START", &typing));
+        stores.dispatch("TYPING_START", &typing);
+        assert!(!stores.typing_was_asked(23));
+        assert_eq!(stores.typing_users(23, Instant::now()), [11]);
+        assert!(stores.typing_was_asked(23));
+        assert!(!stores.unseen_by_views("TYPING_START", &typing));
+        // Reading every presence at once makes every update count.
+        assert!(stores.unseen_by_views("PRESENCE_UPDATE", &presence("16")));
+        let _ = stores.presence.all().count();
+        assert!(!stores.unseen_by_views("PRESENCE_UPDATE", &presence("16")));
+    }
+
+    #[test]
     fn a_sent_message_ends_the_typing_notice() {
         let mut stores = Stores::default();
         stores.dispatch(
@@ -7456,5 +7668,70 @@ mod tests {
         );
         assert!(!stores.lurking_guilds.contains(&20));
         assert!(stores.folders.flattened().contains(&20));
+    }
+
+    #[test]
+    fn account_age_group_follows_discord_status_enum() {
+        let with_status = |status: Option<u64>, features: u64| Account {
+            age_verification_status: status,
+            age_gated_features: features,
+            ..Account::default()
+        };
+
+        assert_eq!(with_status(None, 0).age_group(), AccountAgeGroup::Adult);
+        assert!(with_status(None, 0).has_completed_or_inferred_age_status());
+        assert!(!with_status(None, Account::AGE_GATE_NOTICE).age_group_notice_eligible());
+
+        for status in [
+            Account::AGE_STATUS_UNVERIFIED,
+            Account::AGE_STATUS_CLIENT_ONLY_PENDING,
+        ] {
+            let acc = with_status(Some(status), Account::AGE_GATE_NOTICE);
+            assert_eq!(acc.age_group(), AccountAgeGroup::Unverified);
+            assert!(!acc.has_completed_or_inferred_age_status());
+            assert!(!acc.is_verified_age_group());
+            assert!(acc.age_group_notice_eligible());
+            assert!(!acc.age_group_reactive_check());
+        }
+
+        let v_teen = with_status(
+            Some(Account::AGE_STATUS_VERIFIED_TEEN),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(v_teen.age_group(), AccountAgeGroup::Teen);
+        assert!(v_teen.is_verified_or_inferred_teen());
+        assert!(v_teen.is_verified_age_group());
+        assert!(!v_teen.age_group_notice_eligible());
+        assert!(!v_teen.age_group_reactive_check());
+
+        let i_teen = with_status(
+            Some(Account::AGE_STATUS_INFERRED_TEEN),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(i_teen.age_group(), AccountAgeGroup::Teen);
+        assert!(i_teen.is_verified_or_inferred_teen());
+        assert!(!i_teen.is_verified_age_group());
+        assert!(i_teen.age_group_notice_eligible());
+        assert!(i_teen.age_group_reactive_check());
+
+        let v_adult = with_status(
+            Some(Account::AGE_STATUS_VERIFIED_ADULT),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(v_adult.age_group(), AccountAgeGroup::Adult);
+        assert!(v_adult.is_verified_or_inferred_adult());
+        assert!(v_adult.is_verified_age_group());
+        assert!(!v_adult.age_group_notice_eligible());
+        assert!(!v_adult.age_group_reactive_check());
+
+        let i_adult = with_status(
+            Some(Account::AGE_STATUS_INFERRED_ADULT),
+            Account::AGE_GATE_NOTICE | Account::AGE_GATE_REACTIVE_CHECK,
+        );
+        assert_eq!(i_adult.age_group(), AccountAgeGroup::Adult);
+        assert!(i_adult.is_verified_or_inferred_adult());
+        assert!(!i_adult.is_verified_age_group());
+        assert!(i_adult.age_group_notice_eligible());
+        assert!(i_adult.age_group_reactive_check());
     }
 }
