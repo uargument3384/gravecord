@@ -24,12 +24,30 @@ use windows::{
     Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
     System::DispatcherQueueController,
     Win32::{
-        Foundation::{HMODULE, HWND},
+        Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+            GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        },
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HMODULE, HWND},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{
+                D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D11_SRV_DIMENSION_TEXTURE2D, Fxc::D3DCompile, ID3DBlob,
+            },
             Direct3D11::*,
-            Dxgi::{Common::DXGI_SAMPLE_DESC, IDXGIDevice},
-            Gdi::HMONITOR,
+            Dxgi::{
+                Common::{
+                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_SAMPLE_DESC,
+                },
+                IDXGIDevice,
+            },
+            Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
         },
         System::Com::CoIncrementMTAUsage,
         System::WinRT::{
@@ -43,10 +61,10 @@ use windows::{
             DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
         },
     },
-    core::{IInspectable, Interface},
+    core::{IInspectable, Interface, PCSTR},
 };
 
-const FRAME_POOL_LIMIT: usize = 4;
+const FRAME_POOL_LIMIT: usize = 2;
 const POOL_BUFFERS: i32 = 3;
 
 struct ClosingFrame(Option<windows::Graphics::Capture::Direct3D11CaptureFrame>);
@@ -118,6 +136,8 @@ pub(crate) struct Frame {
     /// When the system handed the picture over, before the read-back: its RTP timestamp, so the encode time does not
     /// jitter the viewers' playout.
     pub at: Instant,
+    /// Whether this frame was captured from an HDR scRGB pool and tonemapped to SDR BGRA.
+    pub hdr: bool,
     pool: Option<Arc<BufferPool>>,
 }
 
@@ -185,11 +205,396 @@ struct Reader {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     d3d: IDirect3DDevice,
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    staging: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
     /// A shared window, cropped to its client area; `None` for a display.
     window: Option<HWND>,
     last_size: SizeInt32,
+    pool_format: DirectXPixelFormat,
+    sdr_white_scrgb: f32,
+    tonemapper: Option<HdrTonemapper>,
     buffers: Arc<BufferPool>,
+}
+
+const TONEMAP_HLSL: &[u8] = b"
+cbuffer Params : register(b0) {
+    uint crop_x;
+    uint crop_y;
+    float inv_sdr_white;
+    float _pad;
+};
+Texture2D<float4> srcTex : register(t0);
+
+float4 VSMain(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float linear_to_srgb(float v) {
+    v = saturate(v);
+    return (v <= 0.0031308) ? (v * 12.92) : (1.055 * pow(max(v, 0.0031308), 1.0 / 2.4) - 0.055);
+}
+
+float4 PSMain(float4 pos : SV_Position) : SV_Target {
+    float3 rgb = srcTex.Load(int3(int(pos.x) + int(crop_x), int(pos.y) + int(crop_y), 0)).rgb;
+    float3 c = max(rgb, 0.0) * inv_sdr_white;
+    float peak = max(c.r, max(c.g, c.b));
+    const float KNEE = 0.85;
+    if (peak > KNEE) {
+        float excess = peak - KNEE;
+        float head = 1.0 - KNEE;
+        float new_peak = KNEE + head * (excess / (head + excess));
+        c *= (new_peak / peak);
+    }
+    return float4(linear_to_srgb(c.r), linear_to_srgb(c.g), linear_to_srgb(c.b), 1.0);
+}
+";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TonemapParams {
+    crop_x: u32,
+    crop_y: u32,
+    inv_sdr_white: f32,
+    _pad: f32,
+}
+
+struct HdrTonemapper {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    rs: ID3D11RasterizerState,
+    cb: ID3D11Buffer,
+    rt: Option<(ID3D11Texture2D, ID3D11RenderTargetView, u32, u32)>,
+}
+
+fn compile_hlsl(entry: &[u8], target: &[u8]) -> windows::core::Result<ID3DBlob> {
+    let mut code = None;
+    // SAFETY: `TONEMAP_HLSL` is valid ASCII source; `entry` and `target` are NUL-terminated.
+    unsafe {
+        D3DCompile(
+            TONEMAP_HLSL.as_ptr().cast(),
+            TONEMAP_HLSL.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(target.as_ptr()),
+            0,
+            0,
+            &mut code,
+            None,
+        )?;
+    }
+    code.ok_or_else(|| {
+        windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))
+    })
+}
+
+impl HdrTonemapper {
+    fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        let vs_blob = compile_hlsl(b"VSMain\0", b"vs_5_0\0")?;
+        let ps_blob = compile_hlsl(b"PSMain\0", b"ps_5_0\0")?;
+        let mut vs = None;
+        let mut ps = None;
+        // SAFETY: shader blobs come from D3DCompile above and live for the duration of creation.
+        unsafe {
+            let vs_bytes = std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer().cast::<u8>(),
+                vs_blob.GetBufferSize(),
+            );
+            device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
+            let ps_bytes = std::slice::from_raw_parts(
+                ps_blob.GetBufferPointer().cast::<u8>(),
+                ps_blob.GetBufferSize(),
+            );
+            device.CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+        }
+        let rs_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let mut rs = None;
+        unsafe { device.CreateRasterizerState(&rs_desc, Some(&mut rs))? };
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<TonemapParams>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb = None;
+        unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cb))? };
+        match (vs, ps, rs, cb) {
+            (Some(vs), Some(ps), Some(rs), Some(cb)) => Ok(Self {
+                vs,
+                ps,
+                rs,
+                cb,
+                rt: None,
+            }),
+            _ => Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32 as i32,
+            ))),
+        }
+    }
+
+    /// Runs the HDR scRGB -> sRGB BGRA tonemap pass into `staging`.
+    ///
+    /// # Safety
+    /// Caller guarantees `src_tex` is an `R16G16B16A16_FLOAT` texture at least `crop.x + crop.width` by
+    /// `crop.y + crop.height`, and `staging` is a `B8G8R8A8_UNORM` staging texture of size `(crop.width, crop.height)`.
+    unsafe fn tonemap_to_staging(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        crop: Crop,
+        sdr_white_scrgb: f32,
+        staging: &ID3D11Texture2D,
+    ) -> windows::core::Result<()> {
+        if self
+            .rt
+            .as_ref()
+            .is_none_or(|(_, _, w, h)| *w != crop.width || *h != crop.height)
+        {
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: crop.width,
+                Height: crop.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_tex = None;
+            unsafe { device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))? };
+            let rt_tex = rt_tex.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))
+            })?;
+            let mut rtv = None;
+            unsafe { device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))? };
+            let rtv = rtv.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))
+            })?;
+            self.rt = Some((rt_tex, rtv, crop.width, crop.height));
+        }
+        let Some((rt_tex, rtv, _, _)) = self.rt.as_ref() else {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32 as i32,
+            )));
+        };
+        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv = None;
+        unsafe { device.CreateShaderResourceView(src_tex, Some(&srv_desc), Some(&mut srv))? };
+        let params = TonemapParams {
+            crop_x: crop.x,
+            crop_y: crop.y,
+            inv_sdr_white: 1.0 / sdr_white_scrgb.max(0.5),
+            _pad: 0.0,
+        };
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: crop.width as f32,
+            Height: crop.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            context.UpdateSubresource(&self.cb, 0, None, (&raw const params).cast(), 0, 0);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            context.RSSetViewports(Some(&[vp]));
+            context.RSSetState(&self.rs);
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetShaderResources(0, Some(&[srv]));
+            context.Draw(3, 0);
+            // Unbind SRV and RTV immediately so the WGC frame texture and RT have no lingering bindings.
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(Some(&[None]), None);
+            context.CopyResource(staging, rt_tex);
+        }
+        Ok(())
+    }
+}
+
+fn linear_to_srgb_cpu(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// CPU reference matching [`TONEMAP_HLSL`] for testing highlight roll-off and SDR white normalization.
+#[allow(dead_code)]
+pub(crate) fn tonemap_scrgb_pixel(r: f32, g: f32, b: f32, sdr_white_scrgb: f32) -> [u8; 3] {
+    let inv = 1.0
+        / if sdr_white_scrgb.is_finite() {
+            sdr_white_scrgb.max(0.5)
+        } else {
+            1.0
+        };
+    let clean = |x: f32| {
+        if x.is_finite() {
+            x.max(0.0) * inv
+        } else {
+            0.0
+        }
+    };
+    let mut c = [clean(r), clean(g), clean(b)];
+    let peak = c[0].max(c[1]).max(c[2]);
+    const KNEE: f32 = 0.85;
+    if peak > KNEE {
+        let excess = peak - KNEE;
+        let head = 1.0 - KNEE;
+        let new_peak = KNEE + head * (excess / (head + excess));
+        let scale = new_peak / peak;
+        c[0] *= scale;
+        c[1] *= scale;
+        c[2] *= scale;
+    }
+    [
+        (linear_to_srgb_cpu(c[0]) * 255.0).round() as u8,
+        (linear_to_srgb_cpu(c[1]) * 255.0).round() as u8,
+        (linear_to_srgb_cpu(c[2]) * 255.0).round() as u8,
+    ]
+}
+
+/// Returns `Some(sdr_white_scrgb)` when Windows HDR (Advanced Color) is enabled for `source`'s monitor.
+fn detect_hdr_for_source(source: SourceId) -> Option<f32> {
+    let monitor = match source {
+        SourceId::Display(handle) => HMONITOR(handle as usize as _),
+        SourceId::Window(handle) => unsafe {
+            MonitorFromWindow(HWND(handle as usize as _), MONITOR_DEFAULTTONEAREST)
+        },
+    };
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(monitor, (&raw mut mi).cast()) }.as_bool() {
+        return None;
+    }
+    let monitor_len = mi
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(mi.szDevice.len());
+    let monitor_name = &mi.szDevice[..monitor_len];
+
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if unsafe {
+            GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                &mut mode_count,
+            )
+        } != ERROR_SUCCESS
+        {
+            return None;
+        }
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if err == ERROR_SUCCESS {
+            paths.truncate(path_count as usize);
+            break;
+        }
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+    }
+
+    for path in &paths {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut src_name.header) } != 0 {
+            continue;
+        }
+        let name_len = src_name
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(src_name.viewGdiDeviceName.len());
+        if &src_name.viewGdiDeviceName[..name_len] != monitor_name {
+            continue;
+        }
+        let mut color_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&raw mut color_info.header) } != 0 {
+            return None;
+        }
+        // Bit 1 (0x2) in `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` is `advancedColorEnabled`.
+        let hdr_enabled = unsafe { (color_info.Anonymous.value & 0x2) != 0 };
+        if !hdr_enabled {
+            return None;
+        }
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        let sdr_white = if unsafe { DisplayConfigGetDeviceInfo(&raw mut white.header) } == 0
+            && white.SDRWhiteLevel > 0
+        {
+            (white.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 6.0)
+        } else {
+            2.5
+        };
+        return Some(sdr_white);
+    }
+    None
 }
 
 /// The official `graphicsCaptureStaleFrameTimeoutMs` (`eJ` = 5 s in module 754712, passed to `setGoLiveSource`): how
@@ -225,6 +630,7 @@ pub(crate) struct Capture {
     pool: Direct3D11CaptureFramePool,
     reader: SharedReader,
     window: Option<u64>,
+    hdr_capable: bool,
     closed_flag: Arc<AtomicBool>,
     dispatcher_queue: Option<DispatcherQueueController>,
     session: GraphicsCaptureSession,
@@ -289,13 +695,47 @@ impl Capture {
         let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .and_then(|inspectable| inspectable.cast())
             .map_err(|e| failed("WinRT device", &e))?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &d3d,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            POOL_BUFFERS,
-            size,
-        )
-        .map_err(|e| failed("frame pool", &e))?;
+        let mut pool_format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        let mut sdr_white_scrgb = 1.0_f32;
+        let mut tonemapper = None;
+        let mut hdr_capable = false;
+        let mut pool = None;
+        if let Some(sdr_white) = detect_hdr_for_source(source) {
+            match (
+                HdrTonemapper::new(&device),
+                Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &d3d,
+                    DirectXPixelFormat::R16G16B16A16Float,
+                    POOL_BUFFERS,
+                    size,
+                ),
+            ) {
+                (Ok(tm), Ok(hdr_pool)) => {
+                    tracing::info!(
+                        sdr_white,
+                        "enabled HDR scRGB capture with GPU tonemapping"
+                    );
+                    pool_format = DirectXPixelFormat::R16G16B16A16Float;
+                    sdr_white_scrgb = sdr_white;
+                    tonemapper = Some(tm);
+                    hdr_capable = true;
+                    pool = Some(hdr_pool);
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    tracing::warn!("HDR capture init failed, falling back to SDR BGRA: {err}");
+                }
+            }
+        }
+        let pool = match pool {
+            Some(pool) => pool,
+            None => Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &d3d,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                POOL_BUFFERS,
+                size,
+            )
+            .map_err(|e| failed("frame pool", &e))?,
+        };
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|e| failed("capture session", &e))?;
@@ -320,6 +760,9 @@ impl Capture {
                     SourceId::Display(_) => None,
                 },
                 last_size: size,
+                pool_format,
+                sdr_white_scrgb,
+                tonemapper,
                 buffers: BufferPool::new(),
             },
             Box::new(deliver) as Box<dyn FnMut(Frame) + Send>,
@@ -377,6 +820,7 @@ impl Capture {
                 SourceId::Window(handle) => Some(handle),
                 SourceId::Display(_) => None,
             },
+            hdr_capable,
             closed_flag,
             dispatcher_queue,
             session,
@@ -389,6 +833,11 @@ impl Capture {
 }
 
 impl Capture {
+    /// Whether this capture session initialized an HDR `R16G16B16A16Float` pool with GPU tonemapping.
+    pub(crate) fn hdr_capable(&self) -> bool {
+        self.hdr_capable
+    }
+
     /// Drains queued WinRT DispatcherQueue messages on this capture thread so `GraphicsCaptureItem::Closed` fires.
     pub(crate) fn pump_events(&self) {
         if self.dispatcher_queue.is_none() {
@@ -459,12 +908,7 @@ impl Capture {
                 let Locked((reader, _)) = &mut *guard;
                 if self
                     .pool
-                    .Recreate(
-                        &reader.d3d,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        POOL_BUFFERS,
-                        size,
-                    )
+                    .Recreate(&reader.d3d, reader.pool_format, POOL_BUFFERS, size)
                     .is_ok()
                 {
                     reader.last_size = size;
@@ -575,8 +1019,9 @@ unsafe fn map_staging(
     width: u32,
     height: u32,
     at: Instant,
+    hdr: bool,
 ) -> windows::core::Result<Frame> {
-    let Some((staging, _, _)) = reader.staging.as_ref() else {
+    let Some((staging, _, _, _)) = reader.staging.as_ref() else {
         return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
             0x8000_4005_u32 as i32,
         )));
@@ -615,6 +1060,7 @@ unsafe fn map_staging(
             height,
             data,
             at,
+            hdr,
             pool: Some(Arc::clone(&reader.buffers)),
         })
     }
@@ -673,17 +1119,23 @@ fn read_frame(
                 width: visible.0,
                 height: visible.1,
             });
+        let is_hdr_frame = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let staging_format = if is_hdr_frame {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            desc.Format
+        };
         if reader
             .staging
             .as_ref()
-            .is_none_or(|(_, w, h)| *w != crop.width || *h != crop.height)
+            .is_none_or(|(_, w, h, f)| *w != crop.width || *h != crop.height || *f != staging_format)
         {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: crop.width,
                 Height: crop.height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: desc.Format,
+                Format: staging_format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -697,24 +1149,41 @@ fn read_frame(
             reader
                 .device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-            reader.staging = staging.map(|tex| (tex, crop.width, crop.height));
+            reader.staging = staging.map(|tex| (tex, crop.width, crop.height, staging_format));
         }
-        let Some((staging, _, _)) = reader.staging.as_ref() else {
+        let Some((staging, _, _, _)) = reader.staging.as_ref() else {
             return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                 0x8000_4005_u32 as i32,
             )));
         };
-        let region = D3D11_BOX {
-            left: crop.x,
-            top: crop.y,
-            front: 0,
-            right: crop.x + crop.width,
-            bottom: crop.y + crop.height,
-            back: 1,
-        };
-        reader
-            .context
-            .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&region));
+        if is_hdr_frame {
+            let sdr_white_scrgb = reader.sdr_white_scrgb;
+            let Some(tonemapper) = reader.tonemapper.as_mut() else {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x8000_4005_u32 as i32,
+                )));
+            };
+            tonemapper.tonemap_to_staging(
+                &reader.device,
+                &reader.context,
+                &texture,
+                crop,
+                sdr_white_scrgb,
+                staging,
+            )?;
+        } else {
+            let region = D3D11_BOX {
+                left: crop.x,
+                top: crop.y,
+                front: 0,
+                right: crop.x + crop.width,
+                bottom: crop.y + crop.height,
+                back: 1,
+            };
+            reader
+                .context
+                .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&region));
+        }
         // Release the WGC frame pool slot before pool.Recreate and the CPU Map so swapchains are never held.
         drop(texture);
         drop(access);
@@ -723,14 +1192,9 @@ fn read_frame(
         if resized {
             // The source was resized: later frames come at the new size.
             reader.last_size = content;
-            pool.Recreate(
-                &reader.d3d,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                POOL_BUFFERS,
-                content,
-            )?;
+            pool.Recreate(&reader.d3d, reader.pool_format, POOL_BUFFERS, content)?;
         }
-        map_staging(reader, crop.width, crop.height, at).map(Some)
+        map_staging(reader, crop.width, crop.height, at, is_hdr_frame).map(Some)
     }
 }
 
@@ -823,6 +1287,7 @@ mod tests {
             height: 32,
             data,
             at: Instant::now(),
+            hdr: false,
             pool: Some(Arc::clone(&pool)),
         };
         drop(frame);
@@ -1036,5 +1501,28 @@ mod tests {
                 waits.len()
             );
         }
+    }
+
+    #[test]
+    fn hdr_tonemap_normalizes_sdr_white_rolls_off_highlights_and_preserves_hue() {
+        assert_eq!(tonemap_scrgb_pixel(0.0, 0.0, 0.0, 2.5), [0, 0, 0]);
+        assert_eq!(tonemap_scrgb_pixel(-0.2, f32::NAN, 0.0, 2.5), [0, 0, 0]);
+
+        // Mid-gray (0.214 * sdr_white -> sRGB ~0.5 = 127)
+        let mid = tonemap_scrgb_pixel(2.5 * 0.214, 2.5 * 0.214, 2.5 * 0.214, 2.5);
+        assert!(mid[0] >= 125 && mid[0] <= 129, "mid={mid:?}");
+
+        // SDR white at configured white level (2.5 scRGB = 200 nits) stays bright
+        let sdr_white = tonemap_scrgb_pixel(2.5, 2.5, 2.5, 2.5);
+        assert!(sdr_white[0] >= 244 && sdr_white[0] < 255, "sdr_white={sdr_white:?}");
+
+        // Bright HDR highlights compress monotonically below/up to 255 without clipping below SDR white
+        let hdr_4x = tonemap_scrgb_pixel(10.0, 10.0, 10.0, 2.5);
+        let hdr_10x = tonemap_scrgb_pixel(25.0, 25.0, 25.0, 2.5);
+        assert!(hdr_4x[0] > sdr_white[0] && hdr_4x[0] <= hdr_10x[0]);
+
+        // Colored highlight preserves channel ordering
+        let warm = tonemap_scrgb_pixel(8.0, 4.0, 1.0, 2.5);
+        assert!(warm[0] > warm[1] && warm[1] > warm[2], "warm={warm:?}");
     }
 }

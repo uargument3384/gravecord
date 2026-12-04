@@ -1,11 +1,7 @@
 //! System audio for a screen share: WASAPI process loopback that excludes this process tree, so the call's own sound
-//! is never sent back (no echo). Never the microphone. Adapted from Serein's `screen/audio_windows.rs`
+//! is never sent back (no echo); on Linux, per-application PulseAudio monitors (`audio_linux.rs`). Never the microphone. Adapted from Serein's `screen/audio_windows.rs`
 //! (`crates/discord-voice`, MIT OR Apache-2.0); the epoch gating for encryption transitions is dropped, since this
 //! crate hands chunks to a callback and has no transport.
-//!
-//! On Linux the capture is the default sink's monitor over PulseAudio (pipewire-pulse serves the same protocol):
-//! everything the machine plays, mixed. PulseAudio has no per-process loopback, so this app's own output is NOT
-//! excluded the way the Windows capture excludes it, and `start_process` stays unsupported.
 //!
 //! Chunks are 48 kHz stereo interleaved `f32`, sanitized to finite values in `[-1, 1]`.
 #![allow(unsafe_code)]
@@ -24,6 +20,92 @@ pub struct AudioChunk {
     pub samples: Vec<f32>,
 }
 
+/// Which applications a screen share's sound comes from, where the system can tell them apart (Linux). On Windows the
+/// shared window's process decides, and this is not read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioSelection {
+    pub mode: AudioMode,
+    /// Applications by executable name (`firefox`, `Discord`), compared without case.
+    pub apps: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioMode {
+    /// Every application but gravecord and those listed.
+    #[default]
+    System,
+    /// Only the applications listed.
+    Only,
+}
+
+impl AudioSelection {
+    /// Whether the application running `binary` is heard.
+    pub fn takes(&self, binary: &str) -> bool {
+        let listed = self.apps.iter().any(|app| app.eq_ignore_ascii_case(binary));
+        match self.mode {
+            AudioMode::System => !listed,
+            AudioMode::Only => listed,
+        }
+    }
+}
+
+static SELECTION: std::sync::Mutex<Option<AudioSelection>> = std::sync::Mutex::new(None);
+
+/// Chooses whose sound screen shares send, including one already running (it follows within half a second).
+pub fn set_audio_selection(selection: AudioSelection) {
+    *SELECTION.lock().unwrap_or_else(|e| e.into_inner()) = Some(selection);
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn audio_selection() -> AudioSelection {
+    SELECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// An application playing sound now, by the executable a selection names it with.
+#[derive(Clone, Debug)]
+pub struct AudioApplication {
+    pub binary: String,
+    /// Its desktop entry's name, else the name its sound stream gives.
+    pub name: String,
+    /// At most 64x64, RGBA.
+    pub icon: Option<crate::Picture>,
+}
+
+/// Whether this platform tells applications' sound apart, so the sound can be chosen per application.
+pub const CHOOSES_APPLICATIONS: bool = cfg!(target_os = "linux");
+
+/// The applications playing sound, but never gravecord; empty where [`CHOOSES_APPLICATIONS`] is false.
+pub fn audio_applications() -> Vec<AudioApplication> {
+    #[cfg(target_os = "linux")]
+    {
+        super::enumerate::audio_applications()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// An application that is not playing now, by executable: its desktop entry's name and icon, or `name` without one.
+pub fn describe_application(binary: &str, name: &str) -> AudioApplication {
+    #[cfg(target_os = "linux")]
+    {
+        super::enumerate::describe(binary.to_owned(), name.to_owned(), None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        AudioApplication {
+            binary: binary.to_owned(),
+            name: name.to_owned(),
+            icon: None,
+        }
+    }
+}
+
 /// Clamps to `[-1, 1]` and turns NaN and infinities into silence.
 pub(crate) fn sanitize(samples: &mut [f32]) {
     for sample in samples {
@@ -40,7 +122,7 @@ pub struct AudioCapture {
     #[cfg(windows)]
     inner: native::Running,
     #[cfg(target_os = "linux")]
-    inner: native_linux::Running,
+    inner: super::audio_linux::Running,
 }
 
 impl AudioCapture {
@@ -65,21 +147,38 @@ impl AudioCapture {
         })
     }
 
-    #[cfg(not(windows))]
+    /// Starts capturing what the applications of the [`set_audio_selection`] choice play, never this one, each
+    /// application's stream on its own (never a whole output, which would carry the call).
+    #[cfg(target_os = "linux")]
+    pub fn start(on_chunk: impl FnMut(AudioChunk) + Send + 'static) -> Result<Self> {
+        Ok(Self {
+            inner: super::audio_linux::Running::start(
+                Box::new(on_chunk),
+                super::audio_linux::Target::Selected,
+            )?,
+        })
+    }
+
+    /// Starts capturing only what the process `pid` and its children play.
+    #[cfg(target_os = "linux")]
+    pub fn start_process(
+        pid: u32,
+        on_chunk: impl FnMut(AudioChunk) + Send + 'static,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: super::audio_linux::Running::start(
+                Box::new(on_chunk),
+                super::audio_linux::Target::Tree(pid),
+            )?,
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn start_process(
         _pid: u32,
         _on_chunk: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<Self> {
         Err(Error::Unsupported("process audio capture"))
-    }
-
-    /// Starts capturing the default sink's monitor (PulseAudio). Unlike the Windows capture this includes the
-    /// app's own output: PulseAudio offers no per-process exclusion.
-    #[cfg(target_os = "linux")]
-    pub fn start(on_chunk: impl FnMut(AudioChunk) + Send + 'static) -> Result<Self> {
-        Ok(Self {
-            inner: native_linux::Running::start(Box::new(on_chunk))?,
-        })
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -429,327 +528,6 @@ mod native {
                 PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
             );
         }
-    }
-}
-
-/// Linux system audio: the default sink's monitor over PulseAudio (a PipeWire server with pipewire-pulse answers
-/// the same protocol). All PulseAudio objects live on the capture thread; the threaded mainloop dispatches the
-/// read callback on its own internal thread, and a supervisor loop on the capture thread polls state and the
-/// stop flag — no mainloop wait/signal plumbing needed.
-#[cfg(target_os = "linux")]
-mod native_linux {
-    use super::*;
-    use libpulse_binding::{
-        context::{Context, FlagSet as ContextFlags, State as ContextState},
-        def::BufferAttr,
-        mainloop::threaded::Mainloop,
-        sample::{Format, Spec},
-        stream::{FlagSet as StreamFlags, PeekResult, State as StreamState, Stream},
-    };
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        },
-        thread::JoinHandle,
-        time::{Duration, Instant},
-    };
-
-    type Callback = Box<dyn FnMut(AudioChunk) + Send>;
-
-    /// Bytes per second of 48 kHz stereo `f32`.
-    const BYTE_RATE: u32 = SAMPLE_RATE * CHANNELS as u32 * 4;
-    /// One emission: 10 ms of stereo (960 frames).
-    const EMIT_SAMPLES: usize = 1_920;
-
-    pub struct Running {
-        stop: Arc<AtomicBool>,
-        finished: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl Running {
-        pub fn start(on_chunk: Callback) -> Result<Self> {
-            let stop = Arc::new(AtomicBool::new(false));
-            let finished = Arc::new(AtomicBool::new(false));
-            let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-            let thread = std::thread::spawn({
-                let stop = Arc::clone(&stop);
-                let finished = Arc::clone(&finished);
-                move || run(on_chunk, stop, finished, ready_tx)
-            });
-            match ready_rx.recv_timeout(Duration::from_secs(15)) {
-                Ok(Ok(())) => Ok(Self {
-                    stop,
-                    finished,
-                    thread: Some(thread),
-                }),
-                Ok(Err(error)) => {
-                    let _ = thread.join();
-                    Err(error)
-                }
-                Err(_) => {
-                    stop.store(true, Ordering::Relaxed);
-                    Err(Error::Failed(
-                        "PulseAudio capture did not start within 15s".into(),
-                    ))
-                }
-            }
-        }
-
-        pub fn finished(&self) -> bool {
-            self.finished.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for Running {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    /// Marks the capture finished as the thread unwinds, however it exits.
-    struct FinishedGuard(Arc<AtomicBool>);
-    impl Drop for FinishedGuard {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Polls `condition` every 10 ms until it holds, the stop flag is set, or `timeout` elapses.
-    fn wait_for(
-        stop: &AtomicBool,
-        timeout: Duration,
-        mut condition: impl FnMut() -> bool,
-    ) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if condition() {
-                return true;
-            }
-            if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn run(
-        on_chunk: Callback,
-        stop: Arc<AtomicBool>,
-        finished: Arc<AtomicBool>,
-        ready: mpsc::Sender<Result<()>>,
-    ) {
-        let _guard = FinishedGuard(finished);
-        let mut ready = Some(ready);
-        let fail = |ready: &mut Option<mpsc::Sender<Result<()>>>, message: String| {
-            if let Some(sender) = ready.take() {
-                let _ = sender.send(Err(Error::Unavailable(message)));
-            }
-        };
-
-        let Some(mut mainloop) = Mainloop::new() else {
-            fail(&mut ready, "could not create a PulseAudio mainloop".into());
-            return;
-        };
-        if mainloop.start().is_err() {
-            fail(&mut ready, "could not start the PulseAudio mainloop".into());
-            return;
-        }
-        let Some(mut context) = Context::new(&mainloop, "gravecord") else {
-            fail(&mut ready, "could not create a PulseAudio context".into());
-            mainloop.stop();
-            return;
-        };
-        if context
-            .connect(None, ContextFlags::NOFLAGS, None)
-            .is_err()
-        {
-            fail(
-                &mut ready,
-                "could not connect to the PulseAudio server".into(),
-            );
-            context.disconnect();
-            mainloop.stop();
-            return;
-        }
-        let context_ready = wait_for(&stop, Duration::from_secs(10), || {
-            matches!(context.get_state(), ContextState::Ready)
-        });
-        if !context_ready {
-            let failed = matches!(
-                context.get_state(),
-                ContextState::Failed | ContextState::Terminated
-            );
-            fail(
-                &mut ready,
-                if failed {
-                    "the PulseAudio server refused the connection".into()
-                } else {
-                    "timed out connecting to the PulseAudio server".into()
-                },
-            );
-            context.disconnect();
-            mainloop.stop();
-            return;
-        }
-
-        // The default sink's monitor is the system-audio source. The server-info callback runs on the
-        // mainloop's thread and parks the name in the slot; poll for it here.
-        let sink_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let _server_info = context.introspect().get_server_info({
-            let sink_slot = Rc::clone(&sink_slot);
-            move |info| {
-                *sink_slot.borrow_mut() =
-                    info.default_sink_name.as_deref().map(str::to_owned);
-            }
-        });
-        if !wait_for(&stop, Duration::from_secs(5), || {
-            sink_slot.borrow().is_some()
-        }) {
-            fail(
-                &mut ready,
-                "the PulseAudio server reported no default sink".into(),
-            );
-            context.disconnect();
-            mainloop.stop();
-            return;
-        }
-        let monitor = format!("{}.monitor", sink_slot.borrow().as_deref().unwrap());
-
-        let spec = Spec {
-            format: Format::F32le,
-            rate: SAMPLE_RATE,
-            channels: CHANNELS as u8,
-        };
-        if !spec.is_valid() {
-            fail(&mut ready, "invalid PulseAudio sample spec".into());
-            context.disconnect();
-            mainloop.stop();
-            return;
-        }
-        let Some(stream) = Stream::new(&mut context, "screen share", &spec, None) else {
-            fail(&mut ready, "could not create a PulseAudio stream".into());
-            context.disconnect();
-            mainloop.stop();
-            return;
-        };
-        let stream = Rc::new(RefCell::new(stream));
-
-        // The pump state the read callback works on: the user callback plus samples not yet emitted.
-        struct Pump {
-            on_chunk: Callback,
-            pending: Vec<f32>,
-        }
-        let pump = Rc::new(RefCell::new(Pump {
-            on_chunk,
-            pending: Vec::new(),
-        }));
-        stream.borrow_mut().set_read_callback(Some(Box::new({
-            let stream = Rc::clone(&stream);
-            let pump = Rc::clone(&pump);
-            move |_| {
-                let mut pump = pump.borrow_mut();
-                let mut stream = stream.borrow_mut();
-                loop {
-                    // Copy out of the peek borrow before discarding.
-                    let data: Vec<u8> = match stream.peek() {
-                        Ok(PeekResult::Data(bytes)) => bytes.to_vec(),
-                        Ok(PeekResult::Hole(bytes)) => {
-                            let _ = stream.discard();
-                            // A hole is lost time in the stream: keep the timeline with silence.
-                            pump.pending
-                                .extend(std::iter::repeat_n(0.0, bytes / 4));
-                            continue;
-                        }
-                        Ok(PeekResult::Empty) | Err(_) => break,
-                    };
-                    let _ = stream.discard();
-                    pump.pending.extend(
-                        data.chunks_exact(4)
-                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                    );
-                    while pump.pending.len() >= EMIT_SAMPLES {
-                        let take = EMIT_SAMPLES.min(MAX_AUDIO_SAMPLES);
-                        let mut samples: Vec<f32> = pump.pending.drain(..take).collect();
-                        sanitize(&mut samples);
-                        (pump.on_chunk)(AudioChunk { samples });
-                    }
-                }
-            }
-        })));
-
-        let attributes = BufferAttr {
-            maxlength: u32::MAX,
-            tlength: u32::MAX,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
-            fragsize: BYTE_RATE / 50, // 20 ms
-        };
-        if stream
-            .borrow_mut()
-            .connect_record(
-                Some(&monitor),
-                Some(&attributes),
-                StreamFlags::ADJUST_LATENCY,
-            )
-            .is_err()
-        {
-            fail(
-                &mut ready,
-                format!("could not record from {monitor}"),
-            );
-            stream.borrow_mut().set_read_callback(None);
-            context.disconnect();
-            mainloop.stop();
-            return;
-        }
-        let stream_ready = wait_for(&stop, Duration::from_secs(10), || {
-            matches!(stream.borrow().get_state(), StreamState::Ready)
-        });
-        if !stream_ready {
-            fail(
-                &mut ready,
-                format!("the monitor source {monitor} did not become ready"),
-            );
-            stream.borrow_mut().set_read_callback(None);
-            let _ = stream.borrow_mut().disconnect();
-            context.disconnect();
-            mainloop.stop();
-            return;
-        }
-        if let Some(sender) = ready.take() {
-            let _ = sender.send(Ok(()));
-        }
-
-        // Supervise: run until dropped (stop flag) or the stream/context dies.
-        while !stop.load(Ordering::Relaxed) {
-            let stream_state = stream.borrow().get_state();
-            let context_state = context.get_state();
-            if matches!(stream_state, StreamState::Failed | StreamState::Terminated)
-                || matches!(
-                    context_state,
-                    ContextState::Failed | ContextState::Terminated
-                )
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        stream.borrow_mut().set_read_callback(None);
-        let _ = stream.borrow_mut().disconnect();
-        drop(stream);
-        drop(pump);
-        context.disconnect();
-        drop(context);
-        mainloop.stop();
     }
 }
 

@@ -62,7 +62,6 @@ fn displays() -> Result<Vec<DisplayInfo>> {
         return Err(Error::unavailable("displays could not be enumerated"));
     }
     let mut out = Vec::new();
-    let single = monitors.len() == 1;
     for (index, monitor) in monitors.into_iter().enumerate() {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -93,7 +92,7 @@ fn displays() -> Result<Vec<DisplayInfo>> {
         let refresh_hz = if refresh_hz <= 1 { 0 } else { refresh_hz };
         out.push(DisplayInfo {
             handle: handle_value(monitor),
-            name: display_name(index, single),
+            name: display_name(index),
             width,
             height,
             refresh_hz,
@@ -102,14 +101,12 @@ fn displays() -> Result<Vec<DisplayInfo>> {
     Ok(out)
 }
 
-/// The names the native picker gives screens, which the Go Live modal (`eA` of module 742527) reads: "Entire screen"
-/// for a lone monitor, else "Screen 1", "Screen 2", in enumeration order.
-fn display_name(index: usize, single: bool) -> String {
-    if single {
-        "Entire screen".to_owned()
-    } else {
-        format!("Screen {}", index + 1)
-    }
+/// The names the native engine gives screens, which the Go Live modal (`eA` of module 742527) turns into "Screen N" in
+/// the user's language: "Screen 1", "Screen 2", in enumeration order, a lone monitor included (the official Screen tab
+/// on a one-monitor Windows machine lists "Screen 1", `design/dom/popouts/stream-modal-screen-darker-cozy.json`). The
+/// modal also maps "Entire screen", which this engine never gives on Windows.
+fn display_name(index: usize) -> String {
+    format!("Screen {}", index + 1)
 }
 
 fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
@@ -398,8 +395,7 @@ mod tests {
 
     #[test]
     fn screens_take_the_native_picker_names() {
-        assert_eq!(display_name(0, true), "Entire screen");
-        assert_eq!(display_name(0, false), "Screen 1");
-        assert_eq!(display_name(1, false), "Screen 2");
+        assert_eq!(display_name(0), "Screen 1");
+        assert_eq!(display_name(1), "Screen 2");
     }
 }
