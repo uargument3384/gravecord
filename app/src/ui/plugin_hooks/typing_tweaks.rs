@@ -88,10 +88,7 @@ impl Root {
         let now = Instant::now();
         Some(
             self.stores
-                .typing
-                .get(&channel)
-                .into_iter()
-                .flatten()
+                .typing_in(channel)
                 .filter(|(user, ends)| *ends > now && (Some(*user) != me || settings.me))
                 .map(|(user, _)| *user)
                 .filter(|user| {

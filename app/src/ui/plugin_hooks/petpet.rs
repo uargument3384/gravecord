@@ -163,6 +163,7 @@ impl Root {
             let path = self.pending_files[idx].path.clone();
             if let Ok(bytes) = std::fs::read(&path) {
                 self.pending_files.remove(idx);
+                self.on_pending_file_removed(idx);
                 self.finish_petpet_gif(channel, delay_ms, resolution, bytes, cx);
                 return;
             }

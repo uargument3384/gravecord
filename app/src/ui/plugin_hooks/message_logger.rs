@@ -27,11 +27,12 @@ use super::super::Root;
 use chrono::{DateTime, Utc};
 use dc_state::{Id, Message};
 use serde_json::Value;
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 const ID: &str = "MessageLogger";
+const MAX_LOGGED_MESSAGES: usize = 2000;
 /// `MessageFlags.EPHEMERAL`.
 const EPHEMERAL: u64 = 64;
 /// `VENBOT_USER_ID` and `VC_SUPPORT_CATEGORY_ID`, `EQUIBOT_USER_ID` and `SUPPORT_CHANNEL_ID`.
@@ -64,10 +65,41 @@ struct Logged {
     highlight_off: HashSet<Id>,
     /// The ids the delete being dispatched keeps (decided before the store sees it).
     keep: HashSet<Id>,
+    /// Insertion order of logged message ids, bounded by [`MAX_LOGGED_MESSAGES`].
+    order: VecDeque<Id>,
     /// The attachments of the message an update is about, before it.
     before_update: Option<(Id, Vec<dc_state::Attachment>)>,
     /// The open history dialog: the message, its tab and Show Diff.
     dialog: Option<(Id, usize, bool)>,
+}
+
+impl Logged {
+    fn record_id(&mut self, id: Id) {
+        if self.deleted.contains_key(&id)
+            || self.history.contains_key(&id)
+            || self.first_edit.contains_key(&id)
+        {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_LOGGED_MESSAGES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.deleted.remove(&oldest);
+            self.history.remove(&oldest);
+            self.first_edit.remove(&oldest);
+            self.diff_off.remove(&oldest);
+            self.highlight_off.remove(&oldest);
+            if !self.deleted_attachments.is_empty() {
+                self.deleted_attachments
+                    .retain(|_, (owner, _)| *owner != oldest);
+            }
+            if !self.attachment_owner.is_empty() {
+                self.attachment_owner.retain(|_, owner| *owner != oldest);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -96,35 +128,55 @@ struct Settings {
     separated_diffs: bool,
 }
 
-fn settings() -> Option<Settings> {
+fn read_settings(state: &crate::plugins::State) -> Option<Arc<Settings>> {
+    if !state.master || !state.enabled(ID) {
+        return None;
+    }
+    let flag = |name: &str| state.value(ID, name) == Value::Bool(true);
+    let text = |value: Value| value.as_str().unwrap_or_default().to_owned();
+    let show_edit_diffs = flag("showEditDiffs");
+    let ignore_self = flag("ignoreSelf");
+    Some(Arc::new(Settings {
+        log_deletes: flag("logDeletes"),
+        log_edits: flag("logEdits"),
+        log_deleted_attachments: flag("logDeletedAttachments"),
+        inline_edits: flag("inlineEdits"),
+        ignore_bots: flag("ignoreBots"),
+        ignore_self,
+        // `disabled()` while ignoreSelf is on.
+        ignore_self_edits: !ignore_self && flag("ignoreSelfEdits"),
+        ignore_users: text(state.value(ID, "ignoreUsers")),
+        ignore_channels: text(state.value(ID, "ignoreChannels")),
+        ignore_guilds: text(state.value(ID, "ignoreGuilds")),
+        show_edit_diffs,
+        // `disabled()` while showEditDiffs is off (and turned off with it).
+        separated_diffs: show_edit_diffs && flag("separatedDiffs"),
+    }))
+}
+
+fn settings() -> Option<Arc<Settings>> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(|state| {
-        if !state.is_on(ID) {
-            return None;
+    thread_local! {
+        static CACHE: RefCell<Option<(u64, Option<Arc<Settings>>)>> = const { RefCell::new(None) };
+    }
+    let rev = crate::plugins::revision();
+    let cfg = CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_rev, cfg)) = guard.as_ref()
+            && *cached_rev == rev
+        {
+            return cfg.clone();
         }
-        let flag = |name: &str| state.value(ID, name) == Value::Bool(true);
-        let text = |value: Value| value.as_str().unwrap_or_default().to_owned();
-        let show_edit_diffs = flag("showEditDiffs");
-        let ignore_self = flag("ignoreSelf");
-        Some(Settings {
-            log_deletes: flag("logDeletes"),
-            log_edits: flag("logEdits"),
-            log_deleted_attachments: flag("logDeletedAttachments"),
-            inline_edits: flag("inlineEdits"),
-            ignore_bots: flag("ignoreBots"),
-            ignore_self,
-            // `disabled()` while ignoreSelf is on.
-            ignore_self_edits: !ignore_self && flag("ignoreSelfEdits"),
-            ignore_users: text(state.value(ID, "ignoreUsers")),
-            ignore_channels: text(state.value(ID, "ignoreChannels")),
-            ignore_guilds: text(state.value(ID, "ignoreGuilds")),
-            show_edit_diffs,
-            // `disabled()` while showEditDiffs is off (and turned off with it).
-            separated_diffs: show_edit_diffs && flag("separatedDiffs"),
-        })
-    })
+        let next = crate::plugins::with(read_settings);
+        *guard = Some((rev, next.clone()));
+        next
+    });
+    if cfg.is_some() {
+        crate::plugins::note(ID);
+    }
+    cfg
 }
 
 /// Whether the plugin is on (no setting read: the rows ask this each frame).
@@ -143,6 +195,7 @@ fn keep(message: &Message) -> bool {
         let mut logged = logged.borrow_mut();
         let kept = logged.keep.contains(&message.id);
         if kept {
+            logged.record_id(message.id);
             logged.deleted.insert(message.id, message.channel_id);
             for attachment in &message.attachments {
                 logged.attachment_owner.insert(attachment.id, message.id);
@@ -290,6 +343,9 @@ pub(in crate::ui) fn message_logger_restore(
 ) {
     LOGGED.with(|logged| {
         let mut logged = logged.borrow_mut();
+        if deleted || !edits.is_empty() {
+            logged.record_id(message);
+        }
         if deleted {
             logged.deleted.insert(message, channel);
             for attachment in attachments {
@@ -582,6 +638,7 @@ impl Root {
                     .map(|at| at.with_timezone(&Utc));
                 LOGGED.with(|logged| {
                     let mut logged = logged.borrow_mut();
+                    logged.record_id(id);
                     logged.first_edit.entry(id).or_insert(first_seen);
                     // `edited_timestamp && content !== m.content`.
                     if !skip
@@ -640,7 +697,11 @@ impl Root {
             window.update(list, id, |message| message.attachments = merged.clone());
         }
         LOGGED.with(|logged| {
-            logged.borrow_mut().deleted_attachments.extend(
+            let mut logged = logged.borrow_mut();
+            if !gone.is_empty() {
+                logged.record_id(id);
+            }
+            logged.deleted_attachments.extend(
                 gone.into_iter()
                     .map(|attachment| (attachment, (id, channel))),
             );
@@ -1388,5 +1449,22 @@ mod tests {
         );
         assert_eq!(merged.iter().map(|a| a.id).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(gone, [1]);
+    }
+
+    #[test]
+    fn logged_records_are_capped_and_evict_oldest_entries() {
+        let mut logged = Logged::default();
+        for id in 1..=(MAX_LOGGED_MESSAGES as Id + 5) {
+            logged.record_id(id);
+            logged.deleted.insert(id, 99);
+            logged.attachment_owner.insert(id + 10_000, id);
+        }
+        assert_eq!(logged.order.len(), MAX_LOGGED_MESSAGES);
+        assert_eq!(logged.deleted.len(), MAX_LOGGED_MESSAGES);
+        for dropped in 1..=5 {
+            assert!(!logged.deleted.contains_key(&dropped));
+            assert!(!logged.attachment_owner.contains_key(&(dropped + 10_000)));
+        }
+        assert!(logged.deleted.contains_key(&(MAX_LOGGED_MESSAGES as Id + 5)));
     }
 }

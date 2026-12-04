@@ -44,20 +44,30 @@ impl Root {
             SEEN.with(|seen| seen.borrow_mut().take());
             return;
         }
-        let now = (
-            self.stores.status.clone(),
-            self.pref_on("activity_privacy_setting", true),
-        );
+        let sharing = self.pref_on("activity_privacy_setting", true);
+        let status = self.stores.status.as_str();
         let changed = SEEN.with(|seen| {
             let mut seen = seen.borrow_mut();
-            let changed = seen.as_ref().is_some_and(|before| *before != now);
-            *seen = Some(now.clone());
-            changed
+            match seen.as_mut() {
+                Some((prev_status, prev_sharing)) => {
+                    let diff = prev_status.as_str() != status || *prev_sharing != sharing;
+                    if diff {
+                        prev_status.clear();
+                        prev_status.push_str(status);
+                        *prev_sharing = sharing;
+                    }
+                    diff
+                }
+                None => {
+                    *seen = Some((status.to_owned(), sharing));
+                    false
+                }
+            }
         });
         if !changed {
             return;
         }
-        let Some(address) = crate::plugins::with(|state| steam_address(state, &now.0, now.1))
+        let Some(address) = crate::plugins::with(|state| steam_address(state, status, sharing))
         else {
             return;
         };

@@ -23,6 +23,7 @@ use gpui::{
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const ID: &str = "UserPFP";
 const STORAGE: &str = "plugin-userpfp-avatars";
@@ -40,7 +41,7 @@ struct Settings {
 }
 
 fn settings_of(state: &State) -> Option<Settings> {
-    if !state.is_on(ID) {
+    if !state.master || !state.enabled(ID) {
         return None;
     }
     let key = |name: &str| state.value(ID, name);
@@ -55,11 +56,29 @@ fn settings_of(state: &State) -> Option<Settings> {
     })
 }
 
-fn current() -> Option<Settings> {
+fn current() -> Option<Arc<Settings>> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(settings_of)
+    thread_local! {
+        static CACHE: RefCell<Option<(u64, Option<Arc<Settings>>)>> = const { RefCell::new(None) };
+    }
+    let rev = crate::plugins::revision();
+    let cfg = CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_rev, cfg)) = guard.as_ref()
+            && *cached_rev == rev
+        {
+            return cfg.clone();
+        }
+        let next = crate::plugins::with(settings_of).map(Arc::new);
+        *guard = Some((rev, next.clone()));
+        next
+    });
+    if cfg.is_some() {
+        crate::plugins::note(ID);
+    }
+    cfg
 }
 
 /// Prefix tag bytes inside `PackedUrls::data`.
@@ -298,7 +317,7 @@ impl Root {
         }
         let _ = self.requests.send(crate::net::Request::FetchPublicJson {
             key: KEY.to_owned(),
-            url: settings.source,
+            url: settings.source.clone(),
         });
     }
 

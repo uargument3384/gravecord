@@ -5,6 +5,7 @@
 
 use crate::plugins::State;
 use serde_json::Value;
+use std::cell::RefCell;
 
 const ID: &str = "AlwaysAnimate";
 
@@ -21,6 +22,32 @@ pub(in crate::ui) enum Part {
     ChatAndMemberGradients,
 }
 
+#[derive(Clone, Copy)]
+struct CachedAlwaysAnimate {
+    on: bool,
+    icons: bool,
+    nameplates: bool,
+    role_gradients: bool,
+}
+
+fn snapshot(state: &State) -> CachedAlwaysAnimate {
+    if !state.master || !state.enabled(ID) {
+        return CachedAlwaysAnimate {
+            on: false,
+            icons: false,
+            nameplates: false,
+            role_gradients: false,
+        };
+    }
+    CachedAlwaysAnimate {
+        on: true,
+        icons: state.value(ID, "icons") == Value::Bool(true),
+        nameplates: state.value(ID, "nameplates") == Value::Bool(true),
+        role_gradients: state.value(ID, "roleGradients") == Value::Bool(true),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn plays(state: &State, part: Part) -> bool {
     state.is_on(ID)
         && match part {
@@ -33,7 +60,34 @@ fn plays(state: &State, part: Part) -> bool {
 
 /// Whether `part` plays without the pointer on it.
 pub(in crate::ui) fn always_animate(part: Part) -> bool {
-    !crate::plugins::bypassed() && crate::plugins::with(|state| plays(state, part))
+    if crate::plugins::bypassed() {
+        return false;
+    }
+    thread_local! {
+        static CACHE: RefCell<Option<(u64, CachedAlwaysAnimate)>> = const { RefCell::new(None) };
+    }
+    let rev = crate::plugins::revision();
+    let cfg = CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_rev, cfg)) = *guard
+            && cached_rev == rev
+        {
+            return cfg;
+        }
+        let cfg = crate::plugins::with(snapshot);
+        *guard = Some((rev, cfg));
+        cfg
+    });
+    if !cfg.on {
+        return false;
+    }
+    crate::plugins::note(ID);
+    match part {
+        Part::Icons => cfg.icons,
+        Part::Nameplates => cfg.nameplates,
+        Part::RoleGradients => cfg.role_gradients,
+        Part::ChatAndMemberGradients => true,
+    }
 }
 
 #[cfg(test)]

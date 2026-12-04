@@ -10,6 +10,10 @@
 //!   game with an account to link shows Connect Account). With no icon but an activity that is not a custom
 //!   status, the default activity glyph stands there instead. Bots get nothing. `hideTooltip` drops the icons where
 //!   a caller passes `hideTooltip`; neither of these two places does.
+//!   The plugin's `Tooltip` is module 664343 with its defaults: it closes on the icon's `mouseleave` and lets the
+//!   pointer through, so the card's buttons cannot be reached there. Here the card behaves as module 502572's
+//!   tooltip instead (`hover_popout::INTERACTIVE_TOOLTIP`): the icon, the card and its caret keep it open, and it
+//!   closes 100ms after the pointer has left them all, so its actions can be used.
 //! - `userPopout`: the profile popout's activity cards (module 646986) become every activity, as a carousel (one
 //!   card, then the arrows and a dot for each) or a list (`allActivitiesStyle`); a card after the first has no
 //!   buttons (in the carousel: unless it is of the same application as the first).
@@ -26,7 +30,7 @@
 //! the arrows' tooltips use the app's tooltip colour, not `--background-secondary-alt`.
 
 use super::super::live_activity::{Surface, asset_url};
-use super::super::{Root, color, icon, tooltip};
+use super::super::{Root, color, hover_popout, icon, tooltip};
 use crate::net::Request;
 use crate::plugins::State;
 use dc_state::{Id, User};
@@ -234,8 +238,7 @@ fn tail(activities: &[Value], pictures: Vec<(String, usize)>, special_first: boo
 }
 
 thread_local! {
-    /// The icon under the pointer, and where each drawn icon was last frame.
-    static HOVERED: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+    /// Where each drawn icon was last frame.
     static ANCHORS: RefCell<HashMap<SharedString, Bounds<Pixels>>> = RefCell::new(HashMap::new());
     /// The applications already asked for.
     static ASKED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -371,14 +374,14 @@ impl Root {
                 }
             },
         };
-        let hovered = HOVERED.with(|hovered| hovered.borrow().as_ref() == Some(&key));
-        let card = hovered
+        let card = self
+            .hover_popout_shown(&key)
             .then(|| ANCHORS.with(|anchors| anchors.borrow().get(&key).copied()))
             .flatten()
             .and_then(|anchor| {
                 let card =
                     self.better_activities_card(user, guild, &activities[entry.activity], cx)?;
-                Some(tooltip::placed_card(anchor, card))
+                Some(self.placed_card_reachable(key.clone(), anchor, card, cx))
             });
         let (stored, hover_key) = (key.clone(), key.clone());
         div()
@@ -397,16 +400,14 @@ impl Root {
                 .absolute()
                 .inset_0(),
             )
-            .on_hover(cx.listener(move |_, inside: &bool, _, cx| {
-                HOVERED.with(|hovered| {
-                    let mut hovered = hovered.borrow_mut();
-                    if *inside {
-                        *hovered = Some(hover_key.clone());
-                    } else if hovered.as_ref() == Some(&hover_key) {
-                        *hovered = None;
-                    }
-                });
-                cx.notify();
+            // The card holds its actions, so it stays open while the pointer crosses to it (module 502572).
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                this.hover_popout_trigger(
+                    hover_key.clone(),
+                    hover_popout::INTERACTIVE_TOOLTIP,
+                    *inside,
+                    cx,
+                );
             }))
             .children(card)
             .into_any_element()

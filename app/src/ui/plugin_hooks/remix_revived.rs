@@ -896,6 +896,7 @@ impl Root {
                                 && idx < this.pending_files.len()
                             {
                                 this.pending_files.remove(idx);
+                                this.on_pending_file_removed(idx);
                             }
                             this.attach_files(vec![path], cx);
                             REMIX.with(|r| r.borrow_mut().open = false);

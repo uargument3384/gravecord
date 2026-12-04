@@ -8,7 +8,6 @@
 //! original's own totals (`VoiceStats_totals` in its data store).
 
 use super::super::{Root, color};
-use crate::plugins::State;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, svg,
@@ -18,7 +17,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-const ID: &str = "VoiceStats";
 /// `storageKey` of the original lives in its data store; ours is a key of `storage.json`.
 const STORAGE_KEY: &str = "plugin_voice_stats";
 /// `saveIntervalMs`.
@@ -160,10 +158,51 @@ pub(super) fn format_duration(seconds: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayTarget {
+    None,
+    DmSidebar,
+    FullProfile,
+}
+
+fn live_display_target(
+    full_profile_user: Option<Id>,
+    dm_sidebar_user: Option<Id>,
+    focused: bool,
+    starts: &BTreeMap<Id, u64>,
+) -> DisplayTarget {
+    if !focused || starts.is_empty() {
+        return DisplayTarget::None;
+    }
+    if full_profile_user.is_some_and(|user| starts.contains_key(&user)) {
+        return DisplayTarget::FullProfile;
+    }
+    if dm_sidebar_user.is_some_and(|user| starts.contains_key(&user)) {
+        return DisplayTarget::DmSidebar;
+    }
+    DisplayTarget::None
+}
+
+fn poll_interval(fast: bool) -> Duration {
+    if fast {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+#[derive(Default)]
+struct TickerState {
+    generation: u64,
+    fast: bool,
+    task: Option<gpui::Task<()>>,
+}
+
 thread_local! {
     static STATS: RefCell<Stats> = RefCell::new(Stats::default());
-    /// The one-second refresh while a channel is tracked (`useTimer`), which also drives the 30-second save.
-    static TICKER: RefCell<Option<gpui::Task<()>>> = const { RefCell::new(None) };
+    /// Background save/UI ticker: 1s while a tracked person's Voice Time is visible and focused, 15s background
+    /// persistence check without UI redraws otherwise.
+    static TICKER: RefCell<TickerState> = RefCell::new(TickerState::default());
 }
 
 fn now_ms() -> u64 {
@@ -173,7 +212,7 @@ fn now_ms() -> u64 {
 }
 
 fn on() -> bool {
-    !crate::plugins::bypassed() && crate::plugins::with(|state: &State| state.is_on(ID))
+    !crate::plugins::bypassed() && crate::plugin_on!("VoiceStats")
 }
 
 fn save(stats: &Stats) {
@@ -233,6 +272,26 @@ impl Root {
         Some(((guild, mine), others))
     }
 
+    fn voice_stats_display_target(&self) -> DisplayTarget {
+        let full_user = self.full_profile.as_ref().map(|profile| profile.user);
+        let dm_user = if self.viewport.0 >= 1132. && self.show_dm_profile && !self.dm_call_shown()
+        {
+            self.current_dm()
+                .and_then(|channel| self.stores.dm_recipient(channel))
+                .map(|user| user.id)
+        } else {
+            None
+        };
+        STATS.with(|stats| {
+            live_display_target(
+                full_user,
+                dm_user,
+                self.notification_focused,
+                &stats.borrow().starts,
+            )
+        })
+    }
+
     /// Follows the voice states (after each `VOICE_STATE_UPDATE`, and each frame for the plugin's own switch: `start`
     /// and `stop`). Off, it ends a tracked channel once and then does nothing.
     pub(in crate::ui) fn voice_stats_observe(&mut self, cx: &mut Context<Self>) {
@@ -255,25 +314,64 @@ impl Root {
             }
             stats.tracked.is_some()
         });
-        let ticking = TICKER.with(|ticker| ticker.borrow().is_some());
-        if tracked && !ticking {
+        if !tracked {
+            TICKER.with(|ticker| {
+                let mut t = ticker.borrow_mut();
+                t.generation = t.generation.wrapping_add(1);
+                t.fast = false;
+                t.task = None;
+            });
+            return;
+        }
+        let target = self.voice_stats_display_target();
+        let want_fast = target != DisplayTarget::None;
+        let spawn_gen = TICKER.with(|ticker| {
+            let mut t = ticker.borrow_mut();
+            if t.task.is_some() && t.fast == want_fast {
+                return None;
+            }
+            t.generation = t.generation.wrapping_add(1);
+            t.fast = want_fast;
+            Some(t.generation)
+        });
+        if let Some(generation) = spawn_gen {
+            let interval = poll_interval(want_fast);
             let task = cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if this
+                    cx.background_executor().timer(interval).await;
+                    let still_current =
+                        TICKER.with(|ticker| ticker.borrow().generation == generation);
+                    if !still_current {
+                        break;
+                    }
+                    let alive = this
                         .update(cx, |this, cx| {
                             this.voice_stats_observe(cx);
-                            cx.notify();
+                            match this.voice_stats_display_target() {
+                                DisplayTarget::FullProfile => cx.notify(),
+                                DisplayTarget::DmSidebar => {
+                                    if !super::super::regions::wake_kinds(
+                                        cx,
+                                        &[super::super::regions::Kind::DmProfile],
+                                    ) {
+                                        cx.notify();
+                                    }
+                                }
+                                DisplayTarget::None => {}
+                            }
                         })
-                        .is_err()
-                    {
+                        .is_ok();
+                    if !alive {
                         break;
                     }
                 }
             });
-            TICKER.with(|ticker| *ticker.borrow_mut() = Some(task));
-        } else if !tracked && ticking {
-            TICKER.with(|ticker| ticker.borrow_mut().take());
+            TICKER.with(|ticker| {
+                let mut t = ticker.borrow_mut();
+                if t.generation == generation {
+                    t.task = Some(task);
+                }
+            });
         }
     }
 
@@ -409,5 +507,32 @@ mod tests {
             Stats::totals_of(&original),
             BTreeMap::from([(7, 12), (8, 3600)])
         );
+    }
+
+    #[test]
+    fn visibility_gates_fast_polling_to_displayed_tracked_users() {
+        let starts = BTreeMap::from([(7, 1000)]);
+        assert_eq!(
+            live_display_target(None, None, true, &starts),
+            DisplayTarget::None
+        );
+        assert_eq!(
+            live_display_target(Some(7), None, false, &starts),
+            DisplayTarget::None
+        );
+        assert_eq!(
+            live_display_target(None, Some(8), true, &starts),
+            DisplayTarget::None
+        );
+        assert_eq!(
+            live_display_target(None, Some(7), true, &starts),
+            DisplayTarget::DmSidebar
+        );
+        assert_eq!(
+            live_display_target(Some(7), Some(7), true, &starts),
+            DisplayTarget::FullProfile
+        );
+        assert_eq!(poll_interval(true), Duration::from_secs(1));
+        assert_eq!(poll_interval(false), Duration::from_secs(15));
     }
 }

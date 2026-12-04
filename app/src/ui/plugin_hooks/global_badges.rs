@@ -14,6 +14,7 @@ use dc_state::Id;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ID: &str = "GlobalBadges";
@@ -23,6 +24,93 @@ const REFRESH: Duration = Duration::from_secs(30 * 60);
 
 /// `blockedMods`.
 const BLOCKED: &[&str] = &["vencord", "equicord"];
+
+const CONDITIONAL_MODS: &[(&str, &str)] = &[
+    ("aero", "showAero"),
+    ("velocity", "showVelocity"),
+    ("badgevault", "showCustom"),
+    ("nekocord", "showNekocord"),
+    ("reviewdb", "showReviewDB"),
+    ("aliucord", "showAliucord"),
+    ("raincord", "showRaincord"),
+    ("enmity", "showEnmity"),
+    ("paicord", "showPaicord"),
+    ("bunny", "showBunny"),
+    ("goosemod", "showGooseMod"),
+    ("replugged", "showReplugged"),
+    ("betterdiscord", "showBetterDiscord"),
+    ("vendroidenhanced", "showVendroidEnhanced"),
+    ("revenge", "showRevenge"),
+    ("record", "showReCord"),
+];
+
+#[derive(Clone, Debug)]
+struct CachedConfig {
+    api_url: Option<String>,
+    shown_mods: [bool; 16],
+}
+
+impl CachedConfig {
+    fn from_state(state: &State) -> Option<Arc<Self>> {
+        if !state.master || !state.enabled(ID) {
+            return None;
+        }
+        let base = state.value(ID, "apiUrl");
+        let base = base.as_str().unwrap_or_default();
+        let api_url = (!base.is_empty()).then(|| {
+            if base.ends_with('/') {
+                format!("{base}users")
+            } else {
+                format!("{base}/users")
+            }
+        });
+        let mut shown_mods = [false; 16];
+        for (slot, &(_, key)) in shown_mods.iter_mut().zip(CONDITIONAL_MODS) {
+            *slot = state.value(ID, key) == Value::Bool(true);
+        }
+        Some(Arc::new(Self {
+            api_url,
+            shown_mods,
+        }))
+    }
+
+    fn module_shown(&self, module: &str) -> bool {
+        if module.is_empty() || BLOCKED.contains(&module) {
+            return false;
+        }
+        for (idx, &(name, _)) in CONDITIONAL_MODS.iter().enumerate() {
+            if module == name {
+                return self.shown_mods[idx];
+            }
+        }
+        true
+    }
+}
+
+fn current_cfg() -> Option<Arc<CachedConfig>> {
+    if crate::plugins::bypassed() {
+        return None;
+    }
+    thread_local! {
+        static CACHE: RefCell<Option<(u64, Option<Arc<CachedConfig>>)>> = const { RefCell::new(None) };
+    }
+    let rev = crate::plugins::revision();
+    let cfg = CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((cached_rev, cfg)) = guard.as_ref()
+            && *cached_rev == rev
+        {
+            return cfg.clone();
+        }
+        let next = crate::plugins::with(CachedConfig::from_state);
+        *guard = Some((rev, next.clone()));
+        next
+    });
+    if cfg.is_some() {
+        crate::plugins::note(ID);
+    }
+    cfg
+}
 
 /// A badge as the list gives it. Its texts are shared: the list repeats the same few badges for many thousands of
 /// users.
@@ -67,6 +155,7 @@ thread_local! {
     static LAST: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn api_url(state: &State) -> Option<String> {
     if !state.is_on(ID) {
         return None;
@@ -85,6 +174,7 @@ fn api_url(state: &State) -> Option<String> {
 
 /// Whether badges of `module` are shown: not Vencord's or Equicord's, and its switch on (`conditionalMods`; an
 /// unknown mod always).
+#[cfg_attr(not(test), allow(dead_code))]
 fn shown(state: &State, module: &str) -> bool {
     if module.is_empty() || BLOCKED.contains(&module) {
         return false;
@@ -197,31 +287,27 @@ fn picture_source(badge: &GlobalBadge) -> (String, String) {
 
 /// `getGlobalBadges`: the badges shown for `user` (none while the plugin is off).
 pub(in crate::ui) fn global_badges(user: Id) -> Vec<GlobalBadge> {
-    if crate::plugins::bypassed() {
+    let Some(cfg) = current_cfg() else {
         return Vec::new();
-    }
-    crate::plugins::with(|state| {
-        if !state.is_on(ID) {
-            return Vec::new();
-        }
-        BADGES.with(|badges| {
-            badges
-                .borrow()
-                .get(user)
-                .filter(|badge| shown(state, &badge.module))
-                .cloned()
-                .collect()
-        })
+    };
+    BADGES.with(|badges| {
+        badges
+            .borrow()
+            .get(user)
+            .filter(|badge| cfg.module_shown(&badge.module))
+            .cloned()
+            .collect()
     })
 }
 
 impl Root {
     /// `start` and the 30 minute interval: the list is fetched while the plugin is on.
     pub(in crate::ui) fn global_badges_prepare(&mut self) {
-        if crate::plugins::bypassed() {
+        let Some(cfg) = current_cfg() else {
+            LAST.with(|last| *last.borrow_mut() = None);
             return;
-        }
-        let Some(url) = crate::plugins::with(api_url) else {
+        };
+        let Some(url) = cfg.api_url.clone() else {
             LAST.with(|last| *last.borrow_mut() = None);
             return;
         };

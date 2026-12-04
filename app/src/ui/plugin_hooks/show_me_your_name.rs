@@ -296,15 +296,16 @@ impl Root {
         let Some(user) = user else {
             return "@unknown-user".to_owned();
         };
+        // The name the server shows, a nickname first, as the official mention does (`getName` of the guild).
         let Some(settings) = current_settings() else {
-            return format!("@{}", user.display_name());
+            return format!("@{}", self.guild_display_name(user));
         };
         if !settings.mentions {
-            return format!("@{}", user.display_name());
+            return format!("@{}", self.guild_display_name(user));
         }
         let name = self
             .smyn_plain_name(user, self.guild, Place::Mentions)
-            .unwrap_or_else(|| user.display_name().to_owned());
+            .unwrap_or_else(|| self.guild_display_name(user));
         if settings.hide_default_at_sign {
             name
         } else {
