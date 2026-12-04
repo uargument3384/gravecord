@@ -269,7 +269,13 @@ impl Root {
             Action::ReturnToAudioChannel | Action::JumpToCurrentCall => self.go_to_call(cx),
             Action::FocusSearch => {
                 if self.composer_reachable() {
-                    self.focus_search(window, cx);
+                    // `mod+f` prefills the open place's `in:` filter; `mod+shift+f` only focuses
+                    // (`!t.includes("shift")` of module 158781).
+                    if hit.bind.contains("shift") {
+                        self.focus_search(window, cx);
+                    } else {
+                        self.focus_search_in_channel(window, cx);
+                    }
                 }
             }
             Action::BrowserDevtools => {}
@@ -280,6 +286,10 @@ impl Root {
                 }
             }
             Action::ToggleFullscreen => window.toggle_fullscreen(),
+            Action::Reload => match crate::relaunch::start_successor() {
+                Ok(()) => cx.quit(),
+                Err(error) => tracing::warn!(%error, "reload: could not start a new copy"),
+            },
             Action::ToggleHotkeys => self.toggle_keyboard_help(cx),
             // Shift+F10 opens the menu of the focused element (`context_key`).
             Action::OpenContextMenu => return self.open_focused_context_menu(window, cx),
