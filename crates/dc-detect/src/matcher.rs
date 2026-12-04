@@ -5,11 +5,21 @@
 
 use crate::processes::Process;
 use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// The OS name the detectable list uses for Windows (`os: "win32"`).
 pub const WINDOWS: &str = "win32";
+
+/// The OS name used by `detectables.json` on the build target platform.
+pub const CURRENT_OS: &str = if cfg!(windows) {
+    "win32"
+} else if cfg!(target_os = "macos") {
+    "darwin"
+} else {
+    "linux"
+};
 
 /// One `executables` entry of a detectable game (`lg` in module 327891). `name` is lower-cased on read, as the web
 /// side lower-cases it for every comparison.
@@ -60,6 +70,7 @@ impl DetectableGame {
                         .unwrap_or(false),
                     arguments: entry["arguments"]
                         .as_str()
+                        .map(str::trim)
                         .filter(|arguments| !arguments.is_empty())
                         .map(str::to_owned),
                 })
@@ -111,6 +122,252 @@ impl DetectableGame {
             .filter_map(Self::from_json)
             .collect()
     }
+
+    /// Reads a detectable games JSON array directly from raw bytes without building an intermediate `Value` tree.
+    /// When `target_os` is `Some(os)`, only executables matching that OS are kept in memory.
+    pub fn list_from_bytes_for_os(bytes: &[u8], target_os: Option<&str>) -> Option<Vec<Self>> {
+        let entries: Vec<RawDetectableEntry> = serde_json::from_slice(bytes).ok()?;
+        Some(parse_raw_games_for_os(entries, target_os))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Maybe<T> {
+    Valid(T),
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrU64 {
+    Str(String),
+    U64(u64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl StringOrU64 {
+    fn into_non_empty_string(self) -> Option<String> {
+        match self {
+            Self::Str(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Self::U64(n) => Some(n.to_string()),
+            Self::Other(_) => None,
+        }
+    }
+
+    fn into_raw_id(self) -> Option<String> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::U64(n) => Some(n.to_string()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawExecutable {
+    os: Option<String>,
+    name: Option<String>,
+    #[serde(default, alias = "isLauncher")]
+    is_launcher: Option<bool>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawThirdPartySku {
+    distributor: Option<String>,
+    id: Option<StringOrU64>,
+    sku: Option<String>,
+}
+
+/// Typed representation of a `GET /games/detectable` array entry (or malformed element to skip).
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum RawDetectableEntry {
+    Valid(RawDetectableGame),
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+pub struct RawDetectableGame {
+    id: Option<StringOrU64>,
+    name: Option<String>,
+    #[serde(default)]
+    executables: Maybe<Vec<Maybe<RawExecutable>>>,
+    #[serde(default)]
+    aliases: Maybe<Vec<Maybe<String>>>,
+    #[serde(default)]
+    third_party_skus: Maybe<Vec<Maybe<RawThirdPartySku>>>,
+}
+
+impl Default for Maybe<Vec<Maybe<RawExecutable>>> {
+    fn default() -> Self {
+        Self::Valid(Vec::new())
+    }
+}
+
+impl Default for Maybe<Vec<Maybe<String>>> {
+    fn default() -> Self {
+        Self::Valid(Vec::new())
+    }
+}
+
+impl Default for Maybe<Vec<Maybe<RawThirdPartySku>>> {
+    fn default() -> Self {
+        Self::Valid(Vec::new())
+    }
+}
+
+impl RawDetectableGame {
+    fn into_game(self, target_os: Option<&str>) -> Option<DetectableGame> {
+        let id = self.id?.into_raw_id()?;
+        let name = self.name?;
+        let executables = match self.executables {
+            Maybe::Valid(list) => list
+                .into_iter()
+                .filter_map(|item| {
+                    let Maybe::Valid(exe) = item else {
+                        return None;
+                    };
+                    let os = exe.os?;
+                    if let Some(wanted) = target_os
+                        && os != wanted
+                    {
+                        return None;
+                    }
+                    let raw_name = exe.name?;
+                    Some(Executable {
+                        os,
+                        name: normalize_exe_name(&raw_name),
+                        is_launcher: exe.is_launcher.unwrap_or(false),
+                        arguments: exe
+                            .arguments
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|args| !args.is_empty())
+                            .map(str::to_owned),
+                    })
+                })
+                .collect(),
+            Maybe::Invalid(_) => Vec::new(),
+        };
+        let aliases = match self.aliases {
+            Maybe::Valid(list) => list
+                .into_iter()
+                .filter_map(|item| match item {
+                    Maybe::Valid(alias) => Some(alias),
+                    Maybe::Invalid(_) => None,
+                })
+                .collect(),
+            Maybe::Invalid(_) => Vec::new(),
+        };
+        let third_party_skus = match self.third_party_skus {
+            Maybe::Valid(list) => list
+                .into_iter()
+                .filter_map(|item| {
+                    let Maybe::Valid(sku) = item else {
+                        return None;
+                    };
+                    let distributor = sku
+                        .distributor
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_ascii_lowercase();
+                    let raw_id = sku.id;
+                    let sku_id = match raw_id {
+                        Some(StringOrU64::Str(s)) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                trimmed.to_owned()
+                            } else {
+                                sku.sku
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())?
+                                    .to_owned()
+                            }
+                        }
+                        Some(other) => {
+                            if let Some(fallback) = sku
+                                .sku
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                            {
+                                fallback.to_owned()
+                            } else {
+                                other.into_non_empty_string()?
+                            }
+                        }
+                        None => sku
+                            .sku
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())?
+                            .to_owned(),
+                    };
+                    Some(ThirdPartySku {
+                        distributor,
+                        id: sku_id,
+                    })
+                })
+                .collect(),
+            Maybe::Invalid(_) => Vec::new(),
+        };
+        Some(DetectableGame {
+            id,
+            name,
+            executables,
+            aliases,
+            third_party_skus,
+        })
+    }
+}
+
+/// Converts deserialized raw detectable entries into `DetectableGame`, optionally filtering executables to `target_os`.
+pub fn parse_raw_games_for_os(
+    entries: Vec<RawDetectableEntry>,
+    target_os: Option<&str>,
+) -> Vec<DetectableGame> {
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            RawDetectableEntry::Valid(game) => game.into_game(target_os),
+            RawDetectableEntry::Invalid(_) => None,
+        })
+        .collect()
+}
+
+/// Typed representation of `GET /games/detectable/exclusions`.
+#[derive(Deserialize, Default)]
+pub struct RawBlocklist {
+    #[serde(default)]
+    executables: Maybe<Vec<Maybe<String>>>,
+    #[serde(default)]
+    patterns: Maybe<Vec<Maybe<String>>>,
+}
+
+impl RawBlocklist {
+    pub fn into_blocklist(self) -> Blocklist {
+        let collect = |list: Maybe<Vec<Maybe<String>>>| -> Vec<String> {
+            match list {
+                Maybe::Valid(items) => items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        Maybe::Valid(s) => Some(s),
+                        Maybe::Invalid(_) => None,
+                    })
+                    .collect(),
+                Maybe::Invalid(_) => Vec::new(),
+            }
+        };
+        Blocklist::new(&collect(self.executables), &collect(self.patterns))
+    }
 }
 
 /// `GET /games/detectable/exclusions`: executables that are never games, and patterns for the same.
@@ -153,6 +410,12 @@ impl Blocklist {
                 .collect()
         };
         Self::new(&strings("executables"), &strings("patterns"))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<RawBlocklist>(bytes)
+            .ok()
+            .map(RawBlocklist::into_blocklist)
     }
 
     /// The sources of the patterns, for keeping the list on disk.
@@ -363,14 +626,14 @@ impl Detectables {
                 .any(|(_, pattern)| pattern.is_match(exe_path))
     }
 
-    /// Games whose executables match this path on `os`. Entries that need command-line arguments cannot be told
-    /// apart without the command line, so they are skipped. Longest matched name first, then list order.
-    /// When `exe_path` has no path separators (only bare `szExeFile` from toolhelp), falls back to filename match.
-    fn find<'a>(
+    /// Identifies matching games with optional command-line arguments so `executable.arguments` entries can match
+    /// when a command line was captured while staying unmatched otherwise.
+    fn find_with_cmdline<'a>(
         &'a self,
         exe_path: &str,
         bare_name: &str,
         os: &str,
+        cmdline: Option<&str>,
         index: &Index,
     ) -> Option<Match<'a>> {
         let mut best: Option<Match<'a>> = None;
@@ -380,6 +643,7 @@ impl Detectables {
             file_name(exe_path)
         };
         let allow_bare_fallback = !exe_path.contains('/');
+        let cmdline_lower = cmdline.map(str::to_ascii_lowercase);
         for &(non_game, position) in index.by_file.get(file).into_iter().flatten() {
             let game = if non_game {
                 &self.non_games[position]
@@ -387,8 +651,18 @@ impl Detectables {
                 &self.games[position]
             };
             for executable in &game.executables {
-                if executable.os != os || executable.arguments.is_some() {
+                if executable.os != os {
                     continue;
+                }
+                if let Some(required_args) = executable.arguments.as_deref() {
+                    let trimmed = required_args.trim();
+                    if !trimmed.is_empty()
+                        && !cmdline_lower
+                            .as_deref()
+                            .is_some_and(|cmd| cmd.contains(&trimmed.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
                 }
                 let matched = ends_with_name(exe_path, &executable.name)
                     || (allow_bare_fallback && file_name(&executable.name) == file);
@@ -420,7 +694,13 @@ impl Detectables {
             } else {
                 file_name(&exe_path).to_owned()
             };
-            let found = self.find(&exe_path, &bare_name, os, index);
+            let found = self.find_with_cmdline(
+                &exe_path,
+                &bare_name,
+                os,
+                process.cmdline.as_deref(),
+                index,
+            );
             let id = found.as_ref().map(|found| found.game.id.clone());
             let name = found
                 .as_ref()
@@ -612,6 +892,7 @@ mod tests {
             pid,
             name: path.rsplit(['\\', '/']).next().unwrap().to_owned(),
             path: path.to_owned(),
+            cmdline: None,
             elevated: false,
         }
     }
@@ -846,6 +1127,7 @@ mod tests {
                     pid: 12,
                     name: "HytaleLauncher.exe".to_owned(),
                     path: "HytaleLauncher.exe".to_owned(),
+                    cmdline: None,
                     elevated: false,
                 },
             ],
@@ -884,5 +1166,95 @@ mod tests {
         assert_eq!(matched.id, "1547094342005686332");
         assert_eq!(matched.name, "Halloween: The Game");
         assert!(index.match_steam_app_id(999999, &lists).is_none());
+    }
+
+    #[test]
+    fn typed_bytes_parser_matches_json_and_filters_os() {
+        let raw = serde_json::to_vec(&json!([
+            {
+                "id": 123,
+                "name": "Example Game",
+                "aliases": ["EX", 42],
+                "executables": [
+                    {"os": "win32", "name": "bin\\Game.exe", "isLauncher": true, "arguments": "--run"},
+                    {"os": "linux", "name": "bin/game", "is_launcher": false, "arguments": ""},
+                    {"broken": true}
+                ],
+                "third_party_skus": [
+                    {"distributor": " Steam ", "id": 570},
+                    {"distributor": "epic", "sku": "abc"}
+                ]
+            },
+            {"missing_name": true},
+            "not_an_object"
+        ]))
+        .unwrap();
+
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        let expected = DetectableGame::list_from_json(&value);
+        let typed_all = DetectableGame::list_from_bytes_for_os(&raw, None).unwrap();
+        assert_eq!(typed_all, expected);
+
+        let typed_win = DetectableGame::list_from_bytes_for_os(&raw, Some(WINDOWS)).unwrap();
+        assert_eq!(typed_win.len(), 1);
+        assert_eq!(typed_win[0].executables.len(), 1);
+        assert_eq!(typed_win[0].executables[0].os, WINDOWS);
+        assert_eq!(typed_win[0].executables[0].name, "bin/game.exe");
+        assert!(typed_win[0].executables[0].is_launcher);
+
+        let block_raw = br#"{"executables":["Crash\\Dump.exe", 9],"patterns":["foo"]}"#;
+        let block_val: Value = serde_json::from_slice(block_raw).unwrap();
+        let b1 = Blocklist::from_json(&block_val);
+        let b2 = Blocklist::from_bytes(block_raw).unwrap();
+        assert_eq!(b2.executables, b1.executables);
+        assert_eq!(b2.pattern_sources(), b1.pattern_sources());
+    }
+
+    #[test]
+    fn entries_with_arguments_match_when_command_line_is_present() {
+        let games = json!([
+            {
+                "id": "cs2_arg",
+                "name": "Counter-Strike Mod",
+                "executables": [
+                    {"os": "win32", "name": "hl2.exe", "arguments": "-game cstrike", "is_launcher": false}
+                ],
+                "aliases": []
+            }
+        ]);
+        let list = Detectables {
+            games: DetectableGame::list_from_json(&games),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let without_cmd = Process {
+            pid: 1,
+            name: "hl2.exe".into(),
+            path: r"C:\Games\hl2.exe".into(),
+            cmdline: None,
+            elevated: false,
+        };
+        assert!(list.scan(&[without_cmd], WINDOWS).games.is_empty());
+
+        let wrong_cmd = Process {
+            pid: 2,
+            name: "hl2.exe".into(),
+            path: r"C:\Games\hl2.exe".into(),
+            cmdline: Some(r#""C:\Games\hl2.exe" -game tf"#.into()),
+            elevated: false,
+        };
+        assert!(list.scan(&[wrong_cmd], WINDOWS).games.is_empty());
+
+        let right_cmd = Process {
+            pid: 3,
+            name: "hl2.exe".into(),
+            path: r"C:\Games\hl2.exe".into(),
+            cmdline: Some(r#""C:\Games\hl2.exe" -game cstrike -novid"#.into()),
+            elevated: false,
+        };
+        let matched = list.scan(&[right_cmd], WINDOWS);
+        assert_eq!(matched.games.len(), 1);
+        assert_eq!(matched.games[0].id.as_deref(), Some("cs2_arg"));
     }
 }

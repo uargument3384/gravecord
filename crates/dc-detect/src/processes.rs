@@ -18,6 +18,8 @@ pub struct Process {
     pub name: String,
     /// The full image path as the system reports it, or the file name when the query is refused.
     pub path: String,
+    /// Process command line when readable (used to disambiguate detectable entries that specify `arguments`).
+    pub cmdline: Option<String>,
     /// Whether the process runs elevated (admin privileges) on Windows (module 119191 / 397369).
     pub elevated: bool,
 }
@@ -225,21 +227,90 @@ mod native {
         Some(nt_device_to_drive_path(&raw))
     }
 
-    fn image_path(pid: u32) -> Option<String> {
-        // SAFETY: the handle is checked, used for one query and closed.
-        let direct = unsafe {
+    fn process_command_line(handle: HANDLE) -> Option<String> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        type NtQueryInformationProcessFn = unsafe extern "system" fn(
+            HANDLE,
+            u32,
+            *mut core::ffi::c_void,
+            u32,
+            *mut u32,
+        ) -> i32;
+        static FN: std::sync::OnceLock<Option<NtQueryInformationProcessFn>> =
+            std::sync::OnceLock::new();
+        let query = (*FN.get_or_init(|| {
+            // SAFETY: querying ntdll export address by null-terminated ANSI name.
+            unsafe {
+                let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+                let module = GetModuleHandleW(name.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"NtQueryInformationProcess".as_ptr().cast());
+                proc.map(|p| std::mem::transmute::<_, NtQueryInformationProcessFn>(p))
+            }
+        }))?;
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        let mut storage = [0u64; 512];
+        let mut ret_len: u32 = 0;
+        // SAFETY: valid open process handle and 8-byte aligned buffer >= sizeof(UNICODE_STRING).
+        let status = unsafe {
+            query(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                storage.as_mut_ptr().cast(),
+                (storage.len() * std::mem::size_of::<u64>()) as u32,
+                &mut ret_len,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        // SAFETY: NtQueryInformationProcess(ProcessCommandLineInformation) writes UNICODE_STRING at start of buffer.
+        let header = unsafe { &*(storage.as_ptr().cast::<UnicodeString>()) };
+        let byte_len = usize::from(header.length);
+        if byte_len < std::mem::size_of::<u16>() || header.buffer.is_null() {
+            return None;
+        }
+        let storage_start = storage.as_ptr() as usize;
+        let storage_end = storage_start + std::mem::size_of_val(&storage);
+        let buf_addr = header.buffer as usize;
+        let buf_end = buf_addr.checked_add(byte_len)?;
+        if buf_addr < storage_start
+            || buf_end > storage_end
+            || !buf_addr.is_multiple_of(std::mem::align_of::<u16>())
+        {
+            return None;
+        }
+        let units = byte_len / std::mem::size_of::<u16>();
+        // SAFETY: verified above that `header.buffer` points within `storage`, is u16-aligned, and fits `units`.
+        let slice = unsafe { std::slice::from_raw_parts(header.buffer, units) };
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    fn image_path_and_cmdline(pid: u32) -> (Option<String>, Option<String>) {
+        // SAFETY: the handle is checked, used for queries and closed immediately.
+        let (direct, cmdline) = unsafe {
             let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                None
+                (None, None)
             } else {
                 let mut buffer = [0u16; 1024];
                 let mut length = buffer.len() as u32;
                 let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+                let path = (ok != 0 && length > 0).then(|| wide(&buffer[..length as usize]));
+                let cmdline = process_command_line(handle);
                 CloseHandle(handle);
-                (ok != 0 && length > 0).then(|| wide(&buffer[..length as usize]))
+                (path, cmdline)
             }
         };
-        direct.or_else(|| nt_process_image_path(pid))
+        (direct.or_else(|| nt_process_image_path(pid)), cmdline)
     }
 
     pub fn running_processes() -> std::io::Result<Vec<Process>> {
@@ -257,12 +328,14 @@ mod native {
                 let name = wide(&entry.szExeFile);
                 let pid = entry.th32ProcessID;
                 if pid != 0 && !name.is_empty() {
-                    let path = image_path(pid).unwrap_or_else(|| name.clone());
+                    let (path, cmdline) = image_path_and_cmdline(pid);
+                    let path = path.unwrap_or_else(|| name.clone());
                     let elevated = is_process_elevated(pid);
                     out.push(Process {
                         pid,
                         name,
                         path,
+                        cmdline,
                         elevated,
                     });
                 }
@@ -605,6 +678,7 @@ mod native {
                 pid,
                 name,
                 path,
+                cmdline: None,
                 elevated: false,
             });
         }
