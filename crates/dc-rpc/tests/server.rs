@@ -683,4 +683,54 @@ mod socket {
         first.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn the_sandbox_sockets_live_where_flatpak_games_look() {
+        let groups = dc_rpc::sandbox_names();
+        assert!(!groups.is_empty());
+        assert_eq!(groups[0].len(), 10);
+        assert!(
+            groups[0][0].ends_with("/app/com.discordapp.Discord/discord-ipc-0"),
+            "{}",
+            groups[0][0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_game_in_a_sandbox_folder_reaches_the_same_server() {
+        let (dir, names) = names("sandbox");
+        let sandbox = dir.join("app/com.discordapp.Discord");
+        let sandbox_names: Vec<String> = (0..2)
+            .map(|index| {
+                sandbox
+                    .join(format!("discord-ipc-{index}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let config = Config {
+            pipe_names: names.clone(),
+            sandbox_names: vec![sandbox_names.clone()],
+            ..Config::default()
+        };
+        let server = Server::start(Arc::new(Games), events_tx, config).unwrap();
+        assert_eq!(server.pipe_name(), names[0]);
+        let mut game = Client::new(UnixStream::connect(&sandbox_names[0]).await.unwrap());
+        assert_eq!(game.handshake().await["evt"], "READY");
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+            {
+                Some(Event::Connected { .. }) => break,
+                Some(_) => {}
+                None => panic!("events ended"),
+            }
+        }
+        server.shutdown().await;
+        assert_eq!(game.closed_with().await, (1000, "User logged out".into()));
+        assert!(!std::path::Path::new(&sandbox_names[0]).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
