@@ -225,7 +225,7 @@ pub(super) fn run(
                     .find(|d| d.name == name)
                     .map(|d| d.id.clone())
             }),
-            Some(DeviceRef::DirectShow(_)) => None,
+            Some(DeviceRef::DirectShow(_) | DeviceRef::V4l2(_)) => None,
         };
         if let Some(id) = fallback_id
             && let Ok(dref) = super::parse_device_id(&id)

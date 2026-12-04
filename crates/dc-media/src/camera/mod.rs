@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 mod format;
 mod frame;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 
@@ -49,7 +51,8 @@ pub const NOT_FOUND: &str = "No camera was detected";
 /// How long [`Camera::start`] waits for the device to open before giving up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A capture device. `id` goes back into [`Camera::start`]; it is `mf:<symbolic link>` or `dshow:<moniker>`.
+/// A capture device. `id` goes back into [`Camera::start`]; it is `mf:<symbolic link>` or `dshow:<moniker>` on Windows
+/// and `v4l2:/dev/videoN` on Linux.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraDevice {
     pub id: String,
@@ -68,6 +71,8 @@ pub struct CameraFrame {
 pub(crate) enum DeviceRef<'a> {
     MediaFoundation(&'a str),
     DirectShow(&'a str),
+    /// A V4L2 device node (`/dev/videoN`).
+    V4l2(&'a str),
 }
 
 const MAX_ID_BYTES: usize = 4096;
@@ -83,6 +88,8 @@ pub(crate) fn parse_device_id(id: &str) -> Result<DeviceRef<'_>> {
         Ok(DeviceRef::MediaFoundation(rest))
     } else if let Some(rest) = id.strip_prefix("dshow:").filter(|rest| !rest.is_empty()) {
         Ok(DeviceRef::DirectShow(rest))
+    } else if let Some(rest) = id.strip_prefix("v4l2:").filter(|rest| !rest.is_empty()) {
+        Ok(DeviceRef::V4l2(rest))
     } else {
         Err(Error::invalid(
             "camera device id is not one from camera::devices()",
@@ -97,7 +104,11 @@ pub fn devices() -> Result<Vec<CameraDevice>> {
     {
         windows::devices()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::devices()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     Err(Error::Unsupported("camera capture"))
 }
 
@@ -175,7 +186,7 @@ impl Camera {
         if let Some(id) = device_id {
             parse_device_id(id)?;
         }
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "linux")) {
             return Err(Error::Unsupported("camera capture"));
         }
         let state = Arc::new(State::new(max_bitrate_for(target)));
@@ -440,7 +451,41 @@ fn run(
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn run(
+    state: &State,
+    device: Option<&str>,
+    target: Target,
+    mut on_frame: impl FnMut(CameraFrame),
+    opened: &mpsc::SyncSender<Result<()>>,
+) -> Result<()> {
+    let mut pipeline = Pipeline::new(target)?;
+    let path = match device.map(parse_device_id).transpose()? {
+        Some(DeviceRef::V4l2(path)) => Some(path),
+        Some(_) => return Err(Error::invalid("not a Linux camera id")),
+        None => None,
+    };
+    linux::run(
+        &state.stop,
+        path,
+        target,
+        &mut || {
+            let _ = opened.try_send(Ok(()));
+        },
+        &mut |rgba| {
+            if state.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let frame = pipeline.process(rgba, state)?;
+            if !state.stop.load(Ordering::Acquire) {
+                on_frame(frame);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run(
     _state: &State,
     _device: Option<&str>,
