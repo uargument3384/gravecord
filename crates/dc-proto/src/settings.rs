@@ -422,6 +422,47 @@ pub const THEME: ProtoPref = pref("appearance_theme", &[13], 1);
 /// `appearance.client_theme_settings.background_gradient_preset_id`: the Nitro colour theme (see `PROTO_PREFS`).
 pub const CLIENT_THEME_PRESET: ProtoPref = pref("appearance_client_theme_preset", &[13, 3, 2], 1);
 
+/// The five skin tone modifiers the emoji picker's tone menu offers, light to dark (module 7584).
+pub const DIVERSITY_SURROGATES: [&str; 5] = [
+    "\u{1F3FB}",
+    "\u{1F3FC}",
+    "\u{1F3FD}",
+    "\u{1F3FE}",
+    "\u{1F3FF}",
+];
+
+/// `text_and_images` (6) holds `diversity_surrogate` (1), a `StringValue`: the account's default skin tone.
+const TEXT_AND_IMAGES: u64 = 6;
+const DIVERSITY_SURROGATE: u64 = 1;
+
+/// `textAndImages.diversitySurrogate.value`: `None` when the account never set a default tone, an empty string when it
+/// chose the default (yellow) one.
+pub fn diversity_surrogate_in(settings: &[u8]) -> Option<&str> {
+    let text_and_images = fields(settings)
+        .find(|(number, _)| *number == TEXT_AND_IMAGES)?
+        .1;
+    let wrapper = fields(text_and_images)
+        .find(|(number, _)| *number == DIVERSITY_SURROGATE)?
+        .1;
+    let value = fields(wrapper)
+        .find(|(number, _)| *number == 1)
+        .map_or(&[][..], |(_, bytes)| bytes);
+    Some(std::str::from_utf8(value).unwrap_or(""))
+}
+
+/// The write of the picker's tone menu (`updateAsync("textAndImages", ...)` of module 554375): the PATCH body value (the
+/// whole `text_and_images` message, the rest of it carried along) and the settings from now on.
+pub fn set_diversity_surrogate(current: &[u8], surrogate: &str) -> (String, Vec<u8>) {
+    let mut value = Vec::new();
+    if !surrogate.is_empty() {
+        push_bytes_field(&mut value, 1, surrogate.as_bytes());
+    }
+    let mut encoded = Vec::new();
+    push_bytes_field(&mut encoded, DIVERSITY_SURROGATE, &value);
+    let updated = with_encoded(current, &[TEXT_AND_IMAGES], DIVERSITY_SURROGATE, &encoded);
+    whole_message_patch(updated, TEXT_AND_IMAGES)
+}
+
 /// The fields of `bytes` as (number, the field's own bytes, tag included), in order. Stops at a malformed one.
 fn raw_fields(bytes: &[u8]) -> Vec<(u64, &[u8])> {
     let mut out = Vec::new();
@@ -857,14 +898,45 @@ pub fn recurring_dismissed(current: &[u8], content: u64, cooldown_ms: u64, now_m
     recurring_dismissed_at_ms(current, content).is_some_and(|at| now_ms < at + cooldown_ms)
 }
 
+/// `last_dismissed_version` (1, `uint32`) of a versioned content's state (`RecurringDismissibleContentState` of module
+/// 873298): `None` when the account holds no state for it, `Some(0)` when the state carries no version.
+pub fn versioned_dismissed_version(current: &[u8], content: u64) -> Option<u32> {
+    recurring_state(current, content)
+        .map(|state| u32::try_from(varint_of(state, 1).unwrap_or(0)).unwrap_or(u32::MAX))
+}
+
 /// `uh` of module 543862 (`N`): the content's state becomes `{lastDismissedVersion: 0, lastDismissedAtMs: now,
 /// lastDismissedObjectId: "0", numTimesDismissed: previous + 1}` (`Y`). The patch carries the whole `user_content`.
 pub fn dismiss_recurring(current: &[u8], content: u64, now_ms: u64) -> (String, Vec<u8>) {
+    put_recurring_state(current, content, 0, now_ms)
+}
+
+/// `$l` of module 543862 (`S`): the content's state becomes `{lastDismissedVersion: version, lastDismissedAtMs: now,
+/// lastDismissedObjectId: "0", numTimesDismissed: previous + 1}`. The patch carries the whole `user_content`.
+pub fn dismiss_versioned(
+    current: &[u8],
+    content: u64,
+    version: u32,
+    now_ms: u64,
+) -> (String, Vec<u8>) {
+    put_recurring_state(current, content, version, now_ms)
+}
+
+fn put_recurring_state(
+    current: &[u8],
+    content: u64,
+    version: u32,
+    now_ms: u64,
+) -> (String, Vec<u8>) {
     let times = recurring_state(current, content)
         .and_then(|state| varint_of(state, 4))
         .unwrap_or(0)
         + 1;
     let mut state = Vec::new();
+    if version != 0 {
+        push_varint(&mut state, 1 << 3 | WIRE_VARINT);
+        push_varint(&mut state, u64::from(version));
+    }
     push_varint(&mut state, 2 << 3 | WIRE_VARINT);
     push_varint(&mut state, now_ms);
     push_varint(&mut state, 4 << 3 | WIRE_VARINT);
@@ -1882,6 +1954,19 @@ mod tests {
     }
 
     #[test]
+    fn a_versioned_dismissal_keeps_the_version_it_dismissed() {
+        let current = Vec::new();
+        assert_eq!(super::versioned_dismissed_version(&current, 422), None);
+        let (_, current) = super::dismiss_recurring(&current, 422, 1_000);
+        assert_eq!(super::versioned_dismissed_version(&current, 422), Some(0));
+        let (_, current) = super::dismiss_versioned(&current, 422, 7, 2_000);
+        assert_eq!(super::versioned_dismissed_version(&current, 422), Some(7));
+        assert_eq!(super::recurring_dismissed_at_ms(&current, 422), Some(2_000));
+        let state = super::recurring_state(&current, 422).unwrap();
+        assert_eq!(super::varint_of(state, 4), Some(2));
+    }
+
+    #[test]
     fn entrance_sound_is_the_guilds_own_or_the_one_for_everywhere() {
         let entry = |guild: u64, sound: bool| {
             let mut settings = Vec::new();
@@ -2053,6 +2138,54 @@ mod tests {
         assert_eq!(theme(&STANDARD.encode(&updated)), Some(3));
         let (_, back) = set_pref(&updated, spoilers, 2);
         assert_eq!(pref_value(&STANDARD.encode(&back), spoilers), Some(2));
+    }
+
+    #[test]
+    fn the_default_skin_tone_is_read_and_written_in_text_and_images() {
+        assert_eq!(diversity_surrogate_in(&[]), None);
+        let mut current = Vec::new();
+        push_bytes_field(&mut current, 13, &[0x08, 0x03]);
+        let spoilers = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "chat_spoilers_show_spoilers")
+            .expect("spoilers");
+        let (_, current) = set_pref(&current, spoilers, 1);
+        assert_eq!(diversity_surrogate_in(&current), None);
+
+        let (patch, updated) = set_diversity_surrogate(&current, DIVERSITY_SURROGATES[2]);
+        assert_eq!(
+            diversity_surrogate_in(&updated),
+            Some(DIVERSITY_SURROGATES[2])
+        );
+        // The patch is the whole text_and_images message: the spoilers choice travels with the tone.
+        let part = STANDARD.decode(&patch).unwrap();
+        assert!(part.windows(6).any(|window| window == b"ALWAYS"));
+        assert_eq!(part[0], (6 << 3) | 2);
+        assert_eq!(theme(&STANDARD.encode(&updated)), Some(3));
+        assert_eq!(pref_value(&STANDARD.encode(&updated), spoilers), Some(1));
+
+        let (_, light) = set_diversity_surrogate(&updated, DIVERSITY_SURROGATES[0]);
+        assert_eq!(
+            diversity_surrogate_in(&light),
+            Some(DIVERSITY_SURROGATES[0])
+        );
+    }
+
+    #[test]
+    fn the_high_contrast_badge_content_is_new_until_dismissed() {
+        // ACCESSIBILITY_HIGH_CONTRAST_MODE_NEW_BADGE (module 554146).
+        assert!(!content_dismissed(&[], 583));
+        let (_, settings) = dismiss_content(&[], 583);
+        assert!(content_dismissed(&settings, 583));
+        assert!(!content_dismissed(&settings, 584));
+    }
+
+    #[test]
+    fn choosing_the_default_tone_is_an_empty_value_not_an_absent_one() {
+        let (_, toned) = set_diversity_surrogate(&[], DIVERSITY_SURROGATES[4]);
+        let (patch, cleared) = set_diversity_surrogate(&toned, "");
+        assert_eq!(diversity_surrogate_in(&cleared), Some(""));
+        assert!(!patch.is_empty());
     }
 
     #[test]
