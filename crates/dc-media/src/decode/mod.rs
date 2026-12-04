@@ -23,6 +23,12 @@ mod av1;
 mod mf;
 #[cfg(windows)]
 mod mf_codec;
+#[cfg(windows)]
+use mf_codec::MfCodecDecoder as CodecDecoder;
+#[cfg(target_os = "linux")]
+mod gst;
+#[cfg(target_os = "linux")]
+use gst::GstDecoder as CodecDecoder;
 
 /// Video codecs handled by [`VodDecoder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -542,8 +548,10 @@ fn yuv_to_picture(decoded: openh264::decoder::DecodedYUV<'_>) -> Result<Picture>
 
 enum VodInner {
     H264(Decoder),
-    #[cfg(windows)]
-    MfCodec(mf_codec::MfCodecDecoder),
+    /// The platform's decoder for the codecs openh264 and rav1d do not take: Media Foundation on Windows, GStreamer
+    /// on Linux.
+    #[cfg(any(windows, target_os = "linux"))]
+    MfCodec(CodecDecoder),
     Av1Software(av1::Av1SoftwareDecoder),
 }
 
@@ -567,6 +575,16 @@ impl VodDecoder {
     pub fn new(config: VodConfig) -> Result<Self> {
         match config.codec {
             VideoCodec::H264 => {
+                // Linux: FFmpeg's decoder through GStreamer when gst-libav is there, openh264 otherwise.
+                #[cfg(target_os = "linux")]
+                match CodecDecoder::open(&config) {
+                    Ok(dec) => {
+                        let backend = dec.backend();
+                        let name = dec.backend_name();
+                        return Ok(Self::wrap(VodInner::MfCodec(dec), config, backend, name));
+                    }
+                    Err(error) => tracing::debug!("H.264 through GStreamer unavailable: {error}"),
+                }
                 // Microsoft's H.264 Media Foundation MFT rejects dimensions smaller than 48x48;
                 // open openh264 directly for tiny clips/thumbnails.
                 let below_mf_min =
@@ -589,9 +607,9 @@ impl VodDecoder {
                 ))
             }
             VideoCodec::Av1 => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
-                    match mf_codec::MfCodecDecoder::open(&config) {
+                    match CodecDecoder::open(&config) {
                         Ok(dec) => {
                             let backend = dec.backend();
                             let name = dec.backend_name();
@@ -622,14 +640,14 @@ impl VodDecoder {
                     "MF H.264",
                 ))
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Hevc => {
-                let dec = mf_codec::MfCodecDecoder::open(&config)?;
+                let dec = CodecDecoder::open(&config)?;
                 let backend = dec.backend();
                 let name = dec.backend_name();
                 Ok(Self::wrap(VodInner::MfCodec(dec), config, backend, name))
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             _ => Err(Error::Unsupported("the hardware video decoder")),
         }
     }
@@ -727,7 +745,7 @@ impl VodDecoder {
                     Err(error)
                 }
             },
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => match dec.decode_vod(packet, pts_100ns, is_keyframe) {
                 Ok(frames) => {
                     if !frames.is_empty() {
@@ -780,7 +798,7 @@ impl VodDecoder {
     pub fn finish(&mut self) -> std::result::Result<Vec<(i64, Picture)>, DecodeError> {
         match &mut self.inner {
             VodInner::H264(dec) => dec.finish_vod(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => {
                 if let Ok(frames) = dec.drain_eos() {
                     if !frames.is_empty() {
@@ -814,14 +832,14 @@ impl VodDecoder {
         self.reorder.clear();
         match &mut self.inner {
             VodInner::H264(dec) => dec.flush_vod(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             VodInner::MfCodec(dec) => {
                 if let Err(error) = dec.flush() {
                     tracing::debug!(
                         "MF {} flush failed, reopening: {error}",
                         self.config.codec.label()
                     );
-                    let replacement = mf_codec::MfCodecDecoder::open(&self.config)?;
+                    let replacement = CodecDecoder::open(&self.config)?;
                     self.inner = VodInner::MfCodec(replacement);
                 }
                 Ok(())
