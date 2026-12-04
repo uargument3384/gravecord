@@ -53,6 +53,9 @@ pub struct Matcher {
     /// Set when a modifier+main combo fires; cleared only when a main part releases or the state resets,
     /// so a bouncing modifier cannot refire the combo.
     latched: bool,
+    /// When true on a modifier+main combo, only a main-part press (`is_main`) can transition `held` from false
+    /// to true; pressing a modifier while the main key is held or stuck will not fire the shortcut.
+    trigger_on_main: bool,
 }
 
 impl Matcher {
@@ -67,23 +70,32 @@ impl Matcher {
         self.held
     }
 
+    /// Requires a main key/button press (`is_main`) to trigger a modifier+main combo, preventing modifier-only
+    /// spam from firing action keybinds like `Alt+C`.
+    pub fn set_trigger_on_main(&mut self, enabled: bool) {
+        self.trigger_on_main = enabled;
+    }
+
     /// A new keybind. Returns the new held state when it changed.
     pub fn set_shortcut(&mut self, shortcut: Vec<Part>) -> Option<bool> {
+        if self.shortcut == shortcut {
+            return None;
+        }
         self.shortcut = shortcut;
         self.latched = false;
-        self.refresh(false)
+        self.refresh(false, false)
     }
 
     /// A key went down or up (a Windows virtual key code).
     pub fn key(&mut self, code: u32, down: bool) -> Option<bool> {
         set(&mut self.keys, code, down);
-        self.update()
+        self.refresh(true, down && !is_modifier(code))
     }
 
     /// A mouse button went down or up (the native button number).
     pub fn button(&mut self, code: u32, down: bool) -> Option<bool> {
         set(&mut self.buttons, code, down);
-        self.update()
+        self.refresh(true, down)
     }
 
     /// Currently depressed virtual key codes.
@@ -101,7 +113,7 @@ impl Matcher {
         self.keys.clear();
         self.buttons.clear();
         self.latched = false;
-        self.update()
+        self.refresh(true, false)
     }
 
     fn key_down(&self, code: u32) -> bool {
@@ -117,14 +129,10 @@ impl Matcher {
         }
     }
 
-    fn update(&mut self) -> Option<bool> {
-        self.refresh(true)
-    }
-
     /// A combo is held while every part is down and releases as soon as any part goes up (matching push-to-talk
     /// behaviour), while a modifier+main combo latches on down until a main part goes up so a modifier bounce while
     /// the main key stays held cannot refire the combo.
-    fn refresh(&mut self, latch: bool) -> Option<bool> {
+    fn refresh(&mut self, latch: bool, triggered_by_main: bool) -> Option<bool> {
         let all =
             !self.shortcut.is_empty() && self.shortcut.iter().all(|part| self.part_down(part));
         let combo =
@@ -141,7 +149,7 @@ impl Matcher {
         let held = if all {
             if self.held {
                 true
-            } else if combo && self.latched {
+            } else if combo && (self.latched || (self.trigger_on_main && !triggered_by_main)) {
                 false
             } else {
                 if combo {
@@ -275,5 +283,30 @@ mod tests {
         assert_eq!(matcher.force_up(CTRL), Some(false));
         assert_eq!(matcher.held_keys(), &[F9]);
         assert_eq!(matcher.force_up(F9), None);
+    }
+
+    #[test]
+    fn trigger_on_main_blocks_modifier_spam_even_when_main_is_held() {
+        const ALT: u32 = 164;
+        const KEY_C: u32 = 67;
+        let shortcut = vec![[KEYBOARD_MODIFIER_KEY, ALT, 1], [KEYBOARD_KEY, KEY_C, 1]];
+        let mut matcher = Matcher::new(shortcut.clone());
+        matcher.set_trigger_on_main(true);
+
+        // Main key pressed first (or stuck from a missed key-up): pressing Alt alone never triggers.
+        assert_eq!(matcher.key(KEY_C, true), None);
+        assert_eq!(matcher.key(ALT, true), None);
+        assert_eq!(matcher.key(ALT, false), None);
+        assert_eq!(matcher.key(ALT, true), None);
+        assert!(!matcher.is_held());
+
+        // Releasing C then holding Alt + pressing C fires once, and unchanged `set_shortcut` keeps latch.
+        assert_eq!(matcher.key(KEY_C, false), None);
+        assert_eq!(matcher.key(KEY_C, true), Some(true));
+        assert!(matcher.is_held());
+        assert_eq!(matcher.set_shortcut(shortcut), None);
+        assert!(matcher.is_held());
+        assert_eq!(matcher.key(ALT, false), Some(false));
+        assert_eq!(matcher.key(ALT, true), None, "still latched while C held");
     }
 }

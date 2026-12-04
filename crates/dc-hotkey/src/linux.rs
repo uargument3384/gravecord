@@ -1,152 +1,108 @@
-//! The X11 counterpart of the Windows hooks: one service thread selects XInput2 raw key and button events on
-//! the root window and feeds every keybind's [`Matcher`], the way the official client's native input reads the
-//! X server's raw device events.
+//! System-wide keybinds on Linux. On Wayland no client may read the keyboard, so every keybind is bound in one session
+//! of the desktop portal's GlobalShortcuts, the user's desktop owns the keys, and `Activated` / `Deactivated` hold
+//! and release them. On X11 the X server's raw input events (XInput 2) come whatever window has the focus and leave the
+//! key to it; they feed the same [`Matcher`] the Windows hook does. Nothing is swallowed and nothing is logged.
 //!
-//! The events are only ever read. Nothing is grabbed and nothing is swallowed, so a keybind's keys keep reaching
-//! the focused application exactly as before; hiding a mouse button from other apps is a Windows hook trick with
-//! no equivalent here, so [`Hook::set_hide_mouse_button`] is a no-op. What the matchers keep is which keybind
-//! keys are down; no key, code or text is logged or stored.
-//!
-//! XInput2 raw events exist only on X11: an XWayland server sees just its own X clients' input, so [`start`]
-//! refuses under a Wayland session and the caller keeps its in-window keybinds, mirroring [`crate::idle`].
+//! The portal side follows yapfast's `src/shortcuts.rs` (GPL-3.0, pull request 132): one session for every keybind,
+//! the app named through `org.freedesktop.host.portal.Registry` first, and the keybind's keys offered as the
+//! `preferred_trigger`. A keybind changed in settings gets a new id, so the desktop asks again with the new keys.
 
-use crate::matcher::Matcher;
-use crate::Part;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use crate::{Matcher, Part, linux_keys};
+use futures_lite::StreamExt as _;
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use x11rb::connection::Connection;
-use x11rb::protocol::xinput::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::ConnectionExt as _;
-use x11rb::protocol::Event;
-use x11rb::rust_connection::RustConnection;
+use x11rb::{
+    connection::Connection as _,
+    protocol::{
+        Event,
+        xinput::{self, ConnectionExt as _},
+        xproto::{self, ConnectionExt as _},
+    },
+    rust_connection::RustConnection,
+};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-/// `XIAllMasterDevices`: raw events from every master device.
-const XI_ALL_MASTER_DEVICES: u16 = 1;
+/// The app id the portal knows gravecord by: the name of its desktop entry.
+pub const APP_ID: &str = "gravecord";
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+/// Settings change keybinds a few at a time (the list is saved after each edit); they are bound together.
+const SETTLE: Duration = Duration::from_millis(300);
+const UNAVAILABLE: &str =
+    "System-wide keybinds need the desktop's GlobalShortcuts portal on Wayland";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What the service thread hands to the keybinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Input {
-    /// A key event (a Windows virtual key code), with the modifiers physically down when it happened.
-    Key { code: u32, down: bool, modifiers: u16 },
-    /// A mouse button event, by native button number.
-    Button { code: u32, down: bool },
-}
-
-/// The modifier virtual keys whose physical state is sampled with each key event, in bit order. The same list
-/// the Windows hook uses, so a stale modifier means the same thing on both.
-const MODIFIER_VKS: [u32; 11] = [16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165];
-
-fn modifier_bit(vk: u32) -> Option<u16> {
-    MODIFIER_VKS
-        .iter()
-        .position(|&modifier| modifier == vk)
-        .map(|at| 1 << at)
-}
-
-fn is_modifier_vk(vk: u32) -> bool {
-    matches!(vk, 16..=18 | 91 | 92 | 160..=165)
-}
-
-/// One keybind: its matcher and what to tell when it goes down or up.
+/// One registered keybind.
 struct Entry {
-    state: Mutex<State>,
+    /// Stable for the keybind: the portal id is built from it.
+    name: String,
+    description: String,
+    shortcut: Mutex<Vec<Part>>,
+    matcher: Mutex<Matcher>,
+    /// Held by the portal's `Activated`, apart from the matcher (which reads raw keys on X11).
+    portal_held: AtomicBool,
+    /// What the desktop says the trigger is, once it bound one.
+    given: Mutex<Option<String>>,
+    closed: AtomicBool,
     on_change: Box<dyn Fn(bool) + Send + Sync>,
 }
 
-struct State {
-    matcher: Matcher,
-    /// The hook was stopped: events still in flight are dropped, so nothing fires after `stop` returned.
-    closed: bool,
-}
-
 impl Entry {
-    fn new(shortcut: Vec<Part>, on_change: Box<dyn Fn(bool) + Send + Sync>) -> Self {
-        Self {
-            state: Mutex::new(State {
-                matcher: Matcher::new(shortcut),
-                closed: false,
-            }),
-            on_change,
-        }
-    }
-
+    /// Changes the matcher and reports a change of the held state, outside the lock.
     fn apply(&self, change: impl FnOnce(&mut Matcher) -> Option<bool>) {
-        let changed = match self.state.lock() {
-            Ok(mut state) if !state.closed => change(&mut state.matcher),
-            _ => None,
-        };
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let changed = change(&mut lock(&self.matcher));
         if let Some(held) = changed {
             (self.on_change)(held);
         }
     }
 
-    /// Forgets what was down and never fires again; `on_change(false)` follows when something was held.
-    fn close(&self) {
-        let changed = match self.state.lock() {
-            Ok(mut state) => {
-                let changed = state.matcher.release_all();
-                state.closed = true;
-                changed
-            }
-            Err(_) => None,
-        };
-        if let Some(held) = changed {
+    fn set_portal_held(&self, held: bool) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.portal_held.swap(held, Ordering::AcqRel) != held {
             (self.on_change)(held);
         }
     }
 
-    /// Lets go of held modifiers that are no longer physically down (`modifiers` is the sampled mask), except
-    /// the key of the event itself. A raw release can be lost when the X connection hiccups; without this a
-    /// modifier would stay down in the matcher forever.
-    fn prune_stale_modifiers(&self, current_vk: u32, modifiers: u16) {
-        self.apply(|matcher| {
-            if matcher.held_keys().is_empty() {
-                return None;
-            }
-            let stale: Vec<u32> = matcher
-                .held_keys()
-                .iter()
-                .copied()
-                .filter(|&vk| {
-                    vk != current_vk
-                        && is_modifier_vk(vk)
-                        && modifier_bit(vk).is_none_or(|bit| modifiers & bit == 0)
-                })
-                .collect();
-            let mut changed = None;
-            for vk in stale {
-                if let Some(held) = matcher.force_up(vk) {
-                    changed = Some(held);
+    /// The id the portal binds: the keybind's name and the keys it asks for, so new keys are a new request.
+    fn portal_id(&self) -> String {
+        let shortcut = lock(&self.shortcut);
+        let trigger = linux_keys::portal_trigger(&shortcut).unwrap_or_else(|| "any".to_owned());
+        let id = format!("{}.{}", self.name, trigger);
+        id.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                    c
+                } else {
+                    '_'
                 }
-            }
-            changed
-        });
+            })
+            .collect()
     }
 
-    fn dispatch(&self, input: Input) {
-        match input {
-            Input::Key {
-                code,
-                down,
-                modifiers,
-            } => {
-                self.prune_stale_modifiers(code, modifiers);
-                self.apply(|matcher| matcher.key(code, down));
-            }
-            Input::Button { code, down } => {
-                self.apply(|matcher| matcher.button(code, down));
-            }
+    fn close(&self) {
+        let matcher_held = lock(&self.matcher).release_all() == Some(false);
+        let portal_held = self.portal_held.swap(false, Ordering::AcqRel);
+        if !self.closed.swap(true, Ordering::AcqRel) && (matcher_held || portal_held) {
+            (self.on_change)(false);
         }
     }
 }
 
-/// One global mouse listener registered by [`watch_mouse`].
 struct MouseTapEntry {
     closed: AtomicBool,
     on_button: Box<dyn Fn(u32, bool) + Send + Sync>,
@@ -155,359 +111,84 @@ struct MouseTapEntry {
 static ENTRIES: Mutex<Vec<Arc<Entry>>> = Mutex::new(Vec::new());
 static MOUSE_TAPS: Mutex<Vec<Arc<MouseTapEntry>>> = Mutex::new(Vec::new());
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
+static NAMES: AtomicU64 = AtomicU64::new(0);
 
-/// The shared X11 service: one connection and one thread for every keybind and mouse tap in the process.
-struct Service {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+enum Service {
+    Portal(PortalService),
+    /// Held for its thread, which reads every entry itself.
+    X11 {
+        _events: X11Service,
+    },
 }
 
 impl Service {
-    /// Connects and arms the raw events before returning, so a caller learns at once when this session cannot
-    /// have system-wide keybinds (no X server, a Wayland session, no XInput2).
-    fn start() -> Result<Service, &'static str> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            return Err("System-wide keybinds need an X11 session");
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let (ready, ready_rx) = mpsc::sync_channel::<Result<(), &'static str>>(1);
-        let thread = std::thread::Builder::new()
-            .name("gravecord-hotkey-x11".to_string())
-            .spawn({
-                let stop = stop.clone();
-                move || run(stop, ready)
-            })
-            .map_err(|_| "Could not start the keyboard hook thread")?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Service {
-                stop,
-                thread: Some(thread),
-            }),
-            Ok(Err(error)) => {
-                let _ = thread.join();
-                Err(error)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err("The keyboard hook thread ended")
-            }
+    fn start() -> Result<Self, &'static str> {
+        if wayland() {
+            PortalService::start().map(Service::Portal)
+        } else {
+            X11Service::start().map(|events| Service::X11 { _events: events })
         }
     }
 
-    fn is_alive(&self) -> bool {
-        !self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-    }
-
-    fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+    /// The keybinds changed: the portal binds them again; the X11 matchers already read them.
+    fn changed(&self) {
+        if let Service::Portal(portal) = self {
+            let _ = portal.changed.try_send(());
         }
     }
-}
 
-/// Takes the shared service, starting it when there is none — or when its thread died with the X connection,
-/// in which case the keybinds registered so far simply get a fresh one.
-fn ensure_service() -> Result<(), &'static str> {
-    let mut service = lock(&SERVICE);
-    if service.as_ref().is_some_and(Service::is_alive) {
-        return Ok(());
-    }
-    if let Some(dead) = service.take() {
-        dead.stop();
-    }
-    *service = Some(Service::start()?);
-    Ok(())
-}
-
-/// Stops the shared service when the last keybind and mouse tap are gone.
-fn stop_service_if_idle() {
-    let mut service = lock(&SERVICE);
-    let idle = lock(&ENTRIES).is_empty() && lock(&MOUSE_TAPS).is_empty();
-    if idle && let Some(service) = service.take() {
-        service.stop();
+    fn watches_mouse(&self) -> bool {
+        matches!(self, Service::X11 { .. })
     }
 }
 
-/// The service thread: owns the X connection, drains raw events and feeds the keybinds.
-fn run(stop: Arc<AtomicBool>, ready: mpsc::SyncSender<Result<(), &'static str>>) {
-    let (connection, mapping) = match connect() {
-        Ok(armed) => {
-            let _ = ready.send(Ok(()));
-            armed
-        }
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    while !stop.load(Ordering::Acquire) {
-        let mut batch = Vec::new();
-        loop {
-            match connection.poll_for_event() {
-                Ok(Some(event)) => batch.push(event),
-                Ok(None) => break,
-                // The X connection is gone; the thread ends and the next `start` makes a fresh service.
-                Err(_) => return,
-            }
-        }
-        if batch.is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        process(&connection, &mapping, batch);
-    }
+fn wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
 }
 
-/// Connects to the X server, checks for XInput2 and selects the raw events on the root window.
-fn connect() -> Result<(RustConnection, KeyMapping), &'static str> {
-    let (connection, screen) =
-        x11rb::connect(None).map_err(|_| "Could not connect to the X server")?;
-    let root = connection
-        .setup()
-        .roots
-        .get(screen)
-        .map(|screen| screen.root)
-        .ok_or("Could not connect to the X server")?;
-    let version = connection
-        .xinput_xi_query_version(2, 0)
-        .map_err(|_| "The X server has no XInput2")?
-        .reply()
-        .map_err(|_| "The X server has no XInput2")?;
-    if version.major_version < 2 {
-        return Err("The X server has no XInput2");
-    }
-    let masks = [xinput::EventMask {
-        deviceid: XI_ALL_MASTER_DEVICES,
-        mask: vec![
-            xinput::XIEventMask::RAW_KEY_PRESS
-                | xinput::XIEventMask::RAW_KEY_RELEASE
-                | xinput::XIEventMask::RAW_BUTTON_PRESS
-                | xinput::XIEventMask::RAW_BUTTON_RELEASE,
-        ],
-    }];
-    connection
-        .xinput_xi_select_events(root, &masks)
-        .map_err(|_| "The X server refused the raw input selection")?
-        .check()
-        .map_err(|_| "The X server refused the raw input selection")?;
-    let mapping = KeyMapping::fetch(&connection)?;
-    Ok((connection, mapping))
-}
-
-fn process(connection: &RustConnection, mapping: &KeyMapping, batch: Vec<Event>) {
-    let mut at = 0;
-    while at < batch.len() {
-        match &batch[at] {
-            Event::XinputRawKeyPress(event) => {
-                dispatch_key(connection, mapping, event.detail, true);
-            }
-            Event::XinputRawKeyRelease(event) => {
-                // Server auto-repeat reports a held key as a release and a press with the same timestamp;
-                // the key never really went up, so the pair is dropped (the matcher would also just see the
-                // press again, but push to talk must not flicker in between).
-                let repeated = matches!(
-                    batch.get(at + 1),
-                    Some(Event::XinputRawKeyPress(next))
-                        if next.detail == event.detail && next.time == event.time
-                );
-                if repeated {
-                    at += 2;
-                    continue;
-                }
-                dispatch_key(connection, mapping, event.detail, false);
-            }
-            Event::XinputRawButtonPress(event) => {
-                if let Some(code) = native_button(event.detail) {
-                    dispatch_button(code, true);
-                }
-            }
-            Event::XinputRawButtonRelease(event) => {
-                if let Some(code) = native_button(event.detail) {
-                    dispatch_button(code, false);
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-}
-
-fn dispatch_key(connection: &RustConnection, mapping: &KeyMapping, keycode: u32, down: bool) {
-    let Some(code) = u8::try_from(keycode).ok().and_then(|keycode| mapping.vk(keycode)) else {
-        return;
-    };
-    let input = Input::Key {
-        code,
-        down,
-        modifiers: mapping.modifier_mask(connection),
-    };
-    for entry in lock(&ENTRIES).clone() {
-        entry.dispatch(input);
-    }
-}
-
-fn dispatch_button(code: u32, down: bool) {
-    let input = Input::Button { code, down };
-    for entry in lock(&ENTRIES).clone() {
-        entry.dispatch(input);
-    }
-    for tap in lock(&MOUSE_TAPS).clone() {
-        if !tap.closed.load(Ordering::Acquire) {
-            (tap.on_button)(code, down);
-        }
-    }
-}
-
-/// The native button number of an X11 button, with the same numbering the Windows hook reports: the primary
-/// (left) button is ignored, as the official recorder ignores it, and the others count as right 1, middle 2,
-/// back 3, forward 4. X11 numbers its buttons left 1, middle 2, right 3, wheel 4–7, back 8, forward 9; the
-/// wheel is not a button a keybind can hold, so it is ignored too.
-fn native_button(x11_button: u32) -> Option<u32> {
-    match x11_button {
-        3 => Some(1),
-        2 => Some(2),
-        8 => Some(3),
-        9 => Some(4),
-        _ => None,
-    }
-}
-
-/// The keyboard mapping as virtual key codes, read once when the service starts. A layout change mid-session
-/// is not tracked (the Windows hook reads live state instead); restarting the app re-reads it.
-struct KeyMapping {
-    vk_by_keycode: [Option<u32>; 256],
-}
-
-impl KeyMapping {
-    fn fetch(connection: &RustConnection) -> Result<Self, &'static str> {
-        let setup = connection.setup();
-        let first = setup.min_keycode;
-        let count = (u16::from(setup.max_keycode) - u16::from(first) + 1).min(255) as u8;
-        let reply = connection
-            .get_keyboard_mapping(first, count)
-            .map_err(|_| "Could not read the keyboard mapping")?
-            .reply()
-            .map_err(|_| "Could not read the keyboard mapping")?;
-        let per = usize::from(reply.keysyms_per_keycode).max(1);
-        let mut vk_by_keycode = [None; 256];
-        for (index, keysyms) in reply.keysyms.chunks(per).enumerate() {
-            // The first keysym that names a key wins: for a letter that is the unshifted symbol, which the
-            // table maps to the same virtual key as its capital.
-            vk_by_keycode[usize::from(first) + index] =
-                keysyms.iter().copied().find_map(keysym_to_vk);
-        }
-        Ok(Self { vk_by_keycode })
-    }
-
-    fn vk(&self, keycode: u8) -> Option<u32> {
-        self.vk_by_keycode[usize::from(keycode)]
-    }
-
-    /// Which of [`MODIFIER_VKS`] are physically down now, sampled from the server's key state.
-    fn modifier_mask(&self, connection: &RustConnection) -> u16 {
-        let Ok(cookie) = connection.query_keymap() else {
-            return 0;
-        };
-        let Ok(reply) = cookie.reply() else {
-            return 0;
-        };
-        let mut mask = 0u16;
-        for (keycode, vk) in self.vk_by_keycode.iter().enumerate() {
-            let Some(vk) = vk else { continue };
-            let Some(bit) = modifier_bit(*vk) else {
-                continue;
-            };
-            if reply.keys[keycode / 8] & (1 << (keycode % 8)) != 0 {
-                mask |= bit;
-            }
-        }
-        mask
-    }
-}
-
-/// A keysym as the Windows virtual key code the keybind format stores. Letters and digits are their ASCII
-/// codes, the function keys count from 112, and the modifiers use the left/right codes the matcher pairs up.
-fn keysym_to_vk(keysym: u32) -> Option<u32> {
-    Some(match keysym {
-        // Letters and digits: the virtual key is the capital's ASCII code.
-        0x61..=0x7A => keysym - 0x20,
-        0x41..=0x5A | 0x30..=0x39 => keysym,
-        // Punctuation, by the unshifted symbol.
-        0x3B => 186, // ;
-        0x3D => 187, // =
-        0x2C => 188, // ,
-        0x2D => 189, // -
-        0x2E => 190, // .
-        0x2F => 191, // /
-        0x60 => 192, // `
-        0x5B => 219, // [
-        0x5C => 220, // backslash
-        0x5D => 221, // ]
-        0x27 => 222, // '
-        0x20 => 32,  // space
-        // Modifiers, left and right.
-        0xFFE1 => 160, // Shift_L
-        0xFFE2 => 161, // Shift_R
-        0xFFE3 => 162, // Control_L
-        0xFFE4 => 163, // Control_R
-        0xFFE9 => 164, // Alt_L
-        0xFFEA => 165, // Alt_R
-        0xFFE7 => 164, // Meta_L, which most layouts put where Alt sits
-        0xFFE8 => 165, // Meta_R
-        0xFFEB => 91,  // Super_L
-        0xFFEC => 92,  // Super_R
-        0xFFE5 => 20,  // Caps_Lock
-        0xFF7F => 144, // Num_Lock
-        0xFF14 => 145, // Scroll_Lock
-        // Editing and navigation.
-        0xFF08 => 8,   // BackSpace
-        0xFF09 => 9,   // Tab
-        0xFF0D => 13,  // Return
-        0xFF13 => 19,  // Pause
-        0xFF1B => 27,  // Escape
-        0xFF61 => 44,  // Print
-        0xFF63 => 45,  // Insert
-        0xFFFF => 46,  // Delete
-        0xFF50 => 36,  // Home
-        0xFF57 => 35,  // End
-        0xFF55 => 33,  // Prior (Page Up)
-        0xFF56 => 34,  // Next (Page Down)
-        0xFF51 => 37,  // Left
-        0xFF52 => 38,  // Up
-        0xFF53 => 39,  // Right
-        0xFF54 => 40,  // Down
-        0xFF67 => 93,  // Menu
-        // Function keys F1–F24.
-        0xFFBE..=0xFFD5 => keysym - 0xFFBE + 112,
-        // The numeric keypad.
-        0xFFB0..=0xFFB9 => keysym - 0xFFB0 + 96,
-        0xFFAA => 106, // KP_Multiply
-        0xFFAB => 107, // KP_Add
-        0xFFAD => 109, // KP_Subtract
-        0xFFAE => 110, // KP_Decimal
-        0xFFAF => 111, // KP_Divide
-        0xFF8D => 13,  // KP_Enter
-        _ => return None,
-    })
-}
-
-/// A running keybind. Dropping it, or [`Hook::stop`], takes it off the service and lets go of push to talk.
+/// A running keybind. Dropping it, or [`Hook::stop`], takes it off the service and lets go of a held keybind.
 pub struct Hook {
     entry: Arc<Entry>,
     stopped: bool,
 }
 
-/// Registers a keybind with the shared X11 service, starting it if it is the first. `on_change(true)` is
-/// called when the whole keybind goes down and `on_change(false)` when it is no longer down, including when
-/// the hook stops with it held.
+/// Registers a keybind under a generated name. Prefer [`start_named`]: the desktop lists the keybind by its
+/// description and remembers the trigger the user gave it by its name.
 pub fn start(
     shortcut: Vec<Part>,
     on_change: impl Fn(bool) + Send + Sync + 'static,
 ) -> Result<Hook, &'static str> {
-    let entry = Arc::new(Entry::new(shortcut, Box::new(on_change)));
-    ensure_service()?;
+    let name = format!("keybind-{}", NAMES.fetch_add(1, Ordering::Relaxed));
+    start_named(&name, "Keybind", shortcut, on_change)
+}
+
+/// Registers a keybind, starting the service if it is the first. `on_change(true)` is called when the whole keybind
+/// goes down and `on_change(false)` when it is no longer down, including when the hook stops with it held. `name`
+/// stays the same for the same keybind across runs; `description` is what the desktop shows for it.
+pub fn start_named(
+    name: &str,
+    description: &str,
+    shortcut: Vec<Part>,
+    on_change: impl Fn(bool) + Send + Sync + 'static,
+) -> Result<Hook, &'static str> {
+    let mut service = lock(&SERVICE);
+    if service.is_none() {
+        *service = Some(Service::start()?);
+    }
+    let entry = Arc::new(Entry {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        matcher: Mutex::new(Matcher::new(shortcut.clone())),
+        shortcut: Mutex::new(shortcut),
+        portal_held: AtomicBool::new(false),
+        given: Mutex::new(None),
+        closed: AtomicBool::new(false),
+        on_change: Box::new(on_change),
+    });
     lock(&ENTRIES).push(entry.clone());
+    if let Some(service) = service.as_ref() {
+        service.changed();
+    }
     Ok(Hook {
         entry,
         stopped: false,
@@ -517,14 +198,32 @@ pub fn start(
 impl Hook {
     /// The keybind changed on the settings page.
     pub fn set_shortcut(&self, shortcut: Vec<Part>) {
+        let before = self.entry.portal_id();
+        *lock(&self.entry.shortcut) = shortcut.clone();
         self.entry.apply(|matcher| matcher.set_shortcut(shortcut));
+        if self.entry.portal_id() != before
+            && let Some(service) = lock(&SERVICE).as_ref()
+        {
+            service.changed();
+        }
     }
 
-    /// No-op on X11: raw events cannot be kept from other clients, so a lone mouse button keybind stays
-    /// visible to other apps whatever this is set to. Kept for parity with the Windows hook.
-    pub fn set_hide_mouse_button(&self, _hide: bool) {}
+    /// Hiding a mouse button from other apps needs a grab no Linux desktop gives; the button is always passed on.
+    pub fn set_hide_mouse_button(&self, hide: bool) {
+        let _ = hide;
+    }
 
-    /// Removes the keybind and releases push to talk.
+    /// Opt in (or out) of requiring a non-modifier press to trigger a modifier+main shortcut.
+    pub fn set_trigger_on_main(&self, enabled: bool) {
+        lock(&self.entry.matcher).set_trigger_on_main(enabled);
+    }
+
+    /// The trigger the desktop bound, in its own words (`Ctrl+Alt+M`), once it has; on X11 none.
+    pub fn trigger_description(&self) -> Option<String> {
+        lock(&self.entry.given).clone()
+    }
+
+    /// Removes the keybind and releases it.
     pub fn stop(mut self) {
         self.finish();
     }
@@ -533,9 +232,19 @@ impl Hook {
         if std::mem::replace(&mut self.stopped, true) {
             return;
         }
-        lock(&ENTRIES).retain(|entry| !Arc::ptr_eq(entry, &self.entry));
-        stop_service_if_idle();
-        // Whatever was down is forgotten, and a held push to talk ends.
+        {
+            let mut service = lock(&SERVICE);
+            let empty = {
+                let mut entries = lock(&ENTRIES);
+                entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+                entries.is_empty() && lock(&MOUSE_TAPS).is_empty()
+            };
+            if empty {
+                service.take();
+            } else if let Some(service) = service.as_ref() {
+                service.changed();
+            }
+        }
         self.entry.close();
     }
 }
@@ -546,29 +255,30 @@ impl Drop for Hook {
     }
 }
 
-/// An active listener for global raw mouse button transitions (`(native_button_code, down)`).
+/// An active listener for global mouse button transitions (`(windows_button_code, down)`), for recording a keybind.
 pub struct MouseTap {
     entry: Arc<MouseTapEntry>,
     stopped: bool,
 }
 
-/// Whether the raw mouse listener is live: the XInput2 service is running, so button transitions
-/// (including the navigation buttons GPUI can miss) reach the taps `watch_mouse` registered. The
-/// listener is passive — it never swallows a button — so unlike the Windows hook this only reports
-/// liveness, which is all the recorder's `raw_handled` check asks.
-pub fn raw_mouse_active() -> bool {
-    lock(&SERVICE).is_some()
-}
-
-/// Starts listening for global mouse buttons, for recording a keybind while another window has the focus.
+/// Starts listening for mouse buttons in every window. X11 only: Wayland gives no client the pointer of another.
 pub fn watch_mouse(
     on_button: impl Fn(u32, bool) + Send + Sync + 'static,
 ) -> Result<MouseTap, &'static str> {
+    if wayland() {
+        return Err("Wayland does not let an app see mouse buttons in other windows");
+    }
+    let mut service = lock(&SERVICE);
+    if service.is_none() {
+        *service = Some(Service::start()?);
+    }
+    if !service.as_ref().is_some_and(Service::watches_mouse) {
+        return Err("Mouse buttons in other windows are not available here");
+    }
     let entry = Arc::new(MouseTapEntry {
         closed: AtomicBool::new(false),
         on_button: Box::new(on_button),
     });
-    ensure_service()?;
     lock(&MOUSE_TAPS).push(entry.clone());
     Ok(MouseTap {
         entry,
@@ -586,8 +296,16 @@ impl MouseTap {
             return;
         }
         self.entry.closed.store(true, Ordering::Release);
-        lock(&MOUSE_TAPS).retain(|tap| !Arc::ptr_eq(tap, &self.entry));
-        stop_service_if_idle();
+        let mut service = lock(&SERVICE);
+        let empty = {
+            let entries_empty = lock(&ENTRIES).is_empty();
+            let mut taps = lock(&MOUSE_TAPS);
+            taps.retain(|tap| !Arc::ptr_eq(tap, &self.entry));
+            entries_empty && taps.is_empty()
+        };
+        if empty {
+            service.take();
+        }
     }
 }
 
@@ -597,35 +315,419 @@ impl Drop for MouseTap {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ----- the portal -----
 
-    #[test]
-    fn x11_buttons_take_the_native_numbers() {
-        assert_eq!(native_button(3), Some(1), "right");
-        assert_eq!(native_button(2), Some(2), "middle");
-        assert_eq!(native_button(8), Some(3), "back");
-        assert_eq!(native_button(9), Some(4), "forward");
-        assert_eq!(native_button(1), None, "the primary button is ignored");
-        assert_eq!(native_button(4), None, "wheel up is not a holdable button");
-        assert_eq!(native_button(5), None, "wheel down is not a holdable button");
-    }
+/// The thread that keeps the portal session; dropping this ends it (the channel closes and the connection with it).
+struct PortalService {
+    changed: async_channel::Sender<()>,
+}
 
-    #[test]
-    fn keysyms_take_the_virtual_key_codes() {
-        assert_eq!(keysym_to_vk(0x61), Some(65), "a");
-        assert_eq!(keysym_to_vk(0x41), Some(65), "A");
-        assert_eq!(keysym_to_vk(0x39), Some(57), "9");
-        assert_eq!(keysym_to_vk(0xFFE3), Some(162), "Control_L");
-        assert_eq!(keysym_to_vk(0xFFE4), Some(163), "Control_R");
-        assert_eq!(keysym_to_vk(0xFFE9), Some(164), "Alt_L");
-        assert_eq!(keysym_to_vk(0xFFEB), Some(91), "Super_L");
-        assert_eq!(keysym_to_vk(0xFFBE), Some(112), "F1");
-        assert_eq!(keysym_to_vk(0xFFC9), Some(123), "F12");
-        assert_eq!(keysym_to_vk(0xFF0D), Some(13), "Return");
-        assert_eq!(keysym_to_vk(0x20), Some(32), "space");
-        assert_eq!(keysym_to_vk(0xFFB5), Some(101), "KP_5");
-        assert_eq!(keysym_to_vk(0x0), None, "NoSymbol");
+impl PortalService {
+    fn start() -> Result<Self, &'static str> {
+        if !zbus::block_on(portal_available()) {
+            return Err(UNAVAILABLE);
+        }
+        let (changed, wake) = async_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("dc-hotkey-portal".into())
+            .spawn(move || zbus::block_on(keep_bound(wake)))
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(Self { changed })
     }
+}
+
+/// Whether the session bus has a GlobalShortcuts portal, asked once per service start.
+async fn portal_available() -> bool {
+    let Ok(connection) = zbus::Connection::session().await else {
+        return false;
+    };
+    let reply = connection
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(SHORTCUTS, "version"),
+        )
+        .await;
+    reply.is_ok()
+}
+
+/// One binding asked of the portal: its id, description, preferred trigger.
+type Wanted = (String, String, Option<String>);
+
+/// The keybinds as the portal is asked for them, one per distinct id.
+fn wanted() -> Vec<Wanted> {
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for entry in lock(&ENTRIES).iter() {
+        let id = entry.portal_id();
+        if wanted.iter().any(|(other, ..)| *other == id) {
+            continue;
+        }
+        let trigger = linux_keys::portal_trigger(&lock(&entry.shortcut));
+        wanted.push((id, entry.description.clone(), trigger));
+    }
+    wanted
+}
+
+fn release_portal_keys() {
+    for entry in lock(&ENTRIES).iter() {
+        entry.set_portal_held(false);
+    }
+}
+
+enum Ended {
+    /// The keybinds changed: bind them again.
+    Changed,
+    /// The service stopped.
+    Gone,
+}
+
+/// Binds the keybinds, and binds them again whenever they change, until the service stops.
+async fn keep_bound(wake: async_channel::Receiver<()>) {
+    loop {
+        async_io::Timer::after(SETTLE).await;
+        while wake.try_recv().is_ok() {}
+        let wanted = wanted();
+        let ended = if wanted.is_empty() {
+            Ok(Ended::Changed)
+        } else {
+            session(&wanted, &wake).await
+        };
+        release_portal_keys();
+        let waiting = match ended {
+            Ok(Ended::Gone) => return,
+            Ok(Ended::Changed) if !wanted.is_empty() => continue,
+            Ok(Ended::Changed) => true,
+            Err(error) => {
+                tracing::warn!("global shortcuts portal: {error:#}");
+                true
+            }
+        };
+        // Nothing to bind, or the desktop refused: wait for the next change rather than ask again at once.
+        if waiting && wake.recv().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One portal session: bound, then held as the desktop says until the keybinds change or the session ends.
+async fn session(wanted: &[Wanted], wake: &async_channel::Receiver<()>) -> anyhow::Result<Ended> {
+    use anyhow::{Context as _, anyhow, bail};
+    let connection = zbus::Connection::session().await?;
+    // Outside a sandbox the portal cannot tell which app is asking; older portals lack the registry.
+    let _ = connection
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &(APP_ID, HashMap::<&str, Value>::new()),
+        )
+        .await;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(PORTAL)?
+        .build();
+    let mut signals = zbus::MessageStream::for_match_rule(rule, &connection, Some(32)).await?;
+    let sender = connection
+        .unique_name()
+        .context("no name on the session bus")?
+        .trim_start_matches(':')
+        .replace('.', "_");
+    static TOKENS: AtomicU64 = AtomicU64::new(0);
+    let token = format!(
+        "gravecord_{}_{}",
+        std::process::id(),
+        TOKENS.fetch_add(1, Ordering::Relaxed)
+    );
+    let request = |step: &str| format!("{PORTAL_PATH}/request/{sender}/{token}_{step}");
+
+    let options = HashMap::from([
+        ("handle_token", Value::from(format!("{token}_session"))),
+        ("session_handle_token", Value::from(token.clone())),
+    ]);
+    connection
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(SHORTCUTS),
+            "CreateSession",
+            &(options,),
+        )
+        .await?;
+    let results = response(&mut signals, &request("session")).await?;
+    let session = match results.get("session_handle").map(|value| &**value) {
+        Some(Value::Str(handle)) => OwnedObjectPath::try_from(handle.as_str())?,
+        Some(Value::ObjectPath(handle)) => handle.clone().into(),
+        _ => bail!("the portal gave no session"),
+    };
+
+    let shortcuts: Vec<(&str, HashMap<&str, Value>)> = wanted
+        .iter()
+        .map(|(id, description, trigger)| {
+            let mut details = HashMap::from([("description", Value::from(description.as_str()))]);
+            if let Some(trigger) = trigger {
+                details.insert("preferred_trigger", Value::from(trigger.as_str()));
+            }
+            (id.as_str(), details)
+        })
+        .collect();
+    let options = HashMap::from([("handle_token", Value::from(format!("{token}_bind")))]);
+    connection
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(SHORTCUTS),
+            "BindShortcuts",
+            &(&session, shortcuts, "", options),
+        )
+        .await?;
+    let results = response(&mut signals, &request("bind")).await?;
+    record_given(&described(&results));
+
+    loop {
+        let next = futures_lite::future::or(async { Some(signals.next().await) }, async {
+            match wake.recv().await {
+                Ok(()) => None,
+                Err(_) => Some(None),
+            }
+        })
+        .await;
+        let message = match next {
+            None => return Ok(Ended::Changed),
+            Some(None) => return Ok(Ended::Gone),
+            Some(Some(message)) => message?,
+        };
+        let header = message.header();
+        let down = match header.member().map(|member| member.as_str()) {
+            Some("Activated") => true,
+            Some("Deactivated") => false,
+            Some("ShortcutsChanged") => {
+                if let Ok((path, shortcuts)) = message
+                    .body()
+                    .deserialize::<(ObjectPath, Vec<(String, HashMap<String, OwnedValue>)>)>()
+                    && path == *session
+                {
+                    record_given(&trigger_descriptions(&shortcuts));
+                }
+                continue;
+            }
+            Some("Closed") if header.path().is_some_and(|path| *path == *session) => {
+                return Err(anyhow!("the desktop closed the keybinds' session"));
+            }
+            _ => continue,
+        };
+        if let Ok((path, id, ..)) =
+            message
+                .body()
+                .deserialize::<(ObjectPath, &str, u64, HashMap<String, OwnedValue>)>()
+            && path == *session
+        {
+            let entries: Vec<Arc<Entry>> = lock(&ENTRIES)
+                .iter()
+                .filter(|entry| entry.portal_id() == id)
+                .cloned()
+                .collect();
+            for entry in entries {
+                entry.set_portal_held(down);
+            }
+        }
+    }
+}
+
+/// Waits for the portal's answer to a request, at its object path.
+async fn response(
+    signals: &mut zbus::MessageStream,
+    request: &str,
+) -> anyhow::Result<HashMap<String, OwnedValue>> {
+    while let Some(message) = signals.next().await {
+        let message = message?;
+        let header = message.header();
+        if header
+            .member()
+            .is_none_or(|member| member.as_str() != "Response")
+            || header.path().is_none_or(|path| path.as_str() != request)
+        {
+            continue;
+        }
+        let (code, results) = message
+            .body()
+            .deserialize::<(u32, HashMap<String, OwnedValue>)>()?;
+        return match code {
+            0 => Ok(results),
+            1 => Err(anyhow::anyhow!("the keybinds were declined")),
+            _ => Err(anyhow::anyhow!("the portal failed ({code})")),
+        };
+    }
+    Err(anyhow::anyhow!("the session bus closed"))
+}
+
+fn described(results: &HashMap<String, OwnedValue>) -> HashMap<String, String> {
+    results
+        .get("shortcuts")
+        .and_then(|value| {
+            Vec::<(String, HashMap<String, OwnedValue>)>::try_from(value.try_clone().ok()?).ok()
+        })
+        .map(|shortcuts| trigger_descriptions(&shortcuts))
+        .unwrap_or_default()
+}
+
+fn trigger_descriptions(
+    shortcuts: &[(String, HashMap<String, OwnedValue>)],
+) -> HashMap<String, String> {
+    shortcuts
+        .iter()
+        .filter_map(|(id, details)| {
+            match details.get("trigger_description").map(|value| &**value) {
+                Some(Value::Str(text)) => Some((id.clone(), text.to_string())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn record_given(given: &HashMap<String, String>) {
+    for entry in lock(&ENTRIES).iter() {
+        if let Some(text) = given.get(&entry.portal_id()) {
+            *lock(&entry.given) = (!text.is_empty()).then(|| text.clone());
+        }
+    }
+}
+
+// ----- X11 -----
+
+/// XInput 2's raw key and button events from the root window, read on a thread of their own.
+struct X11Service {
+    connection: Arc<RustConnection>,
+    window: xproto::Window,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl X11Service {
+    fn start() -> Result<Self, &'static str> {
+        const NO_X11: &str = "System-wide keybinds need an X server with XInput 2";
+        let (connection, screen) = x11rb::connect(None).map_err(|_| NO_X11)?;
+        let root = connection.setup().roots[screen].root;
+        let version = connection
+            .xinput_xi_query_version(2, 2)
+            .map_err(|_| NO_X11)?
+            .reply()
+            .map_err(|_| NO_X11)?;
+        if version.major_version < 2 {
+            return Err(NO_X11);
+        }
+        // A window of its own, to wake the thread with when stopping.
+        let window = connection.generate_id().map_err(|_| NO_X11)?;
+        connection
+            .create_window(
+                0,
+                window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &xproto::CreateWindowAux::new(),
+            )
+            .map_err(|_| NO_X11)?;
+        connection
+            .xinput_xi_select_events(
+                root,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![
+                        xinput::XIEventMask::RAW_KEY_PRESS
+                            | xinput::XIEventMask::RAW_KEY_RELEASE
+                            | xinput::XIEventMask::RAW_BUTTON_PRESS
+                            | xinput::XIEventMask::RAW_BUTTON_RELEASE,
+                    ],
+                }],
+            )
+            .map_err(|_| NO_X11)?;
+        connection.flush().map_err(|_| NO_X11)?;
+        let connection = Arc::new(connection);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (waiting, stopped) = (connection.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("dc-hotkey-x11".into())
+            .spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    match waiting.wait_for_event() {
+                        // X11 key codes are evdev's plus 8.
+                        Ok(Event::XinputRawKeyPress(event)) => key(event.detail, true),
+                        Ok(Event::XinputRawKeyRelease(event)) => key(event.detail, false),
+                        Ok(Event::XinputRawButtonPress(event)) => button(event.detail, true),
+                        Ok(Event::XinputRawButtonRelease(event)) => button(event.detail, false),
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "lost the X server's input events");
+                            break;
+                        }
+                    }
+                }
+                for entry in entries() {
+                    entry.apply(Matcher::release_all);
+                }
+            })
+            .map_err(|_| NO_X11)?;
+        Ok(Self {
+            connection,
+            window,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+fn entries() -> Vec<Arc<Entry>> {
+    lock(&ENTRIES).clone()
+}
+
+fn key(detail: u32, down: bool) {
+    let Some(code) = linux_keys::windows_key(detail.saturating_sub(8)) else {
+        return;
+    };
+    for entry in entries() {
+        entry.apply(|matcher| matcher.key(code, down));
+    }
+}
+
+fn button(detail: u32, down: bool) {
+    let Some(code) = linux_keys::windows_button(detail) else {
+        return;
+    };
+    for entry in entries() {
+        entry.apply(|matcher| matcher.button(code, down));
+    }
+    let taps = lock(&MOUSE_TAPS).clone();
+    for tap in taps {
+        if !tap.closed.load(Ordering::Acquire) {
+            (tap.on_button)(code, down);
+        }
+    }
+}
+
+impl Drop for X11Service {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let wake =
+            xproto::ClientMessageEvent::new(32, self.window, xproto::AtomEnum::NONE, [0u32; 5]);
+        let sent = self
+            .connection
+            .send_event(false, self.window, xproto::EventMask::NO_EVENT, wake)
+            .is_ok()
+            && self.connection.flush().is_ok();
+        if sent && let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn raw_mouse_active() -> bool {
+    false
 }

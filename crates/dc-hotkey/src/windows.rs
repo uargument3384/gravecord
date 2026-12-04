@@ -299,9 +299,14 @@ impl Entry {
         self.apply(|matcher| matcher.button(code, down));
     }
 
-    /// Lets go of held modifiers that are no longer physically down (`modifiers` is [`modifier_mask`]'s answer), except
-    /// the key of the event itself.
-    fn prune_stale_modifiers(&self, current_vk: u32, modifiers: u16) {
+    /// Lets go of held keys that are no longer physically down (`modifiers` for modifiers, `is_vk_down` for
+    /// non-modifier keys or when no modifier mask was sampled), except the key of the event itself.
+    fn prune_stale_keys_with(
+        &self,
+        current_vk: Option<u32>,
+        modifiers: Option<u16>,
+        is_vk_down: impl Fn(u32) -> bool,
+    ) {
         self.apply(|matcher| {
             if matcher.held_keys().is_empty() {
                 return None;
@@ -311,9 +316,17 @@ impl Entry {
                 .iter()
                 .copied()
                 .filter(|&vk| {
-                    vk != current_vk
-                        && is_modifier_vk(vk)
-                        && modifier_bit(vk).is_none_or(|bit| modifiers & bit == 0)
+                    if Some(vk) == current_vk {
+                        return false;
+                    }
+                    if is_modifier_vk(vk) {
+                        modifiers.map_or_else(
+                            || !is_vk_down(vk),
+                            |mask| modifier_bit(vk).is_none_or(|bit| mask & bit == 0),
+                        )
+                    } else {
+                        !is_vk_down(vk)
+                    }
                 })
                 .collect();
             let mut changed = None;
@@ -333,10 +346,13 @@ impl Entry {
                 down,
                 modifiers,
             } => {
-                self.prune_stale_modifiers(code, modifiers);
+                self.prune_stale_keys_with(Some(code), Some(modifiers), live_vk_down);
                 self.keyboard(if down { WM_KEYDOWN } else { WM_KEYUP }, code);
             }
-            Input::Button { code, down } => self.button(code, down),
+            Input::Button { code, down } => {
+                self.prune_stale_keys_with(None, None, live_vk_down);
+                self.button(code, down);
+            }
         }
     }
 
@@ -396,6 +412,11 @@ fn key_event(message: u32) -> Option<bool> {
 
 fn is_modifier_vk(vk: u32) -> bool {
     matches!(vk, 16..=18 | 91 | 92 | 160..=165)
+}
+
+fn live_vk_down(vk: u32) -> bool {
+    // SAFETY: a plain query of the asynchronous key state table.
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
 /// Queues `input` and wakes the worker. Nothing here waits.
@@ -716,7 +737,11 @@ fn register_raw_mouse(hwnd_target: HWND, enable: bool) -> bool {
     let device = RAWINPUTDEVICE {
         usUsagePage: HID_USAGE_PAGE_GENERIC,
         usUsage: HID_USAGE_GENERIC_MOUSE,
-        dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        dwFlags: if enable {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
         hwndTarget: if enable { hwnd_target } else { ptr::null_mut() },
     };
     // SAFETY: `device` points at one initialized RAWINPUTDEVICE whose `hwndTarget` lives on this thread while enabled.
@@ -946,7 +971,23 @@ pub fn start(
     })
 }
 
+/// [`start`]: Windows binds keys itself, so the name and description the Linux portal shows are not needed.
+pub fn start_named(
+    name: &str,
+    description: &str,
+    shortcut: Vec<Part>,
+    on_change: impl Fn(bool) + Send + Sync + 'static,
+) -> Result<Hook, &'static str> {
+    let _ = (name, description);
+    start(shortcut, on_change)
+}
+
 impl Hook {
+    /// The hook reads the keys itself; no desktop gives the keybind another trigger.
+    pub fn trigger_description(&self) -> Option<String> {
+        None
+    }
+
     /// The keybind changed on the settings page.
     pub fn set_shortcut(&self, shortcut: Vec<Part>) {
         let want_mouse = has_mouse_part(&shortcut);
@@ -961,6 +1002,14 @@ impl Hook {
         {
             service.sync_mouse();
         }
+    }
+
+    /// Opt in (or out) of requiring a non-modifier press to trigger a modifier+main shortcut.
+    pub fn set_trigger_on_main(&self, enabled: bool) {
+        self.entry.apply(|matcher| {
+            matcher.set_trigger_on_main(enabled);
+            None
+        });
     }
 
     /// Opt in (or out) of hiding this keybind's button from other apps. It takes effect only while the keybind is a
@@ -1623,5 +1672,21 @@ mod tests {
         assert!(!should_submit_browser_key_from_hook(true, 0xA6, 1));
         assert!(should_submit_browser_key_from_hook(true, 0xA6, LLKHF_INJECTED));
         assert!(should_submit_browser_key_from_hook(false, 0xA7, 0));
+    }
+
+    #[test]
+    fn prune_stale_keys_drops_stuck_non_modifier_so_alt_alone_cannot_fire() {
+        const ALT: u32 = 164;
+        const KEY_C: u32 = 67;
+        let (entry, log) = entry(vec![
+            [crate::matcher::KEYBOARD_MODIFIER_KEY, ALT, 1],
+            [KEYBOARD_KEY, KEY_C, 1],
+        ]);
+        // Simulate a missed key-up on C (`KEY_C` remains in `matcher.keys`, while OS reports it up).
+        entry.keyboard(WM_KEYDOWN, KEY_C);
+        entry.prune_stale_keys_with(Some(ALT), modifier_mask(|vk| vk == ALT).into(), |_| false);
+        entry.keyboard(WM_KEYDOWN, ALT);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(entry.state.lock().unwrap().matcher.held_keys(), &[ALT]);
     }
 }
