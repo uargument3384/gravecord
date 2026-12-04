@@ -7,7 +7,7 @@
 //! Apache-2.0); the source may now be BGRA or RGBA, so the camera shares the path. Coefficients match openh264's
 //! converter, so both encoders look the same.
 
-use crate::band_pool::{self, Input, Scratch, Task};
+use crate::band_pool::{self, Input, Scratch, Task, YuvScratch};
 use crate::{Error, Picture, Result};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -93,6 +93,10 @@ struct Tap {
 struct Axis {
     taps: Vec<Tap>,
     spans: Vec<(usize, u32)>,
+    /// Precomputed 2-tap pixel indices + 8-bit weights when `step == 4` and every tap has 1 or 2 spans.
+    fast_pairs: Option<Vec<(usize, usize, u16, u16)>>,
+    /// Maximum source pixel index referenced by `taps`/`spans` when `step == 4` (for one-shot slice bounds).
+    max_src_bytes: usize,
     start: usize,
     end: usize,
 }
@@ -116,7 +120,7 @@ impl Axis {
         let start = (destination - scaled) / 2;
         let ratio = source as f64 / scaled as f64;
         let mut spans = Vec::new();
-        let taps = (0..scaled)
+        let taps: Vec<Tap> = (0..scaled)
             .map(|index| {
                 let first = spans.len();
                 if area {
@@ -145,9 +149,28 @@ impl Axis {
                 }
             })
             .collect();
+        let max_src_bytes = spans
+            .iter()
+            .map(|&(offset, _)| offset + step)
+            .max()
+            .unwrap_or(0);
+        let fast_pairs = (step == 4 && taps.iter().all(|tap| matches!(tap.len, 1 | 2))).then(|| {
+            taps.iter()
+                .map(|tap| {
+                    let slice = &spans[tap.first..tap.first + tap.len];
+                    match slice {
+                        [(off0, w0)] => (off0 >> 2, off0 >> 2, *w0 as u16, 0),
+                        [(off0, w0), (off1, w1)] => (off0 >> 2, off1 >> 2, *w0 as u16, *w1 as u16),
+                        _ => unreachable!("verified len is 1 or 2"),
+                    }
+                })
+                .collect()
+        });
         Self {
             taps,
             spans,
+            fast_pairs,
+            max_src_bytes,
             start,
             end: start + scaled,
         }
@@ -269,7 +292,7 @@ pub(crate) fn run_band(source: &[u8], out: &mut [u8], scratch: &mut Scratch, job
         luma,
         chroma,
     }
-    .run_into(&mut scratch.yuv_top, &mut scratch.yuv_bottom);
+    .run_into(&mut scratch.yuv);
 }
 
 #[derive(Clone, Copy)]
@@ -470,7 +493,7 @@ fn to_yuv420_impl(
                 luma: caller_luma,
                 chroma: caller_chroma,
             }
-            .run_into(&mut scratch.yuv_top, &mut scratch.yuv_bottom);
+            .run_into(&mut scratch.yuv);
         },
         |index, bytes| worker_targets[index].copy_from_worker(bytes),
     );
@@ -498,100 +521,485 @@ struct Band<'a> {
 impl Band<'_> {
     #[cfg(test)]
     fn run(self) {
-        let (mut top, mut bottom) = (Vec::new(), Vec::new());
-        self.run_into(&mut top, &mut bottom);
+        let mut scratch = YuvScratch::default();
+        self.run_into(&mut scratch);
     }
 
-    fn run_into(mut self, top: &mut Vec<[u32; 3]>, bottom: &mut Vec<[u32; 3]>) {
+    fn run_into(mut self, scratch: &mut YuvScratch) {
         let width = self.width;
-        top.resize(width, [0; 3]);
-        bottom.resize(width, [0; 3]);
-        for pair in 0..self.luma.len() / width / 2 {
+        scratch.reset_frame(width);
+        let bgra = self.offsets == [2, 1, 0];
+        let pairs = self.luma.len() / width / 2;
+        for pair in 0..pairs {
             let row = self.first + pair * 2;
-            self.sample(row, top);
-            self.sample(row + 1, bottom);
+            sample_row_into(
+                self.source,
+                self.identity,
+                bgra,
+                self.offsets,
+                self.columns,
+                self.rows,
+                row,
+                width,
+                true,
+                scratch,
+            );
+            sample_row_into(
+                self.source,
+                self.identity,
+                bgra,
+                self.offsets,
+                self.columns,
+                self.rows,
+                row + 1,
+                width,
+                false,
+                scratch,
+            );
             let offset = pair * 2 * width;
-            for (x, rgb) in top.iter().enumerate() {
-                self.luma[offset + x] = luma(*rgb);
-            }
-            for (x, rgb) in bottom.iter().enumerate() {
-                self.luma[offset + width + x] = luma(*rgb);
-            }
+            write_luma_row(
+                &scratch.top_r,
+                &scratch.top_g,
+                &scratch.top_b,
+                &mut self.luma[offset..offset + width],
+            );
+            write_luma_row(
+                &scratch.bot_r,
+                &scratch.bot_g,
+                &scratch.bot_b,
+                &mut self.luma[offset + width..offset + 2 * width],
+            );
             let chroma_row = pair * width / 2;
-            for x in 0..width / 2 {
-                let mut sum = [0u32; 3];
-                for rgb in [top[2 * x], top[2 * x + 1], bottom[2 * x], bottom[2 * x + 1]] {
-                    for (total, channel) in sum.iter_mut().zip(rgb) {
-                        *total += channel;
-                    }
-                }
-                let (u, v) = chroma(sum.map(|total| (total + 2) / 4));
-                match &mut self.chroma {
-                    Out::Interleaved(uv) => {
-                        uv[2 * (chroma_row + x)] = u;
-                        uv[2 * (chroma_row + x) + 1] = v;
-                    }
-                    Out::Planar(plane_u, plane_v) => {
-                        plane_u[chroma_row + x] = u;
-                        plane_v[chroma_row + x] = v;
-                    }
-                }
+            let half = width / 2;
+            match &mut self.chroma {
+                Out::Interleaved(uv) => write_chroma_interleaved(
+                    &scratch.top_r,
+                    &scratch.top_g,
+                    &scratch.top_b,
+                    &scratch.bot_r,
+                    &scratch.bot_g,
+                    &scratch.bot_b,
+                    &mut uv[2 * chroma_row..2 * (chroma_row + half)],
+                ),
+                Out::Planar(plane_u, plane_v) => write_chroma_planar(
+                    &scratch.top_r,
+                    &scratch.top_g,
+                    &scratch.top_b,
+                    &scratch.bot_r,
+                    &scratch.bot_g,
+                    &scratch.bot_b,
+                    &mut plane_u[chroma_row..chroma_row + half],
+                    &mut plane_v[chroma_row..chroma_row + half],
+                ),
             }
         }
     }
+}
 
-    /// One destination row as RGB, black outside the letterboxed picture.
-    fn sample(&self, row: usize, out: &mut [[u32; 3]]) {
-        let Some(y) = self.rows.tap(row) else {
-            out.fill([0; 3]);
-            return;
+#[allow(clippy::too_many_arguments)]
+fn sample_row_into(
+    source: &[u8],
+    identity: bool,
+    bgra: bool,
+    offsets: [usize; 3],
+    columns: &Axis,
+    rows: &Axis,
+    row: usize,
+    width: usize,
+    into_top: bool,
+    scratch: &mut YuvScratch,
+) {
+    let Some(y) = rows.tap(row) else {
+        let (dst_r, dst_g, dst_b) = if into_top {
+            (&mut scratch.top_r, &mut scratch.top_g, &mut scratch.top_b)
+        } else {
+            (&mut scratch.bot_r, &mut scratch.bot_g, &mut scratch.bot_b)
         };
-        if self.identity {
-            // Every tap has weight 0 here; reading the bytes straight gives the same values a few times faster.
-            let line = &self.source[y[0].0..][..out.len() * 4];
-            let [r, g, b] = self.offsets;
-            for (rgb, pixel) in out.iter_mut().zip(line.as_chunks::<4>().0) {
-                *rgb = [
-                    u32::from(pixel[r]),
-                    u32::from(pixel[g]),
-                    u32::from(pixel[b]),
-                ];
-            }
-            return;
+        dst_r.fill(0);
+        dst_g.fill(0);
+        dst_b.fill(0);
+        return;
+    };
+    if identity {
+        let line = &source[y[0].0..][..width * 4];
+        let (dst_r, dst_g, dst_b) = if into_top {
+            (&mut scratch.top_r, &mut scratch.top_g, &mut scratch.top_b)
+        } else {
+            (&mut scratch.bot_r, &mut scratch.bot_g, &mut scratch.bot_b)
+        };
+        if bgra {
+            unpack_identity::<true>(line, dst_r, dst_g, dst_b);
+        } else {
+            unpack_identity::<false>(line, dst_r, dst_g, dst_b);
         }
-        for (column, rgb) in out.iter_mut().enumerate() {
-            let Some(x) = self.columns.tap(column) else {
-                *rgb = [0; 3];
-                continue;
+        return;
+    }
+
+    let col_start = columns.start;
+    let col_end = columns.end;
+    match y {
+        [(row_off, row_w)] => {
+            let slot = ensure_horiz_row(source, columns, bgra, offsets, *row_off, width, scratch);
+            let (dst_r, dst_g, dst_b) = if into_top {
+                (&mut scratch.top_r, &mut scratch.top_g, &mut scratch.top_b)
+            } else {
+                (&mut scratch.bot_r, &mut scratch.bot_g, &mut scratch.bot_b)
             };
-            let mut sum = [0u32; 3];
-            for &(row_offset, row_weight) in y {
-                let line = &self.source[row_offset..];
-                let mut across = [0u32; 3];
-                for &(column_offset, column_weight) in x {
-                    let pixel = &line[column_offset..column_offset + 4];
-                    for (channel, value) in across.iter_mut().enumerate() {
-                        *value += u32::from(pixel[self.offsets[channel]]) * column_weight;
-                    }
-                }
-                for (total, value) in sum.iter_mut().zip(across) {
-                    *total += value * row_weight;
+            let cached = &scratch.cache[slot];
+            let w0 = *row_w;
+            if col_start > 0 {
+                dst_r[..col_start].fill(0);
+                dst_g[..col_start].fill(0);
+                dst_b[..col_start].fill(0);
+            }
+            if col_end < width {
+                dst_r[col_end..width].fill(0);
+                dst_g[col_end..width].fill(0);
+                dst_b[col_end..width].fill(0);
+            }
+            blend_vertical_1(
+                &cached.r[col_start..col_end],
+                &cached.g[col_start..col_end],
+                &cached.b[col_start..col_end],
+                w0,
+                &mut dst_r[col_start..col_end],
+                &mut dst_g[col_start..col_end],
+                &mut dst_b[col_start..col_end],
+            );
+        }
+        [(row_off0, row_w0), (row_off1, row_w1)] => {
+            let slot0 = ensure_horiz_row(source, columns, bgra, offsets, *row_off0, width, scratch);
+            let slot1 = ensure_horiz_row(source, columns, bgra, offsets, *row_off1, width, scratch);
+            let (dst_r, dst_g, dst_b) = if into_top {
+                (&mut scratch.top_r, &mut scratch.top_g, &mut scratch.top_b)
+            } else {
+                (&mut scratch.bot_r, &mut scratch.bot_g, &mut scratch.bot_b)
+            };
+            if col_start > 0 {
+                dst_r[..col_start].fill(0);
+                dst_g[..col_start].fill(0);
+                dst_b[..col_start].fill(0);
+            }
+            if col_end < width {
+                dst_r[col_end..width].fill(0);
+                dst_g[col_end..width].fill(0);
+                dst_b[col_end..width].fill(0);
+            }
+            if slot0 == slot1 {
+                let cached = &scratch.cache[slot0];
+                blend_vertical_1(
+                    &cached.r[col_start..col_end],
+                    &cached.g[col_start..col_end],
+                    &cached.b[col_start..col_end],
+                    row_w0 + row_w1,
+                    &mut dst_r[col_start..col_end],
+                    &mut dst_g[col_start..col_end],
+                    &mut dst_b[col_start..col_end],
+                );
+            } else {
+                let (c0, c1) = if slot0 < slot1 {
+                    let (left, right) = scratch.cache.split_at_mut(slot1);
+                    (&left[slot0], &right[0])
+                } else {
+                    let (left, right) = scratch.cache.split_at_mut(slot0);
+                    (&right[0], &left[slot1])
+                };
+                blend_vertical_2(
+                    &c0.r[col_start..col_end],
+                    &c0.g[col_start..col_end],
+                    &c0.b[col_start..col_end],
+                    *row_w0,
+                    &c1.r[col_start..col_end],
+                    &c1.g[col_start..col_end],
+                    &c1.b[col_start..col_end],
+                    *row_w1,
+                    &mut dst_r[col_start..col_end],
+                    &mut dst_g[col_start..col_end],
+                    &mut dst_b[col_start..col_end],
+                );
+            }
+        }
+        many => {
+            if scratch.acc_r.len() != width {
+                scratch.acc_r.resize(width, 0);
+                scratch.acc_g.resize(width, 0);
+                scratch.acc_b.resize(width, 0);
+            }
+            scratch.acc_r[col_start..col_end].fill(0);
+            scratch.acc_g[col_start..col_end].fill(0);
+            scratch.acc_b[col_start..col_end].fill(0);
+            for &(row_off, row_w) in many {
+                let slot = ensure_horiz_row(source, columns, bgra, offsets, row_off, width, scratch);
+                let cached = &scratch.cache[slot];
+                for x in col_start..col_end {
+                    scratch.acc_r[x] += u32::from(cached.r[x]) * row_w;
+                    scratch.acc_g[x] += u32::from(cached.g[x]) * row_w;
+                    scratch.acc_b[x] += u32::from(cached.b[x]) * row_w;
                 }
             }
-            *rgb = sum.map(|total| (total + 32_768) >> 16);
+            let (dst_r, dst_g, dst_b) = if into_top {
+                (&mut scratch.top_r, &mut scratch.top_g, &mut scratch.top_b)
+            } else {
+                (&mut scratch.bot_r, &mut scratch.bot_g, &mut scratch.bot_b)
+            };
+            if col_start > 0 {
+                dst_r[..col_start].fill(0);
+                dst_g[..col_start].fill(0);
+                dst_b[..col_start].fill(0);
+            }
+            if col_end < width {
+                dst_r[col_end..width].fill(0);
+                dst_g[col_end..width].fill(0);
+                dst_b[col_end..width].fill(0);
+            }
+            for x in col_start..col_end {
+                dst_r[x] = ((scratch.acc_r[x] + 32_768) >> 16) as u16;
+                dst_g[x] = ((scratch.acc_g[x] + 32_768) >> 16) as u16;
+                dst_b[x] = ((scratch.acc_b[x] + 32_768) >> 16) as u16;
+            }
         }
     }
 }
 
-fn luma([r, g, b]: [u32; 3]) -> u8 {
-    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
+fn ensure_horiz_row(
+    source: &[u8],
+    columns: &Axis,
+    bgra: bool,
+    offsets: [usize; 3],
+    row_offset: usize,
+    width: usize,
+    scratch: &mut YuvScratch,
+) -> usize {
+    scratch.clock = scratch.clock.wrapping_add(1);
+    let stamp = scratch.clock;
+    if let Some(hit) = scratch
+        .cache
+        .iter()
+        .position(|slot| slot.row_offset == row_offset)
+    {
+        scratch.cache[hit].stamp = stamp;
+        return hit;
+    }
+    let victim = scratch
+        .cache
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, slot)| (slot.row_offset != usize::MAX, slot.stamp))
+        .map_or(0, |(idx, _)| idx);
+    let slot = &mut scratch.cache[victim];
+    slot.row_offset = row_offset;
+    slot.stamp = stamp;
+    let line = &source[row_offset..row_offset + columns.max_src_bytes];
+    filter_horiz_row(
+        line,
+        columns,
+        bgra,
+        offsets,
+        width,
+        &mut slot.r,
+        &mut slot.g,
+        &mut slot.b,
+    );
+    victim
 }
 
-fn chroma([r, g, b]: [u32; 3]) -> (u8, u8) {
-    let (r, g, b) = (r as i32, g as i32, b as i32);
-    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-    (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
+fn unpack_identity<const BGRA: bool>(
+    line: &[u8],
+    dst_r: &mut [u16],
+    dst_g: &mut [u16],
+    dst_b: &mut [u16],
+) {
+    let [ri, gi, bi] = if BGRA { [2, 1, 0] } else { [0, 1, 2] };
+    for (i, px) in line.chunks_exact(4).enumerate() {
+        dst_r[i] = u16::from(px[ri]);
+        dst_g[i] = u16::from(px[gi]);
+        dst_b[i] = u16::from(px[bi]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_horiz_row(
+    line: &[u8],
+    columns: &Axis,
+    bgra: bool,
+    offsets: [usize; 3],
+    _width: usize,
+    dst_r: &mut [u16],
+    dst_g: &mut [u16],
+    dst_b: &mut [u16],
+) {
+    let start = columns.start;
+    let end = columns.end;
+    if let Some(pairs) = columns.fast_pairs.as_deref() {
+        let pixels = line.as_chunks::<4>().0;
+        let out_r = &mut dst_r[start..end];
+        let out_g = &mut dst_g[start..end];
+        let out_b = &mut dst_b[start..end];
+        if bgra {
+            filter_horiz_pairs::<true>(pixels, pairs, out_r, out_g, out_b);
+        } else {
+            filter_horiz_pairs::<false>(pixels, pairs, out_r, out_g, out_b);
+        }
+        return;
+    }
+    let [ri, gi, bi] = offsets;
+    for (col, tap) in columns.taps.iter().enumerate() {
+        let mut r = 0u32;
+        let mut g = 0u32;
+        let mut b = 0u32;
+        for &(col_off, col_w) in &columns.spans[tap.first..tap.first + tap.len] {
+            let px = &line[col_off..col_off + 4];
+            r += u32::from(px[ri]) * col_w;
+            g += u32::from(px[gi]) * col_w;
+            b += u32::from(px[bi]) * col_w;
+        }
+        dst_r[start + col] = r as u16;
+        dst_g[start + col] = g as u16;
+        dst_b[start + col] = b as u16;
+    }
+}
+
+fn filter_horiz_pairs<const BGRA: bool>(
+    pixels: &[[u8; 4]],
+    pairs: &[(usize, usize, u16, u16)],
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    let [ri, gi, bi] = if BGRA { [2, 1, 0] } else { [0, 1, 2] };
+    for (((&(i0, i1, w0, w1), dst_r), dst_g), dst_b) in pairs
+        .iter()
+        .zip(out_r)
+        .zip(out_g)
+        .zip(out_b)
+    {
+        let p0 = pixels[i0];
+        let p1 = pixels[i1];
+        *dst_r = u16::from(p0[ri]) * w0 + u16::from(p1[ri]) * w1;
+        *dst_g = u16::from(p0[gi]) * w0 + u16::from(p1[gi]) * w1;
+        *dst_b = u16::from(p0[bi]) * w0 + u16::from(p1[bi]) * w1;
+    }
+}
+
+fn blend_vertical_1(
+    src_r: &[u16],
+    src_g: &[u16],
+    src_b: &[u16],
+    w0: u32,
+    dst_r: &mut [u16],
+    dst_g: &mut [u16],
+    dst_b: &mut [u16],
+) {
+    if w0 == 256 {
+        for (s, d) in src_r.iter().zip(dst_r) {
+            *d = (*s + 128) >> 8;
+        }
+        for (s, d) in src_g.iter().zip(dst_g) {
+            *d = (*s + 128) >> 8;
+        }
+        for (s, d) in src_b.iter().zip(dst_b) {
+            *d = (*s + 128) >> 8;
+        }
+        return;
+    }
+    for (s, d) in src_r.iter().zip(dst_r) {
+        *d = ((u32::from(*s) * w0 + 32_768) >> 16) as u16;
+    }
+    for (s, d) in src_g.iter().zip(dst_g) {
+        *d = ((u32::from(*s) * w0 + 32_768) >> 16) as u16;
+    }
+    for (s, d) in src_b.iter().zip(dst_b) {
+        *d = ((u32::from(*s) * w0 + 32_768) >> 16) as u16;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_vertical_2(
+    src0_r: &[u16],
+    src0_g: &[u16],
+    src0_b: &[u16],
+    w0: u32,
+    src1_r: &[u16],
+    src1_g: &[u16],
+    src1_b: &[u16],
+    w1: u32,
+    dst_r: &mut [u16],
+    dst_g: &mut [u16],
+    dst_b: &mut [u16],
+) {
+    for ((&a, &b), d) in src0_r.iter().zip(src1_r).zip(dst_r) {
+        *d = ((u32::from(a) * w0 + u32::from(b) * w1 + 32_768) >> 16) as u16;
+    }
+    for ((&a, &b), d) in src0_g.iter().zip(src1_g).zip(dst_g) {
+        *d = ((u32::from(a) * w0 + u32::from(b) * w1 + 32_768) >> 16) as u16;
+    }
+    for ((&a, &b), d) in src0_b.iter().zip(src1_b).zip(dst_b) {
+        *d = ((u32::from(a) * w0 + u32::from(b) * w1 + 32_768) >> 16) as u16;
+    }
+}
+
+fn write_luma_row(r: &[u16], g: &[u16], b: &[u16], out: &mut [u8]) {
+    for (((&rv, &gv), &bv), dst) in r.iter().zip(g).zip(b).zip(out) {
+        *dst = (((66 * rv + 129 * gv + 25 * bv + 128) >> 8) + 16) as u8;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_chroma_interleaved(
+    top_r: &[u16],
+    top_g: &[u16],
+    top_b: &[u16],
+    bot_r: &[u16],
+    bot_g: &[u16],
+    bot_b: &[u16],
+    uv_out: &mut [u8],
+) {
+    for (((((tr, tg), tb), (br, bg)), bb), uv) in top_r
+        .chunks_exact(2)
+        .zip(top_g.chunks_exact(2))
+        .zip(top_b.chunks_exact(2))
+        .zip(bot_r.chunks_exact(2).zip(bot_g.chunks_exact(2)))
+        .zip(bot_b.chunks_exact(2))
+        .zip(uv_out.chunks_exact_mut(2))
+    {
+        let r = ((tr[0] + tr[1] + br[0] + br[1] + 2) >> 2) as i32;
+        let g = ((tg[0] + tg[1] + bg[0] + bg[1] + 2) >> 2) as i32;
+        let b = ((tb[0] + tb[1] + bb[0] + bb[1] + 2) >> 2) as i32;
+        let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+        let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        uv[0] = u.clamp(0, 255) as u8;
+        uv[1] = v.clamp(0, 255) as u8;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_chroma_planar(
+    top_r: &[u16],
+    top_g: &[u16],
+    top_b: &[u16],
+    bot_r: &[u16],
+    bot_g: &[u16],
+    bot_b: &[u16],
+    u_out: &mut [u8],
+    v_out: &mut [u8],
+) {
+    for ((((((tr, tg), tb), (br, bg)), bb), u_dst), v_dst) in top_r
+        .chunks_exact(2)
+        .zip(top_g.chunks_exact(2))
+        .zip(top_b.chunks_exact(2))
+        .zip(bot_r.chunks_exact(2).zip(bot_g.chunks_exact(2)))
+        .zip(bot_b.chunks_exact(2))
+        .zip(u_out)
+        .zip(v_out)
+    {
+        let r = ((tr[0] + tr[1] + br[0] + br[1] + 2) >> 2) as i32;
+        let g = ((tg[0] + tg[1] + bg[0] + bg[1] + 2) >> 2) as i32;
+        let b = ((tb[0] + tb[1] + bb[0] + bb[1] + 2) >> 2) as i32;
+        let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+        let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        *u_dst = u.clamp(0, 255) as u8;
+        *v_dst = v.clamp(0, 255) as u8;
+    }
 }
 
 /// Interleaves tight I420 planes into NV12, or back. Adapted from Serein's `screen.rs` (`i420_to_nv12`).
@@ -1008,5 +1416,157 @@ mod tests {
                 assert!(area > 55.0, "{source:?}: {area}");
             }
         }
+    }
+
+    #[test]
+    fn separable_converter_is_bit_exact_against_reference_scalar() {
+        #[allow(clippy::too_many_arguments)]
+        fn reference(
+            src: &[u8],
+            src_w: usize,
+            src_h: usize,
+            stride: usize,
+            order: PixelOrder,
+            dst_w: usize,
+            dst_h: usize,
+            chroma: Chroma,
+        ) -> Vec<u8> {
+            let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+            let sw = ((src_w as f64 * scale).round() as usize).clamp(1, dst_w);
+            let sh = ((src_h as f64 * scale).round() as usize).clamp(1, dst_h);
+            let columns = Axis::new(src_w, sw, dst_w, 4);
+            let rows = Axis::new(src_h, sh, dst_h, stride);
+            let offsets = order.offsets();
+            let sample = |row: usize, out: &mut [[u32; 3]]| {
+                let Some(y) = rows.tap(row) else {
+                    out.fill([0; 3]);
+                    return;
+                };
+                for (column, rgb) in out.iter_mut().enumerate() {
+                    let Some(x) = columns.tap(column) else {
+                        *rgb = [0; 3];
+                        continue;
+                    };
+                    let mut sum = [0u32; 3];
+                    for &(row_off, row_w) in y {
+                        let line = &src[row_off..];
+                        let mut across = [0u32; 3];
+                        for &(col_off, col_w) in x {
+                            let pixel = &line[col_off..col_off + 4];
+                            for c in 0..3 {
+                                across[c] += u32::from(pixel[offsets[c]]) * col_w;
+                            }
+                        }
+                        for c in 0..3 {
+                            sum[c] += across[c] * row_w;
+                        }
+                    }
+                    *rgb = sum.map(|t| (t + 32_768) >> 16);
+                }
+            };
+            let mut out = vec![0u8; dst_w * dst_h * 3 / 2];
+            let (luma_plane, chroma_plane) = out.split_at_mut(dst_w * dst_h);
+            let mut top = vec![[0u32; 3]; dst_w];
+            let mut bot = vec![[0u32; 3]; dst_w];
+            for pair in 0..dst_h / 2 {
+                sample(pair * 2, &mut top);
+                sample(pair * 2 + 1, &mut bot);
+                for x in 0..dst_w {
+                    let l = |[r, g, b]: [u32; 3]| (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                    luma_plane[pair * 2 * dst_w + x] = l(top[x]);
+                    luma_plane[(pair * 2 + 1) * dst_w + x] = l(bot[x]);
+                }
+                for x in 0..dst_w / 2 {
+                    let mut sum = [0u32; 3];
+                    for rgb in [top[2 * x], top[2 * x + 1], bot[2 * x], bot[2 * x + 1]] {
+                        for c in 0..3 {
+                            sum[c] += rgb[c];
+                        }
+                    }
+                    let [r, g, b] = sum.map(|t| ((t + 2) / 4) as i32);
+                    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    match chroma {
+                        Chroma::Interleaved => {
+                            chroma_plane[2 * (pair * (dst_w / 2) + x)] = u;
+                            chroma_plane[2 * (pair * (dst_w / 2) + x) + 1] = v;
+                        }
+                        Chroma::Planar => {
+                            chroma_plane[pair * (dst_w / 2) + x] = u;
+                            chroma_plane[dst_w * dst_h / 4 + pair * (dst_w / 2) + x] = v;
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        for (src_w, src_h, dst_w, dst_h) in [
+            (256, 144, 192, 108),
+            (192, 108, 192, 108),
+            (100, 60, 160, 90),
+            (300, 100, 120, 120),
+        ] {
+            let stride = src_w * 4 + 16;
+            let mut src = vec![0u8; stride * src_h];
+            for (i, byte) in src.iter_mut().enumerate() {
+                *byte = ((i * 73 + 19) % 251) as u8;
+            }
+            for order in [PixelOrder::Bgra, PixelOrder::Rgba] {
+                for chroma in [Chroma::Interleaved, Chroma::Planar] {
+                    let expected =
+                        reference(&src, src_w, src_h, stride, order, dst_w, dst_h, chroma);
+                    let mut actual = vec![0u8; dst_w * dst_h * 3 / 2];
+                    to_yuv420(
+                        raw(&src, src_w, src_h, stride, order),
+                        dst_w,
+                        dst_h,
+                        chroma,
+                        &mut actual,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{src_w}x{src_h} -> {dst_w}x{dst_h} {order:?} {chroma:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measures 2560x1440 -> 1920x1080 BGRA->NV12 conversion speed"]
+    fn bench_1440p_to_1080p_nv12() {
+        let (sw, sh, dw, dh) = (2560, 1440, 1920, 1080);
+        let mut src = vec![0u8; sw * sh * 4];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i * 31 % 251) as u8;
+        }
+        let mut dst = vec![0u8; dw * dh * 3 / 2];
+        let meta = SourceMeta {
+            width: sw,
+            height: sh,
+            stride: sw * 4,
+            order: PixelOrder::Bgra,
+        };
+        let raw_frame = raw(&src, sw, sh, sw * 4, PixelOrder::Bgra);
+        // Warm up thread pool & axis cache.
+        for _ in 0..4 {
+            to_yuv420(raw_frame, dw, dh, Chroma::Interleaved, &mut dst).unwrap();
+        }
+        let frames = 60;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            to_yuv420(raw(&src, sw, sh, sw * 4, PixelOrder::Bgra), dw, dh, Chroma::Interleaved, &mut dst).unwrap();
+        }
+        let slice_ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            to_yuv420_vec(&mut src, meta, dw, dh, Chroma::Interleaved, &mut dst).unwrap();
+        }
+        let vec_ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "convert BGRA->NV12 {sw}x{sh} -> {dw}x{dh}: slice={slice_ms:.2} ms/frame, vec={vec_ms:.2} ms/frame"
+        );
     }
 }
