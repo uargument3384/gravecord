@@ -53,10 +53,10 @@ enum Http {
     Plain(reqwest::Client),
 }
 
-fn chromium(fetch: Fetch) -> Result<wreq::Client, Failure> {
+fn chromium(fetch: Fetch, compact: bool) -> Result<wreq::Client, Failure> {
     let https = fetch.https_redirects;
     let limit = fetch.redirects;
-    let mut builder = crate::chromium::builder().redirect(if limit == 0 {
+    let mut builder = crate::chromium::builder_for(compact).redirect(if limit == 0 {
         wreq::redirect::Policy::none()
     } else {
         wreq::redirect::Policy::custom(move |attempt| {
@@ -107,23 +107,27 @@ fn plain(fetch: Fetch) -> Result<reqwest::Client, Failure> {
         .map_err(|error| Failure::Transport(crate::redact::text(&error.to_string()).into_owned()))
 }
 
-/// One client per host kind and [`Fetch`], kept for the run.
-fn client(url: &str, fetch: Fetch) -> Result<Http, Failure> {
-    static CLIENTS: OnceLock<Mutex<HashMap<(bool, Fetch), Http>>> = OnceLock::new();
+type ClientCache = Mutex<HashMap<(bool, bool, Fetch), Http>>;
+
+/// One client per `(discord, compact, Fetch)`, kept for the run so downloads pick up compact TLS immediately after
+/// a PQ stall.
+fn client_for(url: &str, fetch: Fetch, compact: bool) -> Result<Http, Failure> {
+    static CLIENTS: OnceLock<ClientCache> = OnceLock::new();
     let discord = crate::plain::is_discord_url(url);
+    let compact = discord && (compact || crate::chromium::compact_tls_active());
     let mut clients = CLIENTS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(known) = clients.get(&(discord, fetch)) {
+    if let Some(known) = clients.get(&(discord, compact, fetch)) {
         return Ok(known.clone());
     }
     let made = if discord {
-        Http::Chromium(chromium(fetch)?)
+        Http::Chromium(chromium(fetch, compact)?)
     } else {
         Http::Plain(plain(fetch)?)
     };
-    clients.insert((discord, fetch), made.clone());
+    clients.insert((discord, compact, fetch), made.clone());
     Ok(made)
 }
 
@@ -131,28 +135,80 @@ fn transport(error: impl std::fmt::Display) -> Failure {
     Failure::Transport(crate::redact::text(&error.to_string()).into_owned())
 }
 
+async fn read_wreq_file(response: wreq::Response, fetch: Fetch) -> Result<File, Failure> {
+    let content_type = check(
+        response.status(),
+        response.headers(),
+        response.content_length(),
+        fetch,
+    )?;
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        append(&mut bytes, &chunk.map_err(transport)?, fetch)?;
+    }
+    Ok(File {
+        bytes,
+        content_type,
+    })
+}
+
 /// `GET url` (rewritten onto the replay server in a replay run), its body read up to `fetch.max_bytes`. The client is
 /// chosen on the address the app asked for.
 pub async fn get(url: &str, fetch: Fetch) -> Result<File, Failure> {
+    const COMPACT_HEDGE_AFTER: Duration = Duration::from_millis(1000);
     let target = dc_proto::replay::rewrite(url).into_owned();
-    match client(url, fetch)? {
+    let primary_compact = crate::chromium::compact_tls_active();
+    match client_for(url, fetch, primary_compact)? {
         Http::Chromium(client) => {
-            let response = client.get(&target).send().await.map_err(transport)?;
-            let content_type = check(
-                response.status(),
-                response.headers(),
-                response.content_length(),
-                fetch,
-            )?;
-            let mut stream = std::pin::pin!(response.bytes_stream());
-            let mut bytes = Vec::new();
-            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-                append(&mut bytes, &chunk.map_err(transport)?, fetch)?;
+            if !target.starts_with("https://") || primary_compact {
+                let response = client.get(&target).send().await.map_err(transport)?;
+                return read_wreq_file(response, fetch).await;
             }
-            Ok(File {
-                bytes,
-                content_type,
-            })
+            let first = client.get(&target).send();
+            tokio::pin!(first);
+            let first_err = tokio::select! {
+                res = &mut first => match res {
+                    Ok(response) => return read_wreq_file(response, fetch).await,
+                    Err(err) if !(err.is_connect() || err.is_timeout()) => {
+                        return Err(transport(err));
+                    }
+                    Err(err) => Some(err),
+                },
+                () = tokio::time::sleep(COMPACT_HEDGE_AFTER) => None,
+            };
+            let Http::Chromium(compact_client) = client_for(url, fetch, true)? else {
+                unreachable!("discord url uses chromium client");
+            };
+            let second = compact_client.get(&target).send();
+            if let Some(err) = first_err {
+                return match second.await {
+                    Ok(response) => {
+                        crate::chromium::enable_compact_tls_fallback();
+                        read_wreq_file(response, fetch).await
+                    }
+                    Err(_) => Err(transport(err)),
+                };
+            }
+            tokio::pin!(second);
+            let response = tokio::select! {
+                res = &mut first => match res {
+                    Ok(response) => response,
+                    Err(_) => {
+                        let response = second.await.map_err(transport)?;
+                        crate::chromium::enable_compact_tls_fallback();
+                        response
+                    }
+                },
+                res = &mut second => match res {
+                    Ok(response) => {
+                        crate::chromium::enable_compact_tls_fallback();
+                        response
+                    }
+                    Err(_) => first.await.map_err(transport)?,
+                },
+            };
+            read_wreq_file(response, fetch).await
         }
         Http::Plain(client) => {
             let mut response = client.get(&target).send().await.map_err(transport)?;
