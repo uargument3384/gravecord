@@ -322,13 +322,16 @@ fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 const SEED_NAME: &str = "gravecord-release-ed25519.seed";
 const PUBLIC_NAME: &str = "gravecord-release-ed25519.pub";
-const KEY_SOURCE: &str = "app/src/release_key.rs";
+pub(crate) const KEY_SOURCE: &str = "app/src/release_key.rs";
 
+/// `GRAVECORD_RELEASE_KEYS`, else `gravecord-release-keys` in the user's folder (`%USERPROFILE%`, or `$HOME` on Linux).
 pub(crate) fn keys_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("GRAVECORD_RELEASE_KEYS") {
         return Ok(PathBuf::from(dir));
     }
-    let home = std::env::var_os("USERPROFILE").context("no USERPROFILE for the release keys")?;
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .context("no USERPROFILE or HOME for the release keys")?;
     Ok(PathBuf::from(home).join("gravecord-release-keys"))
 }
 
@@ -498,6 +501,14 @@ fn refresh_portable(dist: &Path, app_exe: &Path, assets: &Path) -> Result<Portab
     }
 }
 
+/// A nightly's version: the app's, a pre-release of it stamped with this minute.
+pub(crate) fn nightly_version(base: &str) -> Result<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("the clock is before 1970")?;
+    Ok(format!("{base}-nightly.{}", nightly_stamp(now.as_secs())))
+}
+
 /// `YYYYMMDDHHMM` in UTC: the nightly build number. Later builds sort higher as numbers, which is how the updater
 /// orders `0.0.0-nightly.N` versions.
 fn nightly_stamp(since_epoch: u64) -> String {
@@ -536,10 +547,7 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
     let mut dirty = verdict(&source, allow_dirty)? || skip_build;
     let base = app_version(repo)?;
     let version = if nightly {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .context("the clock is before 1970")?;
-        format!("{base}-nightly.{}", nightly_stamp(now.as_secs()))
+        nightly_version(&base)?
     } else {
         base
     };

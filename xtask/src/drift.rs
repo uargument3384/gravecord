@@ -135,12 +135,17 @@ fn expand_shots(script: &str, frames: &Path) -> (String, Vec<String>) {
         .split(';')
         .map(|step| {
             let step = step.trim();
-            match step.strip_prefix("shot @") {
+            // `overlay shot @<screen>/<variant>` names a frame of the overlay window the same way.
+            let (verb, rest) = match step.strip_prefix("overlay shot @") {
+                Some(key) => ("overlay shot", Some(key)),
+                None => ("shot", step.strip_prefix("shot @")),
+            };
+            match rest {
                 Some(key) => {
                     let key = key.trim();
                     named.push(key.to_owned());
                     format!(
-                        "shot {}",
+                        "{verb} {}",
                         frames.join(format!("{}.png", frame_stem(key))).display()
                     )
                 }
@@ -200,6 +205,7 @@ fn capture(
     let mut failures = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let (script, named) = expand_shots(&entry.script, &frames);
+        let script = format!("{}; {script}", parity::SESSION_CHECK);
         let final_png = if named.is_empty() {
             frames.join(format!("{}.png", frame_stem(&entry.name)))
         } else {
@@ -251,7 +257,19 @@ fn capture(
             .iter()
             .filter(|key| !frames.join(format!("{}.png", frame_stem(key))).exists())
             .collect();
-        if killed || !final_png.exists() || !missing.is_empty() {
+        let log = fs::read_to_string(final_png.with_extension("log")).ok();
+        if let Err(reason) = parity::session_state(log.as_deref()) {
+            // A frame of the login screen is no frame of the screen it names.
+            for key in &named {
+                let _ = fs::remove_file(frames.join(format!("{}.png", frame_stem(key))));
+            }
+            if named.is_empty() {
+                let _ = fs::remove_file(&final_png);
+                let _ = fs::remove_file(final_png.with_extension("layout.json"));
+            }
+            println!("no signed-in session after {:.0?}", started.elapsed());
+            failures.push(format!("{}: no signed-in session: {reason}", entry.name));
+        } else if killed || !final_png.exists() || !missing.is_empty() {
             println!("failed after {:.0?}", started.elapsed());
             failures.push(format!(
                 "{}: {}{}",
@@ -2235,6 +2253,17 @@ mod tests {
         assert_eq!(named, ["settings/a-darker-cozy", "settings/b"]);
         assert!(script.contains("shot out"));
         assert!(script.contains("settings__a-darker-cozy.png"));
+    }
+
+    #[test]
+    fn overlay_shots_point_into_the_frame_folder_too() {
+        let (script, named) = expand_shots(
+            "overlay demo; overlay shot @overlay/voice-icons",
+            Path::new("out"),
+        );
+        assert_eq!(named, ["overlay/voice-icons"]);
+        assert!(script.contains("overlay shot out"));
+        assert!(script.contains("overlay__voice-icons.png"));
     }
 
     #[test]

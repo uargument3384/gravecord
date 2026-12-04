@@ -425,6 +425,20 @@ fn answer(writer: &mut TcpStream, head: &Head, state: &State) -> Result<()> {
         state.recording.http.get(similar)
     });
     let Some(answers) = answers.filter(|answers| !answers.is_empty()) else {
+        if let Some(body) = synthetic(&head.method, &url) {
+            state.note(&format!(
+                "synthetic answer for {} {}",
+                head.method,
+                log_url(&url)
+            ));
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )?;
+            writer.write_all(&body)?;
+            return Ok(writer.flush()?);
+        }
         state.note(&format!("miss {} {}", head.method, log_url(&url)));
         let body = br#"{"message": "404: Not Found", "code": 0}"#;
         write!(
@@ -465,6 +479,34 @@ fn answer(writer: &mut TcpStream, head: &Head, state: &State) -> Result<()> {
         writer.write_all(&body)?;
     }
     Ok(writer.flush()?)
+}
+
+/// Answers for reads that recordings made before the app asked for them do not hold: constructed, not recorded, from
+/// only the fields the app reads, under `tests/fixtures`. A recording's own answer always wins.
+const SYNTHETIC: &[(&str, &str)] = &[(
+    // The desktop Shop button's marketing (`D.fromServer` of module 110676): a `BADGE`, as the official captures of
+    // the DM list show it. Its version is one above the 103 the recorded account had dismissed by the time of the
+    // recording, which postdates those captures.
+    "/users/@me/collectibles-marketing",
+    "replay_collectibles_marketing_synthetic.json",
+)];
+
+fn synthetic(method: &str, url: &str) -> Option<Vec<u8>> {
+    if method != "GET" {
+        return None;
+    }
+    let path = url.split('?').next().unwrap_or(url);
+    let (_, file) = SYNTHETIC
+        .iter()
+        .find(|(suffix, _)| path.ends_with(suffix))?;
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join(file),
+    )
+    .ok()
 }
 
 /// A URL for the log: the path only, as the app's own logs keep it.
@@ -724,6 +766,25 @@ mod tests {
         assert_eq!(recording.replies.len(), 1);
         assert_eq!(recording.replies[0].items[0].0, 40);
         assert_eq!(recording.http.len(), 1);
+    }
+
+    #[test]
+    fn a_synthetic_answer_covers_only_its_read() {
+        let marketing = synthetic(
+            "GET",
+            "https://discord.com/api/v9/users/@me/collectibles-marketing?platform=0",
+        )
+        .unwrap();
+        let marketing: Value = serde_json::from_slice(&marketing).unwrap();
+        assert_eq!(marketing["marketings"]["0"]["type"], 1);
+        assert!(
+            synthetic(
+                "PATCH",
+                "https://discord.com/api/v9/users/@me/collectibles-marketing"
+            )
+            .is_none()
+        );
+        assert!(synthetic("GET", "https://discord.com/api/v9/users/@me").is_none());
     }
 
     #[test]

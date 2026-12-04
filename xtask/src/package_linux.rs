@@ -1,15 +1,29 @@
-//! `cargo xtask package-linux [--allow-dirty] [--appimage]`, run on Linux: builds the release app and writes
-//! `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the `gravecord` binary, `app/assets`
-//! beside it (where the app looks for them), the icon, a desktop entry and an install script for the user's own menu.
-//! `--appimage` also lays out an AppDir next to it and, when `appimagetool` is on `PATH`, makes the AppImage from it.
+//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage] [--release]`, run on Linux: builds the
+//! release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
+//! `gravecord` binary, `app/assets` beside it (where the app looks for them), the icon, the desktop entry, the licence
+//! and an install script for the user's own menu.
+//!
+//! - `--arch` also makes the Arch package of that build with `packaging/arch/PKGBUILD` (its prebuilt mode) and
+//!   makepkg: `gravecord-<version>-1-x86_64.pkg.tar.zst` beside the tarball.
+//! - `--appimage` also makes the self-updating AppImage with `packaging/appimage` (Anylinux: sharun and the uruntime),
+//!   in Anylinux's Arch container through podman or docker: `gravecord-<version>-x86_64.AppImage` and its `.zsync`,
+//!   which the app's updater reads from the repository's GitHub release (`latest`, or `nightly` for `--channel
+//!   nightly`), and `.manifest`, its update manifest signed with the release key as the Windows setup's is: the app
+//!   replaces itself only with an AppImage that manifest names. AppImage managers read the `.zsync` too.
+//!   `GRAVECORD_APPIMAGE_CONTAINER=none` runs the scripts here instead, for a CI job already in that container.
+//!
+//! - `--release` is `--arch --appimage`: every Linux release file in one run.
+//!
+//! Every run ends by writing `SHA256SUMS` beside the files it made (`sha256sum -c` reads it).
 //!
 //! The source checks are the Windows package's: a clean tree on `integration` or `main`, or `--allow-dirty` for a
-//! local test package, stamped dirty. The folder is an install the Linux updater can apply to: it carries an
-//! `install.manifest` in the Windows record's format, and an update manifest signed with the release key (the
-//! Windows package's key discipline, `package::signing_key`) as `update.manifest` with its detached signature
-//! `update.manifest.sig`, naming the size and SHA-256 of the binary. The AppDir copies neither: an AppImage is
-//! a single read-only file and is never offered an update.
-//! `GRAVECORD_DIST_DIR` and `GRAVECORD_PACKAGE_SKIP_BUILD` work as they do there.
+//! local test package, stamped dirty. `--channel nightly` stamps the version and channel as there and writes to
+//! `gravecord-dist/nightly/linux`. The release key (`GRAVECORD_RELEASE_KEYS`, else `~/gravecord-release-keys`)
+//! must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`: the staged folder is an install
+//! the Linux updater can apply to, carrying an `install.manifest` in the Windows record's format and an update
+//! manifest signed with that key as `update.manifest` with its detached signature `update.manifest.sig`, naming
+//! the size and SHA-256 of the binary.
+//! `GRAVECORD_DIST_DIR`, `GRAVECORD_PACKAGE_SKIP_BUILD` and `GRAVECORD_UPDATE_REPOSITORY` work as they do there.
 
 use crate::package;
 use anyhow::{Context, Result, bail};
@@ -19,14 +33,13 @@ use std::process::Command;
 const TARGET_DIR: &str = "target/dist-linux";
 const NAME: &str = "gravecord";
 
-/// The desktop entry the archive and the AppDir carry. `Exec` and `Icon` name the installed paths for the archive's
-/// install script, which rewrites them; the AppImage reads them as names.
-fn desktop_entry(exec: &str, icon: &str) -> String {
-    format!(
-        "[Desktop Entry]\nType=Application\nName=gravecord\nComment=Text and voice chat for gamers.\n\
-         Exec={exec} --url -- %u\nIcon={icon}\nTerminal=false\nCategories=Network;InstantMessaging;\n\
-         MimeType=x-scheme-handler/discord;\nStartupWMClass=gravecord\n"
-    )
+/// The desktop entry every Linux package carries (the PKGBUILD's source build reads the same file). `Exec` and `Icon`
+/// name the installed program and icon, which the archive's install script rewrites to its folder.
+const DESKTOP_ENTRY: &str = include_str!("../../packaging/linux/gravecord.desktop");
+
+/// Desktop entry with LF line endings even when checked out with CRLF on Windows.
+fn desktop_entry() -> String {
+    DESKTOP_ENTRY.replace("\r\n", "\n")
 }
 
 /// Installs the unpacked folder for the current user: a menu entry that also takes `discord://` links.
@@ -43,19 +56,20 @@ command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
 echo "installed $apps/gravecord.desktop"
 "#;
 
-/// What an AppImage runs: the binary inside, with the AppDir as its folder.
-const APP_RUN: &str = r#"#!/bin/sh
-here=$(dirname "$(readlink -f "$0")")
-exec "$here/usr/lib/gravecord/gravecord" "$@"
-"#;
-
-fn build(repo: &Path, commit: &str, dirty: bool) -> Result<()> {
-    let status = Command::new("cargo")
+fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Result<()> {
+    let mut command = Command::new("cargo");
+    match nightly {
+        Some(version) => command
+            .env("GRAVECORD_CHANNEL", "nightly")
+            .env("GRAVECORD_BUILD_VERSION", version),
+        None => command
+            .env_remove("GRAVECORD_CHANNEL")
+            .env_remove("GRAVECORD_BUILD_VERSION"),
+    };
+    let status = command
         .current_dir(repo)
         .env("GRAVECORD_BUILD_COMMIT", commit)
         .env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" })
-        .env_remove("GRAVECORD_CHANNEL")
-        .env_remove("GRAVECORD_BUILD_VERSION")
         .env("CARGO_BUILD_JOBS", "4")
         .args(["build", "--release", "-j", "4", "--target-dir", TARGET_DIR])
         .args(["-p", "gravecord"])
@@ -79,10 +93,10 @@ fn make_executable(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Lays out the archive's folder: `<dir>/gravecord`, `<dir>/app/assets`, the icon, the desktop entry, the script,
-/// and the install record (`install.manifest`, the Windows record's format: a `version` line, then a `file` line
-/// per file, the update manifest and its signature included — they are written right after staging).
-fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, version: &str) -> Result<()> {
+/// Lays out the archive's folder: `<dir>/gravecord`, `<dir>/app/assets`, the icon, the desktop entry, the licence and
+/// the script, and the install record (`install.manifest`, the Windows record's format: a `version` line, then a
+/// `file` line per file, the update manifest and its signature included — they are written right after staging).
+fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path, version: &str) -> Result<()> {
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
     }
@@ -91,7 +105,8 @@ fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, version: &str) -
     make_executable(&dir.join(NAME))?;
     package::mirror(assets, &dir.join("app").join("assets"))?;
     std::fs::copy(icon, dir.join("gravecord.png"))?;
-    std::fs::write(dir.join("gravecord.desktop"), desktop_entry(NAME, NAME))?;
+    std::fs::write(dir.join("gravecord.desktop"), desktop_entry())?;
+    std::fs::copy(license, dir.join("LICENSE"))?;
     std::fs::write(dir.join("install.sh"), INSTALL_SCRIPT)?;
     make_executable(&dir.join("install.sh"))?;
     let mut files: Vec<String> = Vec::new();
@@ -149,33 +164,260 @@ fn sign_update_manifest(
     Ok(())
 }
 
-/// The AppDir layout `appimagetool` reads: `AppRun`, the desktop entry and the icon at the top, the program under
-/// `usr/lib/gravecord` with its assets beside it.
-fn stage_appdir(dir: &Path, staged: &Path) -> Result<()> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+/// An Arch package version: pacman takes no `-`, so a nightly's `0.3.2-nightly.N` is `0.3.2.nightly.N`.
+fn pkgver(version: &str) -> String {
+    version.replace('-', ".")
+}
+
+/// The update information the AppImage carries: its GitHub release (the updater's repository and channel) and the
+/// `.zsync` beside it.
+fn update_information(repository: &str, nightly: bool) -> Result<String> {
+    let path = repository
+        .trim_end_matches('/')
+        .strip_prefix("https://github.com/")
+        .context("the update repository is not on GitHub")?;
+    let (owner, name) = path
+        .split_once('/')
+        .context("the update repository is not owner/name")?;
+    let tag = if nightly { "nightly" } else { "latest" };
+    Ok(format!(
+        "gh-releases-zsync|{owner}|{name}|{tag}|gravecord-*-x86_64.AppImage.zsync"
+    ))
+}
+
+/// The repository whose releases the app checks (`app/src/updater.rs`): `GRAVECORD_UPDATE_REPOSITORY`, else the
+/// workspace's.
+fn update_repository(repo: &Path) -> Result<String> {
+    if let Ok(named) = std::env::var("GRAVECORD_UPDATE_REPOSITORY")
+        && !named.is_empty()
+    {
+        return Ok(named);
     }
-    let lib = dir.join("usr/lib/gravecord");
-    std::fs::create_dir_all(&lib)?;
-    std::fs::copy(staged.join(NAME), lib.join(NAME))?;
-    make_executable(&lib.join(NAME))?;
-    package::mirror(&staged.join("app"), &lib.join("app"))?;
-    std::fs::copy(staged.join("gravecord.png"), dir.join("gravecord.png"))?;
-    std::fs::write(dir.join("gravecord.desktop"), desktop_entry(NAME, NAME))?;
-    std::fs::write(dir.join("AppRun"), APP_RUN)?;
-    make_executable(&dir.join("AppRun"))?;
-    Ok(())
+    std::fs::read_to_string(repo.join("Cargo.toml"))?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("repository = \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .map(str::to_owned)
+        .context("no repository in Cargo.toml")
+}
+
+/// The Arch package of the staged build, through the PKGBUILD's prebuilt mode, into `dist`.
+fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Result<Option<PathBuf>> {
+    let work = dist.join("arch");
+    std::fs::create_dir_all(&work)?;
+    std::fs::copy(repo.join("packaging/arch/PKGBUILD"), work.join("PKGBUILD"))?;
+    let staged = std::fs::canonicalize(staged)?;
+    let dist = std::fs::canonicalize(dist)?;
+    // Only repackaged: the build machine need not have the runtime dependencies (--nodeps).
+    match Command::new("makepkg")
+        .current_dir(&work)
+        .env("GRAVECORD_PREBUILT", &staged)
+        .env("GRAVECORD_PKGVER", pkgver(version))
+        .env("PKGDEST", &dist)
+        .env("BUILDDIR", work.join("build"))
+        .env_remove("SRCDEST")
+        .args(["--force", "--nodeps", "--noconfirm"])
+        .status()
+    {
+        Ok(status) if status.success() => {
+            let package = dist.join(format!(
+                "gravecord-{}-1-x86_64.pkg.tar.zst",
+                pkgver(version)
+            ));
+            println!("arch: {}", package.display());
+            Ok(Some(package))
+        }
+        Ok(_) => bail!("makepkg failed"),
+        Err(_) => {
+            println!(
+                "makepkg is not on PATH: run `GRAVECORD_PREBUILT={} GRAVECORD_PKGVER={} makepkg -d` in {}",
+                staged.display(),
+                pkgver(version),
+                work.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// The AppImage's update manifest, as the updater reads it (`updater::verify_appimage_manifest`): the format, version
+/// and channel of the Windows one, and the AppImage's name, size and SHA-256; with its Ed25519 signature, in hex.
+fn signed_manifest(
+    version: &str,
+    channel: &str,
+    name: &str,
+    image: &[u8],
+    key: &ed25519_dalek::SigningKey,
+) -> Vec<u8> {
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    let manifest = serde_json::json!({
+        "format": 1,
+        "version": version,
+        "channel": channel,
+        "package": {
+            "name": name,
+            "size": image.len(),
+            "sha256": package::hex(&Sha256::digest(image)),
+        },
+    })
+    .to_string();
+    let signature = key.sign(manifest.as_bytes());
+    serde_json::to_vec(&serde_json::json!({
+        "manifest": manifest,
+        "signature": package::hex(&signature.to_bytes()),
+    }))
+    .expect("a manifest is valid JSON")
+}
+
+/// The container the AppImage is made in: Anylinux's Arch image, whose libraries the AppImage bundles.
+const APPIMAGE_IMAGE: &str = "ghcr.io/pkgforge-dev/archlinux:latest";
+
+/// The self-updating AppImage of the staged build, made by `packaging/appimage` in the container, into `dist`.
+fn appimage(
+    repo: &Path,
+    dist: &Path,
+    staged: &Path,
+    version: &str,
+    nightly: bool,
+    key: &ed25519_dalek::SigningKey,
+) -> Result<Vec<PathBuf>> {
+    let name = format!("gravecord-{version}-x86_64.AppImage");
+    // quick-sharun takes the output folder's AppImage as the one it made: an older one there would be taken instead.
+    for entry in std::fs::read_dir(dist)?.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.starts_with("gravecord-")
+            && (file.ends_with("-x86_64.AppImage")
+                || file.ends_with("-x86_64.AppImage.zsync")
+                || file.ends_with("-x86_64.AppImage.manifest"))
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    let information = update_information(&update_repository(repo)?, nightly)?;
+    println!("appimage update information: {information}");
+    let scripts = std::fs::canonicalize(repo.join("packaging/appimage"))?;
+    let staged = std::fs::canonicalize(staged)?;
+    let out = std::fs::canonicalize(dist)?;
+    let mut settings = vec![
+        ("OUTNAME", name.clone()),
+        ("UPINFO", information),
+        ("VERSION", version.to_owned()),
+    ];
+    if nightly {
+        settings.push(("DEVEL_RELEASE", "1".to_owned()));
+    }
+    let engine = std::env::var("GRAVECORD_APPIMAGE_CONTAINER").ok();
+    let status = if engine.as_deref() == Some("none") {
+        let mut command = Command::new("sh");
+        command
+            .arg(scripts.join("make-appimage.sh"))
+            .current_dir(&out)
+            .env("STAGED", &staged)
+            .env("OUTPATH", &out)
+            .envs(settings.iter().map(|(key, value)| (*key, value)));
+        command.status()
+    } else {
+        let engine = match engine {
+            Some(engine) if !engine.is_empty() => engine,
+            _ => ["podman", "docker"]
+                .into_iter()
+                .find(|engine| {
+                    Command::new(engine)
+                        .arg("--version")
+                        .output()
+                        .is_ok_and(|output| output.status.success())
+                })
+                .context(
+                    "--appimage needs podman or docker (or GRAVECORD_APPIMAGE_CONTAINER=none)",
+                )?
+                .to_owned(),
+        };
+        let mount = |from: &Path, to: &str, mode: &str| format!("{}:{to}:{mode}", from.display());
+        let mut command = Command::new(&engine);
+        command
+            .args(["run", "--rm"])
+            .args(["-v", &mount(&scripts, "/scripts", "ro,z")])
+            .args(["-v", &mount(&staged, "/staged", "ro,z")])
+            .args(["-v", &mount(&out, "/out", "rw,z")])
+            .args(["-w", "/out", "-e", "STAGED=/staged", "-e", "OUTPATH=/out"]);
+        for (key, value) in &settings {
+            command.args(["-e", &format!("{key}={value}")]);
+        }
+        command.args([
+            APPIMAGE_IMAGE,
+            "sh",
+            "-c",
+            "sh /scripts/get-dependencies.sh && sh /scripts/make-appimage.sh",
+        ]);
+        command.status()
+    }
+    .context("could not run the AppImage scripts")?;
+    if !status.success() {
+        bail!("making the AppImage failed");
+    }
+    let image = std::fs::read(dist.join(&name)).context("the AppImage was not made")?;
+    let channel = if nightly { "nightly" } else { "stable" };
+    std::fs::write(
+        dist.join(format!("{name}.manifest")),
+        signed_manifest(version, channel, &name, &image, key),
+    )?;
+    println!("appimage: {}", dist.join(&name).display());
+    let mut made = vec![dist.join(&name), dist.join(format!("{name}.manifest"))];
+    let zsync = dist.join(format!("{name}.zsync"));
+    if zsync.is_file() {
+        made.push(zsync);
+    } else {
+        bail!("the AppImage has no {name}.zsync: the updater needs it");
+    }
+    Ok(made)
+}
+
+/// Writes `SHA256SUMS` in `dist` for `files` (all inside it), in the format `sha256sum -c` reads.
+fn write_checksums(dist: &Path, files: &[PathBuf]) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut text = String::new();
+    for file in files {
+        let name = file
+            .strip_prefix(dist)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let digest =
+            Sha256::digest(std::fs::read(file).with_context(|| format!("reading {name}"))?);
+        text.push_str(&format!("{}  {name}\n", package::hex(&digest)));
+    }
+    let path = dist.join("SHA256SUMS");
+    std::fs::write(&path, &text)?;
+    print!("{text}");
+    println!("checksums: {}", path.display());
+    Ok(path)
 }
 
 pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     let mut allow_dirty = false;
-    let mut appimage = false;
-    for arg in args {
+    let mut nightly = false;
+    let mut arch = false;
+    let mut make_appimage = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match *arg {
             "--allow-dirty" => allow_dirty = true,
-            "--appimage" => appimage = true,
+            "--arch" => arch = true,
+            "--appimage" => make_appimage = true,
+            "--release" => {
+                arch = true;
+                make_appimage = true;
+            }
+            "--channel" => match args.next() {
+                Some(&"nightly") => nightly = true,
+                other => bail!("unknown channel {other:?}: only nightly"),
+            },
             other => bail!(
-                "unknown argument {other}: cargo xtask package-linux [--allow-dirty] [--appimage]"
+                "unknown argument {other}: cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] \
+                 [--appimage] [--release]"
             ),
         }
     }
@@ -187,26 +429,57 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     if skip_build && !allow_dirty {
         bail!("GRAVECORD_PACKAGE_SKIP_BUILD needs --allow-dirty");
     }
-    let dirty = package::verdict(&source, allow_dirty)? || skip_build;
-    let version = package::app_version(repo)?;
-    // The release key, before the build: the app is compiled with the public half (`ensure_key_source`
-    // rewrites `app/src/release_key.rs` when the key is new — commit it with this build).
+    let mut dirty = package::verdict(&source, allow_dirty)? || skip_build;
+    // The release key, before the build: the tarball's update manifest is signed with it, and the app is
+    // compiled with the public half (`ensure_key_source` rewrites `app/src/release_key.rs` when the key is new —
+    // commit it with this build).
     let key = package::signing_key(&package::keys_dir()?)?;
-    package::ensure_key_source(repo, &key)?;
+    if package::ensure_key_source(repo, &key)? {
+        if !allow_dirty {
+            bail!(
+                "{} was written: commit it, then package again",
+                package::KEY_SOURCE
+            );
+        }
+        dirty = true;
+    }
+    if skip_build && nightly {
+        // A nightly's version is stamped into the binary when it is built: a reused one names another, and the
+        // AppImage it went into would offer itself as an update forever.
+        bail!(
+            "GRAVECORD_PACKAGE_SKIP_BUILD cannot make a nightly: its version is stamped at build time"
+        );
+    }
+    let base = package::app_version(repo)?;
+    let version = if nightly {
+        package::nightly_version(&base)?
+    } else {
+        base
+    };
     if !skip_build {
-        build(repo, &source.commit, dirty)?;
+        build(
+            repo,
+            nightly.then_some(version.as_str()),
+            &source.commit,
+            dirty,
+        )?;
     }
     let binary = repo.join(TARGET_DIR).join("release").join(NAME);
     let assets = repo.join("app/assets");
     let icon = repo.join("app/assets/branding/gravecord/app/gravecord_256.png");
-    let dist = package::dist_dir(repo).join("linux");
+    let license = repo.join("LICENSE");
+    let dist = if nightly {
+        package::dist_dir(repo).join("nightly").join("linux")
+    } else {
+        package::dist_dir(repo).join("linux")
+    };
     std::fs::create_dir_all(&dist)?;
     println!("version: {version}");
     println!("{}", package::commit_line(&source.commit, dirty));
 
     let folder = format!("gravecord-{version}-x86_64-linux");
     let staged = dist.join(&folder);
-    stage(&staged, &binary, &assets, &icon, &version)?;
+    stage(&staged, &binary, &assets, &icon, &license, &version)?;
     sign_update_manifest(&staged, &version, &key)?;
     let archive: PathBuf = dist.join(format!("{folder}.tar.gz"));
     let status = Command::new("tar")
@@ -225,25 +498,14 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
         std::fs::metadata(&archive)?.len() as f64 / 1048576.0,
         std::fs::metadata(&binary)?.len() as f64 / 1048576.0,
     );
-    if appimage {
-        let appdir = dist.join("gravecord.AppDir");
-        stage_appdir(&appdir, &staged)?;
-        println!("appdir: {}", appdir.display());
-        let image = dist.join(format!("gravecord-{version}-x86_64.AppImage"));
-        match Command::new("appimagetool")
-            .env("ARCH", "x86_64")
-            .arg(&appdir)
-            .arg(&image)
-            .status()
-        {
-            Ok(status) if status.success() => println!("appimage: {}", image.display()),
-            Ok(_) => bail!("appimagetool failed"),
-            Err(_) => println!(
-                "appimagetool is not on PATH: run `appimagetool {}`",
-                appdir.display()
-            ),
-        }
+    let mut files = vec![archive];
+    if arch {
+        files.extend(arch_package(repo, &dist, &staged, &version)?);
     }
+    if make_appimage {
+        files.extend(appimage(repo, &dist, &staged, &version, nightly, &key)?);
+    }
+    write_checksums(&dist, &files)?;
     Ok(())
 }
 
@@ -253,10 +515,11 @@ mod tests {
 
     #[test]
     fn the_desktop_entry_opens_discord_links() {
-        let entry = desktop_entry("gravecord", "gravecord");
+        let entry = desktop_entry();
         assert!(entry.starts_with("[Desktop Entry]\n"));
         assert!(entry.contains("\nExec=gravecord --url -- %u\n"));
         assert!(entry.contains("\nMimeType=x-scheme-handler/discord;\n"));
+        assert!(entry.contains("\nIcon=gravecord\n"));
         // The install script rewrites exactly these two lines.
         assert!(INSTALL_SCRIPT.contains("s|^Exec=gravecord|"));
         assert!(INSTALL_SCRIPT.contains("s|^Icon=gravecord|"));
@@ -272,12 +535,14 @@ mod tests {
         std::fs::write(input.join("bin"), b"elf").unwrap();
         std::fs::write(input.join("assets/icons/a.svg"), b"<svg/>").unwrap();
         std::fs::write(input.join("icon.png"), b"png").unwrap();
+        std::fs::write(input.join("LICENSE"), b"GPL").unwrap();
         let out = root.join("out");
         stage(
             &out,
             &input.join("bin"),
             &input.join("assets"),
             &input.join("icon.png"),
+            &input.join("LICENSE"),
             "9.9.9",
         )
         .unwrap();
@@ -286,20 +551,86 @@ mod tests {
         assert!(out.join("gravecord.png").is_file());
         assert!(out.join("gravecord.desktop").is_file());
         assert!(out.join("install.sh").is_file());
+        assert!(out.join("LICENSE").is_file());
         let record = std::fs::read_to_string(out.join("install.manifest")).unwrap();
         assert!(record.starts_with("version 9.9.9\n"));
         assert!(record.contains("file gravecord\n"));
         assert!(record.contains("file app/assets/icons/a.svg\n"));
         assert!(record.contains("file update.manifest.sig\n"));
-        let appdir = root.join("AppDir");
-        stage_appdir(&appdir, &out).unwrap();
-        assert!(appdir.join("AppRun").is_file());
-        assert!(appdir.join("usr/lib/gravecord/gravecord").is_file());
-        assert!(
-            appdir
-                .join("usr/lib/gravecord/app/assets/icons/a.svg")
-                .is_file()
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_appimage_manifest_is_signed_over_its_name_size_and_digest() {
+        use ed25519_dalek::Verifier;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let signed = signed_manifest(
+            "0.3.3",
+            "stable",
+            "gravecord-0.3.3-x86_64.AppImage",
+            b"elf",
+            &key,
+        );
+        let outer: serde_json::Value = serde_json::from_slice(&signed).unwrap();
+        let manifest = outer["manifest"].as_str().unwrap();
+        let signature: Vec<u8> = (0..64)
+            .map(|index| {
+                u8::from_str_radix(
+                    &outer["signature"].as_str().unwrap()[index * 2..index * 2 + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect();
+        let signature = ed25519_dalek::Signature::from_slice(&signature).unwrap();
+        key.verifying_key()
+            .verify(manifest.as_bytes(), &signature)
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        assert_eq!(manifest["version"], "0.3.3");
+        assert_eq!(
+            manifest["package"]["name"],
+            "gravecord-0.3.3-x86_64.AppImage"
+        );
+        assert_eq!(manifest["package"]["size"], 3);
+        assert_eq!(
+            manifest["package"]["sha256"],
+            package::hex(&<sha2::Sha256 as sha2::Digest>::digest(b"elf"))
+        );
+    }
+
+    #[test]
+    fn the_checksums_file_is_read_by_sha256sum() {
+        let root = std::env::temp_dir().join(format!("gravecord-sums-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.bin"), b"abc").unwrap();
+        std::fs::write(root.join("b.bin"), b"").unwrap();
+        let path = write_checksums(&root, &[root.join("a.bin"), root.join("b.bin")]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.bin\n\
+             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  b.bin\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_appimage_updates_from_the_updater_s_release_and_pacman_takes_the_version() {
+        assert_eq!(
+            update_information("https://github.com/LoreanXavier/gravecord", false).unwrap(),
+            "gh-releases-zsync|LoreanXavier|gravecord|latest|gravecord-*-x86_64.AppImage.zsync"
+        );
+        assert!(
+            update_information("https://github.com/a/b/", true)
+                .unwrap()
+                .contains("|a|b|nightly|")
+        );
+        assert!(update_information("https://example.com/a/b", false).is_err());
+        assert_eq!(pkgver("0.3.2"), "0.3.2");
+        assert_eq!(
+            pkgver("0.3.2-nightly.202612010930"),
+            "0.3.2.nightly.202612010930"
+        );
     }
 }

@@ -10,6 +10,7 @@ mod legacy_v0_3_0;
 mod package;
 mod package_linux;
 mod parity;
+mod parity_map;
 mod perf;
 mod plugins_off;
 mod replay;
@@ -39,6 +40,7 @@ fn main() -> Result<()> {
         ["gaps"] => gaps::run(&repo_root()),
         ["report"] => report::run(&repo_root()),
         ["parity", rest @ ..] => parity::run(&repo_root(), rest),
+        ["parity-map", rest @ ..] => parity_map::run(&repo_root(), rest),
         ["drift", rest @ ..] => drift::run(&repo_root(), rest),
         ["package", "--check"] => package::check(&repo_root()),
         ["package", rest @ ..] => package::run_args(&repo_root(), rest),

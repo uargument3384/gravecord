@@ -6,7 +6,8 @@
 //!
 //! Scenarios: `all` (default), `start`, `idle`, `typing`, `scroll`, `soak`, `states` (idle shown, minimised and in a
 //! simulated call, first openings, switches, twenty channel visits), `idle10` (ten minutes of idle) and `pickers` (the
-//! memory before the emoji and sticker pickers open, right after they close, and 45 and 90 s later). The report goes
+//! memory before the emoji and sticker pickers open, right after they close, and 45 and 90 s later) and `lean` (idle
+//! focused, unfocused, under off-screen gateway events and minimised, with threads and memory by holder). The report goes
 //! to `design/perf/<label>.md`.
 //! The real server is only selected, scrolled and read: no write is sent from a harness run.
 //!
@@ -101,13 +102,13 @@ fn parse(args: &[&str]) -> Result<Options> {
                 }
             }
             other => bail!(
-                "usage: cargo xtask perf [--release] [--runs N] [--laps N] [--scenario all|start|idle|typing|scroll|soak|stickers|hitch|anim|states|idle10|pickers] [--label L] [--no-build] [--no-wait] [--idle-secs N] [--timeout-min N] [--exe PATH] [--replay FOLDER [--ready-delay-ms N] [--no-latency]] [--record FOLDER], got {other}"
+                "usage: cargo xtask perf [--release] [--runs N] [--laps N] [--scenario all|start|idle|typing|scroll|soak|stickers|hitch|anim|states|idle10|pickers|lean|prof] [--label L] [--no-build] [--no-wait] [--idle-secs N] [--timeout-min N] [--exe PATH] [--replay FOLDER [--ready-delay-ms N] [--no-latency]] [--record FOLDER], got {other}"
             ),
         }
     }
     if ![
         "all", "start", "idle", "typing", "scroll", "soak", "stickers", "hitch", "anim", "states",
-        "idle10", "pickers",
+        "idle10", "pickers", "lean", "prof", "probe",
     ]
     .contains(&options.scenario.as_str())
     {
@@ -273,6 +274,128 @@ fn idle10_script() -> String {
         .to_owned()
 }
 
+/// The server `REAL_CHANNEL` belongs to; the `lean` scenario's events go there while the fixture's channel is open.
+const REAL_GUILD: &str = "1554855651514122281";
+/// The fixture's server and its text channel (`36 109` and the last of [`VISIT_CHANNELS`]).
+const FIXTURE_GUILD: &str = "1568692564637524109";
+const FIXTURE_CHANNEL: &str = "1568692565136375900";
+
+/// What a busy account receives while nothing it shows changes: presences of people not on screen, typing, reactions
+/// and voice states in a channel of another server. `count` events, one every `every_ms`, each with its own user.
+fn offscreen_events(count: usize, every_ms: u64) -> String {
+    let mut steps = String::new();
+    for index in 0..count {
+        let kind = match index % 8 {
+            0..=3 => 0,
+            4 | 5 => 1,
+            6 => 2,
+            _ => 3,
+        };
+        steps.push_str(&offscreen_event(kind, index));
+        steps.push_str(&format!("; wait {every_ms}; "));
+    }
+    steps
+}
+
+/// `count` events of one kind of [`offscreen_event`], one every `every_ms`.
+fn offscreen_events_of(kind: usize, count: usize, every_ms: u64) -> String {
+    (0..count)
+        .map(|index| format!("{}; wait {every_ms}; ", offscreen_event(kind, index)))
+        .collect()
+}
+
+/// One event a busy account receives about something not on screen: 0 a presence, 1 typing, 2 a reaction, 3 a voice
+/// state, each from user number `index`.
+fn offscreen_event(kind: usize, index: usize) -> String {
+    let user = 900_000_000_000_000_000u64 + index as u64;
+    match kind {
+        0 => format!(
+            r#"gw PRESENCE_UPDATE {{"user":{{"id":"{user}"}},"guild_id":"{REAL_GUILD}","status":"online","activities":[]}}"#
+        ),
+        1 => format!(
+            r#"gw TYPING_START {{"channel_id":"{REAL_CHANNEL}","guild_id":"{REAL_GUILD}","user_id":"{user}","timestamp":1764800000}}"#
+        ),
+        2 => format!(
+            r#"gw MESSAGE_REACTION_ADD {{"channel_id":"{REAL_CHANNEL}","guild_id":"{REAL_GUILD}","message_id":"1","user_id":"{user}","emoji":{{"id":null,"name":"A"}},"type":0}}"#
+        ),
+        _ => format!(
+            r#"gw VOICE_STATE_UPDATE {{"guild_id":"{REAL_GUILD}","channel_id":null,"user_id":"{user}","session_id":"s","deaf":false,"mute":false,"self_deaf":false,"self_mute":false,"self_video":false,"suppress":false}}"#
+        ),
+    }
+}
+
+/// A sampled window of `ms`: the process's numbers at its start and end, and the threads that used the CPU in it.
+fn window_of(label: &str, ms: u64) -> String {
+    format!(
+        "perf sample {label}0; perf threads begin; wait {ms}; perf sample {label}1; perf threads end; "
+    )
+}
+
+/// The `lean` scenario: the start's stages, then CPU, renders and threads idle with the window focused, unfocused,
+/// under a stream of gateway events that change nothing on screen, and minimised, with the memory by holder.
+fn lean_script(options: &Options) -> String {
+    let window = |label: &str| window_of(label, options.idle_secs * 1000);
+    let mut steps = String::from("perf start; perf sample start; wait 3000; perf timeline; ");
+    // By id: a larger (synthetic) account puts other servers before the fixture's in the rail.
+    steps.push_str(&format!(
+        "go guild {FIXTURE_GUILD} {FIXTURE_CHANNEL}; wait 3000; perf caches idle; perf heap; perf ws; "
+    ));
+    steps.push_str(&window("vis"));
+    steps.push_str("native deactivate; wait 2000; ");
+    steps.push_str(&window("unf"));
+    // The same number of harness steps without events, so the steps' own cost is told from the events'.
+    steps.push_str("perf sample ctl0; perf threads begin; ");
+    steps.push_str(&"wait 125; ".repeat(120));
+    steps.push_str("perf sample ctl1; perf threads end; ");
+    steps.push_str("perf sample evt0; perf threads begin; ");
+    steps.push_str(&offscreen_events(120, 125));
+    steps.push_str("perf sample evt1; perf threads end; ");
+    // What the events leave behind: typing notices run out ten seconds later.
+    steps.push_str(&window_of("tail", 11_000));
+    steps.push_str("window minimize; wait 3000; ");
+    steps.push_str(&window("min"));
+    steps.push_str(
+        "perf ws; perf caches min; window restore; wait 2500; native activate; wait 1000; ",
+    );
+    steps.push_str("perf sample end; perf caches end; perf heap");
+    steps
+}
+
+/// The `prof` scenario: where the UI thread spends its time idle with the window focused, unfocused and minimised,
+/// and what the thread woken most often does (`app/src/perf/prof.rs`).
+fn prof_script(options: &Options) -> String {
+    let ms = options.idle_secs * 1000;
+    let profile = |label: &str| {
+        format!(
+            "perf sample {label}0; perf prof begin; wait {ms}; perf prof end 30; perf sample {label}1; "
+        )
+    };
+    let mut steps = format!(
+        "perf start; perf sample start; wait 3000; go guild {FIXTURE_GUILD} {FIXTURE_CHANNEL}; wait 3000; "
+    );
+    steps.push_str(&profile("vis"));
+    steps.push_str("native deactivate; wait 2000; ");
+    steps.push_str(&profile("unf"));
+    // Which off-screen events redraw: presences, reactions and voice states, each kind on its own (typing last, as its
+    // notices run out ten seconds later), with the UI thread profiled under the presences.
+    steps.push_str("perf sample evp0; perf prof begin; ");
+    steps.push_str(&offscreen_events_of(0, 32, 125));
+    steps.push_str("perf prof end 30; perf sample evp1; wait 1000; ");
+    for (label, kind) in [("evr", 2), ("evv", 3), ("evt", 1)] {
+        steps.push_str(&format!("perf sample {label}0; "));
+        steps.push_str(&offscreen_events_of(kind, 32, 125));
+        steps.push_str(&format!("perf sample {label}1; wait 1000; "));
+    }
+    steps.push_str("perf sample tail0; wait 11000; perf sample tail1; ");
+    steps.push_str("window minimize; wait 3000; ");
+    steps.push_str(&profile("min"));
+    steps.push_str(&format!(
+        "perf prof begin waker; wait {ms}; perf prof end 15; "
+    ));
+    steps.push_str("window restore; wait 1500; perf sample end");
+    steps
+}
+
 /// The `pickers` scenario: private bytes at idle, right after the emoji picker and then the sticker picker were each
 /// opened once and closed, and 45 s (the decoded-picture cache's idle time) and 90 s after that.
 fn pickers_script() -> String {
@@ -287,6 +410,16 @@ fn pickers_script() -> String {
 fn script(options: &Options) -> String {
     if options.scenario == "pickers" {
         return pickers_script();
+    }
+    if options.scenario == "lean" {
+        return lean_script(options);
+    }
+    if options.scenario == "prof" {
+        return prof_script(options);
+    }
+    // `probe`: the steps of `GRAVECORD_PERF_STEPS`, for a one-off question.
+    if options.scenario == "probe" {
+        return std::env::var("GRAVECORD_PERF_STEPS").unwrap_or_default();
     }
     if options.scenario == "states" {
         return states_script(options);
@@ -907,5 +1040,21 @@ mod tests {
         let options = parse(&["--scenario", "typing"]).unwrap();
         assert!(script(&options).ends_with("perf sample end; perf caches end; perf heap"));
         assert!(parse(&["--scenario", "nope"]).is_err());
+    }
+
+    #[test]
+    fn the_lean_script_fits_on_a_command_line() {
+        let options = parse(&["--scenario", "lean"]).unwrap();
+        let lean = script(&options);
+        // CreateProcessW takes at most 32,767 characters, the executable and the other arguments included.
+        assert!(lean.len() < 30_000, "{} characters", lean.len());
+        assert!(lean.ends_with("perf sample end; perf caches end; perf heap"));
+        assert_eq!(lean.matches("gw PRESENCE_UPDATE").count(), 60);
+        let prof = script(&parse(&["--scenario", "prof"]).unwrap());
+        assert!(prof.len() < 30_000, "{} characters", prof.len());
+        assert_eq!(prof.matches("gw VOICE_STATE_UPDATE").count(), 32);
+        // A payload never holds the steps' separator: eight events are sixteen steps.
+        let events = offscreen_events(8, 125);
+        assert_eq!(events.matches(';').count(), 16);
     }
 }
