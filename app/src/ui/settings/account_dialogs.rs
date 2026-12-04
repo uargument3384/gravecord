@@ -1704,7 +1704,7 @@ impl Root {
                         .flex_col()
                         .gap(px(8.))
                         .child(text(
-                            &format!("To finish, we sent a verification email to: {}", form.new_email),
+                            &dc_intl::t!("Zvx0O3", email = form.new_email.as_str()),
                             false,
                         ))
                         .child(text(dc_intl::tr("Didn't get the email? Make sure to check your spam folder."), false))

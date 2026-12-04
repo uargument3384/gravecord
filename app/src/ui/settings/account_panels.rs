@@ -53,28 +53,8 @@ pub(in crate::ui) fn last_used(seconds_ago: i64) -> String {
     if minutes < 60. {
         return dc_intl::tr("less than an hour ago").to_owned();
     }
-    let hours = minutes / 60.;
-    let days = hours / 24.;
-    let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
-    if hours < 22. {
-        if hours < 1.5 {
-            "an hour ago".to_owned()
-        } else {
-            plural(hours.round() as i64, "hour")
-        }
-    } else if hours < 36. {
-        "a day ago".to_owned()
-    } else if days < 26. {
-        plural(days.round() as i64, "day")
-    } else if days < 45. {
-        "a month ago".to_owned()
-    } else if days < 320. {
-        plural((days / 30.4).round() as i64, "month")
-    } else if days < 548. {
-        "a year ago".to_owned()
-    } else {
-        plural((days / 365.).round() as i64, "year")
-    }
+    // moment's `fromNow` of the sign-in time: a negative duration with its suffix ("3 days ago").
+    dc_intl::humanize(-seconds_ago.saturating_mul(1000), true)
 }
 
 /// One device as `NK` describes it: the OS as the label, the platform after a bullet, the place and the age under.
@@ -272,7 +252,7 @@ impl Root {
                                             .text_size(px(10.))
                                             .font_weight(FontWeight(700.))
                                             .text_color(color("--white"))
-                                            .child("NEW"),
+                                            .child(dc_intl::tr("NEW")),
                                     )
                                 }),
                         )
@@ -428,7 +408,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-muted"))
-                                    .child(format!("Last used {ago}"))
+                                    .child(dc_intl::t!("7JgxF5", lastUsed = ago))
                             }))
                             .into_any_element()
                     })
@@ -806,7 +786,9 @@ impl Root {
             // `F8FvUy` is the text when the answer has none.
             let message = answer["message"]
                 .as_str()
-                .unwrap_or("Uh oh, something went wrong. Please try again later.")
+                .unwrap_or(dc_intl::tr(
+                    "Uh oh, something went wrong. Please try again later.",
+                ))
                 .to_owned();
             self.settings_extra.dialog = Some(super::actions::Dialog::Alert {
                 title: dc_intl::tr("Multi-Factor Authentication").to_owned(),

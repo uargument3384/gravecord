@@ -17,6 +17,7 @@
 //! not measured).
 
 use super::Root;
+use super::client_theme::solid;
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::{color, editor_style, icon, modal};
@@ -798,7 +799,7 @@ impl Root {
                         .w_full()
                         .p(px(10.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-lower"))
+                        .bg(solid("--background-base-lower"))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .text_size(px(13.))
@@ -840,7 +841,7 @@ impl Root {
                         .emoji_name
                         .as_deref()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("Emoji");
+                        .unwrap_or(dc_intl::tr("Emoji"));
                     pills = pills.child(
                         div()
                             .px(px(8.))

@@ -116,6 +116,11 @@ impl Root {
         }
     }
 
+    /// `StreamerModeStore.enableContentProtection`: Streamer Mode and its Hide Discord Window from Screen Capture.
+    pub(in crate::ui) fn streamer_content_protection(&self) -> bool {
+        self.streamer_option("streamer_mode_hide_discord_window_from_screen_capture")
+    }
+
     pub(in crate::ui) fn streamer_hides_invites(&self) -> bool {
         self.streamer_option("streamer_mode_hide_invite_links")
     }
@@ -141,8 +146,7 @@ impl Root {
     /// `setContentProtection(enableContentProtection)`: the window is left out of screen captures (`WDA_EXCLUDEFROMCAPTURE`
     /// on Windows) while Streamer Mode and the option are on. A harness run never changes the real window.
     pub(in crate::ui) fn streamer_apply(&mut self, window: &gpui::Window) {
-        let wanted = !crate::storage::is_capture_run()
-            && self.streamer_option("streamer_mode_hide_discord_window_from_screen_capture");
+        let wanted = !crate::storage::is_capture_run() && self.streamer_content_protection();
         if wanted == self.settings_extra.content_protected {
             return;
         }

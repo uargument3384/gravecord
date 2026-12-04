@@ -148,19 +148,7 @@ pub(super) fn friends_set(flags: u64, which: Friends, on: bool) -> u64 {
 
 /// The member count line of a server row (`cI3aQA`).
 pub(super) fn members_line(count: u64) -> String {
-    let digits = count.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    if count == 1 {
-        format!("{grouped} member")
-    } else {
-        format!("{grouped} members")
-    }
+    dc_intl::t!("cI3aQA", count = count)
 }
 
 /// The order of the Activity Privacy server list (`Sq`, `SZ`).
@@ -401,17 +389,18 @@ impl Root {
         if count == 0 {
             return None;
         }
-        let (number, rest) = if count == 1 {
-            (
-                "1 server".to_owned(),
-                " has custom DM permissions. Select it to see or change them.",
-            )
-        } else {
-            (
-                format!("{count} servers"),
-                " have custom DM permissions. Select one to see or change them.",
-            )
-        };
+        // `uyBKps`: the count in its `countHook` (drawn in `--text-default`), the rest of the sentence after it.
+        let runs = dc_intl::format_runs("uyBKps", &[("count", dc_intl::Arg::from(count))]);
+        let number: String = runs
+            .iter()
+            .filter(|(_, tag)| tag.as_deref() == Some("countHook"))
+            .map(|(text, _)| text.as_str())
+            .collect();
+        let rest: String = runs
+            .iter()
+            .filter(|(_, tag)| tag.as_deref() != Some("countHook"))
+            .map(|(text, _)| text.as_str())
+            .collect();
         Some(
             div()
                 .mt(px(8.))

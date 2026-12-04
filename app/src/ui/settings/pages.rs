@@ -2424,16 +2424,10 @@ const ACCESSIBILITY: &[Node] = &[
     },
 ];
 
-const SYSTEM: &[Node] = &[
-    Node::Category {
-        key: "system_general_category",
-        title: Some("General"),
-        group: None,
-        legend: None,
-        split: false,
-        gap: 8.0,
-        description: &[],
-        children: &[
+/// The System page's General rows, with the platform's own after the official ones.
+macro_rules! system_general {
+    ($($extra:expr),*) => {
+        &[
             Node::Switch {
                 key: "os_open_on_startup",
                 label: "Automatically open Discord when your computer starts up",
@@ -2468,7 +2462,50 @@ const SYSTEM: &[Node] = &[
                 )],
                 on: true,
             },
-        ],
+            $($extra),*
+        ]
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
+const SYSTEM_GENERAL: &[Node] = system_general!();
+
+/// Not in the pinned client: Linux's window rows, remembering the window (`window_state.rs`) and the desktop's own
+/// title bar instead of gravecord's (`window_frame.rs`).
+#[cfg(target_os = "linux")]
+const SYSTEM_GENERAL: &[Node] = system_general!(
+    Node::Switch {
+        key: "linux_remember_window",
+        label: "Remember the window's size and position",
+        badge: false,
+        description: &[(
+            "Opens gravecord where you closed it. On Wayland your desktop chooses where windows go, so only the size and whether it was maximized come back.",
+            false,
+        )],
+        on: true,
+    },
+    Node::Switch {
+        key: "linux_system_title_bar",
+        label: "Use your desktop's title bar",
+        badge: false,
+        description: &[(
+            "Shows your desktop's title bar and window buttons above gravecord instead of its own.",
+            false,
+        )],
+        on: false,
+    }
+);
+
+const SYSTEM: &[Node] = &[
+    Node::Category {
+        key: "system_general_category",
+        title: Some("General"),
+        group: None,
+        legend: None,
+        split: false,
+        gap: 8.0,
+        description: &[],
+        children: SYSTEM_GENERAL,
     },
     Node::Divider,
     Node::Category {

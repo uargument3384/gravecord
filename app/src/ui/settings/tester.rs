@@ -145,6 +145,10 @@ pub(crate) fn status_text(state: &State, status: &updater::Status) -> (String, S
             (format!("Downloading version {version}"), format!("Checked and verified before it can be installed.{progress}"))
         }
         State::NotAvailable if status.checking => ("Checking for updates".to_owned(), String::new()),
+        State::NotAvailable if status.not_installed && cfg!(target_os = "linux") => (
+            "Updates need the AppImage".to_owned(),
+            "This copy was not started from the AppImage, so it is updated by the package or archive it came from.".to_owned(),
+        ),
         State::NotAvailable if status.not_installed => (
             "Updates need the installed app".to_owned(),
             "This copy was not started from an install (gravecord-setup.exe), so it cannot replace itself.".to_owned(),
@@ -263,8 +267,13 @@ impl Root {
                     .into_any_element()
             };
         let feed = format!(
-            "Updates come from the releases of {}, and only a setup signed with the release key is installed.",
-            updater::repository().trim_start_matches("https://")
+            "Updates come from the releases of {}, and only {} signed with the release key is installed.",
+            updater::repository().trim_start_matches("https://"),
+            if cfg!(target_os = "linux") {
+                "an AppImage"
+            } else {
+                "a setup"
+            }
         );
         vec![
             heading("Updates"),

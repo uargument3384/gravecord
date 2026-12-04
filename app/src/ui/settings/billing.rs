@@ -5,6 +5,7 @@
 //! A saved source, a running subscription or a past payment needs the field layout of its API record, which is not in
 //! the recorded traffic; those lists draw nothing until it is.
 
+use super::client_theme::solid;
 use super::{ButtonKind, Root, button, color};
 use crate::ui::{icon, modal};
 use dc_state::premium::{self, PremiumType, Subscription, status};
@@ -219,7 +220,7 @@ fn empty_row(id: &'static str, text: &'static str) -> AnyElement {
         .w_full()
         .h(px(62.))
         .rounded(px(8.))
-        .bg(color("--background-surface-high"))
+        .bg(solid("--background-surface-high"))
         .px(px(20.))
         .flex()
         .items_center()
@@ -300,7 +301,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .px(px(16.))
                 .py(px(12.))
                 .flex()
@@ -504,7 +505,7 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(500.))
-                    .child("Pause")
+                    .child(dc_intl::tr("Pause"))
             }))
             .children((!canceled).then(|| {
                 // `el`: Cancel opens the cancellation flow for an active, past due or pause-pending subscription.
@@ -1080,7 +1081,7 @@ impl Root {
             .min_h(px(96.))
             .p(px(4.))
             .rounded(px(8.))
-            .bg(color("--background-base-low"))
+            .bg(solid("--background-base-low"))
             .flex()
             .flex_col()
             .child(
@@ -1229,7 +1230,7 @@ impl Root {
                                                 .text_color(color(
                                                     "--control-critical-secondary-text-default",
                                                 ))
-                                                .child("Delete")
+                                                .child(dc_intl::tr("Delete"))
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
                                                         let mut modal = crate::ui::billing_address::BillingAddressModal::edit_payment_source(
@@ -1354,11 +1355,11 @@ impl Root {
                     let currency = payment["currency"].as_str().unwrap_or("usd");
                     let price = dc_state::premium::format_currency(amount, 2, currency);
                     let status_badge = match payment["status"].as_u64() {
-                        Some(1) => Some(("Completed", "--text-feedback-positive")),
-                        Some(2) => Some(("Failed", "--text-feedback-critical")),
-                        Some(3) => Some(("Refunded", "--text-muted")),
-                        Some(4) => Some(("Pending", "--text-feedback-warning")),
-                        Some(5) => Some(("Partially Refunded", "--text-muted")),
+                        Some(1) => Some((dc_intl::tr("Completed"), "--text-feedback-positive")),
+                        Some(2) => Some((dc_intl::tr("Failed"), "--text-feedback-critical")),
+                        Some(3) => Some((dc_intl::tr("Refunded"), "--text-muted")),
+                        Some(4) => Some((dc_intl::tr("Pending"), "--text-feedback-warning")),
+                        Some(5) => Some((dc_intl::tr("Partially Refunded"), "--text-muted")),
                         _ => None,
                     };
                     let country = payment["payment_source"]["billing_address"]["country"]

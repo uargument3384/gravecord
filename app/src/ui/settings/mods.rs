@@ -3,6 +3,7 @@
 //! (headings, rows, switches, radio dots, buttons, tokens) so they read as part of it. The plugins are in
 //! `crate::plugins`.
 
+use super::client_theme::solid;
 use super::{ButtonKind, button, color, divider, mask_icon, render};
 use crate::plugins::{self, Def, Kind, ListField, ListFieldKind, Origin, PluginTag, Report};
 use crate::ui::{Root, motion, scrollbar};
@@ -469,7 +470,10 @@ impl Root {
         let master = render::plain_switch(
             "mods-master".into(),
             state.master,
-            |_, on| plugins::update(|state| state.master = on),
+            |this, on| {
+                plugins::update(|state| state.master = on);
+                this.refresh_notification_badge();
+            },
             cx,
         )
         .into_any_element();
@@ -1264,7 +1268,12 @@ impl Root {
         let toggle = render::plain_switch(
             SharedString::from(format!("plugin-switch-{id}")),
             enabled,
-            move |_, on| plugins::update(|state| state.set_enabled(id, on)),
+            move |this, on| {
+                plugins::update(|state| state.set_enabled(id, on));
+                if matches!(id, "NoPendingCount" | "NoSystemBadge") {
+                    this.refresh_notification_badge();
+                }
+            },
             cx,
         )
         .into_any_element();
@@ -1365,7 +1374,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .flex()
             .flex_col()
             .gap(px(16.))
@@ -1411,10 +1420,13 @@ impl Root {
                 render::plain_switch(
                     SharedString::from(format!("plugin-setting-{id}-{key}")),
                     value.as_bool().unwrap_or(false),
-                    move |_, on| {
+                    move |this, on| {
                         plugins::update(|state| {
                             state.set_value(id, key, &serde_json::Value::Bool(on));
-                        })
+                        });
+                        if id == "NoPendingCount" {
+                            this.refresh_notification_badge();
+                        }
                     },
                     cx,
                 ),
@@ -1644,7 +1656,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-base-low"))
+                .bg(solid("--background-base-low"))
                 .flex()
                 .flex_col()
                 .gap(px(8.))

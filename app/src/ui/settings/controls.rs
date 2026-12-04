@@ -313,8 +313,10 @@ impl Root {
     }
 }
 
-/// Whether Windows is set to its light app theme (`AppsUseLightTheme`), read from the registry every few seconds by
-/// a thread that starts with the first call. `GRAVECORD_DEVICE_THEME=light|dark` stands in for it in a harness run.
+/// Whether the system is set to its light theme: on Windows the `AppsUseLightTheme` registry value, on Linux the
+/// desktop's `color-scheme` from the Settings portal (GNOME, KDE and others; none for "no preference"), read every few
+/// seconds by a thread that starts with the first call. `GRAVECORD_DEVICE_THEME=light|dark` stands in for it in a
+/// harness run.
 pub(super) fn device_light() -> Option<bool> {
     use std::sync::atomic::{AtomicU8, Ordering};
     static STATE: AtomicU8 = AtomicU8::new(2);
@@ -333,11 +335,57 @@ pub(super) fn device_light() -> Option<bool> {
             }
         });
     });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                // 2 is no answer, which also covers "no preference".
+                STATE.store(read_color_scheme().map_or(2, u8::from), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        });
+    });
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = &STARTED;
     match STATE.load(Ordering::Relaxed) {
         0 => Some(false),
         1 => Some(true),
+        _ => None,
+    }
+}
+
+/// The Settings portal's `org.freedesktop.appearance` `color-scheme`: 1 prefers dark, 2 prefers light, 0 neither.
+#[cfg(target_os = "linux")]
+fn read_color_scheme() -> Option<bool> {
+    use std::sync::OnceLock;
+    static BUS: OnceLock<Option<zbus::blocking::Connection>> = OnceLock::new();
+    let bus = BUS
+        .get_or_init(|| {
+            zbus::blocking::connection::Builder::session()
+                .ok()?
+                .method_timeout(std::time::Duration::from_secs(2))
+                .build()
+                .ok()
+        })
+        .as_ref()?;
+    let reply = bus
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "ReadOne",
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .ok()?;
+    let value: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    scheme_light(u32::try_from(value).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn scheme_light(scheme: u32) -> Option<bool> {
+    match scheme {
+        1 => Some(false),
+        2 => Some(true),
         _ => None,
     }
 }
@@ -369,6 +417,15 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_portal_scheme_reads_as_light_dark_or_no_preference() {
+        assert_eq!(super::scheme_light(1), Some(false));
+        assert_eq!(super::scheme_light(2), Some(true));
+        assert_eq!(super::scheme_light(0), None);
+        assert_eq!(super::scheme_light(7), None);
+    }
+
     use super::*;
 
     #[test]

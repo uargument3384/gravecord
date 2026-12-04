@@ -6,6 +6,7 @@
 //! captured traffic.
 
 use super::Root;
+use super::client_theme::solid;
 use crate::net::Request;
 use crate::ui::gift_ready::{GiftInterval, GiftReadyModal};
 use crate::ui::nitro::art_key;
@@ -131,7 +132,7 @@ impl Root {
                 .w(px(696.))
                 .h(px(88.))
                 .rounded_b(px(8.))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .child(
                     at(540., 24.)
                         .id("gift-badge-send")
@@ -164,10 +165,10 @@ impl Root {
                 return prod.name;
             }
             match sku_id {
-                "978380684370378762" => "Nitro Basic".to_owned(),
-                "521846918637420545" => "Nitro Classic".to_owned(),
-                "521847234246082599" => "Nitro".to_owned(),
-                "590663762298667008" => "Server Boost".to_owned(),
+                "978380684370378762" => dc_intl::tr("Nitro Basic").to_owned(),
+                "521846918637420545" => dc_intl::tr("Nitro Classic").to_owned(),
+                "521847234246082599" => dc_intl::tr("Nitro").to_owned(),
+                "590663762298667008" => dc_intl::tr("Server Boost").to_owned(),
                 _ => "Discord Gift".to_owned(),
             }
         };
@@ -277,7 +278,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -380,7 +381,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -549,7 +550,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -785,7 +786,7 @@ impl Root {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -802,7 +803,11 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child(if copied { dc_intl::tr("Copied") } else { dc_intl::tr("Copy") })
+                                    .child(if copied {
+                                        dc_intl::tr("Copied")
+                                    } else {
+                                        dc_intl::tr("Copy")
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             code_copy.clone(),

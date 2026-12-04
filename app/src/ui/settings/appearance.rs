@@ -2,6 +2,7 @@
 //! (`container_yH_g_W`) and the color themes panel (`colorThemesBackground_A7cGXu`). Measured in
 //! `design/dom/settings/appearance-darker-cozy.json`.
 
+use super::client_theme::solid;
 use super::model::{Layer, Swatch};
 use super::swatches::SWATCHES;
 use super::{Root, button, color, mask_icon};
@@ -214,7 +215,7 @@ impl Root {
                 } else {
                     "--border-subtle"
                 }))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -232,7 +233,11 @@ impl Root {
             .text_size(px(16.)).line_height(px(20.)).text_color(color("--text-strong"))
             .child(div().font_weight(FontWeight(600.)).child("Icon Set"))
             .child(div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-subtle"))
-                .child("Choose Gravecord or original icons. Windows shortcuts keep the Gravecord icon."))
+                .child(if cfg!(windows) {
+                    "Choose Gravecord or original icons. Windows shortcuts keep the Gravecord icon."
+                } else {
+                    "Choose Gravecord or original icons. The app menu entry keeps the Gravecord icon."
+                }))
             .child(div().flex().gap(px(12.)).children(options)).into_any_element()
     }
 
@@ -406,7 +411,7 @@ impl Root {
                     .px(px(25.))
                     .py(px(16.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .gap(px(16.))
@@ -738,7 +743,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-normal"))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                     })
                     .flex()
                     .flex_col()

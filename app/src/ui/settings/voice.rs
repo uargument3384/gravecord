@@ -5,6 +5,7 @@
 
 pub(super) mod extra;
 
+use super::client_theme::solid;
 use super::model::{Choice, Node, Runs};
 use super::{Page, Root, color, mask_icon};
 use crate::storage;
@@ -412,22 +413,27 @@ pub(super) fn delay_bubble(ms: f32) -> String {
 /// `MWryo6`, `a00b5G` say, or with "and more" (`O8vNbS`, `acXG/W`, `5+ldWc`) when more follow.
 pub(super) fn collapsed_subtitle(titles: &[&str], limit: usize) -> String {
     let shown = limit.min(3).min(titles.len());
-    let first = &titles[..shown];
-    if titles.len() <= shown {
-        match first {
-            [a] => (*a).to_owned(),
-            [a, b] => format!("{a} and {b}"),
-            [a, b, c] => format!("{a}, {b}, and {c}"),
-            _ => String::new(),
-        }
-    } else {
-        match first {
-            [a] => format!("{a} and more"),
-            [a, b] => format!("{a}, {b}, and more"),
-            [a, b, c] => format!("{a}, {b}, {c}, and more"),
-            _ => String::new(),
-        }
-    }
+    let more = titles.len() > shown;
+    let key = match (shown, more) {
+        (1, false) => "3H9tCW",
+        (2, false) => "MWryo6",
+        (3, false) => "a00b5G",
+        (1, true) => "O8vNbS",
+        (2, true) => "acXG/W",
+        (3, true) => "5+ldWc",
+        _ => return String::new(),
+    };
+    // The hooks receive the titles; the words between them come from the locale.
+    let hooks = ["settingOneHook", "settingTwoHook", "settingThreeHook"];
+    let values: Vec<(&str, dc_intl::Arg)> = hooks
+        .iter()
+        .zip(&titles[..shown])
+        .map(|(hook, title)| (*hook, dc_intl::Arg::from(*title)))
+        .collect();
+    dc_intl::format_runs(key, &values)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
 }
 
 /// The title a node shows (`useTitle`), for the accordion's collapsed subtitle.
@@ -1603,7 +1609,8 @@ impl Root {
                 }
                 None => {
                     let updates = self.updates.clone();
-                    match dc_hotkey::start(shortcut, move |held| {
+                    let label = dc_intl::tr("Push to Talk");
+                    match dc_hotkey::start_named("push-to-talk", label, shortcut, move |held| {
                         set_push_to_talk_held(held);
                         let _ = updates.send(crate::net::Update::PushToTalk(held));
                     }) {
@@ -1822,7 +1829,18 @@ impl Root {
             .py(px(8.))
             .flex()
             .flex_col()
-            .child(super::render::label_block(label, badge, description).mb(px(8.)))
+            .child(
+                super::render::label_block(
+                    label,
+                    badge,
+                    if key == super::controls::ZOOM {
+                        super::render::zoom_description()
+                    } else {
+                        description
+                    },
+                )
+                .mb(px(8.)),
+            )
             .child(
                 div()
                     .relative()
@@ -2273,9 +2291,10 @@ impl Root {
                 "voice_select_headphones",
             ),
         };
-        // "default" first (named "Windows Default", the default device's name under it), then each device.
+        // "default" first ("Windows Default", or "Default" off Windows, the default device's name under it), then each
+        // device.
         let mut options: Vec<(String, Option<String>, Option<String>)> = vec![(
-            dc_intl::tr("Windows Default").to_owned(),
+            audio_menu::default_device_label(),
             default
                 .as_ref()
                 .map(|name| audio_menu::split_device(name).0),
@@ -2648,7 +2667,7 @@ impl Root {
     }
 
     fn notch_image(&self, width: u32, height: u32) -> Arc<Image> {
-        let fill = hex(color("--background-base-low"));
+        let fill = hex(solid("--background-base-low"));
         let key = format!("voice-notches:{width}:{height}:{fill}");
         if let Some(found) = self.generated_images.borrow().get(&key) {
             return found.clone();

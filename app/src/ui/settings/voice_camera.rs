@@ -13,6 +13,7 @@ mod background;
 
 pub(in crate::ui) use background::BackgroundPage;
 
+use super::client_theme::solid;
 use super::{ButtonKind, Root, button, color, mask_icon};
 use crate::ui::video_tiles::render_image;
 use dc_media::Picture;
@@ -212,7 +213,7 @@ impl Root {
                     .h(px(220.))
                     .rounded(px(4.))
                     .overflow_hidden()
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .children(image.map(|image| {
                         gpui::img(image)
                             .size_full()
@@ -472,7 +473,7 @@ impl Root {
             .h(px(242.))
             .rounded(px(4.))
             .overflow_hidden()
-            .bg(color("--background-base-low"))
+            .bg(solid("--background-base-low"))
             .children(image.map(|image| {
                 gpui::img(image)
                     .size_full()

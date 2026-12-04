@@ -4,6 +4,7 @@
 //! Sizes and colours are from `design/dom/settings/account-standing-nested-darker-cozy.json` and the
 //! `family-center-*` dumps beside it; the standing comes from `GET /safety-hub/@me` (module 308645 `Yn`).
 
+use super::client_theme::solid;
 use super::{ButtonKind, Choice, button, color, mask_icon, render};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -546,14 +547,14 @@ impl Root {
             let marker = if active {
                 mask_icon(standing.track_icon(), 28., standing.track_color())
                     .rounded_full()
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .into_any_element()
             } else {
                 div()
                     .flex_none()
                     .size(px(28.))
                     .rounded_full()
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -666,7 +667,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
     }
 
     fn family_activity(&self, cx: &mut Context<Self>) -> AnyElement {

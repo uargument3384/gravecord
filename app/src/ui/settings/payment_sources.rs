@@ -11,6 +11,7 @@
 //! The Billing page lists them as module 158935 `o9` does: a divider over each row but the first, the row
 //! (`paymentSourceRow_d3LvfJ`: centred, the ends apart, 16px above and below) with the source and an Edit button.
 
+use super::client_theme::solid;
 use crate::ui::{Root, color};
 use gpui::{AnyElement, FontWeight, IntoElement, div, img, prelude::*, px};
 use serde_json::Value;
@@ -500,7 +501,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.3),
                 offset: gpui::point(px(0.), px(12.)),
@@ -679,7 +680,7 @@ impl Root {
                                             .rounded(px(8.))
                                             .border_1()
                                             .border_color(color("--border-subtle"))
-                                            .bg(color("--background-base-lower"))
+                                            .bg(solid("--background-base-lower"))
                                             .shadow(vec![crate::ui::shadow_high()])
                                             .flex()
                                             .flex_col()
@@ -811,7 +812,7 @@ impl Root {
                                 } else {
                                     color("--border-subtle")
                                 })
-                                .bg(color("--background-base-lower"))
+                                .bg(solid("--background-base-lower"))
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(if is_error {
@@ -1254,7 +1255,7 @@ impl crate::ui::Root {
             .id("payment-auth-dialog")
             .w(px(440.))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .border_1()
             .border_color(color("--border-subtle"))
             .overflow_hidden()
@@ -1333,7 +1334,7 @@ impl crate::ui::Root {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .child(actions),
             );
 
@@ -1438,7 +1439,7 @@ impl crate::ui::Root {
                             } else {
                                 "--border-subtle"
                             }))
-                            .bg(color(if active {
+                            .bg(solid(if active {
                                 "--background-mod-strong"
                             } else {
                                 "--background-base-lower"
@@ -1671,7 +1672,7 @@ impl crate::ui::Root {
             AddPaymentStep::Address | AddPaymentStep::AwaitingAuth => div()
                 .p(px(12.))
                 .rounded(px(8.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .border_1()
                 .border_color(color("--border-subtle"))
                 .text_size(px(13.))
@@ -1694,7 +1695,7 @@ impl crate::ui::Root {
             .id("add-payment-method-dialog")
             .w(px(460.))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .border_1()
             .border_color(color("--border-subtle"))
             .overflow_hidden()
@@ -1741,7 +1742,7 @@ impl crate::ui::Root {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .flex()
                     .items_center()
                     .justify_between()

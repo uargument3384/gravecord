@@ -1,13 +1,19 @@
-//! The Nitro page of user settings (`nitro_setting`): the hero card, the two plan cards, the favourite perks and the
-//! comparison table, with the real plans and prices. Geometry and copy are from
-//! `design/dom/settings/nitro-darker-cozy.json` (positions relative to the page's top, 154 in the capture).
+//! The Nitro page of user settings (`nitro_setting`, `aH` of module 886268 without the brand refresh): the hero card,
+//! the two plan cards (module 543213 `qu`), the favourite perks and the comparison table (module 403227), with the real
+//! plans and prices. The page is laid out in flow by the official rules (`container_yZ_lS-` and the classes of each
+//! part), so a longer translation grows its box instead of running into the next one; the English layout lands on the
+//! bounds of `design/dom/settings/nitro-darker-cozy.json`.
 //!
-//! Not drawn: the perk illustrations, the plan card mascots and the hero sparkles (artwork of the official page).
-//! A subscriber's page (module 886268 `aH`) opens on a card pointing at Subscriptions, and its subscribe buttons read
-//! and act by the subscription (module 572079): Current Plan, Upgrade, or disabled. That state is built from the
-//! modules; no capture of a subscriber exists.
+//! Not drawn: the plan card mascots, the hero sparkles and the table's plan logos (artwork of the official page).
+//! A subscriber's page (module 886268 `aR`) opens on a card pointing at Subscriptions, and its subscribe buttons read
+//! and act by the subscription (module 572079): Current Plan, Upgrade, or disabled.
+//!
+//! Prices are `Intl.NumberFormat` currency strings in the official client (module 580630 `$g`); here they are written
+//! as en-US writes them whatever the locale, since the locale's currency patterns are not in the compiled ICU data.
 
 use super::Root;
+use super::client_theme::solid;
+use crate::parity::Parity;
 use crate::ui::nitro::{oklab, rgb};
 use crate::ui::{color, icon, tooltip};
 use dc_state::premium::{PremiumType, SubscribeCta, Subscription, sku};
@@ -16,40 +22,8 @@ use gpui::{
     prelude::*, px, rgba,
 };
 
-/// A cell of the comparison table.
-enum Cell {
-    Included,
-    No,
-    Text(&'static str),
-}
-use Cell::{Included, No, Text};
-
-const ROWS: [(&str, Cell, Cell); 20] = [
-    (
-        "Custom emoji anywhere and make them animated",
-        Included,
-        Included,
-    ),
-    ("Custom stickers anywhere", Included, Included),
-    ("Custom App Icons", Included, Included),
-    ("Super Reactions", Included, Included),
-    ("Larger File Uploads", Text("50 MB"), Text("1 GB")),
-    ("HD streaming", No, Text("Up to 4K and 60fps")),
-    ("2 Boosts + 30% off extra Boosts", No, Included),
-    ("Animated avatar, banner, and profile theme", No, Included),
-    ("Display Name Styles", No, Included),
-    ("Custom per-server profiles", No, Included),
-    ("Shop member pricing, and exclusive items", No, Included),
-    ("Colors for your Discord theme", No, Included),
-    ("Nitro badge on your profile", Included, Included),
-    ("Custom video backgrounds", Included, Included),
-    ("Custom sounds anywhere", No, Included),
-    ("Custom entrance sounds", No, Included),
-    ("Join up to 200 servers", No, Included),
-    ("Longer messages up to 4000 characters", No, Included),
-    ("3 Nitro friend passes", No, Included),
-    ("Keep Quest avatar decorations rewards longer", No, Included),
-];
+/// The sidebar label of the Subscriptions page, as the settings navigation matches it.
+const SUBSCRIPTIONS_PAGE: &str = "Subscriptions";
 
 /// Nitro Perk Card eligibility state (module 51965: `rJbFM3`, `2S/5mX`, `GcPSts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,75 +46,9 @@ impl PerkEligibility {
     }
 }
 
-/// The perk cards: title, text, and the card's top and height.
-const PERKS: [(&str, &str, f32, f32, f32); 9] = [
-    (
-        "More Emoji Power",
-        "Hype, roast, and meme with custom emoji anywhere.",
-        0.,
-        897.,
-        266.,
-    ),
-    (
-        "HD Video",
-        "Better video resolutions for all your streams. Stream apps and games in sweet, sweet HD.",
-        1.,
-        897.,
-        266.,
-    ),
-    (
-        "1GB Uploads",
-        "Upload what you want with increased 1GB upload size.",
-        0.,
-        1179.,
-        265.,
-    ),
-    (
-        "Custom App Icons",
-        "Choose a mobile and in-app desktop icon that fits your vibe.",
-        1.,
-        1179.,
-        265.,
-    ),
-    (
-        "Use Custom Sounds",
-        "Use custom sounds and personalized entrance sounds across voice channels.",
-        0.,
-        1460.,
-        282.,
-    ),
-    (
-        "Video Backgrounds",
-        "Make video calls unique with your own backgrounds.",
-        1.,
-        1460.,
-        282.,
-    ),
-    (
-        "Unlimited Super Reactions",
-        "We made Super Reactions unlimited so you can unleash the chaos in your chats.",
-        0.,
-        1758.,
-        282.,
-    ),
-    (
-        "Special Sticker Access",
-        "Use custom stickers anywhere.",
-        1.,
-        1758.,
-        282.,
-    ),
-    (
-        "Subscriber Badge",
-        "Get this cool badge for being a Nitro subscriber.",
-        0.,
-        2056.,
-        260.,
-    ),
-];
-
-/// The perk card pictures, in `PERKS` order: art name, url, width, height. Sizes and sources are from the capture
-/// (`design/dom/settings/nitro-darker-cozy.json`, `perksCardArt_hNerlt`); every picture sits 31 px under the card top.
+/// The perk card pictures, in the page's order (`emoji`, `streaming`, `upload`, `customAppIcons`, `soundboard`,
+/// `videoBackground`, `superReactions`, `stickersPremiumPerk`, `badgeAlt`): art name, url, width, height, from the
+/// capture (`perksCardArt_hNerlt`).
 pub(in crate::ui) const PERK_ART: [(&str, &str, f32, f32); 9] = [
     (
         "perk-emoji",
@@ -198,32 +106,148 @@ pub(in crate::ui) const PERK_ART: [(&str, &str, f32, f32); 9] = [
     ),
 ];
 
-const BASIC_FEATURES: [(&str, &str); 4] = [
-    ("nitroplan_50mb_uploads", "50MB uploads"),
-    ("nitroplan_custom_emoji_anywhere", "Custom emoji anywhere"),
-    (
-        "nitroplan_unlimited_super_reactions",
-        "Unlimited Super Reactions",
-    ),
-    (
-        "nitroplan_special_nitro_badge_on_your_profile",
-        "Special Nitro badge on your profile",
-    ),
-];
-const NITRO_FEATURES: [(&str, &str); 6] = [
-    ("nitroplan_1gb_uploads", "1GB uploads"),
-    ("nitroplan_custom_emoji_anywhere", "Custom emoji anywhere"),
-    (
-        "nitroplan_unlimited_super_reactions",
-        "Unlimited Super Reactions",
-    ),
-    ("nitroplan_hd_video_streaming", "HD video streaming"),
-    ("nitroplan_2_server_boosts", "2 Server Boosts"),
-    (
-        "nitroplan_custom_profiles_and_more",
-        "Custom profiles and more!",
-    ),
-];
+/// `Xq` of module 255438 for a size in bytes, in kibibytes: whole megabytes below a gigabyte, else gigabytes to one
+/// decimal; `spaced` picks `cS889N`/`yhEXX7` ("50 MB") over `pIn7Af`/`TbMX9D` ("50MB").
+pub(in crate::ui) fn file_size_label(bytes: u64, spaced: bool) -> String {
+    let megabytes = (bytes as f64 / 1024. / 1024.).ceil();
+    let (key, size) = if megabytes < 1024. {
+        (if spaced { "cS889N" } else { "pIn7Af" }, megabytes)
+    } else {
+        (
+            if spaced { "yhEXX7" } else { "TbMX9D" },
+            (megabytes / 1024. * 10.).round() / 10.,
+        )
+    };
+    dc_intl::format(key, &[("size", dc_intl::Arg::Num(size))])
+}
+
+/// `EJ` of module 722178: a tier's largest upload, as the marketing copy writes it.
+fn max_upload_label(tier: PremiumType, spaced: bool) -> String {
+    file_size_label(tier.max_upload_bytes(true), spaced)
+}
+
+/// `l9` of module 580630: the share as a percent (`Intl.NumberFormat(locale, {style: "percent"})`). The locale's
+/// percent pattern is not in the compiled ICU data, so the number is the locale's and the sign follows it as in en-US.
+fn percent_label(share: f64) -> String {
+    format!("{}%", dc_intl::number(share * 100.))
+}
+
+/// `FJ` of module 722178 for a month: `FPybU7`.
+fn month_label() -> &'static str {
+    dc_intl::t("FPybU7")
+}
+
+/// The plan card's price line (module 156601): the price, " / " and the interval.
+pub(in crate::ui) fn price_per_interval(price: &str) -> (String, String) {
+    (price.to_owned(), format!(" / {}", month_label()))
+}
+
+/// `formatPriceString` of module 722178: the price, a slash and the interval, as the comparison table writes it.
+pub(in crate::ui) fn price_slash_month(price: &str) -> String {
+    format!("{price}/{}", month_label())
+}
+
+/// A cell of the comparison table.
+enum Cell {
+    Included,
+    No,
+    Text(String),
+}
+use Cell::{Included, No, Text};
+
+/// The rows of the comparison table (module 403227, the full-premium list): label, Nitro Basic, Nitro.
+fn table_rows() -> Vec<(String, Cell, Cell)> {
+    let key = |key: &'static str| dc_intl::t(key).to_owned();
+    vec![
+        (key("vaDeDV"), Included, Included),
+        (key("DmfiwT"), Included, Included),
+        (key("OuItFi"), Included, Included),
+        (key("9kRJS8"), Included, Included),
+        (
+            key("ufhQC+"),
+            Text(max_upload_label(PremiumType::Basic, true)),
+            Text(max_upload_label(PremiumType::Nitro, true)),
+        ),
+        (key("VwxlMw"), No, Text(key("XdN6KU"))),
+        (
+            dc_intl::t!("nyhDpw", numBoosts = 2., percentageOff = percent_label(0.3)),
+            No,
+            Included,
+        ),
+        (key("tFbcuM"), No, Included),
+        // Row 9 reads a message of another table (`86GtGH` of module 842671), not in the dumped catalogs; `OLtTrt` of
+        // the page module has the same English.
+        (key("OLtTrt"), No, Included),
+        (key("aR/zTk"), No, Included),
+        (key("IzrZHz"), No, Included),
+        (key("HwNg/Z"), No, Included),
+        (key("y+HHL9"), Included, Included),
+        (key("qQxxVc"), Included, Included),
+        (key("xi0NBE"), No, Included),
+        (key("MfsUHm"), No, Included),
+        (key("il8+nC"), No, Included),
+        (dc_intl::t!("8crdzJ", maxChars = 4000.), No, Included),
+        (key("93xPy3"), No, Included),
+        (key("5BJqNF"), No, Included),
+    ]
+}
+
+/// The perk cards (`usePerkCards` of module 886268, in the page's order): title and text.
+fn perks() -> [(String, String); 9] {
+    let upload = max_upload_label(PremiumType::Nitro, false);
+    let key = |key: &'static str| dc_intl::t(key).to_owned();
+    [
+        (key("R2IV/Q"), key("R5Xag2")),
+        (key("RSXQYO"), key("ymCPxp")),
+        (
+            dc_intl::t!("jqhAdL", premiumMaxSize = upload.as_str()),
+            dc_intl::t!("HI+cfm", premiumMaxSize = upload.as_str()),
+        ),
+        (key("OuItFi"), key("mPyrE6")),
+        (key("lGcW+c"), key("/fDyO+")),
+        (key("NaGpTf"), key("A8O/Qw")),
+        (key("uZt5q/"), key("ZK3ZoX")),
+        (key("tzdIwI"), key("hJG8ZN")),
+        (key("5cYMu0"), key("vxk9va")),
+    ]
+}
+
+/// A plan card's feature lines (module 291029: `fB` for Nitro Basic, `Oc` for Nitro): icon and text.
+/// The plan cards' feature lines (module 291029 `fB` for Basic, `Oc` for Nitro), `(icon, text)`; shared by the Nitro
+/// home tab and the Select Plan modal.
+pub(in crate::ui) fn plan_features(nitro: bool) -> Vec<(&'static str, String)> {
+    let tier = if nitro {
+        PremiumType::Nitro
+    } else {
+        PremiumType::Basic
+    };
+    let upload = (
+        if nitro {
+            "nitroplan_1gb_uploads"
+        } else {
+            "nitroplan_50mb_uploads"
+        },
+        dc_intl::t!("p8QVLT", maxUploadPremium = max_upload_label(tier, false)),
+    );
+    let line = |glyph: &'static str, key: &'static str| (glyph, dc_intl::t(key).to_owned());
+    if nitro {
+        vec![
+            upload,
+            line("nitroplan_custom_emoji_anywhere", "KjrZ8Z"),
+            line("nitroplan_unlimited_super_reactions", "taMwg/"),
+            line("nitroplan_hd_video_streaming", "W180bY"),
+            line("nitroplan_2_server_boosts", "cdfuUU"),
+            line("nitroplan_custom_profiles_and_more", "CNIZfy"),
+        ]
+    } else {
+        vec![
+            upload,
+            line("nitroplan_custom_emoji_anywhere", "KjrZ8Z"),
+            line("nitroplan_unlimited_super_reactions", "taMwg/"),
+            line("nitroplan_special_nitro_badge_on_your_profile", "8ukxAW"),
+        ]
+    }
+}
 
 fn text(
     value: impl Into<gpui::SharedString>,
@@ -240,8 +264,7 @@ fn text(
         .child(value.into())
 }
 
-/// The Nitro display face, bold and upright, upper case (the captured hero and plan card titles; the page's section
-/// headings are the sans at 600).
+/// `display-md` and the plan wordmarks: the Nitro display face, bold and upright, upper case in the locale.
 fn display(value: &str, size: f32, line: f32) -> gpui::Div {
     div()
         .font_family(crate::ui::nitro::NITRO_FONT)
@@ -249,11 +272,22 @@ fn display(value: &str, size: f32, line: f32) -> gpui::Div {
         .line_height(px(line))
         .font_weight(FontWeight(700.))
         .text_color(color("--text-strong"))
-        .child(value.to_uppercase())
+        .child(dc_intl::uppercase(value))
 }
 
-fn at(x: f32, y: f32) -> gpui::Div {
-    div().absolute().left(px(x)).top(px(y))
+/// `heading-xxl/semibold`, centred: the section titles of the page.
+fn section_title(value: &str) -> gpui::Div {
+    text(value.to_owned(), 32., 40., 600., "--text-strong")
+        .w_full()
+        .text_center()
+}
+
+/// How wide a page button is: the hero's `button_7GLVMr` (at least 160, else its label and padding), or the plan
+/// card's, which fills the card.
+#[derive(Clone, Copy)]
+enum ButtonWidth {
+    Min160,
+    Full,
 }
 
 impl Root {
@@ -266,7 +300,7 @@ impl Root {
         label: &'static str,
         glyph: &'static str,
         filled: bool,
-        width: f32,
+        width: ButtonWidth,
         cx: &mut Context<Self>,
         gift: bool,
         plan_sku: Option<u64>,
@@ -277,8 +311,13 @@ impl Root {
         let label = cta.as_ref().map_or(label, |cta| cta.text);
         let button = div()
             .id(id)
-            .w(px(width))
+            .map(|this| match width {
+                ButtonWidth::Min160 => this.min_w(px(160.)),
+                ButtonWidth::Full => this.w_full(),
+            })
             .h(px(40.))
+            // `.button_9OQtot` at the medium size: 7px over 15px inside the 1px border.
+            .px(px(15.))
             .rounded(px(8.))
             .border_1()
             .border_color(if filled {
@@ -306,7 +345,7 @@ impl Root {
                 (!glyph.is_empty())
                     .then(|| icon(glyph, 20., if filled { "--brand-500" } else { "--white" })),
             )
-            .child(label)
+            .child(div().whitespace_nowrap().child(label))
             .when(!disabled, |this| {
                 this.on_click(cx.listener(move |this, _, _, cx| {
                     if !gift && let Some(sku) = plan_sku {
@@ -329,16 +368,13 @@ impl Root {
         }
     }
 
+    /// A plan card (`Y` and `Q` of module 543213): `card_1nVkKR`, a column of 24px padding whose button keeps to the
+    /// bottom (`justify-content: space-between`), half the row each.
     fn settings_plan_card(&self, nitro: bool, cx: &mut Context<Self>) -> AnyElement {
         let plan_sku = if nitro { sku::TIER_2 } else { sku::TIER_0 };
         let price = self
             .plan_price(plan_sku, false)
             .map(|price| price.display());
-        let features: &[(&str, &str)] = if nitro {
-            &NITRO_FEATURES
-        } else {
-            &BASIC_FEATURES
-        };
         // Sampled from settings-full/nitro-01: the cards run left to right, 10px in and 10px from the edge
         // (85,101,240) to (2,123,195) and (134,71,196) to (170,92,139), constant down the card.
         let (from, to) = if nitro {
@@ -346,122 +382,120 @@ impl Root {
         } else {
             (rgb(85, 101, 240), rgb(2, 123, 195))
         };
+        // The wordmark (`title_1nVkKR`, 8px under it): Nitro Basic's is an inline 40px SVG on a line 3px deeper, Nitro's
+        // a 24px block. The display text standing in for it sits 12px above the box, where the artwork's letters fall.
+        let (title, title_height) = if nitro {
+            (dc_intl::t("lG6a5x"), 24.)
+        } else {
+            (dc_intl::t("t9uG/o"), 43.)
+        };
+        let wordmark = div().relative().h(px(title_height)).mb(px(8.)).child(
+            div()
+                .absolute()
+                .top(px(-12.))
+                .left_0()
+                .child(display(title, 28., 30.)),
+        );
+        let price_line = price.map(|price| {
+            let (amount, interval) = price_per_interval(&price);
+            // `pricePerInterval_S0tnPR`: `heading-sm/medium` at weight 200, the amount bold, 18px under it.
+            div()
+                .mb(px(18.))
+                .flex()
+                .flex_wrap()
+                .items_baseline()
+                .child(text(amount, 16., 20., 700., "--white"))
+                .child(text(interval, 16., 20., 200., "--white"))
+        });
+        let features =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(plan_features(nitro).into_iter().map(|(glyph, line)| {
+                    // `item_1nVkKR`: a row centred on the 24px icon, 8px after it; the text wraps in what is left.
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(px(24.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .mr(px(8.))
+                                .child(icon(glyph, 24., "--white")),
+                        )
+                        .child(text(line, 16., 20., 400., "--white").flex_1().min_w(px(0.)))
+                }));
         div()
             .relative()
-            .w(px(336.))
-            .h(px(406.))
+            .flex_1()
+            .min_w(px(0.))
+            .p(px(24.))
             .rounded(px(16.))
             .bg(linear_gradient(
                 90.,
                 linear_color_stop(from, 0.),
                 linear_color_stop(to, 1.),
             ))
-            .child(at(24., 12.).child(display(
-                if nitro {
-                    dc_intl::tr("Nitro")
-                } else {
-                    dc_intl::tr("Nitro Basic")
-                },
-                28.,
-                30.,
-            )))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(div().child(wordmark).children(price_line).child(features))
             .child(
-                at(24., if nitro { 52. } else { 70. })
-                    .flex()
-                    .items_baseline()
-                    .children(price.map(|price| {
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .child(text(price, 16., 20., 700., "--white"))
-                            .child(text(" / month", 16., 20., 200., "--white"))
-                    })),
+                // `subButton_1nVkKR`: 60px under the features.
+                div().mt(px(60.)).child(self.settings_outline_button(
+                    if nitro {
+                        "settings-nitro-subscribe"
+                    } else {
+                        "settings-basic-subscribe"
+                    },
+                    dc_intl::t("2pG5Ga"),
+                    // The captured plan card buttons carry no wheel (the hero's do).
+                    "",
+                    nitro,
+                    ButtonWidth::Full,
+                    cx,
+                    false,
+                    Some(plan_sku),
+                    // `tier0CTAButton` and `tier2CTAButton`: Current Plan, Upgrade or a disabled Subscribe by tier.
+                    Some(self.subscribe_cta(Some(plan_sku))),
+                )),
             )
-            .child(
-                at(24., if nitro { 93. } else { 112. })
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .children(features.iter().map(|(glyph, line)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon(glyph, 24., "--white"))
-                            .child(text(dc_intl::tr(line), 16., 20., 400., "--white"))
-                    })),
-            )
-            .child(at(24., 317.).child(self.settings_outline_button(
-                if nitro {
-                    "settings-nitro-subscribe"
-                } else {
-                    "settings-basic-subscribe"
-                },
-                dc_intl::tr("Subscribe"),
-                // The captured plan card buttons carry no wheel (the hero's do).
-                "",
-                nitro,
-                288.,
-                cx,
-                false,
-                Some(plan_sku),
-                // `tier0CTAButton` and `tier2CTAButton`: Current Plan, Upgrade or a disabled Subscribe by tier.
-                Some(self.subscribe_cta(Some(plan_sku))),
-            )))
             .into_any_element()
     }
 
-    fn perk_card(
-        &self,
-        title: &'static str,
-        body: &'static str,
-        column: f32,
-        top: f32,
-        height: f32,
-        index: usize,
-    ) -> AnyElement {
+    /// A perk card (`ab` of module 886268, `perkCard_hNerlt`): the picture over the title and text, 32px over 24px of
+    /// padding inside a 1px border; the text keeps to the bottom, and a longer one makes the card taller.
+    fn perk_card(&self, title: String, body: String, index: usize) -> AnyElement {
+        let (name, _, art_w, art_h) = PERK_ART[index];
         div()
-            .absolute()
-            .left(px(column * 356.))
-            .top(px(top))
             .w(px(340.))
-            .h(px(height))
             .rounded(px(16.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
-            .child({
-                let (name, _, art_w, art_h) = PERK_ART[index];
-                div()
-                    .absolute()
-                    .top(px(31.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(self.nitro_art(name, art_w, art_h))
-            })
+            .bg(solid("--background-surface-high"))
+            .py(px(32.))
+            .px(px(24.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .child(self.nitro_art(name, art_w, art_h))
             .child(
-                // Text boxes are 290 wide in a 340 card (282 in the last one) and sit 103 px above the card's
-                // bottom edge (design/golden/windows/settings-full/nitro.json).
                 div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(34.))
-                    .px(px(if index == 8 { 29. } else { 25. }))
+                    .w_full()
                     .flex()
                     .flex_col()
                     .items_center()
                     .text_center()
-                    .child(text(title, 20., 24., 600., "--text-strong"))
-                    .child(div().mt(px(8.)).h(px(36.)).child(text(
-                        body,
-                        14.,
-                        18.,
-                        400.,
-                        "--text-default",
-                    )))
+                    // `perkCardHeading_hNerlt`: `heading-lg/semibold`, 16px over and 8px under.
+                    .child(
+                        text(title, 20., 24., 600., "--text-strong")
+                            .mt(px(16.))
+                            .mb(px(8.)),
+                    )
+                    // `perkCardDescription_hNerlt`: `body-sm/normal`, at least two lines high.
+                    .child(text(body, 14., 18., 400., "--text-default").min_h(px(36.)))
                     .when_some(
                         {
                             let elig = if self
@@ -510,262 +544,367 @@ impl Root {
             .into_any_element()
     }
 
-    fn compare_cell(value: &Cell, centre: f32, top: f32) -> AnyElement {
-        let (label, weight): (&str, f32) = match value {
-            Included => (dc_intl::tr("Included"), 400.),
-            No => (dc_intl::tr("Not included"), 400.),
-            Text(value) => (value, 600.),
-        };
+    /// A value cell of the table (`cell_02LA0a`, 208 wide, centred): a check (`tq+6t/` for screen readers), a cross
+    /// (`l4qZrp`) or `body-md/semibold` text.
+    fn compare_cell(value: Cell) -> AnyElement {
+        let cell = div()
+            .flex_none()
+            .w(px(208.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .text_center();
+        match value {
+            Included => cell.child(icon("nitrocmp_check", 24., "--interactive-text-active")),
+            No => cell.child(icon("nitrocmp_cross", 24., "--icon-muted")),
+            Text(value) => cell.child(text(value, 16., 20., 600., "--text-strong")),
+        }
+        .into_any_element()
+    }
+
+    /// A row of the table (`row_02LA0a`): at least 68 high with its 1px `--border-muted` rule, the label
+    /// (`labelCell_02LA0a`, the width the two value columns leave, at least 120) wrapping in its own cell.
+    fn compare_row(label: AnyElement, basic: Cell, nitro: Cell, border: bool) -> AnyElement {
         div()
-            .absolute()
-            .left(px(centre - 90.))
-            .top(px(top))
-            .w(px(180.))
+            .flex()
+            .min_h(px(68.))
+            .when(border, |row| {
+                row.border_b_1().border_color(color("--border-muted"))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .flex()
+                    .items_center()
+                    .child(label),
+            )
+            .child(Self::compare_cell(basic))
+            .child(Self::compare_cell(nitro))
+            .into_any_element()
+    }
+
+    /// The comparison table (module 403227, `hideCTAs`): its title 44px over the table, the Nitro column framed.
+    fn compare_table(&self) -> AnyElement {
+        let basic = self
+            .plan_price(sku::TIER_0, false)
+            .map(|price| price_slash_month(&price.display()))
+            .unwrap_or_default();
+        let nitro = self
+            .plan_price(sku::TIER_2, false)
+            .map(|price| price_slash_month(&price.display()))
+            .unwrap_or_default();
+        let label =
+            |value: String| text(value, 14., 18., 400., "--text-default").into_any_element();
+        let rows = table_rows();
+        let count = rows.len();
+        let mut table = div()
+            .flex()
+            .flex_col()
+            // `headerRow_02LA0a`: 24px down, at least 56 high, its label at the top.
+            .child(
+                div()
+                    .mt(px(24.))
+                    .min_h(px(56.))
+                    .flex()
+                    .border_b_1()
+                    .border_color(color("--border-muted"))
+                    .child(div().flex_1().min_w(px(120.)).child(text(
+                        dc_intl::t("ED4UVD"),
+                        20.,
+                        24.,
+                        600.,
+                        "--text-strong",
+                    )))
+                    .child(div().flex_none().w(px(416.))),
+            )
+            .child(Self::compare_row(
+                label(dc_intl::t("09yRK3").to_owned()),
+                Text(basic),
+                Text(nitro),
+                true,
+            ));
+        for (index, (name, basic, nitro)) in rows.into_iter().enumerate() {
+            // The last row has no rule (`withBottomBorder: false`).
+            table = table.child(Self::compare_row(
+                label(name),
+                basic,
+                nitro,
+                index + 1 < count,
+            ));
+        }
+        // `hideCTAs`: a short closing row (`shortRow_02LA0a`) under which the Nitro frame rounds off.
+        table = table.child(div().min_h(px(20.)));
+        div()
+            .w_full()
             .flex()
             .justify_center()
-            .child(text(
-                label,
-                16.,
-                if weight > 500. { 20. } else { 16. },
-                weight,
-                if weight > 500. {
-                    "--text-strong"
-                } else {
-                    "--text-default"
-                },
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(700.))
+                    .flex()
+                    .flex_col()
+                    .child(section_title(dc_intl::t("FIbMh9")).mb(px(44.)))
+                    .child(
+                        // `tableWrapper_02LA0a`: 2px of padding around the table, the Nitro column's frame over it.
+                        div()
+                            .relative()
+                            .p(px(2.))
+                            .child(table)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(px(212.))
+                                    .rounded(px(12.))
+                                    .border_2()
+                                    .border_color(rgb(184, 69, 193))
+                                    .bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(rgb(61, 38, 99), 0.),
+                                        linear_color_stop(rgb(24, 22, 33), 0.1),
+                                    )),
+                            )
+                            .child(
+                                // `mostPopularPill_02LA0a`: centred on the frame's top edge, 12px up.
+                                div()
+                                    .absolute()
+                                    .top(px(-10.))
+                                    .right_0()
+                                    .w(px(212.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .h(px(24.))
+                                            .px(px(12.))
+                                            .rounded(px(12.))
+                                            .bg(rgb(89, 31, 114))
+                                            .flex()
+                                            .items_center()
+                                            .child(text(
+                                                dc_intl::t("o/oRJB"),
+                                                12.,
+                                                16.,
+                                                600.,
+                                                "--white",
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The hero (`aU` of module 886268 in settings, `container_7GLVMr settingsContainer_7GLVMr`): 330px high, its
+    /// column (`settingsTextContainer_7GLVMr`, at most 500 wide) centred both ways, so a longer title or line moves
+    /// the column up and down inside the card instead of running into what follows.
+    fn settings_nitro_hero(&self, cx: &mut Context<Self>) -> AnyElement {
+        let starting = self
+            .plan_price(sku::TIER_0, false)
+            .map(|price| dc_intl::t!("kt9wxs", cheapestMonthlyPrice = price.display()))
+            .unwrap_or_default();
+        div()
+            .relative()
+            .w_full()
+            .h(px(330.))
+            .rounded(px(16.))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgb(52, 51, 190), 0.),
+                linear_color_stop(rgb(70, 112, 228), 0.78),
             ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_center()
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(70.))
+                    .rounded_b(px(16.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(oklab(0.6, 0.1, -0.16, 0.), 0.),
+                        linear_color_stop(rgb(214, 128, 238), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(500.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    // `display-md` in `text-overlay-light`.
+                    .child(
+                        display(dc_intl::t("YCZldK"), 32., 34.)
+                            .w_full()
+                            .text_center()
+                            .text_color(color("--white")),
+                    )
+                    // `description_7GLVMr descriptionBottomMargin_7GLVMr`: `body-lg/normal`, 24px over and 32px under.
+                    .child(
+                        text(starting, 20., 24., 400., "--white")
+                            .w_full()
+                            .text_center()
+                            .mt(px(24.))
+                            .mb(px(32.)),
+                    )
+                    // `buttonContainer_7GLVMr`: the two buttons centred, 16px apart.
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(self.settings_outline_button(
+                                "settings-nitro-hero-subscribe",
+                                dc_intl::t("2pG5Ga"),
+                                "nitro_wheel",
+                                true,
+                                ButtonWidth::Min160,
+                                cx,
+                                false,
+                                self.hero_upgrade_sku(),
+                                // The hero asks for Nitro only from a Basic or Classic subscriber (`C` of the page).
+                                Some(self.subscribe_cta(self.hero_upgrade_sku())),
+                            ))
+                            .child(self.settings_outline_button(
+                                "settings-nitro-hero-gift",
+                                dc_intl::t("Ve9Ge6"),
+                                "gift",
+                                false,
+                                ButtonWidth::Min160,
+                                cx,
+                                true,
+                                None,
+                                None,
+                            )),
+                    ),
+            )
+            .child(
+                // `wishlistButton_yZ_lS-`: 16px in from the top right corner. Module 521440's tooltip (`cjmnm6`).
+                div().absolute().top(px(16.)).right(px(16.)).child(
+                    self.with_tip(
+                        "settings-nitro-hero-wishlist-tip".to_owned(),
+                        tooltip::Tip::text(dc_intl::t("cjmnm6"), tooltip::Side::Top),
+                        div()
+                            .id("settings-nitro-hero-wishlist")
+                            .size(px(40.))
+                            .rounded(px(8.))
+                            .bg(rgba(0x0000008f))
+                            .hover(|s| s.bg(rgba(0x000000b3)))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("golive_heart", 20., "--white"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_shop(cx);
+                            })),
+                        cx,
+                    ),
+                ),
+            )
             .into_any_element()
     }
 
     pub(super) fn nitro_settings_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let basic = self
-            .plan_price(sku::TIER_0, false)
-            .map(|price| price.display());
-        let nitro = self
-            .plan_price(sku::TIER_2, false)
-            .map(|price| price.display());
-        let starting = basic
-            .as_ref()
-            .map(|price| format!("Plans start at only {price}/month. Cancel anytime"))
-            .unwrap_or_default();
-        let mut page = div().relative().w_full().h(px(4202.3));
-        // The hero card, 696 x 330.
-        page = page
+        let mut perk_rows = Vec::new();
+        let mut perks = perks().into_iter().enumerate();
+        while let Some((index, (title, body))) = perks.next() {
+            // `perkCardContainer_hNerlt` in a 696px column: two 340px columns 16px apart, a row as tall as its taller
+            // card.
+            let mut row = div()
+                .flex()
+                .gap(px(16.))
+                .child(self.perk_card(title, body, index));
+            if let Some((index, (title, body))) = perks.next() {
+                row = row.child(self.perk_card(title, body, index));
+            }
+            perk_rows.push(row);
+        }
+        let notice = self
+            .premium_subscription()
+            .and_then(|subscription| self.manage_notice(&subscription, cx));
+        // `container_yZ_lS-`: a column, 60px of padding under it, 90px of which the next box overlaps. The page sits
+        // 9px under the content's top (the setting's 8px padding under a 1px rule) and keeps the setting's 8px under
+        // it.
+        div()
+            .w_full()
+            .pt(px(9.))
+            .pb(px(8.))
             .child(
-                at(1., 9.)
+                div()
                     .w(px(696.))
-                    .h(px(330.))
-                    .rounded(px(16.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgb(52, 51, 190), 0.),
-                        linear_color_stop(rgb(70, 112, 228), 0.78),
-                    ))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pb(px(60.))
+                    .mb(px(-90.))
+                    // `existingSubscriberSpacing_yZ_lS-`: 24px under the notice.
+                    .children(notice.map(|notice| div().w_full().mb(px(24.)).child(notice)))
+                    // `heroWrapper_yZ_lS-` with `settingsContainer_7GLVMr`'s 24px under it.
                     .child(
                         div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(70.))
-                            .rounded_b(px(16.))
-                            .bg(linear_gradient(
-                                180.,
-                                linear_color_stop(oklab(0.6, 0.1, -0.16, 0.), 0.),
-                                linear_color_stop(rgb(214, 128, 238), 1.),
-                            )),
-                    ),
-            )
-            .child(at(640., 25.).child(self.with_tip(
-                "settings-nitro-hero-wishlist-tip".to_owned(),
-                tooltip::Tip::text("Open Shop & Wishlist", tooltip::Side::Top),
-                div()
-                    .id("settings-nitro-hero-wishlist")
-                    .size(px(40.))
-                    .rounded(px(8.))
-                    .bg(rgba(0x0000008f))
-                    .hover(|s| s.bg(rgba(0x000000b3)))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("golive_heart", 20., "--white"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_shop(cx);
-                    })),
-                cx,
-            )))
-            .child(
-                at(0., 81.).w(px(696.)).flex().justify_center().child(
-                    display(dc_intl::tr("Unlock a World of Perks with Nitro"), 32., 34.)
-                        .w(px(480.))
-                        .text_center()
-                        .text_color(color("--white")),
-                ),
-            )
-            .child(
-                at(0., 171.)
-                    .w(px(696.))
-                    .flex()
-                    .justify_center()
-                    .child(text(starting, 20., 24., 400., "--white")),
-            )
-            .child(at(180., 228.).child(self.settings_outline_button(
-                "settings-nitro-hero-subscribe",
-                dc_intl::tr("Subscribe"),
-                "nitro_wheel",
-                true,
-                160.,
-                cx,
-                false,
-                self.hero_upgrade_sku(),
-                // The hero asks for Nitro only from a Basic or Classic subscriber (`C` of the page).
-                Some(self.subscribe_cta(self.hero_upgrade_sku())),
-            )))
-            .child(at(356., 228.).child(self.settings_outline_button(
-                "settings-nitro-hero-gift",
-                dc_intl::tr("Gift Nitro"),
-                "gift",
-                false,
-                160.,
-                cx,
-                true,
-                None,
-                None,
-            )))
-            .child(at(1., 363.).child(self.settings_plan_card(false, cx)))
-            .child(at(361., 363.).child(self.settings_plan_card(true, cx)));
-        // Favourite perks.
-        page = page.child(at(0., 823.).w(px(696.)).flex().justify_center().child(text(
-            dc_intl::tr("Favorite Nitro Perks"),
-            32.,
-            40.,
-            600.,
-            "--text-strong",
-        )));
-        for (index, (title, body, column, top, height)) in PERKS.into_iter().enumerate() {
-            page = page.child(self.perk_card(
-                dc_intl::tr(title),
-                dc_intl::tr(body),
-                column,
-                top,
-                height,
-                index,
-            ));
-        }
-        // The comparison table.
-        let table_top = 2492.;
-        page = page
-            .child(
-                at(0., 2406.)
-                    .w(px(696.))
-                    .flex()
-                    .justify_center()
-                    .child(text(
-                        dc_intl::tr("Pick the plan that works best for you"),
-                        32.,
-                        40.,
-                        600.,
-                        "--text-strong",
-                    )),
-            )
-            .child(
-                at(484., table_top)
-                    .w(px(212.))
-                    .h(px(1532.))
-                    .rounded(px(12.))
-                    .border_2()
-                    .border_color(rgb(184, 69, 193))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgb(61, 38, 99), 0.),
-                        linear_color_stop(rgb(24, 22, 33), 0.1),
-                    )),
-            )
-            .child(
-                at(546., table_top - 6.)
-                    .h(px(24.))
-                    .px(px(12.))
-                    .rounded(px(12.))
-                    .bg(rgb(89, 31, 114))
-                    .flex()
-                    .items_center()
-                    .child(text(dc_intl::tr("Most Popular"), 12., 16., 600., "--white")),
-            )
-            .child(at(2., table_top + 25.).child(text(
-                dc_intl::tr("Pricing and Features"),
-                20.,
-                24.,
-                600.,
-                "--text-strong",
-            )))
-            .child(at(2., table_top + 107.).child(text(
-                dc_intl::tr("Price"),
-                14.,
-                18.,
-                400.,
-                "--text-default",
-            )))
-            .child(
-                at(323., table_top + 105.).child(text(
-                    basic
-                        .map(|price| format!("{price}/month"))
-                        .unwrap_or_default(),
-                    16.,
-                    20.,
-                    600.,
-                    "--text-strong",
-                )),
-            )
-            .child(
-                at(526., table_top + 105.).child(text(
-                    nitro
-                        .map(|price| format!("{price}/month"))
-                        .unwrap_or_default(),
-                    16.,
-                    20.,
-                    600.,
-                    "--text-strong",
-                )),
-            );
-        let mut row_top = table_top + 166.;
-        for (index, (label, basic, nitro)) in ROWS.iter().enumerate() {
-            let label_height = if index == 0 { 36. } else { 18. };
-            let middle = row_top + label_height / 2. - 8.;
-            page = page
-                .child(at(2., row_top).w(px(237.)).child(text(
-                    dc_intl::tr(label),
-                    14.,
-                    18.,
-                    400.,
-                    "--text-default",
-                )))
-                .child(Self::compare_cell(basic, 412., middle))
-                .child(Self::compare_cell(nitro, 620., middle));
-            row_top += label_height + 50.;
-        }
-        // A subscriber's page opens on the notice that points at Subscriptions, 24px above the hero.
-        let Some(notice) = self
-            .premium_subscription()
-            .and_then(|subscription| self.manage_notice(&subscription, cx))
-        else {
-            return page.into_any_element();
-        };
-        div()
-            .relative()
-            .w_full()
-            .h(px(4202.3 + NOTICE_SHIFT))
-            .child(at(1., 9.).w(px(696.)).child(notice))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(NOTICE_SHIFT))
-                    .left_0()
-                    .w_full()
-                    .h(px(4202.3))
-                    .child(page),
+                            .parity("nitro-hero")
+                            .w_full()
+                            .mb(px(24.))
+                            .child(self.settings_nitro_hero(cx)),
+                    )
+                    // `premiumTierCardsContainerSettings_yZ_lS-` and `premiumCards_1nVkKR`: 60px under, cards 24px apart.
+                    .child(
+                        div()
+                            .parity("nitro-plans")
+                            .w_full()
+                            .max_w(px(824.))
+                            .mb(px(60.))
+                            .flex()
+                            .gap(px(24.))
+                            .child(self.settings_plan_card(false, cx))
+                            .child(self.settings_plan_card(true, cx)),
+                    )
+                    // `perksContainer_hNerlt perkCardContainerSpacingSettings_yZ_lS-`.
+                    .child(
+                        div()
+                            .parity("nitro-perks")
+                            .w_full()
+                            .mb(px(60.))
+                            .flex()
+                            .flex_col()
+                            .child(section_title(dc_intl::t("RGadQR")).mb(px(32.)))
+                            .child(
+                                div()
+                                    .mb(px(32.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.))
+                                    .children(perk_rows),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .parity("nitro-compare")
+                            .w_full()
+                            .child(self.compare_table()),
+                    )
+                    // `footerSpacing_yZ_lS-`.
+                    .child(div().h(px(128.)))
+                    // `wrapper_9n0AUP invisible_9n0AUP`: the sticky subscribe bar keeps its 72px in the flow while
+                    // hidden.
+                    .child(div().h(px(72.)).flex_none()),
             )
             .into_any_element()
     }
@@ -780,83 +919,128 @@ impl Root {
     ) -> Option<AnyElement> {
         let name = subscription.display_name()?;
         let classic = subscription.premium_type() == Some(PremiumType::Classic);
-        let link = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .text_color(color("--text-link"))
-                .hover(|this| this.underline())
-                .child(label)
-        };
-        let to_subscriptions = cx
-            .listener(|this, _, _, cx| this.settings_goto(dc_intl::tr("Subscriptions"), None, cx));
-        let sentence = if classic {
-            // `tYuv+T`: the words flow over as many lines as the card needs.
-            let words = |text: &'static str| {
-                text.split(' ')
-                    .map(|word| div().mr(px(3.5)).child(word))
-                    .collect::<Vec<_>>()
-            };
-            div()
-                .flex()
-                .flex_wrap()
-                .children(words(
-                    "Nitro Classic is no longer available for new purchases. As an existing Classic subscriber, you can keep your plan as long as your renewal is successful. For more details, check this",
-                ))
-                .child(link("nitro-notice-article", "support article").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.follow_link(
-                            // `MVz.PREMIUM_DETAILS`.
-                            "https://support.discord.com/hc/en-us/articles/115000435108",
-                            "support article",
-                            cx,
-                        );
-                    },
-                )))
-                .child(div().mr(px(3.5)).child("."))
-                .children(words("Go to the"))
-                .child(div().mr(px(3.5)).child(
-                    link("nitro-notice-subscriptions", dc_intl::tr("Subscriptions")).on_click(to_subscriptions),
-                ))
-                .children(words("page to manage your Nitro plan."))
+        let runs = if classic {
+            dc_intl::format_runs("tYuv+T", &[])
         } else {
-            div()
-                .flex()
-                .child(format!(
-                    "Trying to manage your {name} subscription? Go to your "
-                ))
-                .child(
-                    link("nitro-notice-subscriptions", dc_intl::tr("Subscriptions"))
-                        .on_click(to_subscriptions),
-                )
-                .child(" page.")
+            dc_intl::format_runs("xHRgU2", &[("subscriptionName", name.into())])
         };
+        let mut sentence = String::new();
+        let mut links = Vec::new();
+        let mut highlights = Vec::new();
+        for (run, tag) in runs {
+            let start = sentence.len();
+            sentence.push_str(&run);
+            if tag.as_deref() == Some("$link") {
+                links.push(start..sentence.len());
+                highlights.push((
+                    start..sentence.len(),
+                    gpui::HighlightStyle {
+                        color: Some(color("--text-link").into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        // `tYuv+T` links the support article first, then Subscriptions; `xHRgU2` links Subscriptions only.
+        let open = cx.listener(move |this, index: &usize, _, cx| {
+            if classic && *index == 0 {
+                // `MVz.PREMIUM_DETAILS`.
+                this.follow_link(
+                    "https://support.discord.com/hc/en-us/articles/115000435108",
+                    "",
+                    cx,
+                );
+            } else {
+                this.settings_goto(SUBSCRIPTIONS_PAGE, None, cx);
+            }
+        });
         Some(
             div()
                 .w_full()
                 .max_w(px(1000.))
                 .p(px(8.))
                 .rounded(px(4.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .flex()
                 .items_center()
+                .child(div().flex_none().mr(px(6.)).child(icon(
+                    "shop_circle_error",
+                    13.,
+                    "--status-warning",
+                )))
                 .child(
                     div()
-                        .mr(px(6.))
-                        .child(icon("shop_circle_error", 13., "--status-warning")),
-                )
-                .child(
-                    div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-default"))
-                        .child(sentence),
+                        .child(
+                            gpui::InteractiveText::new(
+                                "nitro-manage-notice",
+                                gpui::StyledText::new(sentence).with_highlights(highlights),
+                            )
+                            .on_click(links, move |index, window, cx| open(&index, window, cx)),
+                        ),
                 )
                 .into_any_element(),
         )
     }
 }
 
-/// The notice's 34px (18px line, 8px padding twice) and the 24px under it (`existingSubscriberSpacing`).
-const NOTICE_SHIFT: f32 = 34. + 24.;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Xq` of module 255438 in kibibytes: whole megabytes, then gigabytes to a tenth; the en-US catalog's spacing.
+    #[test]
+    fn upload_sizes_read_as_the_marketing_copy() {
+        assert_eq!(file_size_label(50 * 1024 * 1024, false), "50MB");
+        assert_eq!(file_size_label(50 * 1024 * 1024, true), "50 MB");
+        assert_eq!(file_size_label(1024 * 1024 * 1024, false), "1GB");
+        assert_eq!(file_size_label(1024 * 1024 * 1024, true), "1 GB");
+        assert_eq!(file_size_label(500 * 1024 * 1024, false), "500MB");
+    }
+
+    /// The plan card and the table write the month through `FPybU7`, with and without spaces round the slash.
+    #[test]
+    fn prices_name_the_month_by_its_message() {
+        assert_eq!(
+            price_per_interval("TRY\u{a0}37.99"),
+            ("TRY\u{a0}37.99".to_owned(), " / month".to_owned())
+        );
+        assert_eq!(price_slash_month("$9.99"), "$9.99/month");
+    }
+
+    /// Every line of the page is a message of the catalog: the feature lines, the perks and the table rows read the
+    /// official keys, including the formatted ones that no literal en-US message matches.
+    #[test]
+    fn page_lines_are_catalog_messages() {
+        let basic: Vec<String> = plan_features(false)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(
+            basic,
+            [
+                "50MB uploads",
+                "Custom emoji anywhere",
+                "Unlimited Super Reactions",
+                "Special Nitro badge on your profile"
+            ]
+        );
+        assert_eq!(plan_features(true)[0].1, "1GB uploads");
+        assert_eq!(perks()[2].0, "1GB Uploads");
+        assert_eq!(
+            perks()[2].1,
+            "Upload what you want with increased 1GB upload size."
+        );
+        let rows = table_rows();
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[6].0, "2 Boosts + 30% off extra Boosts");
+        assert_eq!(rows[17].0, "Longer messages up to 4000 characters");
+        assert!(rows.iter().all(|(label, _, _)| !label.is_empty()));
+        assert!(matches!(&rows[4].1, Text(size) if size == "50 MB"));
+    }
+}

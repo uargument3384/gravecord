@@ -531,7 +531,7 @@ impl Root {
                         title: dc_intl::tr("Oops, something went wrong...").to_owned(),
                         body: body["body"]["message"]
                             .as_str()
-                            .unwrap_or("Please try again")
+                            .unwrap_or(dc_intl::tr("Please try again"))
                             .to_owned(),
                     }
                 });

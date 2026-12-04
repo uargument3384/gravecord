@@ -23,6 +23,10 @@ pub(super) const LOCAL: &[(&str, bool)] = &[
     ("enable_switch_icons", false),
     ("os_minimize_to_tray", false),
     ("os_start_minimized", false),
+    // Not in the pinned client: Linux's "Use your desktop's title bar" (`window_frame.rs`).
+    (crate::window_frame::SYSTEM_TITLE_BAR, false),
+    // Not in the pinned client: Linux's "Remember the window's size and position" (`window_state.rs`).
+    (crate::window_state::REMEMBER, false),
     // `enableHardwareAcceleration` of the desktop settings. The window always renders on the GPU here, so the switch
     // is kept and applies to nothing.
     ("hardware_acceleration", false),
@@ -328,6 +332,9 @@ impl Root {
         }
         if let Some((key, radio)) = local_spec(key) {
             save_local(key, if radio { json!(index) } else { json!(on) });
+            if key == crate::window_frame::SYSTEM_TITLE_BAR {
+                crate::window_frame::set_system_title_bar(on);
+            }
             return true;
         }
         // Rows no other module handles keep their value on this machine, so they come back after a restart.
