@@ -169,6 +169,7 @@ impl Root {
             })
         });
         if has {
+            self.overlay_request_game_icon(&app_id);
             self.clips.engine.ui.reminder = Some(Reminder::new(app_id, motion::now()));
             self.clips.engine.ui.quick_bar_open = false;
             cx.notify();
@@ -313,6 +314,39 @@ impl Root {
             this.clips_reminder_dismiss(cx);
         });
         let letter: String = name.chars().take(1).collect::<String>().to_uppercase();
+        let clip_app_id = clips[0].meta.application_id.as_deref();
+        let game_icon = self.overlay_game_icon(clip_app_id);
+        if game_icon.is_none()
+            && let Some(id) = clip_app_id
+                .filter(|id| id.parse::<u64>().is_ok())
+                .map(str::to_owned)
+        {
+            let root = self.weak.clone();
+            cx.defer(move |cx| {
+                let _ = root.update(cx, |root, _| root.overlay_request_game_icon(&id));
+            });
+        }
+        let game_badge = match game_icon {
+            Some(picture) => img(picture)
+                .size(px(20.))
+                .rounded(px(4.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .size(px(20.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(color("--background-mod-strong"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight(600.))
+                .text_color(color("--text-default"))
+                .child(letter)
+                .into_any_element(),
+        };
         Some(
             div()
                 .id("clips-reminder")
@@ -430,21 +464,7 @@ impl Root {
                                                 .items_center()
                                                 .justify_center()
                                                 .gap(px(8.))
-                                                .child(
-                                                    div()
-                                                        .size(px(20.))
-                                                        .rounded(px(8.))
-                                                        .border_1()
-                                                        .border_color(color("--border-subtle"))
-                                                        .bg(color("--background-mod-strong"))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(12.))
-                                                        .font_weight(FontWeight(600.))
-                                                        .text_color(color("--text-default"))
-                                                        .child(letter),
-                                                )
+                                                .child(game_badge)
                                                 .child(
                                                     div()
                                                         .overflow_hidden()

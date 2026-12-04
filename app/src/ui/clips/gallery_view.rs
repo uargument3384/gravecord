@@ -29,6 +29,14 @@ impl Root {
     pub(in crate::ui) fn clips_open_gallery(&mut self, facet: Facet, cx: &mut Context<Self>) {
         self.clips_close_menus();
         self.clips_close_editor(cx);
+        let game_ids: Vec<String> = gallery::games(&self.clips.engine.clips)
+            .into_iter()
+            .map(|game| game.id)
+            .collect();
+        self.request_presence_apps_batch(&game_ids);
+        for id in &game_ids {
+            self.overlay_request_game_icon(id);
+        }
         self.clips.engine.ui.modal = Some(Modal {
             editor: None,
             direct: false,
@@ -184,20 +192,37 @@ impl Root {
                     cx.notify();
                 }))
         };
+        let all_link = link("clips-rail-all", "clips_clips", Facet::All);
+        let favourites_link = link(
+            "clips-rail-favourites",
+            "clips_star_outline",
+            Facet::Favorites,
+        );
         let mut games = div().flex().flex_col().items_center().gap(px(4.));
         for game in gallery::games(&self.clips.engine.clips) {
             let selected = state.facet == Facet::Game(game.id.clone());
             let facet = Facet::Game(game.id.clone());
             let letter: String = game.name.chars().take(1).collect::<String>().to_uppercase();
+            let game_icon = self.overlay_game_icon(Some(&game.id));
+            if game_icon.is_none() && game.id.parse::<u64>().is_ok() {
+                let id = game.id.clone();
+                let root = self.weak.clone();
+                cx.defer(move |cx| {
+                    let _ = root.update(cx, |root, _| root.overlay_request_game_icon(&id));
+                });
+            }
             games = games.child(
                 item(
                     SharedString::from(format!("clips-game-{}", game.id)),
                     selected,
                 )
-                .child(
-                    // The game's icon is a 32 px picture with `--radius-xs`; none is stored with a clip, so its
-                    // first letter stands in.
-                    div()
+                .child(match game_icon {
+                    Some(picture) => img(picture)
+                        .size(px(32.))
+                        .rounded(px(6.))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => div()
                         .size(px(32.))
                         .rounded(px(4.))
                         .bg(color("--background-mod-strong"))
@@ -207,8 +232,9 @@ impl Root {
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child(letter),
-                )
+                        .child(letter)
+                        .into_any_element(),
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(state) = this.clips_gallery_mut() {
                         state.facet = facet.clone();
@@ -236,12 +262,8 @@ impl Root {
                     .items_center()
                     .gap(px(4.))
                     // `dPVrEv` All Clips, `9rlCk1` Favorites.
-                    .child(link("clips-rail-all", "clips_clips", Facet::All))
-                    .child(link(
-                        "clips-rail-favourites",
-                        "clips_star_outline",
-                        Facet::Favorites,
-                    )),
+                    .child(all_link)
+                    .child(favourites_link),
             )
             .child(
                 div()
