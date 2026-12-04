@@ -18,13 +18,20 @@ use openh264::{
     formats::YUVSlices,
 };
 
+#[cfg(target_os = "linux")]
+mod gst;
+#[cfg(target_os = "linux")]
+use gst as hw;
 #[cfg(windows)]
 mod mf;
+#[cfg(windows)]
+use mf as hw;
 
 /// Which encoder produced the pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// The Media Foundation hardware H.264 encoder (a GPU's fixed-function block).
+    /// The platform's hardware H.264 encoder (a GPU's fixed-function block): Media Foundation on Windows, VA-API or
+    /// NVENC through GStreamer on Linux.
     Hardware,
     /// openh264 on the CPU.
     Software,
@@ -122,24 +129,24 @@ pub(crate) struct Encoder {
     bitrate: u32,
     /// Capture times of the recent inputs, for the input frame rate.
     inputs: std::collections::VecDeque<std::time::Duration>,
-    #[cfg(windows)]
-    hardware: Option<mf::Encoder>,
+    #[cfg(any(windows, target_os = "linux"))]
+    hardware: Option<hw::Encoder>,
     software: Option<SoftwareEncoder>,
     empty_run: u32,
     /// When the running encoder last gave a picture back (or opened).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     last_output: std::time::Instant,
     /// When a stalled hardware encoder was last reopened.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     reopened_at: Option<std::time::Instant>,
     /// The target the paced hardware rate was last worked out from.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     applied_target: u32,
     /// openh264 carries the stream because the hardware encoder failed; it is tried again at `retry_at`.
     fell_back: bool,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     retry_at: Option<std::time::Instant>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     retry_interval: std::time::Duration,
     /// The time base of [`Encoder::encode`], for callers that do not give a capture time.
     origin: std::time::Instant,
@@ -173,9 +180,9 @@ impl Encoder {
     /// [`Self::new`] with an explicit GOP interval in frames (`Some(0)` keeps encoder default).
     pub(crate) fn new_with_gop(config: Config, gop_override: Option<u32>) -> Result<Self> {
         config.validate()?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
-            match mf::Encoder::new_with_gop(config, gop_override) {
+            match hw::Encoder::new_with_gop(config, gop_override) {
                 Ok(hardware) => {
                     return Ok(Self {
                         config,
@@ -215,7 +222,7 @@ impl Encoder {
             target: config.bitrate,
             bitrate: config.bitrate,
             inputs: std::collections::VecDeque::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             hardware: None,
             software: Some(software_encoder(config, config.bitrate, gop_override)?),
             empty_run: 0,
@@ -233,7 +240,7 @@ impl Encoder {
     }
 
     pub(crate) fn backend(&self) -> Backend {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.hardware.is_some() {
             return Backend::Hardware;
         }
@@ -281,9 +288,9 @@ impl Encoder {
     /// they are given the target scaled to the input rate; openh264 follows it only in large steps, since each change
     /// restarts it. A hardware encoder that refused a live change is kept at the target.
     fn update_rate(&mut self) -> Result<bool> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let paced = !(self.hardware.is_some() && self.live_refused);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let paced = true;
         let bitrate = if paced {
             paced_rate(self.target, self.config.fps, self.input_fps())
@@ -293,7 +300,7 @@ impl Encoder {
         if bitrate == self.bitrate {
             return Ok(false);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(hardware) = self.hardware.as_mut() {
             if self.live_refused {
                 // Each reopen costs a session and a keyframe: follow only the large moves, as for openh264.
@@ -315,7 +322,7 @@ impl Encoder {
             // be beyond what it opens at; pacing is off from now on); release the scarce session first.
             self.hardware = None;
             let config = self.current_config();
-            match mf::Encoder::new_with_gop(config, self.gop_override) {
+            match hw::Encoder::new_with_gop(config, self.gop_override) {
                 Ok(hardware) => self.hardware = Some(hardware),
                 Err(_) => self.fall_back()?,
             }
@@ -358,14 +365,14 @@ impl Encoder {
                 "encoder input does not match the configured size",
             ));
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.retry_hardware(std::time::Instant::now());
         self.record_input(at);
         if self.update_rate()? {
             self.oversized_keyframe = true;
         }
         let force_keyframe = force_keyframe || std::mem::take(&mut self.oversized_keyframe);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(hardware) = self.hardware.as_mut() {
             let nv12 = match chroma {
                 Chroma::Interleaved => std::borrow::Cow::Borrowed(yuv),
@@ -404,7 +411,7 @@ impl Encoder {
                             self.hardware = None;
                             self.empty_run = 0;
                             self.reopened_at = Some(now);
-                            match mf::Encoder::new_with_gop(
+                            match hw::Encoder::new_with_gop(
                                 self.current_config(),
                                 self.gop_override,
                             ) {
@@ -437,7 +444,7 @@ impl Encoder {
     }
 
     /// The configuration a reopened encoder starts with: the caller's target, paced again once pictures arrive.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn current_config(&mut self) -> Config {
         self.bitrate = self.target;
         self.applied_target = self.target;
@@ -448,7 +455,7 @@ impl Encoder {
     }
 
     /// Hands the stream to openh264 after a hardware failure and schedules the next hardware attempt.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn fall_back(&mut self) -> Result<()> {
         self.hardware = None;
         self.fell_back = true;
@@ -466,12 +473,12 @@ impl Encoder {
     }
 
     /// Back to the hardware encoder once its retry is due and it opens; the next picture is then a keyframe.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn retry_hardware(&mut self, now: std::time::Instant) {
         if !retry_due(self.fell_back, self.retry_at, now) {
             return;
         }
-        match mf::Encoder::new_with_gop(self.current_config(), self.gop_override) {
+        match hw::Encoder::new_with_gop(self.current_config(), self.gop_override) {
             Ok(hardware) => {
                 tracing::debug!("hardware H.264 encoder reopened; leaving openh264");
                 self.hardware = Some(hardware);
@@ -492,7 +499,7 @@ impl Encoder {
 
     /// Drains any encoded pictures still queued in the hardware backend without feeding new input.
     pub(crate) fn take_pending_output(&mut self) -> Result<Option<Output>> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(hardware) = self.hardware.as_mut() {
             match hardware.take_pending_output() {
                 Ok(Some(output)) => {
@@ -620,7 +627,7 @@ enum StallStep {
 
 /// What a hardware encoder that gave nothing back for `empty_run` pictures and `since_output` needs, given how long
 /// ago it was last reopened.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn stall_step(
     empty_run: u32,
     since_output: std::time::Duration,
@@ -636,7 +643,7 @@ fn stall_step(
 }
 
 /// The wait before the hardware retry after the next one.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn next_retry(interval: std::time::Duration) -> std::time::Duration {
     interval.saturating_mul(2).min(HARDWARE_RETRY_MAX)
 }
@@ -652,7 +659,7 @@ fn paced_rate(target: u32, configured: u32, input_fps: f64) -> u32 {
 }
 
 /// Whether a stream on openh264 after a hardware failure should try the hardware encoder again at `now`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn retry_due(
     fell_back: bool,
     retry_at: Option<std::time::Instant>,
@@ -726,7 +733,7 @@ pub(crate) mod tests {
     fn the_hardware_encoder_opens_and_produces_keyframes() {
         for (w, h) in [(640, 480), (1280, 720), (1920, 1080)] {
             let started = std::time::Instant::now();
-            match mf::Encoder::new_with_gop(config(w, h), None) {
+            match hw::Encoder::new_with_gop(config(w, h), None) {
                 Ok(mut encoder) => {
                     let nv12 = vec![128u8; (w * h * 3 / 2) as usize];
                     let mut keyframes = 0;
