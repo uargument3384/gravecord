@@ -1330,6 +1330,17 @@ impl Root {
         out
     }
 
+    pub(in crate::ui) fn prune_poll_voters(&mut self) {
+        if let Some(voters) = self.polls.voters.as_ref()
+            && !self.stores.messages.get(&voters.channel).is_some_and(|msgs| {
+                msgs.iter()
+                    .any(|known| known.id == voters.message && known.extra.poll.is_some())
+            })
+        {
+            self.polls.voters = None;
+        }
+    }
+
     /// `PollVotesModal` (module 637806): the answers down the left, who picked the one on show on the right.
     fn poll_voters_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let voters = self.polls.voters.clone()?;

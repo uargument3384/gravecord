@@ -127,8 +127,10 @@ impl Root {
                 });
                 div()
                     .parity("running-game-clip-hint")
+                    // `clipKeybindHint_OAv3mC`: no height of its own and no `nowrap`, so a longer locale wraps
+                    // the words and the row grows instead of drawing over the next one.
                     .mt(px(2.))
-                    .h(px(16.))
+                    .min_h(px(16.))
                     .flex()
                     .items_center()
                     .gap(px(4.))

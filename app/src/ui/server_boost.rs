@@ -11,6 +11,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, permissions};
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, PathPromptOptions,
@@ -666,7 +667,7 @@ impl Root {
                 .mt(px(16.))
                 .p(px(16.))
                 .rounded(px(8.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .child(
                     div()
                         .flex()
@@ -941,7 +942,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .child(
                                 div()
                                     .absolute()
@@ -1270,7 +1271,7 @@ impl Root {
                                 .relative()
                                 .h(px(26.))
                                 .rounded(px(9999.))
-                                .bg(color("--background-base-low"))
+                                .bg(solid("--background-base-low"))
                                 .child(
                                     div()
                                         .absolute()

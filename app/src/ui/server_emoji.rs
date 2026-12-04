@@ -11,6 +11,7 @@ use super::chat_notices::upload_errors_alert;
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, PathPromptOptions, SharedString,
@@ -474,7 +475,7 @@ impl Root {
         div()
             .p(px(16.))
             .rounded(px(4.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .flex()
             .items_center()
             .justify_center()
@@ -888,7 +889,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .p(px(24.))
             .flex()
             .flex_col()

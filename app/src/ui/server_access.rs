@@ -13,6 +13,7 @@ use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, Render, SharedString,
@@ -616,7 +617,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-muted"))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .flex()
             .gap(px(8.));
         for (index, (join, title, body, glyph, enabled, why)) in cards.into_iter().enumerate() {
@@ -756,9 +757,9 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(if rules {
-                color("--background-base-lowest")
+                solid("--background-base-lowest")
             } else {
-                color("--background-base-lower")
+                solid("--background-base-lower")
             })
             .hover(|style| style.bg(color("--interactive-background-hover")))
             .cursor_pointer()
@@ -1035,7 +1036,7 @@ impl Root {
                     .mt(px(24.))
                     .p(px(16.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .when(!on, |this| this.opacity(0.5))
                     .child(Self::access_heading("Rules"))
                     .child(self.access_rules_editor(false, on, cx)),
@@ -1070,7 +1071,7 @@ impl Root {
                 .id(SharedString::from(id))
                 .size(px(32.))
                 .rounded_full()
-                .bg(color("--background-base-lowest"))
+                .bg(solid("--background-base-lowest"))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -1407,9 +1408,9 @@ impl Root {
                                     .inset_0()
                                     .bg(gpui::linear_gradient(
                                         180.,
-                                        gpui::linear_color_stop(color("--background-base-low"), 0.),
+                                        gpui::linear_color_stop(solid("--background-base-low"), 0.),
                                         gpui::linear_color_stop(
-                                            color("--background-base-low").opacity(0.),
+                                            solid("--background-base-low").opacity(0.),
                                             0.7,
                                         ),
                                     )),
@@ -1545,7 +1546,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if let Some(state) = this.access_mut() {
                     state.menu = None;
@@ -2154,7 +2155,7 @@ impl Root {
                             .rounded(px(16.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .flex()
                             .items_center()
                             .on_click(|_, _, cx| cx.stop_propagation())

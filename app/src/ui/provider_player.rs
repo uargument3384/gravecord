@@ -1,7 +1,9 @@
 //! Provider players in chat (module 265705 `ee` with `x7` of module 693942): a video embed whose provider has no
 //! proxied file (YouTube, TikTok, Twitch) shows its poster with Play and Open in browser; Play puts the provider's own
 //! player in the embed's box (`autoplay=1&auto_play=1&pageType=2` for YouTube, `utm_source=discord.gg` for TikTok,
-//! Twitch's `parent` list and `autoplay=true`). The player is a system web view (`dc_webhost::WebHost::player`) laid
+//! Twitch's `parent` list and `autoplay=true`), framed in a `discord.com` page as the official list frames it so the
+//! provider sees `https://discord.com/` as the referrer (`dc_webhost::player_page`). The player is a system web view
+//! (`dc_webhost::WebHost::player_with_youtube`) laid
 //! over the box as `web_frames.rs` lays the Spotify frames: it follows the box as the chat scrolls, cut to the chat's
 //! visible part, hides while a layer of the app is drawn over it, and closes when the
 //! box is no longer drawn (the message scrolled out of the list or the channel changed), as the official list unmounts
@@ -12,8 +14,6 @@ use gpui::{Context, Window};
 
 /// The anchor the playing embed's box records its bounds under.
 pub(super) const ANCHOR: &str = "provider-player";
-/// The page the official frame sits in, sent as the player's `Referer` (providers refuse players without one).
-const REFERER: &str = "https://discord.com/";
 /// Frames the box may go undrawn before the player closes (a frame or two can pass while a list re-lays out).
 const GRACE_FRAMES: u32 = 6;
 
@@ -46,6 +46,11 @@ pub(super) fn player_url(url: &str, provider: &str) -> String {
     };
     match provider {
         "YouTube" => {
+            if let Some(embed) = dc_webhost::youtube::embed_url(url)
+                && let Ok(mapped) = reqwest::Url::parse(&embed)
+            {
+                parsed = mapped;
+            }
             for (key, value) in [("autoplay", "1"), ("auto_play", "1"), ("pageType", "2")] {
                 set(&mut parsed, key, value);
             }
@@ -147,7 +152,6 @@ impl Root {
                 dir,
                 placement,
                 &player.url,
-                Some(REFERER),
                 policy,
             ) {
                 Ok(web) => {
@@ -186,6 +190,11 @@ mod tests {
         let youtube = player_url("https://www.youtube.com/embed/abc?start=5", "YouTube");
         assert!(youtube.contains("start=5") && youtube.contains("autoplay=1"));
         assert!(youtube.contains("auto_play=1") && youtube.contains("pageType=2"));
+        let shorts = player_url("https://www.youtube.com/shorts/dQw4w9WgXcQ", "YouTube");
+        assert!(shorts.starts_with("https://www.youtube.com/embed/dQw4w9WgXcQ?"));
+        assert!(shorts.contains("autoplay=1") && shorts.contains("pageType=2"));
+        let timed = player_url("https://youtu.be/dQw4w9WgXcQ?t=1m5s", "YouTube");
+        assert!(timed.contains("start=65") && timed.contains("auto_play=1"));
         let tiktok = player_url("https://www.tiktok.com/embed/v2/1", "TikTok");
         assert!(tiktok.ends_with("utm_source=discord.gg"));
         let twitch = player_url(

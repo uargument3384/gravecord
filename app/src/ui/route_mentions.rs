@@ -367,6 +367,7 @@ impl Root {
             hover_underline: link,
             gradient: None,
             wiggle: None,
+            highlight: None,
         }
     }
 
@@ -433,6 +434,7 @@ impl Root {
             hover_underline: false,
             gradient: None,
             wiggle: None,
+            highlight: None,
         }
     }
 
@@ -464,10 +466,13 @@ impl Root {
         let community = guild.is_some_and(|guild| guild.features.iter().any(|f| f == "COMMUNITY"));
         match static_target(id, guild.is_some(), community) {
             StaticTarget::Guide => self.open_guild_guide(cx),
-            StaticTarget::Browse => self.open_channel_browser(cx),
-            // `CUSTOMIZE_COMMUNITY` is the Channels & Roles page; here the channel browser stands for it (it is
-            // titled Channels & Roles when the server has onboarding prompts).
-            StaticTarget::Customize => self.open_channel_browser(cx),
+            // `CHANNEL_BROWSER` and `CUSTOMIZE_COMMUNITY`: Channels & Roles on its Browse Channels or Customize tab.
+            StaticTarget::Browse => {
+                self.open_channels_and_roles(super::channel_browser::Section::Browse, cx)
+            }
+            StaticTarget::Customize => {
+                self.open_channels_and_roles(super::channel_browser::Section::Customize, cx)
+            }
             // `GUILD_ROLE_CONNECTIONS_MODAL_SHOW`: this client has no role connections dialog yet.
             StaticTarget::LinkedRoles => {
                 tracing::info!("linked roles chip: the role connections dialog is not built");

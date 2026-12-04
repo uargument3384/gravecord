@@ -489,7 +489,7 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    fn decoded_bytes(&self) -> usize {
+    pub(super) fn decoded_bytes(&self) -> usize {
         self.clips
             .values()
             .map(|slot| slot.clip.bytes)
@@ -497,7 +497,7 @@ impl Cache {
             + self.decoding.values().sum::<usize>()
     }
 
-    fn encoded_bytes(&self) -> usize {
+    pub(super) fn encoded_bytes(&self) -> usize {
         self.encoded.values().map(|(bytes, _)| bytes.len()).sum()
     }
 
@@ -1234,11 +1234,10 @@ impl Root {
     }
 }
 
-/// The decoded clips and downloads this cache holds, for the perf harness.
-#[cfg(feature = "capture")]
+/// The decoded clips and downloads this cache holds, for the memory report and the perf harness.
 impl Cache {
-    pub(super) fn perf_size(&self) -> crate::perf::Size {
-        let mut size = crate::perf::Size::default();
+    pub(super) fn perf_size(&self) -> crate::mem_size::Size {
+        let mut size = crate::mem_size::Size::default();
         size.add(
             self.clips.len(),
             self.decoded_bytes() + self.encoded_bytes(),

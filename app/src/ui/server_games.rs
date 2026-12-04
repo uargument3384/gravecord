@@ -13,6 +13,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Transitions as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Window, deferred, div, img,
@@ -320,7 +321,7 @@ impl Root {
                     .mb(px(8.))
                     .rounded(px(4.))
                     .overflow_hidden()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .when_some(cover, |this, cover| {
                         this.child(
                             img(cover)

@@ -110,7 +110,7 @@ impl Root {
         }
     }
 
-    fn prefetch_pin_assets(&mut self, messages: &[Message]) {
+    pub(super) fn prefetch_pin_assets(&mut self, messages: &[Message]) {
         let animate_gifs = self.pref_on("animate_gifs", true) && !super::motion::reduced();
         let animate_emoji = self.pref_on("animate_emojis", true);
         for message in messages {
@@ -288,7 +288,12 @@ impl Root {
         cx.notify();
     }
 
-    fn pinned_card(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+    fn pinned_card(
+        &self,
+        message: &Message,
+        card_index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let avatar = self
             .images
             .get(&self.guild_avatar_source(&message.author).0)
@@ -297,10 +302,49 @@ impl Root {
         let group = SharedString::from(format!("pinned-{}", message.id));
         let jump = message.clone();
         let unpin = message.clone();
+        let menu_target = message.clone();
+        let avatar_trigger = self.message_author_trigger(
+            format!("pin-avatar-{}", message.id),
+            message,
+            div()
+                .size(px(40.))
+                .rounded_full()
+                .overflow_hidden()
+                .children(avatar.map(|picture| img(picture).size(px(40.)).rounded_full())),
+            cx,
+        );
+        let author_trigger = self.message_author_trigger(
+            format!("pin-author-{}", message.id),
+            message,
+            div()
+                .line_height(px(22.))
+                .font_weight(FontWeight(500.))
+                .text_color(self.guild_author_color(message.author.id, "--text-strong"))
+                .hover(|style| style.underline())
+                .child(self.guild_display_name(&message.author)),
+            cx,
+        );
+        let prev_media_width = self.media_width_override.replace(Some(308.));
+        let prev_block_offset = self.block_offset_override.replace(
+            crate::inline::scoped_block_offset(crate::inline::PINNED_BLOCK_OFFSET, card_index),
+        );
+        let body = (!message.content.is_empty() && !self.hides_inline_media_content(message))
+            .then(|| self.content_in(message, cx));
+        let forwarded = self.forwarded_block(message, cx);
+        let accessories = self.accessories(message, cx);
+        self.block_offset_override.set(prev_block_offset);
+        self.media_width_override.set(prev_media_width);
         div()
             .id(SharedString::from(format!("pinned-card-{}", message.id)))
             .group(group.clone())
             .relative()
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_foreign_message_menu(event.position, menu_target.clone(), false, cx);
+                }),
+            )
             .mb(px(8.))
             .mr(px(4.))
             .rounded(px(8.))
@@ -322,26 +366,14 @@ impl Root {
                             .left(px(16.))
                             .top(px(18.))
                             .size(px(40.))
-                            .rounded_full()
-                            .children(
-                                avatar.map(|picture| img(picture).size(px(40.)).rounded_full()),
-                            ),
+                            .child(avatar_trigger),
                     )
                     .child(
                         div()
                             .h(px(22.))
                             .flex()
                             .items_center()
-                            .child(
-                                div()
-                                    .line_height(px(22.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(self.guild_author_color(
-                                        message.author.id,
-                                        "--text-strong",
-                                    ))
-                                    .child(self.guild_display_name(&message.author)),
-                            )
+                            .child(author_trigger)
                             .child(
                                 div()
                                     .ml(px(4.))
@@ -351,11 +383,9 @@ impl Root {
                                     .child(header_time(message.local_time(), chrono::Local::now())),
                             ),
                     )
-                    .when(!message.content.is_empty(), |this| {
-                        this.child(self.content(message))
-                    })
-                    .children(self.forwarded_block(message, cx))
-                    .children(self.accessories(message, cx)),
+                    .children(body)
+                    .children(forwarded)
+                    .children(accessories),
             )
             // `actionButtons_6bgemo`: Jump and Unpin, top right, while hovered.
             .child(
@@ -533,7 +563,11 @@ impl Root {
                 .pl(px(8.))
                 // `scrollbarGutterStable`: the thin scrollbar's 8px are kept whether or not it shows.
                 .pr(px(8.))
-                .children(pins.iter().map(|message| self.pinned_card(message, cx)))
+                .children(
+                    pins.iter()
+                        .enumerate()
+                        .map(|(card_index, message)| self.pinned_card(message, card_index, cx)),
+                )
                 .when(self.pins_has_more(channel), |list| {
                     let loading = self.pins_loading_more;
                     list.child(
@@ -583,10 +617,15 @@ impl Root {
                     .right(px(right))
                     .w(px(420.))
                     .rounded(px(8.))
-                    .bg(color("--background-surface-high"))
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
                     .shadow(vec![super::shadow_border(), super::shadow_high()])
                     .overflow_hidden()
                     .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                        if this.lightbox.is_some() || this.modal_open() > 0 {
+                            return;
+                        }
                         if this.press_outside(super::keyboard::Layer::Pins, cx)
                             && event.button != gpui::MouseButton::Right
                         {

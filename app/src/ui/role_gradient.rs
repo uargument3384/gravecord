@@ -9,35 +9,40 @@
 
 use dc_state::RoleColors;
 use gpui::{
-    App, IntoElement, RenderImage, Rgba, SharedString, StyledText, TextRun, Window, prelude::*, rgb,
+    App, EntityId, Font, IntoElement, RenderImage, Rgba, SharedString, StyledText, TextRun,
+    Window, prelude::*, rgb,
 };
 use image::Frame;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `background-size: 100px auto`.
 const PERIOD: f32 = 100.;
 /// `gradientUsernameAnimation 1.5s linear infinite`.
 const ANIMATION_SECONDS: f32 = 1.5;
+/// Frame interval when role gradient animation is active (~30 FPS).
+const TICK_INTERVAL: Duration = Duration::from_millis(33);
+const CENTER_CACHE_CAP: usize = 512;
 
-/// The gradient's stops, evenly spaced, ending on the first colour again.
-fn stops(colors: &RoleColors) -> Vec<Rgba> {
-    let mut list = vec![rgb(colors.primary)];
-    list.push(rgb(colors.secondary.unwrap_or(colors.primary)));
+/// The gradient's stops on the stack, evenly spaced, ending on the first colour again.
+fn stops(colors: &RoleColors) -> ([Rgba; 4], usize) {
+    let first = rgb(colors.primary);
+    let second = rgb(colors.secondary.unwrap_or(colors.primary));
     if let Some(third) = colors.tertiary {
-        list.push(rgb(third));
+        ([first, second, rgb(third), first], 4)
+    } else {
+        ([first, second, first, first], 3)
     }
-    list.push(rgb(colors.primary));
-    list
 }
 
 /// The colour `x` px into the name (plus the animation's offset): the repeating gradient sampled there.
 pub(super) fn color_at(colors: &RoleColors, x: f32) -> Rgba {
-    let list = stops(colors);
-    let position = x.rem_euclid(PERIOD) / PERIOD * (list.len() - 1) as f32;
-    let index = (position.floor() as usize).min(list.len() - 2);
+    let (list, len) = stops(colors);
+    let list = &list[..len];
+    let position = x.rem_euclid(PERIOD) / PERIOD * (len - 1) as f32;
+    let index = (position.floor() as usize).min(len - 2);
     let t = position - index as f32;
     let (from, to) = (list[index], list[index + 1]);
     Rgba {
@@ -112,36 +117,110 @@ pub(crate) fn runs_for(
         .collect()
 }
 
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct CenterKey {
+    text: SharedString,
+    font: Font,
+    size_bits: u32,
+}
+
+type CharCenters = Arc<[(u8, f32)]>;
+type CenterCache = HashMap<CenterKey, CharCenters>;
+
+thread_local! {
+    static CENTERS: RefCell<CenterCache> = RefCell::new(HashMap::new());
+    static GRADIENT_VIEWS: RefCell<HashSet<Option<EntityId>>> = RefCell::new(HashSet::new());
+    static TICK_ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn char_centers(
+    text: &SharedString,
+    style: &gpui::TextStyle,
+    window: &mut Window,
+) -> CharCenters {
+    let size = style.font_size.to_pixels(window.rem_size());
+    let key = CenterKey {
+        text: text.clone(),
+        font: style.font(),
+        size_bits: f32::from(size).to_bits(),
+    };
+    if let Some(cached) = CENTERS.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let whole = style.to_run(text.len());
+    let line = window.text_system().shape_line(
+        text.clone(),
+        size,
+        std::slice::from_ref(&whole),
+        None,
+    );
+    let centers: Arc<[(u8, f32)]> = text
+        .char_indices()
+        .map(|(at, ch)| {
+            let len = ch.len_utf8();
+            let middle = (f32::from(line.x_for_index(at)) + f32::from(line.x_for_index(at + len))) / 2.;
+            (len as u8, middle)
+        })
+        .collect::<Vec<_>>()
+        .into();
+    CENTERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= CENTER_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&centers));
+    });
+    centers
+}
+
+fn wake_gradient_views(cx: &mut App) {
+    TICK_ARMED.set(false);
+    let views: Vec<Option<EntityId>> =
+        GRADIENT_VIEWS.with(|views| views.borrow_mut().drain().collect());
+    if views.is_empty() {
+        return;
+    }
+    if views.contains(&None) {
+        super::regions::notify_root(cx);
+        return;
+    }
+    let ids: Vec<EntityId> = views.into_iter().flatten().collect();
+    super::regions::wake_views(cx, &ids);
+}
+
+fn schedule_gradient_tick(cx: &mut App) {
+    GRADIENT_VIEWS.with(|views| {
+        views.borrow_mut().insert(super::motion::current_view());
+    });
+    if TICK_ARMED.replace(true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TICK_INTERVAL).await;
+        cx.update(wake_gradient_views);
+    })
+    .detach();
+}
+
 impl RenderOnce for GradientName {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = window.text_style();
-        let size = style.font_size.to_pixels(window.rem_size());
         let whole = style.to_run(self.text.len());
-        let line = window.text_system().shape_line(
-            self.text.clone(),
-            size,
-            std::slice::from_ref(&whole),
-            None,
-        );
-        let offset = if self.animate {
-            window.request_animation_frame();
+        let centers = char_centers(&self.text, &style, window);
+        let active_anim = self.animate && (window.is_window_active() || cfg!(feature = "capture"));
+        let offset = if active_anim {
+            schedule_gradient_tick(cx);
             slide(started().elapsed().as_secs_f32())
         } else {
             0.
         };
-        let runs: Vec<TextRun> = self
-            .text
-            .char_indices()
-            .map(|(at, ch)| {
-                let end = at + ch.len_utf8();
-                let middle =
-                    (f32::from(line.x_for_index(at)) + f32::from(line.x_for_index(end))) / 2.;
-                TextRun {
-                    len: ch.len_utf8(),
-                    // The background slides to the right, so the colours move that way.
-                    color: color_at(&self.colors, middle - offset).into(),
-                    ..whole.clone()
-                }
+        let runs: Vec<TextRun> = centers
+            .iter()
+            .map(|&(len, middle)| TextRun {
+                len: len as usize,
+                // The background slides to the right, so the colours move that way.
+                color: color_at(&self.colors, middle - offset).into(),
+                ..whole.clone()
             })
             .collect();
         StyledText::new(self.text).with_runs(runs)
@@ -260,5 +339,24 @@ mod tests {
         assert_eq!(slide(0.), 0.);
         assert!((slide(0.75) - 50.).abs() < 1e-3);
         assert!(slide(1.5) < 1e-3);
+    }
+
+    #[test]
+    fn stack_stops_match_two_and_three_colour_roles() {
+        let two_colors = two();
+        let (s2, len2) = stops(&two_colors);
+        assert_eq!(len2, 3);
+        assert_eq!(s2[0], rgb(0xff0000));
+        assert_eq!(s2[1], rgb(0x0000ff));
+        assert_eq!(s2[2], rgb(0xff0000));
+
+        let three_colors = RoleColors {
+            tertiary: Some(0x00ff00),
+            ..two_colors
+        };
+        let (s3, len3) = stops(&three_colors);
+        assert_eq!(len3, 4);
+        assert_eq!(s3[2], rgb(0x00ff00));
+        assert_eq!(s3[3], rgb(0xff0000));
     }
 }

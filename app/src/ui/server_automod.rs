@@ -33,6 +33,7 @@ use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent, EditorStyle};
 use crate::net::Request;
 use crate::ui::motion::Transitions as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Channel, ChannelKind, Id, permissions};
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, Focusable, FontWeight, IntoElement, KeyDownEvent,
@@ -2406,7 +2407,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
@@ -3307,7 +3308,7 @@ impl Root {
                             .border_1()
                             .border_color(color("--input-border-default"))
                             .bg(if lowest {
-                                color("--background-base-lowest")
+                                solid("--background-base-lowest")
                             } else {
                                 color("--input-background-default")
                             })
@@ -3379,7 +3380,7 @@ impl Root {
             .py(px(8.))
             .px(px(12.))
             .rounded(px(8.))
-            .bg(color("--background-base-low"))
+            .bg(solid("--background-base-low"))
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-header")))
@@ -3573,8 +3574,8 @@ impl Root {
                     .min_h(px(fields.regex_height))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(color("--background-surface-high"))
-                    .bg(color("--background-base-lowest"))
+                    .border_color(solid("--background-surface-high"))
+                    .bg(solid("--background-base-lowest"))
                     .cursor_text()
                     .capture_key_down(cx.listener(Self::automod_regex_key))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -3724,7 +3725,7 @@ impl Root {
                     } else if is_editing {
                         gpui::rgba(0)
                     } else if has_error {
-                        color("--background-surface-high")
+                        solid("--background-surface-high")
                     } else {
                         color("--background-mod-subtle")
                     })
@@ -4212,8 +4213,8 @@ impl Root {
                     .px(px(12.))
                     .rounded_b(px(5.))
                     .border_1()
-                    .border_color(color("--background-base-lowest"))
-                    .bg(color("--background-surface-high"))
+                    .border_color(solid("--background-base-lowest"))
+                    .bg(solid("--background-surface-high"))
                     .shadow(vec![
                         gpui::BoxShadow {
                             color: gpui::hsla(0., 0., 1., 0.08),

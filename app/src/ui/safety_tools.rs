@@ -14,6 +14,7 @@
 
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, IntoElement, div, linear_color_stop,
@@ -352,7 +353,7 @@ impl Root {
                 .overflow_hidden()
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .shadow_xl()
                 .flex()
                 .flex_col()
@@ -544,7 +545,7 @@ impl Root {
 
                 let group_1 = div()
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .px(px(16.))
                     .flex()
                     .flex_col()
@@ -609,7 +610,7 @@ impl Root {
                 let group_2 = div()
                     .mt(px(16.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .px(px(16.))
                     .flex()
                     .flex_col()
@@ -659,7 +660,7 @@ impl Root {
                 let group_3 = div()
                     .mt(px(16.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .px(px(16.))
                     .flex()
                     .flex_col()
@@ -771,7 +772,7 @@ impl Root {
                         div()
                             .rounded(px(8.))
                             .overflow_hidden()
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .flex()
                             .flex_col()
                             .child(
@@ -811,7 +812,7 @@ impl Root {
                                     .id("safety-tips-more-actions")
                                     .p(px(12.))
                                     .rounded(px(8.))
-                                    .bg(color("--background-base-lower"))
+                                    .bg(solid("--background-base-lower"))
                                     .hover(|s| s.bg(color("--background-mod-subtle")))
                                     .cursor_pointer()
                                     .flex()
@@ -835,7 +836,7 @@ impl Root {
                             .px(px(12.))
                             .py(px(10.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .flex()
@@ -1028,7 +1029,7 @@ impl Root {
                         .max_h(px(660.))
                         .rounded(px(12.))
                         .overflow_hidden()
-                        .bg(color("--background-surface-high"))
+                        .bg(solid("--background-surface-high"))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .shadow_xl()

@@ -139,6 +139,7 @@ impl Root {
                 .size_full(),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 let anchor = this.tip_anchors.borrow().get(&lookup).copied();
                 if let Some(anchor) = anchor {
                     this.open_profile(user, anchor, left, cx);
@@ -276,7 +277,18 @@ impl Root {
             let decorations: Vec<(String, String)> = [self.guild, None]
                 .into_iter()
                 .filter_map(|guild| self.equipped_decoration_in(&known, guild))
-                .map(|deco| (format!("avatar-decoration:{}", deco.sku_id), deco.static_url()))
+                .flat_map(|deco| {
+                    [
+                        (
+                            super::member_avatars::decoration_static_key(deco),
+                            deco.static_url(),
+                        ),
+                        (
+                            super::member_avatars::decoration_animated_key(deco),
+                            deco.animated_url(),
+                        ),
+                    ]
+                })
                 .collect();
             for (key, url) in decorations {
                 self.request_image(key, url);
@@ -411,10 +423,10 @@ impl Root {
         }
         let palette = self.profile_palette(user.id, self.guild, false);
         let themed = palette.theme.is_some();
-        let light = palette
-            .theme
-            .as_ref()
-            .is_some_and(super::profile_theme::ProfileTheme::light);
+        let light = palette.theme.as_ref().map_or(
+            super::theme() == dc_tokens::Theme::Light,
+            super::profile_theme::ProfileTheme::light,
+        );
         let strong: Hsla = palette.text;
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.subtle;
@@ -521,19 +533,7 @@ impl Root {
             )
             .child({
                 let prompt = popout.prompt;
-                let custom = self
-                    .stores
-                    .status_state()
-                    .and_then(|state| state.custom)
-                    .filter(|custom| !custom.text.is_empty());
-                let opens = custom.is_none().then_some(prompt);
-                status_bubble(prompt, custom.map(|custom| custom.text), &palette).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        // `onCloseProfile`, then the "Set your status" modal.
-                        this.profile = None;
-                        this.open_custom_status_with(opens, window, cx);
-                    }),
-                )
+                self.status_bubble(self.resolve_custom_status(user.id), prompt, &palette, cx)
             });
         // The button on the banner is on the top layer, above the profile effect, so it is drawn after it.
         let more = div()
@@ -543,8 +543,8 @@ impl Root {
             .size(px(32.))
             .rounded_full()
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.08))
-            .bg(hsla(0., 0., 0., 0.56))
+            .border_color(color("--opacity-white-8"))
+            .bg(color("--control-overlay-secondary-background-default"))
             .flex()
             .items_center()
             .justify_center()
@@ -559,9 +559,6 @@ impl Root {
                 cx,
             )
         });
-        let platform =
-            self.platform_icons(user.id, super::plugin_hooks::PlatformPlace::Profile, cx);
-        let has_platform = platform.is_some();
         let has_pronouns = pronouns.is_some();
         let has_tag = user.tag.is_some();
         let names = div()
@@ -611,11 +608,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(if has_pronouns || has_platform || has_tag {
-                        6.
-                    } else {
-                        9.33
-                    }))
+                    .gap_x(px(if has_pronouns || has_tag { 6. } else { 9.33 }))
                     .gap_y(px(2.))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -647,10 +640,6 @@ impl Root {
                             line.into_any_element()
                         }
                     })
-                    .when_some(platform, |this, icons| {
-                        this.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            .child(icons)
-                    })
                     .when_some(pronouns, |this, pronouns| {
                         let tip = super::tooltip::Tip::text(
                             dc_intl::t!("GI2A8C"),
@@ -661,9 +650,14 @@ impl Root {
                             .id(SharedString::from(format!("self-popout-pronouns-{}", user.id)))
                             .mr(px(2.))
                             .child(pronouns);
-                        this.when(!has_platform, |row| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                        })
+                        this.child(
+                            div()
+                                .mx(px(1.))
+                                .flex_none()
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(default),
+                        )
                         .child(self.with_tip(
                             format!("self-popout-pronouns-tip-{}", user.id),
                             tip,
@@ -709,6 +703,7 @@ impl Root {
                 ))
             })
             // Module 646986: the live activity cards (the Spotify track among them) come before the voice card.
+            .children(self.game_collection("popout", user.id, &palette, cx))
             .children(self.live_activity_cards(
                 user.id,
                 super::live_activity::Surface::Popout,
@@ -716,7 +711,7 @@ impl Root {
                 subtle,
                 cx,
             ))
-            .children(self.popout_voice_card(user.id, cx))
+            .children(self.profile_voice_card(user.id, &palette, false, cx))
             .children(
                 self.guild
                     .and_then(|guild| self.popout_roles(guild, user.id, cx)),
@@ -811,22 +806,7 @@ impl Root {
                 inset: false,
             }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.24),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![super::shadow_border_in(light), super::shadow_high_in(light)]
         };
         let card = div()
             .id("profile-popout")
@@ -1114,6 +1094,7 @@ pub(super) fn status_text(prompt: &str, muted: Rgba) -> impl IntoElement {
             hover_underline: false,
             gradient: None,
             wiggle: None,
+            highlight: None,
         };
     div().w(px(155.)).child(
         crate::inline::inline(
@@ -1125,72 +1106,6 @@ pub(super) fn status_text(prompt: &str, muted: Rgba) -> impl IntoElement {
         )
         .direction(crate::inline::Direction::AutoStart),
     )
-}
-
-/// `outer_rmCN9_`: this client's empty custom status, a speech bubble with two thought dots trailing to the avatar.
-///
-/// With a custom status set (`shown`) the bubble reads it; without one it is the add button with the `prompt`.
-fn status_bubble(
-    prompt: &str,
-    shown: Option<String>,
-    palette: &super::dm_profile::Palette,
-) -> gpui::Stateful<gpui::Div> {
-    let light_theme = palette
-        .theme
-        .as_ref()
-        .is_some_and(super::profile_theme::ProfileTheme::light);
-    let surface = palette.token("--background-surface-highest");
-    let border = palette.token(if palette.themed && !light_theme {
-        "--border-strong"
-    } else {
-        "--border-muted"
-    });
-    let default = palette.token("--text-default");
-    let muted = palette.token("--text-muted");
-    let dot = |size: f32, left: f32, top: f32| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .size(px(size))
-            .rounded_full()
-            .bg(surface)
-            .border_1()
-            .border_color(border)
-    };
-    div()
-        .id("self-popout-status-bubble")
-        .absolute()
-        .left(px(103.))
-        .top(px(96.))
-        .w(px(181.))
-        .cursor_pointer()
-        .child(
-            div()
-                .relative()
-                .rounded(px(16.))
-                .border_1()
-                .border_color(border)
-                .bg(surface)
-                .shadow(vec![BoxShadow {
-                    color: hsla(0., 0., 0., 0.14),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-                .child(dot(20., 10., -8.))
-                .child(dot(10., -3., -15.))
-                // `content_rmCN9_`: the add icon is inline (16px, 4px after it), so the text wraps under it.
-                .child(div().px(px(12.)).py(px(8.)).map(|content| match shown {
-                    Some(text) => content
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(default)
-                        .child(text),
-                    None => content.child(status_text(prompt, muted)),
-                })),
-        )
 }
 
 #[cfg(test)]

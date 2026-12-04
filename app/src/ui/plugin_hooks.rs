@@ -444,6 +444,11 @@ pub(super) fn hide_message_request_count() -> bool {
     hide_count("hideMessageRequestsCount")
 }
 
+/// NoPendingCount's `hidePremiumOffersCount`: hides unseen Nitro trial/discount offer badges.
+pub(super) fn hide_premium_offers_count() -> bool {
+    hide_count("hidePremiumOffersCount")
+}
+
 fn hide_count(setting: &str) -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|state| hide_count_in(state, setting))
 }
@@ -1790,6 +1795,7 @@ mod tests {
             );
             assert!(split_large_messages::read(&state).is_none());
             assert!(!hide_count_in(&state, "hideMessageRequestsCount"));
+            assert!(!hide_count_in(&state, "hidePremiumOffersCount"));
             for def in crate::plugins::DEFS {
                 assert!(!state.is_on(def.id), "{} is off", def.id);
             }
@@ -1961,11 +1967,17 @@ mod tests {
     #[test]
     fn no_pending_count_hides_each_badge_by_its_setting() {
         assert!(!hide_count_in(&State::default(), "hideFriendRequestsCount"));
+        assert!(!hide_count_in(&State::default(), "hidePremiumOffersCount"));
         let mut state = with_on("NoPendingCount");
         assert!(hide_count_in(&state, "hideFriendRequestsCount"));
         assert!(hide_count_in(&state, "hideMessageRequestsCount"));
+        assert!(hide_count_in(&state, "hidePremiumOffersCount"));
         state.set_value("NoPendingCount", "hideMessageRequestsCount", &json!(false));
         assert!(!hide_count_in(&state, "hideMessageRequestsCount"));
+        assert!(hide_count_in(&state, "hideFriendRequestsCount"));
+        assert!(hide_count_in(&state, "hidePremiumOffersCount"));
+        state.set_value("NoPendingCount", "hidePremiumOffersCount", &json!(false));
+        assert!(!hide_count_in(&state, "hidePremiumOffersCount"));
         assert!(hide_count_in(&state, "hideFriendRequestsCount"));
     }
 

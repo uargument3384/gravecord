@@ -100,6 +100,10 @@ pub struct QuestBarState {
     pub menu_open: bool,
     pub dismissed_ids: Vec<String>,
     pub promos_hidden: bool,
+    /// The quest `GET /quests/decision` picked for the bar, `Some(None)` for none; `None` until the first answer.
+    pub decision: Option<Option<Quest>>,
+    /// Bumped by each answer, so a refresh scheduled for an older answer does nothing.
+    pub decision_generation: u64,
     /// Optional platform warning override (exercised by capture/tests or non-Windows streams).
     pub warning_override: Option<PlatformWarning>,
     pub refreshing_console: bool,
@@ -164,20 +168,51 @@ fn select_active_bar_quest<'a>(
         .max_by_key(|q| (q.is_completed(), q.is_enrolled()))
 }
 
+fn pick_active_bar_quest<'a>(
+    quests: &'a [Quest],
+    decision: Option<&'a Quest>,
+    dismissed_ids: &[String],
+    promos_hidden: bool,
+    now_ms: i64,
+    allow_enrolled: bool,
+    allow_promo: bool,
+) -> Option<&'a Quest> {
+    if let Some(enrolled) = select_active_bar_quest(
+        quests,
+        dismissed_ids,
+        promos_hidden,
+        now_ms,
+        allow_enrolled,
+        false,
+    ) {
+        return Some(enrolled);
+    }
+    let decided = decision?;
+    let decided = quests.iter().find(|q| q.id == decided.id).unwrap_or(decided);
+    select_active_bar_quest(
+        std::slice::from_ref(decided),
+        dismissed_ids,
+        promos_hidden,
+        now_ms,
+        allow_enrolled,
+        allow_promo,
+    )
+}
+
 impl Root {
-    /// Active quest to show in the bottom-left Quest Bar (`wo` / `tH` of module 66246).
-    /// Returns `None` whenever there are no eligible quests so default empty accounts pay zero cost.
+    /// The quest the bottom-left Quest Bar shows (`wo` / `tH` of module 66246): active enrolled/completed quests from
+    /// the quest store first, otherwise the promo quest picked by the server (`GET /quests/decision`).
     fn active_bar_quest(&self) -> Option<&Quest> {
-        if self.quests.store.quests.is_empty()
-            || super::plugin_hooks::questify::hides_entire_quest_bar()
-        {
+        if super::plugin_hooks::questify::hides_entire_quest_bar() {
             return None;
         }
         let now = chrono::Utc::now().timestamp_millis();
         let allow_enrolled = super::plugin_hooks::questify::allows_account_panel_quest(true);
         let allow_promo = super::plugin_hooks::questify::allows_account_panel_quest(false);
-        select_active_bar_quest(
+        let decided = self.quests.bar.decision.as_ref().and_then(Option::as_ref);
+        pick_active_bar_quest(
             &self.quests.store.quests,
+            decided,
             &self.quests.bar.dismissed_ids,
             self.quests.bar.promos_hidden,
             now,
@@ -396,7 +431,11 @@ impl Root {
                                 .items_center()
                                 .justify_center()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.quest_enroll_local(&enroll_id, cx);
+                                    this.send_quest_enroll(
+                                        &enroll_id,
+                                        super::quest_menu::QuestSurface::QuestBar,
+                                        cx,
+                                    );
                                 }))
                                 .child(
                                     text(13., 16., 600., "--control-primary-text-default")
@@ -1223,6 +1262,8 @@ impl Root {
                         .set_selected_platform(&q.id, Some(QuestPlatform::Desktop));
                 }
             }
+            // Asks the server which quest the bar shows, as the start of a session does.
+            "decide" => self.request_bar_decision(),
             "clear" => {
                 self.quests.bar.expanded = false;
                 self.quests.bar.warning_override = None;
@@ -1231,9 +1272,10 @@ impl Root {
         }
         cx.notify();
         format!(
-            "quest-bar: mode={mode} expanded={} quests={}",
+            "quest-bar: mode={mode} expanded={} quests={} shown={:?}",
             self.quests.bar.expanded,
-            self.quests.store.quests.len()
+            self.quests.store.quests.len(),
+            self.active_bar_quest().map(|q| q.id.as_str())
         )
     }
 }
@@ -1947,6 +1989,59 @@ mod tests {
                 true
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn bar_decision_shows_delivered_promo_hides_no_fill_promos_and_keeps_enrolled_quests() {
+        let now = 1_780_000_000_000;
+        let promo = Quest::from_value(&serde_json::json!({
+            "id": "q_promo",
+            "config": {
+                "config_version": 2,
+                "id": "q_promo",
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Promo", "game_title": "G1", "game_publisher": "P"},
+                "task_config_v2": {"tasks": {"PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}}},
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            }
+        }))
+        .unwrap();
+        let enrolled = Quest::from_value(&serde_json::json!({
+            "id": "q_enrolled",
+            "config": {
+                "config_version": 2,
+                "id": "q_enrolled",
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Enrolled", "game_title": "G2", "game_publisher": "P"},
+                "task_config_v2": {"tasks": {"PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}}},
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            },
+            "user_status": {
+                "quest_id": "q_enrolled",
+                "enrolled_at": "2026-02-01T00:00:00Z"
+            }
+        }))
+        .unwrap();
+
+        // NO_FILL with only unaccepted promo quests shows nothing.
+        assert!(
+            pick_active_bar_quest(std::slice::from_ref(&promo), None, &[], false, now, true, true)
+                .is_none()
+        );
+        // NO_FILL still keeps an active enrolled quest visible.
+        assert_eq!(
+            pick_active_bar_quest(&[promo.clone(), enrolled], None, &[], false, now, true, true)
+                .map(|q| q.id.as_str()),
+            Some("q_enrolled")
+        );
+        // When the server delivers a promo quest and nothing is enrolled, that quest shows.
+        assert_eq!(
+            pick_active_bar_quest(&[], Some(&promo), &[], false, now, true, true)
+                .map(|q| q.id.as_str()),
+            Some("q_promo")
         );
     }
 }

@@ -81,6 +81,7 @@ pub(crate) enum QuestRewardModalState {
     },
     Error {
         quest_id: String,
+        detail: Option<String>,
     },
     Claimed {
         quest_id: String,
@@ -194,7 +195,21 @@ impl Root {
     /// Opens the Quest Completion / Reward modal (`670092` / `639852`) for a quest in `self.quests.store`.
     pub(super) fn open_quest_reward_modal(&mut self, quest_id: &str, cx: &mut Context<Self>) {
         let premium = self.premium();
-        if let Some(quest) = self.quests.store.quests.iter().find(|q| q.id == quest_id) {
+        if let Some(quest) = self
+            .quests
+            .store
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .or_else(|| {
+                self.quests
+                    .bar
+                    .decision
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .filter(|q| q.id == quest_id)
+            })
+        {
             let right = quest_split_modal::resolve_right_panel_copy(quest, premium);
             let reward_name = quest
                 .config
@@ -274,6 +289,7 @@ impl Root {
         } else {
             self.quest_reward_modal = Some(QuestRewardModalState::Error {
                 quest_id: quest_id.to_owned(),
+                detail: None,
             });
         }
         cx.notify();
@@ -529,7 +545,9 @@ impl Root {
                         .text_color(color("--text-strong"))
                         .child(dc_intl::t("ZTNur7")),
                 ),
-            QuestRewardModalState::Error { .. } => div()
+            QuestRewardModalState::Error { detail, .. } => {
+                let detail = detail.clone();
+                div()
                 .id("quest-reward-error")
                 .w(px(440.))
                 .rounded(px(12.))
@@ -580,10 +598,28 @@ impl Root {
                     div()
                         .px(px(24.))
                         .pb(px(20.))
-                        .text_size(px(14.))
-                        .line_height(px(20.))
-                        .text_color(color("--text-default"))
-                        .child(dc_intl::t("Ij97SL")),
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .text_color(color("--text-default"))
+                                .child(dc_intl::t("Ij97SL")),
+                        )
+                        .when_some(
+                            detail.filter(|s| !s.trim().is_empty()),
+                            |d, msg| {
+                                d.child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .line_height(px(18.))
+                                        .text_color(color("--text-subtle"))
+                                        .child(msg),
+                                )
+                            },
+                        ),
                 )
                 .child(
                     div()
@@ -613,7 +649,8 @@ impl Root {
                                     cx.notify();
                                 })),
                         ),
-                ),
+                )
+            }
             QuestRewardModalState::Claimed {
                 quest_id,
                 quest_name,
@@ -1386,6 +1423,9 @@ impl Root {
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if this.rest_captcha.is_some() {
+                        return;
+                    }
                     this.quest_reward_modal = None;
                     cx.notify();
                 }))
@@ -1734,6 +1774,7 @@ impl Root {
                 self.member_quest_popout = None;
                 self.quest_reward_modal = Some(QuestRewardModalState::Error {
                     quest_id: "quest_demo_42".to_owned(),
+                    detail: None,
                 });
                 cx.notify();
                 "quest-reward-modal: error".to_owned()

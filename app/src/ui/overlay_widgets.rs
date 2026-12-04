@@ -803,6 +803,13 @@ impl Root {
     ) -> AnyElement {
         let group = gpui::SharedString::from(format!("overlay-toast-{id}"));
         let clickable = toast.click.is_some();
+        // `game:{id}`: the welcome nudge's game (`er` of module 348639). Its 40 px slot (`avatar_yoCgi_`) stays empty
+        // while the application or its picture is unknown, as `er` renders nothing inside it.
+        let game = toast
+            .icon
+            .as_deref()
+            .and_then(|key| key.strip_prefix("game:"))
+            .and_then(|id| self.overlay_welcome_icon(id, cx));
         let icon_box = toast.icon.as_ref().map(|key| {
             div()
                 .flex_none()
@@ -814,6 +821,16 @@ impl Root {
                 .rounded(px(2.))
                 .children(if let Some(name) = key.strip_prefix("icon:") {
                     Some(icon(name, 24., onyx("--text-default")).into_any_element())
+                } else if let Some(image) = &game {
+                    // Module 263577 `V` at size 40: at most 40 px wide and 40 px tall, contained, `--radius-xs`.
+                    Some(
+                        img(image.clone())
+                            .max_w(px(40.))
+                            .h(px(40.))
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .rounded(px(4.))
+                            .into_any_element(),
+                    )
                 } else {
                     self.images
                         .get(key)

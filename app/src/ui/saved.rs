@@ -116,6 +116,14 @@ impl Root {
         });
     }
 
+    /// Whether the last read of the saved messages found none to give (`404`). The official store takes that as
+    /// an empty list and is no longer stale, so opening the inbox does not ask again.
+    pub(super) fn saved_unavailable(&self) -> bool {
+        self.fetched
+            .get(SAVED_KEY)
+            .is_some_and(|body| body["fetch_failed"] == true && body["status"] == 404)
+    }
+
     /// The saved state of a message: `None` unsaved, `Some(None)` bookmarked, `Some(Some(due))` a reminder.
     pub(super) fn saved_state(&self, channel: Id, message: Id) -> Option<Option<String>> {
         self.stores.saved.get(&(channel, message)).cloned()
@@ -268,25 +276,22 @@ fn toast_view(
                     .relative()
                     // A toast blocks no pointer: a web view under it steps aside (`web_frames.rs`).
                     .child(super::web_frames::layer_probe())
-                    .p(px(12.))
+                    // `padding: var(--space-12)` with the edge on the absolute `baselayer_O41c2-`, so the 1px border
+                    // comes out of the padding: 44 tall for one line (`toasts/forwarded`).
+                    .p(px(11.))
                     .rounded(px(12.))
                     .border_1()
                     .when(!success, |this| {
                         this.border_color(color("--border-normal"))
                             .bg(color("--background-surface-highest"))
                     })
-                    // `baselayer_O41c2- success`: a green edge and a 12% green wash over the base.
+                    // `.success_O41c2-`: `--background-base-low` under the `baselayer_O41c2- success` wash and edge
+                    // (`--toast-success-background`, `--toast-success-border`).
                     .when(success, |this| {
-                        this.border_color(color("--green-new-42"))
-                            .bg(color("--background-base-low"))
+                        this.border_color(color("--toast-success-border"))
+                            .bg(super::settings::client_theme::solid("--background-base-low"))
                     })
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .shadow(vec![super::shadow_high()])
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -296,7 +301,7 @@ fn toast_view(
                                 .absolute()
                                 .inset_0()
                                 .rounded(px(12.))
-                                .bg(color("--opacity-green-12")),
+                                .bg(color("--toast-success-background")),
                         )
                     })
                     .relative()
@@ -317,7 +322,7 @@ fn toast_view(
                     ),
             ),
     )
-    .with_priority(3)
+    .with_priority(110)
     .into_any_element()
 }
 
@@ -596,6 +601,19 @@ impl Root {
 mod tests {
     use super::{humanize, reminder_choices};
     use chrono::{Local, TimeZone};
+
+    #[test]
+    fn the_success_toast_takes_each_themes_own_wash_and_edge() {
+        // `baselayer_O41c2-.success_O41c2-` reads `--toast-success-background` / `-border`, which the dark palette
+        // sets heavier (0.2) than the others (0.12): a fixed `--opacity-green-12` wash was wrong under dark.
+        use dc_tokens::Theme;
+        let wash = |theme: Theme| theme.color("--toast-success-background") & 0xff;
+        for theme in [Theme::Dark, Theme::Light, Theme::Darker, Theme::Midnight] {
+            assert!(wash(theme) > 0, "{theme:?}");
+            assert_eq!(theme.color("--toast-success-border") & 0xff, 0xff);
+        }
+        assert_ne!(wash(Theme::Dark), wash(Theme::Darker));
+    }
 
     #[test]
     fn overdue_reminders_count_and_their_latest_due_time() {

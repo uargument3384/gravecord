@@ -11,6 +11,7 @@
 
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, Subscription, div, img, prelude::*, px,
@@ -1253,7 +1254,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .p(px(16.))
             .child(
                 div()
@@ -1293,14 +1294,14 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
                     .p(px(16.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .gap(px(16.))

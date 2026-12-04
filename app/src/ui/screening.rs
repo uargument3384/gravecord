@@ -447,8 +447,7 @@ impl Root {
             .mt(px(-16.))
             .px(px(8.))
             .pb(px(8.))
-            .children(self.typing_bar(cx))
-            .children(self.slowmode_notice(cx))
+            .children(self.typing_row(self.slowmode_notice(cx), cx))
             .child(
                 div()
                     .parity_with_border("screening-composer", 1.)

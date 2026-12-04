@@ -9,6 +9,7 @@ use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, deferred,
@@ -522,7 +523,7 @@ impl Root {
             .p(px(20.))
             .pt(px(16.))
             .rounded(px(4.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .child(
                 div()
                     .mb(px(8.))
@@ -601,7 +602,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.24),
                 offset: gpui::point(px(0.), px(12.)),
@@ -1176,12 +1177,12 @@ impl Root {
             .flex_none()
             .p(px(16.))
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .child(
                 div()
                     .size(px(40.))
                     .rounded_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1245,7 +1246,7 @@ impl Root {
                     .pl(px(4.))
                     .pr(px(8.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1843,7 +1844,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .child(
                     div()
                         .pr(px(8.))

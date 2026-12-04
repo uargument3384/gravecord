@@ -5,7 +5,10 @@
 //!
 //! - Shown while a running game this client tracks is the foreground window, the overlay is on globally and for that
 //!   game, and its window is shown windowed, maximized or borderless (`dc_overlay::decision`). No call is needed:
-//!   locked with nobody to list, the voice widget draws nothing (module 502812).
+//!   locked with nobody to list, the voice widget draws nothing (module 502812). It follows the focus as
+//!   `discord_desktop_overlay.node` does (`dc_overlay::decision::Tracker`): hidden while another window has the focus,
+//!   while the game's window is moved or resized, and while another application's window lies over the game; the
+//!   foreground is read again every 100 ms, whatever the hooks said.
 //! - Placed over the game's client area, topmost, click-through and never activated while locked; unlocked (the
 //!   `TOGGLE_OVERLAY_INPUT_LOCK` keybind, Shift+` by default) it takes input, dims the game with `--background-scrim`
 //!   and shows the toolbar and each widget's frame (`overlay_widgets.rs`). Escape locks it again (module 427830).
@@ -15,7 +18,9 @@
 //!   (module 237984 `Vz`); moved while unlocked and stored as fractions of the window (`dc_overlay::drag`).
 //! - The notifications widget lists `OverlayNotificationsStore`'s queue (`dc_overlay::notify`): the welcome nudge a
 //!   second after the overlay is mounted, text messages a desktop notification would announce, and calls that ring.
-//! - Kept out of screen captures (`WDA_EXCLUDEFROMCAPTURE`), out of the taskbar and Alt+Tab (`WS_EX_TOOLWINDOW`).
+//! - Screenshots and screen captures see it, as they see the official overlay, except while this account streams a
+//!   window or a game, or Streamer Mode hides Discord from captures (`dc_overlay::decision::capture_excluded`).
+//!   Out of the taskbar and Alt+Tab (`WS_EX_TOOLWINDOW`).
 //!
 //! A harness run never starts the foreground watcher, the cursor follower or the keybind (`kb_sync_hooks`); it opens
 //! the window only on the harness's hidden desktop, and `overlay shot` renders it to a picture.
@@ -131,7 +136,12 @@ impl Render for OverlayView {
                     return None;
                 }
                 root.overlay.scale = window.scale_factor();
-                match guarded(|| root.overlay_body(width, height, window, cx)) {
+                root.overlay_capture_apply();
+                let built = guarded(|| root.overlay_body(width, height, window, cx));
+                // The pictures this frame drew without having them are asked for here: the main window may not be
+                // drawing while a game is in front, and its frames are where the misses are otherwise sent.
+                root.flush_image_demands(cx);
+                match built {
                     // The widgets' button tooltips (module 968898) are drawn in this window.
                     Some(body) => Some((
                         div()
@@ -254,19 +264,27 @@ pub(super) struct Toast {
 pub(super) struct Overlay {
     /// The foreground window the watcher last reported (none while unknown).
     foreground: Option<Foreground>,
-    /// The game the overlay follows: kept while the overlay itself has the focus.
+    /// The game window the overlay is drawn over, the focused window and the move state (`discord_desktop_overlay`).
+    tracker: decision::Tracker,
+    /// The game the overlay follows (`tracker.target`): kept while the overlay itself has the focus.
     pub(super) focused: Option<Foreground>,
+    /// Another application's window lies over the game (`dc_overlay::platform::covered`).
+    covered: bool,
     /// `OverlayStore.isLocked(pid)`: locked unless unlocked by the keybind.
     pub(super) locked: bool,
     pub(super) sync_dirty: bool,
     window: Option<WindowHandle<OverlayView>>,
     hwnd: Option<isize>,
+    /// The capture affinity last set on the window (`None`: not set since it was made).
+    capture_excluded: Option<bool>,
     opening: bool,
     /// Where the window is shown now, and with which lock state its styles were set.
     pub(super) shown: Option<(Rect, bool)>,
     #[cfg(any(windows, target_os = "linux"))]
     watcher: Option<dc_overlay::platform::Watcher>,
     demo: Option<Demo>,
+    /// Capture runs only: voice rows drawn in place of the call's (`overlay rows`).
+    demo_rows: Option<Vec<Row>>,
     /// The overlay's own clock (ms), for its transitions, springs and notification timers.
     clock: Instant,
     /// When the lock last changed (ms on the clock).
@@ -344,16 +362,20 @@ impl Default for Overlay {
     fn default() -> Self {
         Self {
             foreground: None,
+            tracker: decision::Tracker::default(),
             focused: None,
+            covered: false,
             locked: true,
             sync_dirty: false,
             window: None,
             hwnd: None,
+            capture_excluded: None,
             opening: false,
             shown: None,
             #[cfg(any(windows, target_os = "linux"))]
             watcher: None,
             demo: None,
+            demo_rows: None,
             clock: Instant::now(),
             lock_changed: f64::NEG_INFINITY,
             size: (decision::MIN_WIDTH as f32, decision::MIN_HEIGHT as f32),
@@ -408,6 +430,7 @@ pub(super) struct Joined {
 }
 
 /// One row of the voice widget.
+#[derive(Clone)]
 pub(super) struct Row {
     pub id: u64,
     pub name: String,
@@ -418,6 +441,14 @@ pub(super) struct Row {
     pub deaf: bool,
     pub server_deaf: bool,
     pub video: bool,
+    /// Muted for this client only (`isLocalMute`); never for this account.
+    pub local_mute: bool,
+    /// Video turned off for this client only (`isLocalVideoDisabled`); never for this account.
+    pub video_disabled: bool,
+    /// Watching this account's stream (`isWatching`: a viewer of `getCurrentUserActiveStream`, not its owner).
+    pub watching: bool,
+    /// Streaming in this guild (`isStreaming`: `getStreamForUser`).
+    pub streaming: bool,
     /// This account (`M`): it never shows the joined pill.
     pub current: bool,
 }
@@ -597,13 +628,19 @@ impl Root {
     }
 
     /// The game's application icon (`getApplicationIconURL`, 40 px), once `/applications/public` and the picture
-    /// have arrived.
+    /// have arrived. Also checks cached `app-icon:{id}` fetched by activity/profile views.
     pub(in crate::ui) fn overlay_game_icon(
         &self,
         id: Option<&str>,
     ) -> Option<std::sync::Arc<gpui::Image>> {
-        let url = game_icon_url(id?, self.fetched.get(&format!("presence-app:{}", id?))?)?;
-        self.images.get(&url).cloned()
+        let id = id?;
+        if let Some(body) = self.fetched.get(&format!("presence-app:{id}"))
+            && let Some(url) = game_icon_url(id, body)
+            && let Some(image) = self.images.get(&url)
+        {
+            return Some(image.clone());
+        }
+        self.images.get(&format!("app-icon:{id}")).cloned()
     }
 
     /// Asks for what [`Self::overlay_game_icon`] reads (the application, then its picture), each once.
@@ -613,11 +650,7 @@ impl Root {
         }
         let key = format!("presence-app:{id}");
         if !self.fetched.contains_key(&key) {
-            self.fetched.insert(key.clone(), Value::Null);
-            let _ = self.requests.send(crate::net::Request::Fetch {
-                key,
-                route: format!("/applications/public?application_ids={id}"),
-            });
+            self.request_presence_apps_batch(&[id.to_owned()]);
             return;
         }
         if let Some(url) = self
@@ -627,6 +660,31 @@ impl Root {
             && !self.images.contains_key(&url)
         {
             self.request_image(url.clone(), url);
+        }
+    }
+
+    /// The welcome nudge's game icon ([`welcome_icon_url`]), asked for from the frame that misses it once the
+    /// application has arrived.
+    pub(in crate::ui) fn overlay_welcome_icon(
+        &self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<std::sync::Arc<gpui::Image>> {
+        let url = self
+            .fetched
+            .get(&format!("presence-app:{id}"))
+            .and_then(|body| welcome_icon_url(id, body, self.overlay.scale))?;
+        if let Some(image) = self.images.get(&url) {
+            return Some(image.clone());
+        }
+        self.want_image(url.clone(), url, cx);
+        None
+    }
+
+    /// Asks for a game's application (`/applications/public`) once, for the welcome nudge's icon.
+    fn overlay_fetch_application(&mut self, id: &str) {
+        if id.parse::<u64>().is_ok() && !self.fetched.contains_key(&format!("presence-app:{id}")) {
+            self.request_presence_apps_batch(&[id.to_owned()]);
         }
     }
 
@@ -679,6 +737,7 @@ impl Root {
             self.overlay.crashed = None;
             self.overlay.window = None;
             self.overlay.hwnd = None;
+            self.overlay.capture_excluded = None;
             self.overlay.shown = None;
             return None;
         }
@@ -804,26 +863,33 @@ impl Root {
 
     fn overlay_inputs(&self) -> (decision::Inputs, Option<Rect>) {
         let global = self.overlay_global();
-        let focused = self.overlay_focused_game().map(|(foreground, game)| {
-            let enabled = self.overlay_game_enablement(&game);
-            let size = foreground.client;
-            (
-                decision::Focused {
-                    pid: foreground.pid,
-                    fullscreen: foreground.fullscreen,
-                    width: size.width.max(0) as u32,
-                    height: size.height.max(0) as u32,
-                },
-                enabled,
-                size,
-            )
-        });
+        // `OnVisibilityChanged`: the game window, or the overlay over it, has the focus.
+        let in_front = self.overlay.tracker.in_front(self.overlay.hwnd);
+        let focused = self
+            .overlay_focused_game()
+            .filter(|_| in_front)
+            .map(|(foreground, game)| {
+                let enabled = self.overlay_game_enablement(&game);
+                let size = foreground.client;
+                (
+                    decision::Focused {
+                        pid: foreground.pid,
+                        fullscreen: foreground.fullscreen,
+                        width: size.width.max(0) as u32,
+                        height: size.height.max(0) as u32,
+                    },
+                    enabled,
+                    size,
+                )
+            });
         let inputs = decision::Inputs {
             authenticated: self.stores.current_user.is_some(),
             global,
             oop_supported: true,
             focused: focused.map(|(focused, enabled, _)| (focused, enabled)),
             limited_interaction: false,
+            moving: self.overlay.tracker.moving,
+            covered: self.overlay.covered,
         };
         (inputs, focused.map(|(_, _, rect)| rect))
     }
@@ -833,26 +899,75 @@ impl Root {
         self.overlay_target().map(|(method, _)| method)
     }
 
-    /// The foreground watcher reported a change.
+    /// A process is a game the overlay tracks: a running game this client detected (or the harness's).
+    fn overlay_tracks(&self, pid: u32) -> bool {
+        self.overlay
+            .demo
+            .as_ref()
+            .is_some_and(|demo| demo.foreground.pid == pid)
+            || self
+                .detect
+                .store
+                .running_games()
+                .iter()
+                .any(|game| game.pid == Some(pid))
+    }
+
+    /// The foreground watcher reported a change (`HandleFocusChanged` and the move hooks of the native module): the
+    /// overlay's own window keeps the game it covers, an ignored window (Alt+Tab, the taskbar) changes nothing, a
+    /// window of a tracked game becomes the one the overlay is drawn over, and any other window, the app's main window
+    /// included, hides it.
+    pub(super) fn overlay_watch_event(&mut self, event: decision::Watch, cx: &mut Context<Self>) {
+        // A report the watcher queued just before it was stopped.
+        #[cfg(windows)]
+        if self.overlay.watcher.is_none() && !crate::storage::is_capture_run() {
+            return;
+        }
+        match event {
+            decision::Watch::Front(front) => {
+                self.overlay.foreground = front;
+                let tracked = front.is_some_and(|front| self.overlay_tracks(front.pid));
+                let before = self.overlay.tracker.target.map(|target| target.hwnd);
+                self.overlay
+                    .tracker
+                    .focus(front, |_| tracked, self.overlay.hwnd);
+                let after = self.overlay.tracker.target.map(|target| target.hwnd);
+                // Another game window: whether something covers it is looked at now, then by the follower.
+                if after != before {
+                    #[cfg(windows)]
+                    {
+                        self.overlay.covered = after.is_some_and(|hwnd| {
+                            !crate::storage::is_capture_run() && dc_overlay::platform::covered(hwnd)
+                        });
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.overlay.covered = false;
+                    }
+                }
+            }
+            decision::Watch::MoveSize { pid, start } => {
+                self.overlay.tracker.move_size(pid, start);
+            }
+        }
+        self.overlay.focused = self.overlay.tracker.target;
+        self.overlay_sync(cx);
+    }
+
+    /// [`Self::overlay_watch_event`] for one foreground window (the harness).
     pub(super) fn overlay_focus_changed(
         &mut self,
         foreground: Option<Foreground>,
         cx: &mut Context<Self>,
     ) {
-        self.overlay.foreground = foreground;
-        // The overlay window itself in front (unlocked) keeps the game it covers; any other window replaces it, the
-        // app's own main window included (same process, another window).
-        let next = decision::next_focus_window(
-            self.overlay.focused.map(|focused| focused.pid),
-            foreground.map(|foreground| (foreground.hwnd, foreground.pid)),
-            self.overlay.hwnd,
-        );
-        self.overlay.focused = match (next, foreground) {
-            (Some(pid), Some(foreground)) if foreground.pid == pid => Some(foreground),
-            (Some(_), _) => self.overlay.focused,
-            (None, _) => None,
-        };
-        self.overlay_sync(cx);
+        match foreground {
+            Some(front) => self.overlay_watch_event(decision::Watch::Front(Some(front)), cx),
+            None => {
+                self.overlay.tracker.gone();
+                self.overlay.focused = None;
+                self.overlay_sync(cx);
+            }
+        }
     }
 
     /// The watcher runs while signed in, outside harness runs.
@@ -864,8 +979,8 @@ impl Root {
             && self.stores.current_user.is_some()
         {
             let updates = self.updates.clone();
-            match dc_overlay::platform::watch(move |foreground| {
-                let _ = updates.send(crate::net::Update::OverlayFocus(foreground));
+            match dc_overlay::platform::watch(move |event| {
+                let _ = updates.send(crate::net::Update::OverlayFocus(event));
             }) {
                 Ok(watcher) => self.overlay.watcher = Some(watcher),
                 Err(error) => tracing::warn!("overlay foreground watcher not started: {error}"),
@@ -873,13 +988,77 @@ impl Root {
         }
     }
 
+    /// The overlay is switched off: the foreground hooks and their poll go (dropping the watcher removes them), the
+    /// game it followed is forgotten so the cursor follower stops, and the window is closed rather than kept hidden.
+    fn overlay_stand_down(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.overlay.watcher.take().is_some() {
+            self.overlay.tracker = decision::Tracker::default();
+            self.overlay.foreground = None;
+            self.overlay.focused = None;
+            self.overlay.covered = false;
+            tracing::info!("overlay switched off: the foreground watcher stopped");
+        }
+        if let Some(handle) = self.overlay.window.take() {
+            self.overlay.hwnd = None;
+            self.overlay.capture_excluded = None;
+            self.overlay.shown = None;
+            self.overlay.through = None;
+            // Deferred: this may run while the overlay window itself is being updated.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+            tracing::info!("overlay switched off: its window is closed");
+        }
+    }
+
+    /// Whether the overlay window should be left out of captures now (`dc_overlay::decision::capture_excluded`): our
+    /// own stream of a window, or Streamer Mode's content protection. A harness run never changes the real window.
+    fn overlay_capture_wanted(&self) -> bool {
+        if crate::storage::is_capture_run() {
+            return false;
+        }
+        let window_stream = self.own_started().is_some_and(|started| {
+            matches!(started.info.id, dc_media::screen::SourceId::Window(_))
+        });
+        decision::capture_excluded(window_stream, self.streamer_content_protection())
+    }
+
+    /// Sets the window's capture affinity when it differs from what was last set.
+    fn overlay_capture_apply(&mut self) {
+        let Some(_hwnd) = self.overlay.hwnd else {
+            return;
+        };
+        let wanted = self.overlay_capture_wanted();
+        if self.overlay.capture_excluded == Some(wanted) {
+            return;
+        }
+        #[cfg(windows)]
+        if !dc_overlay::platform::exclude_from_capture(_hwnd, wanted) {
+            // Left unset, so the next frame or sync tries again.
+            tracing::warn!("overlay: the capture affinity was not taken (excluded={wanted})");
+            return;
+        }
+        self.overlay.capture_excluded = Some(wanted);
+        tracing::info!("overlay: excluded from captures={wanted}");
+    }
+
     /// Brings the window in line with the decision: opened, placed and styled, or hidden (and locked again).
     pub(super) fn overlay_sync(&mut self, cx: &mut Context<Self>) {
         if !gate() || self.overlay.failed {
             return;
         }
-        self.overlay_watch();
-        let target = self.overlay_target();
+        let possible = decision::window_possible(self.overlay_global());
+        if possible {
+            self.overlay_watch();
+            self.overlay_capture_apply();
+            // While the game is in front the follower runs, shown or not: a window that covered it may go, a move
+            // ends.
+            if self.overlay.tracker.in_front(self.overlay.hwnd) {
+                self.overlay_follow_cursor(cx);
+            }
+        }
+        let target = possible.then(|| self.overlay_target()).flatten();
         match target {
             Some((_, rect)) => {
                 if self.overlay.window.is_none() {
@@ -900,6 +1079,10 @@ impl Root {
                         tracing::warn!(
                             "overlay: the window does not cover the game after three placements"
                         );
+                    }
+                    let frame = dc_overlay::platform::frame_of_window(hwnd);
+                    if frame != (0, 0, 0, 0) {
+                        tracing::warn!("overlay: the window still has a frame {frame:?}");
                     }
                 }
                 tracing::info!(
@@ -937,6 +1120,9 @@ impl Root {
                     self.overlay_schedule_tick(cx);
                     cx.notify();
                 }
+                if !possible {
+                    self.overlay_stand_down(cx);
+                }
             }
         }
     }
@@ -957,6 +1143,10 @@ impl Root {
             return;
         }
         self.overlay.mounted = pid;
+        // The welcome nudge's icon: the application and its picture are asked for during the mount delay.
+        if let Some(id) = self.overlay_focused_game().and_then(|(_, game)| game.id) {
+            self.overlay_fetch_application(&id);
+        }
         let now = self.overlay_now();
         self.overlay.notices.tidy_text(0, now);
         cx.spawn(async move |this, cx| {
@@ -1039,6 +1229,7 @@ impl Root {
                     Ok(handle) => {
                         root.overlay.window = Some(handle);
                         root.overlay.hwnd = hwnd;
+                        root.overlay.capture_excluded = None;
                         root.overlay.shown = None;
                         root.overlay_sync(cx);
                     }
@@ -1124,8 +1315,8 @@ impl Root {
         )
     }
 
-    /// While the overlay is shown, the cursor is followed every 16 ms: locked, the window takes clicks only over a
-    /// zone. Never in a harness run.
+    /// While the game is in front, the cursor is followed every 16 ms: locked and shown, the window takes clicks only
+    /// over a zone. Never in a harness run.
     fn overlay_follow_cursor(&mut self, cx: &mut Context<Self>) {
         if self.overlay.follower || crate::storage::is_capture_run() {
             return;
@@ -1145,44 +1336,63 @@ impl Root {
         .detach();
     }
 
-    /// One look at the cursor; false once the overlay is hidden. Every 250 ms the game's window is looked at too: gone
-    /// (the game quit), or resized by itself (a resolution change), the decision is taken again; and the overlay's own
-    /// window is placed again when something (a DPI change) moved it off the game.
+    /// One look at the cursor; false once the game is no longer in front. Every [`dc_overlay::platform::POLL_MS`]
+    /// (the native module's timer) the game's window is looked at too: gone (the game quit), resized by itself (a
+    /// resolution change), or covered by another application's window, the decision is taken again; the overlay's own
+    /// window is put back on top, and placed again when something (a DPI change) moved it off the game.
     fn overlay_follow_step(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.overlay.shown.is_none() || self.overlay.failed {
+        if !self.overlay.tracker.in_front(self.overlay.hwnd) || self.overlay.failed {
             self.overlay.follower = false;
             return false;
         }
         let now = self.overlay_now();
-        if now - self.overlay.last_check >= 250. {
+        #[cfg(windows)]
+        let poll = f64::from(dc_overlay::platform::POLL_MS);
+        #[cfg(not(windows))]
+        let poll = 100.;
+        if now - self.overlay.last_check >= poll {
             self.overlay.last_check = now;
             #[cfg(any(windows, target_os = "linux"))]
             if let Some(focused) = self.overlay.focused {
                 if !dc_overlay::platform::window_alive(focused.hwnd) {
                     tracing::info!("overlay: the game's window is gone");
                     self.overlay_focus_changed(None, cx);
-                } else if let Some(client) = dc_overlay::platform::client_rect_of(focused.hwnd)
-                    && client != focused.client
-                {
-                    let moved = Foreground { client, ..focused };
-                    self.overlay.focused = Some(moved);
-                    tracing::info!("overlay: the game's window moved or changed size");
+                } else {
+                    if let Some(client) = dc_overlay::platform::client_rect_of(focused.hwnd)
+                        && client != focused.client
+                    {
+                        let moved = Foreground { client, ..focused };
+                        self.overlay.focused = Some(moved);
+                        self.overlay.tracker.target = Some(moved);
+                        tracing::info!("overlay: the game's window moved or changed size");
+                    }
+                    let covered = dc_overlay::platform::covered(focused.hwnd);
+                    if covered != self.overlay.covered {
+                        self.overlay.covered = covered;
+                        tracing::info!(
+                            "overlay: another application's window {} the game",
+                            if covered { "is over" } else { "left" }
+                        );
+                    }
                 }
-                if let (Some(hwnd), Some((rect, _))) = (self.overlay.hwnd, self.overlay.shown)
-                    && dc_overlay::platform::client_rect_of(hwnd) != Some(rect)
-                {
-                    tracing::info!("overlay: the window was moved off the game, placed again");
-                    self.overlay.shown = None;
+                if let (Some(hwnd), Some((rect, _))) = (self.overlay.hwnd, self.overlay.shown) {
+                    if dc_overlay::platform::client_rect_of(hwnd) != Some(rect) {
+                        tracing::info!("overlay: the window was moved off the game, placed again");
+                        self.overlay.shown = None;
+                    } else {
+                        dc_overlay::platform::raise(hwnd);
+                    }
                 }
             }
             self.overlay_sync(cx);
-            if self.overlay.shown.is_none() {
+            if !self.overlay.tracker.in_front(self.overlay.hwnd) {
                 self.overlay.follower = false;
                 return false;
             }
         }
         #[cfg(any(windows, target_os = "linux"))]
         if self.overlay.locked
+            && self.overlay.shown.is_some()
             && let Some(hwnd) = self.overlay.hwnd
             && let Some(((x, y), (width, height))) = dc_overlay::platform::cursor(hwnd)
             && width > 0.
@@ -1378,17 +1588,21 @@ impl Root {
         .detach();
     }
 
-    /// `OVERLAY_MOUNTED`'s welcome nudge: "Use Discord from the overlay while playing", "Press {keybind} to show",
-    /// eight seconds, urgent. Off with the Welcome switch. Its Invite and Go Live buttons need the game's gaming id
+    /// `OVERLAY_MOUNTED`'s welcome nudge: the game's icon, "Use Discord from the overlay while playing", "Press
+    /// {keybind} to show", eight seconds, urgent. Off with the Welcome switch. Its Invite and Go Live buttons need the game's gaming id
     /// and Go Live, which this client does not have for a detected game: neither is drawn.
     fn overlay_welcome(&mut self, cx: &mut Context<Self>) {
         if self.overlay_notification_disabled(store::WELCOME_GENERAL) {
             return;
         }
         let hint = self.overlay_keybind_hint_text("z8/sgJ");
+        let game = self.overlay_focused_game().and_then(|(_, game)| game.id);
+        if let Some(id) = &game {
+            self.overlay_fetch_application(id);
+        }
         let toast = Toast {
             kind: ToastKind::Welcome,
-            icon: None,
+            icon: welcome_icon(game.as_deref()),
             title: Some(dc_intl::t("KWDIrh").to_owned()),
             body: None,
             hint: Some(hint),
@@ -1548,24 +1762,22 @@ impl Root {
         );
     }
 
-    /// Module 911024 (`STREAM_START`): Clips keybind reminder toast (`S5uhCN`).
-    #[allow(dead_code)]
-    pub(super) fn overlay_clips_reminder_notice(&mut self, cx: &mut Context<Self>) {
-        let body = self.overlay_keybind_hint_text("S5uhCN");
-        let toast = Toast {
-            kind: ToastKind::Welcome,
-            icon: None,
-            title: Some(dc_intl::t("NBMK9m").to_owned()),
-            body: Some(body),
-            hint: None,
-            max_lines: Some(2),
-            confirm: None,
-            cancel: None,
-            click: None,
-            channel: None,
-            no_zone: false,
+    /// `STREAM_START` (module 348639): the clips reminder, "Press {keybind} to save a clip", while the Clips
+    /// notifications are on, a `SAVE_CLIP` keybind is set and clipping is enabled.
+    pub(in crate::ui) fn overlay_stream_started(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.shown.is_none() {
+            return;
+        }
+        let Some(title) = clips_reminder_title(
+            self.overlay_notification_disabled(store::CLIPS),
+            self.clips.keybind_label(),
+            self.clips_enabled(),
+        ) else {
+            return;
         };
-        self.overlay_push(toast, Options::default(), cx);
+        self.overlay_push(clips_toast(title), Options::default(), cx);
+        self.overlay_schedule_tick(cx);
+        cx.notify();
     }
 
     /// Module 907357 (`OverlayActivityWidget` + `OverlayFriendsPlayingList`, `.container_DKsPd0` 300px Onyx):
@@ -1609,7 +1821,10 @@ impl Root {
                 if !game_match && act.is_none() {
                     return None;
                 }
-                let (av_key, _) = avatar_source(user);
+                let (av_key, av_url) = avatar_source(user);
+                if !self.images.contains_key(&av_key) {
+                    self.want_image(av_key.clone(), av_url, cx);
+                }
                 Some((
                     uid,
                     user.display_name().to_owned(),
@@ -1900,37 +2115,15 @@ impl Root {
         self.overlay.notices.tidy_text(3, now);
     }
 
-    /// Overlay toast notification when a clip is saved or fails to save.
-    pub(in crate::ui) fn overlay_clip_notice(
-        &mut self,
-        title: String,
-        body: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if crate::storage::is_capture_run() || self.overlay.shown.is_none() {
+    /// `CLIPS_SAVE_CLIP_START` and `CLIPS_SAVE_CLIP_ERROR` of a manual clip (module 348639 `ts`): "Saving clip"
+    /// (`NBMK9m`) or "Unable to save clip" (`1ZbZuh`), the clips icon, the store's default options.
+    pub(in crate::ui) fn overlay_clip_notice(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.overlay.shown.is_none() {
             return;
         }
-        let toast = Toast {
-            kind: ToastKind::Text,
-            icon: Some("icon:overlay_clips".to_owned()),
-            title: Some(title),
-            body,
-            hint: None,
-            max_lines: Some(2),
-            confirm: None,
-            cancel: None,
-            click: None,
-            channel: None,
-            no_zone: true,
-        };
         self.overlay_push(
-            toast,
-            Options {
-                priority: Priority::Urgent,
-                kind: Kind::Nudge,
-                duration: notify::NUDGE_DURATION,
-                ..Options::default()
-            },
+            clips_toast(dc_intl::t(key).to_owned()),
+            Options::default(),
             cx,
         );
         self.overlay_schedule_tick(cx);
@@ -2188,17 +2381,73 @@ pub(super) fn overlay_admin_warning_needed(
     is_windows && visible_game_elevated && !self_elevated
 }
 
+/// `getIconURL(LARGE)` of an application record (module 327891 through module 486020's `getGameAssetURL`): 160 px
+/// at the screen's ratio (`kr`), PNG, `keep_aspect_ratio=false`, read from the `/applications/public` answer.
+pub(super) fn welcome_icon_url(id: &str, body: &serde_json::Value, scale: f32) -> Option<String> {
+    let app = body
+        .as_array()?
+        .iter()
+        .find(|app| app["id"].as_str() == Some(id))?;
+    let icon = app["icon"].as_str()?;
+    Some(format!(
+        "https://cdn.discordapp.com/app-icons/{id}/{icon}.png?size={}&keep_aspect_ratio=false",
+        super::cdn::side_for(160., scale)
+    ))
+}
+
+/// Module 348639 `ts` and the clips reminder: a title and `ClipsIcon` at `lg` (24 px), nothing to click.
+pub(super) fn clips_toast(title: String) -> Toast {
+    Toast {
+        kind: ToastKind::Text,
+        icon: Some("icon:overlay_clips".to_owned()),
+        title: Some(title),
+        body: None,
+        hint: None,
+        max_lines: None,
+        confirm: None,
+        cancel: None,
+        click: None,
+        channel: None,
+        no_zone: false,
+    }
+}
+
+/// The clips reminder's title (`S5uhCN` with the `SAVE_CLIP` keybind), when `STREAM_START` raises it: the Clips
+/// notifications on, a keybind set and clipping enabled (`T()`).
+pub(super) fn clips_reminder_title(
+    disabled: bool,
+    keybind: Option<String>,
+    clips_enabled: bool,
+) -> Option<String> {
+    if disabled || !clips_enabled {
+        return None;
+    }
+    let keybind = keybind?;
+    Some(dc_intl::format("S5uhCN", &[("keybind", keybind.into())]))
+}
+
+/// The welcome nudge's icon key (`icon` of module 348639's `OVERLAY_MOUNTED` nudge): the game's application icon,
+/// drawn by `overlay_toast` once the application and its picture have arrived. A game without an application id has
+/// none, as `er` draws nothing for an unknown application.
+pub(super) fn welcome_icon(application: Option<&str>) -> Option<String> {
+    application
+        .filter(|id| id.parse::<u64>().is_ok())
+        .map(|id| format!("game:{id}"))
+}
+
 // ----- drawing the voice widget -----
 
-/// The voice icons of a row (`Kc`, module 293277): the microphone (server or local mute shows the deny icon), then
-/// the headphones (server deafened: the deny icon), then the camera.
+/// The voice icons of a row (`Kc`, module 293277, as module 502812 passes it): the microphone when muted (a server
+/// or local mute shows the deny icon), then the headphones (server deafened: the deny icon), then the camera (turned
+/// off for this client: the slashed camera), then the eye of a viewer of this account's stream. The LIVE badge follows
+/// them (see [`voice_row`]).
 pub(super) fn voice_icons(row: &Row) -> Vec<&'static str> {
     let mut icons = Vec::new();
     if row.mute || row.server_mute {
-        icons.push(if row.server_mute {
-            "overlay_server_muted"
+        icons.push(if row.server_mute || row.local_mute {
+            super::voice_marks::MIC_DENY
         } else {
-            "voice_member_muted"
+            super::voice_marks::MIC_SLASH
         });
     }
     if row.deaf || row.server_deaf {
@@ -2209,7 +2458,14 @@ pub(super) fn voice_icons(row: &Row) -> Vec<&'static str> {
         });
     }
     if row.video {
-        icons.push("voice_member_camera");
+        icons.push(if row.video_disabled {
+            "overlay_video_slash"
+        } else {
+            "voice_member_camera"
+        });
+    }
+    if row.watching {
+        icons.push("clips_eye");
     }
     icons
 }
@@ -2267,7 +2523,8 @@ fn voice_row(
     let opacity = voice::row_opacity(look.locked, row.speaking, just);
     let name_shown = voice::name_shown(look.locked || look.preview, look.names, row.speaking);
     let icons = voice_icons(row);
-    let icon_row = (!icons.is_empty()).then(|| {
+    let live = row.streaming;
+    let icon_row = (!icons.is_empty() || live).then(|| {
         div()
             .flex()
             .gap(px(voice::ICON_GAP))
@@ -2280,6 +2537,8 @@ fn voice_row(
                     .text_color(gpui::white())
                     .opacity(0.5)
             }))
+            // `isStreaming`: module 402216's round LIVE badge, without the icons' class.
+            .when(live, |this| this.child(super::voice_invite::live_pill()))
     });
     let name = div()
         .whitespace_nowrap()
@@ -2553,6 +2812,9 @@ impl Root {
     /// the shown name in lower case, then by id. Each one's first sighting is their `connectedOn`; whoever was there
     /// when the overlay first looked at the channel counts as long connected.
     fn overlay_call_rows(&mut self) -> Vec<Row> {
+        if let Some(rows) = &self.overlay.demo_rows {
+            return rows.clone();
+        }
         let Some((guild, channel)) = self.call.as_ref().map(|call| (call.guild, call.channel))
         else {
             return Vec::new();
@@ -2570,8 +2832,23 @@ impl Root {
             self.overlay.connected = (Some(channel), HashMap::new());
             self.overlay.rows_mounted.clear();
         }
+        // `getCurrentUserActiveStream` (module 616356) is this account's own stream: its viewers get the eye.
+        let viewers: Vec<Id> = me
+            .and_then(|me| self.video_stream_of(me))
+            .filter(|info| info.role == dc_voice::streams::Role::Send)
+            .map(|info| info.viewer_ids)
+            .unwrap_or_default();
         let mut rows = Vec::new();
         for state in &states {
+            let current = Some(state.user_id) == me;
+            let local_mute = !current
+                && self
+                    .context
+                    .mix
+                    .get(&state.user_id)
+                    .is_some_and(|mix| mix.1);
+            let video_disabled = !current && super::call_menus::video_disabled(state.user_id);
+            let watching = !current && viewers.contains(&state.user_id);
             let user = self
                 .stores
                 .users
@@ -2607,12 +2884,17 @@ impl Root {
                     avatar: self.images.get(&key).cloned(),
                     speaking: self.speaking.contains(&state.user_id)
                         || self.soundboard.user_playing(state.user_id),
-                    mute: state.self_mute,
+                    // `isVoiceMuted()`: also deafened and a raised hand.
+                    mute: super::voice_marks::Marks::of(state, false).mute,
                     server_mute: state.mute || state.suppress,
                     deaf: state.self_deaf,
                     server_deaf: state.deaf,
                     video: state.self_video,
-                    current: Some(state.user_id) == me,
+                    local_mute,
+                    video_disabled,
+                    watching,
+                    streaming: state.self_stream,
+                    current,
                 },
             ));
         }
@@ -2662,7 +2944,7 @@ impl Root {
     ) -> AnyElement {
         let settings = self.overlay_settings();
         let rows = self.overlay_call_rows();
-        let in_channel = self.call.is_some();
+        let in_channel = self.call.is_some() || self.overlay.demo_rows.is_some();
         let drawn = voice::widget_shown(!rows.is_empty(), in_channel, locked, widget.pinned);
         if drawn {
             let now = self.overlay_now();
@@ -3002,6 +3284,8 @@ impl Root {
                         height: size(1, 720),
                     },
                     fullscreen: decision::FullscreenType::BorderlessFullscreen,
+                    kind: decision::WindowKind::Normal,
+                    root: 0,
                 };
                 self.overlay.demo = Some(Demo {
                     foreground,
@@ -3009,6 +3293,56 @@ impl Root {
                 });
                 self.overlay_focus_changed(Some(foreground), cx);
                 format!("overlay demo: target={:?}", self.overlay_target())
+            }
+            // `overlay rows <state>...`: one made-up row per word, its states joined by `+` (mute, servermute,
+            // localmute, deaf, serverdeaf, video, videooff, watch, live, speak); the first row is this account.
+            ["rows", rest @ ..] => {
+                let me = self.stores.current_user.as_ref().map_or(1, |user| user.id);
+                let rows: Vec<Row> = rest
+                    .iter()
+                    .enumerate()
+                    .map(|(index, word)| {
+                        let has = |flag: &str| word.split('+').any(|part| part == flag);
+                        Row {
+                            id: if index == 0 { me } else { 9000 + index as u64 },
+                            name: (*word).to_owned(),
+                            avatar: None,
+                            speaking: has("speak"),
+                            mute: has("mute") || has("localmute"),
+                            server_mute: has("servermute"),
+                            deaf: has("deaf"),
+                            server_deaf: has("serverdeaf"),
+                            video: has("video") || has("videooff"),
+                            local_mute: index != 0 && has("localmute"),
+                            video_disabled: index != 0 && has("videooff"),
+                            watching: index != 0 && has("watch"),
+                            streaming: has("live"),
+                            current: index == 0,
+                        }
+                    })
+                    .collect();
+                let count = rows.len();
+                self.overlay.demo_rows = (!rows.is_empty()).then_some(rows);
+                cx.notify();
+                format!("overlay rows: {count}")
+            }
+            // `overlay icon <png>`: the demo game gets application 1 and the picture as its welcome icon.
+            ["icon", path] => {
+                let Ok(bytes) = std::fs::read(path) else {
+                    return format!("overlay icon: cannot read {path}");
+                };
+                let body = serde_json::json!([{ "id": "1", "icon": "demo" }]);
+                let url = welcome_icon_url("1", &body, self.overlay.scale.max(1.)).unwrap_or_default();
+                self.fetched.insert("presence-app:1".to_owned(), body);
+                self.images.insert(
+                    url,
+                    std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)),
+                );
+                if let Some(demo) = &mut self.overlay.demo {
+                    demo.game.id = Some("1".to_owned());
+                }
+                cx.notify();
+                "overlay icon: application 1".to_owned()
             }
             ["away"] => {
                 self.overlay_focus_changed(None, cx);
@@ -3027,6 +3361,24 @@ impl Root {
                 }
                 self.overlay_sync(cx);
                 format!("overlay game {value}: target={:?}", self.overlay_target())
+            }
+            ["global", value] => {
+                // Enable Overlay (and the legacy switch with it), as the settings page sets them.
+                let on = *value == "on";
+                crate::storage::set(
+                    store::ENABLED_STORE,
+                    store::enabled_json(decision::Global {
+                        oop: on,
+                        legacy: on,
+                    }),
+                );
+                self.overlay_sync(cx);
+                format!(
+                    "overlay global {value}: target={:?} window={} hwnd={}",
+                    self.overlay_target(),
+                    self.overlay.window.is_some(),
+                    self.overlay.hwnd.is_some()
+                )
             }
             ["speak"] => {
                 let others: Vec<u64> = self
@@ -3065,6 +3417,13 @@ impl Root {
                 };
                 match *kind {
                     "welcome" => self.overlay_welcome(cx),
+                    "clips" => self.overlay_clip_notice("NBMK9m", cx),
+                    "cliperror" => self.overlay_clip_notice("1ZbZuh", cx),
+                    "clipsreminder" => {
+                        let title = clips_reminder_title(false, Some("Alt+C".to_owned()), true)
+                            .unwrap_or_default();
+                        self.overlay_push(clips_toast(title), Options::default(), cx);
+                    }
                     "text" => {
                         let hint = self.overlay_keybind_hint_text("ykjOAJ");
                         let toast = Toast {
@@ -3323,7 +3682,7 @@ impl Root {
                     self.overlay_hidden_reason()
                 )
             }
-            _ => "usage: overlay demo [w h] | away | toggle | game on|off | speak | notify <kind> | max <n> | pin|hide <kind> | reset | hit <x> <y> | layout | state | shot <png> | drag <x1> <y1> <x2> <y2>".to_owned(),
+            _ => "usage: overlay demo [w h] | away | toggle | game on|off | global on|off | speak | notify <kind> | max <n> | pin|hide <kind> | reset | hit <x> <y> | layout | state | shot <png> | drag <x1> <y1> <x2> <y2>".to_owned(),
         }
     }
 
@@ -3349,6 +3708,10 @@ mod tests {
             deaf: false,
             server_deaf: false,
             video: false,
+            local_mute: false,
+            video_disabled: false,
+            watching: false,
+            streaming: false,
             current: false,
         }
     }
@@ -3455,6 +3818,60 @@ mod tests {
         server_deaf.server_deaf = true;
         assert_eq!(voice_icons(&server_deaf), ["overlay_server_deafened"]);
         assert!(voice_icons(&row(4)).is_empty());
+    }
+
+    #[test]
+    fn the_clips_reminder_needs_the_setting_a_keybind_and_clipping() {
+        assert!(
+            clips_reminder_title(false, Some("Alt+C".into()), true)
+                .is_some_and(|t| t.contains("Alt+C"))
+        );
+        assert_eq!(clips_reminder_title(true, Some("Alt+C".into()), true), None);
+        assert_eq!(clips_reminder_title(false, None, true), None);
+        assert_eq!(
+            clips_reminder_title(false, Some("Alt+C".into()), false),
+            None
+        );
+        let toast = clips_toast(dc_intl::t("NBMK9m").to_owned());
+        assert_eq!(toast.icon.as_deref(), Some("icon:overlay_clips"));
+        assert!(toast.click.is_none() && toast.body.is_none());
+    }
+
+    #[test]
+    fn the_welcome_nudge_shows_the_game_application_icon() {
+        assert_eq!(
+            welcome_icon(Some("1402418491272986635")).as_deref(),
+            Some("game:1402418491272986635")
+        );
+        assert_eq!(welcome_icon(Some("minecraft")), None);
+        assert_eq!(welcome_icon(None), None);
+        let body = serde_json::json!([{ "id": "7", "icon": "abc" }]);
+        let url = welcome_icon_url("7", &body, 1.).unwrap();
+        assert!(url.starts_with("https://cdn.discordapp.com/app-icons/7/abc.png?size="));
+        assert!(url.ends_with(&format!(
+            "size={}&keep_aspect_ratio=false",
+            crate::ui::cdn::side_for(160., 1.)
+        )));
+        assert_eq!(welcome_icon_url("8", &body, 1.), None);
+    }
+
+    #[test]
+    fn local_choices_and_watching_add_the_official_icons() {
+        // Muted for me only and not muted: no icon, as `Kc` draws the microphone only for `mute`.
+        let mut local = row(1);
+        local.local_mute = true;
+        assert!(voice_icons(&local).is_empty());
+        local.mute = true;
+        assert_eq!(voice_icons(&local), ["overlay_server_muted"]);
+        let mut camera = row(2);
+        camera.video = true;
+        camera.video_disabled = true;
+        camera.watching = true;
+        assert_eq!(voice_icons(&camera), ["overlay_video_slash", "clips_eye"]);
+        // The LIVE badge is drawn after the icons, not as one of them.
+        let mut live = row(3);
+        live.streaming = true;
+        assert!(voice_icons(&live).is_empty());
     }
 
     #[test]

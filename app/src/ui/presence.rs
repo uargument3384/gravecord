@@ -73,6 +73,24 @@ pub(super) fn sub_text() -> gpui::Div {
 }
 
 impl Root {
+    /// A gateway event whose change nothing on screen has read (`Stores::unseen_by_views`): it needs no redraw.
+    pub(super) fn dispatch_unseen(&self, name: &str, data: &Value) -> bool {
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("unseen") {
+            return false;
+        }
+        self.stores.unseen_by_views(name, data)
+    }
+
+    /// Whether a typing notice running out in `channel` changes the screen: only where its typing was ever shown.
+    pub(super) fn typing_expiry_shows(&self, channel: Option<Id>) -> bool {
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("unseen") {
+            return true;
+        }
+        channel.is_none_or(|channel| self.stores.typing_was_asked(channel))
+    }
+
     /// The custom-status emoji of the one presence a `PRESENCE_UPDATE` carries. A busy server sends many of these a
     /// second, so they must not rescan every presence the store holds (`request_presence_images`).
     pub(super) fn request_presence_image_of(&mut self, data: &Value) {
@@ -176,6 +194,7 @@ impl Root {
         cx: &mut gpui::Context<Self>,
     ) -> Option<AnyElement> {
         let (icons, remove_game) = self.better_activities_status(user, guild, place, tint, cx);
+        // Module 342312 gives the line no click of its own: a click on it is the row's (the member's popout, the DM).
         self.presence_line_inner(user, guild, true, line, tint, icons, remove_game)
     }
 

@@ -30,6 +30,7 @@ pub(super) struct Games {
     pub(super) spotify_running: bool,
     runtime: games::Runtime,
     pub(super) store: RunningGames,
+    pub(super) non_games: Vec<Game>,
     /// The activities the last presence update carried.
     /// The status and activities of the last presence update. The status is empty until one pass has seen it: the
     /// connection's own handshake already carried it.
@@ -80,6 +81,7 @@ impl Games {
             runtime,
             saved: store.to_json(),
             store,
+            non_games: Vec::new(),
             sent: (String::new(), Vec::new()),
             sent_idle: (0, false),
             idle: crate::idle::Idle::default(),
@@ -200,6 +202,19 @@ impl Root {
                 name: Some(found.name.clone()),
                 exe_path: found.exe_path.clone(),
                 pid: Some(found.pid),
+                ..Game::default()
+            })
+            .collect();
+        self.detect.non_games = scan
+            .non_games
+            .iter()
+            .map(|found| Game {
+                id: found.id.clone(),
+                name: Some(found.name.clone()),
+                exe_path: found.exe_path.clone(),
+                pid: Some(found.pid),
+                is_launcher: found.is_launcher,
+                elevated: found.elevated,
                 ..Game::default()
             })
             .collect();

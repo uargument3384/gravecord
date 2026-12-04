@@ -12,7 +12,7 @@ use crate::ui::motion::Posed as _;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ScrollHandle, SharedString, Window, deferred,
-    div, img, prelude::*, px, rgba,
+    div, img, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -1053,6 +1053,12 @@ impl Root {
             .text_color(color(text))
     }
 
+    pub(in crate::ui) fn report_modal_visible(&self) -> bool {
+        self.report
+            .as_ref()
+            .is_some_and(|open| open.menu.is_some())
+    }
+
     pub(super) fn report_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.report.as_ref()?;
         let menu = open.menu.as_ref()?;
@@ -1140,7 +1146,9 @@ impl Root {
                 .flex_none()
                 .w(px(440.))
                 .p(px(24.))
-                .bg(color("--background-surface-high"))
+                .bg(super::settings::client_theme::solid(
+                    "--background-surface-high",
+                ))
                 .rounded_b(px(12.))
                 .flex()
                 .gap(px(8.))
@@ -1190,7 +1198,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-normal"))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid("--background-surface-high"))
             .on_click(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
@@ -1294,7 +1302,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(pose.dim(rgba(0x000000b8)))
+                    .bg(pose.dim(color("--background-scrim")))
                     .flex()
                     .items_center()
                     .justify_center()

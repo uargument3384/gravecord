@@ -400,6 +400,22 @@ impl Root {
         self.put_app_toast(dc_intl::t("+5kSoW").to_owned(), true, cx);
     }
 
+    fn find_quest(&self, quest_id: &str) -> Option<&dc_state::quests::Quest> {
+        self.quests
+            .store
+            .quests
+            .iter()
+            .find(|q| q.id == quest_id)
+            .or_else(|| {
+                self.quests
+                    .bar
+                    .decision
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .filter(|q| q.id == quest_id)
+            })
+    }
+
     /// `201805.ix` (`G`): verifies email/phone requirement (`175248.E`) before sending `POST /quests/{id}/claim-reward`.
     pub(super) fn trigger_quest_claim(&mut self, quest_id: &str, cx: &mut Context<Self>) {
         let verified = self
@@ -407,14 +423,7 @@ impl Root {
             .current_user
             .as_ref()
             .is_none_or(|_| self.stores.account.verified);
-        let is_orbs = self
-            .quests
-            .store
-            .quests
-            .iter()
-            .find(|q| q.id == quest_id)
-            .is_some_and(|q| q.config.has_virtual_currency_reward());
-        if !verified && is_orbs {
+        if !verified {
             self.quests.menus.alert = Some(QuestAlertModal::Unverified {
                 email: self
                     .stores
@@ -428,11 +437,7 @@ impl Root {
             return;
         }
         let (platform, metadata_sealed, traffic_metadata_sealed) = self
-            .quests
-            .store
-            .quests
-            .iter()
-            .find(|q| q.id == quest_id)
+            .find_quest(quest_id)
             .map(|q| {
                 (
                     q.config.claim_platform(),
@@ -470,11 +475,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let (metadata_sealed, traffic_metadata_sealed) = self
-            .quests
-            .store
-            .quests
-            .iter()
-            .find(|q| q.id == quest_id)
+            .find_quest(quest_id)
             .map(|q| (q.metadata_sealed.clone(), q.traffic_metadata_sealed.clone()))
             .unwrap_or((None, None));
         let req = quests::enroll_request_with_metadata(
@@ -490,7 +491,6 @@ impl Root {
             .requests
             .send(to_net_request(format!("quests:enroll:{quest_id}"), req));
         self.quest_enroll_local(quest_id, cx);
-        self.sync_quest_heartbeats(cx);
     }
 
     /// Sends `POST /quests/{id}/dismissible-content/{c}/dismiss` (`270045` / `343559.g5`) and hides surface locally.
@@ -501,11 +501,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let traffic_metadata_sealed = self
-            .quests
-            .store
-            .quests
-            .iter()
-            .find(|q| q.id == quest_id)
+            .find_quest(quest_id)
             .and_then(|q| q.traffic_metadata_sealed.as_deref());
         let req = quests::dismiss_content_request_with_metadata(
             quest_id,

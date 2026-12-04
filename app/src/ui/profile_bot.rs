@@ -1146,13 +1146,20 @@ impl Root {
 
 #[cfg(feature = "capture")]
 impl Root {
-    /// Capture only: `profile-popout <user>` opens the popout as a press on a name at 400,80 would.
-    pub fn script_profile_popout(&mut self, user: Id, cx: &mut Context<Self>) -> String {
+    /// Capture only: `profile-popout <user> [x y width height]` opens the popout as a press on a name at those bounds
+    /// (400,80 40x20 by default) would.
+    pub fn script_profile_popout(
+        &mut self,
+        user: Id,
+        anchor: Option<(f32, f32, f32, f32)>,
+        cx: &mut Context<Self>,
+    ) -> String {
         if !self.stores.users.contains_key(&user) {
             return format!("profile popout: {user} unknown");
         }
+        let (x, y, width, height) = anchor.unwrap_or((400., 80., 40., 20.));
         let anchor =
-            gpui::Bounds::new(gpui::point(px(400.), px(80.)), gpui::size(px(40.), px(20.)));
+            gpui::Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(width), px(height)));
         self.open_profile(user, anchor, false, cx);
         format!("profile popout: {user} open")
     }

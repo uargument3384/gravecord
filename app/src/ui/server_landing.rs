@@ -13,6 +13,7 @@ use super::server_discovery::{DEFAULT_SPLASH, Meta, Select, splash_url};
 use super::server_settings::Page;
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, permissions};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, deferred,
@@ -1010,7 +1011,7 @@ impl Root {
                             .h(px(if published { 156.9 } else { 129.375 }))
                             .rounded(px(4.))
                             .overflow_hidden()
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .cursor_pointer()
                             .children(image.map(|image| {
                                 img(image).size_full().object_fit(gpui::ObjectFit::Cover)
@@ -1269,7 +1270,7 @@ impl Root {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(gpui::rgba(0x97979f1f))
-                        .bg(color("--background-base-low"))
+                        .bg(solid("--background-base-low"))
                         .flex()
                         .flex_col()
                         .child(

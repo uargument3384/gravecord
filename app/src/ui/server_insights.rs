@@ -11,6 +11,7 @@
 use super::tooltip::{Side, Tip};
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, prelude::*, px};
 use serde_json::{Value, json};
@@ -326,7 +327,7 @@ impl Root {
                     .w(px(458.))
                     .py(px(32.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .flex()
                     .flex_col()
                     .items_center()

@@ -2508,7 +2508,9 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .shadow(vec![super::shadow_high()])
             .pt(px(8.))
             .pb(px(16.))

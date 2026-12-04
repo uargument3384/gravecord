@@ -7,6 +7,7 @@
 
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_intl::Arg;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, deferred, div, prelude::*, px, rgba};
@@ -512,7 +513,7 @@ impl Root {
                                 .rounded(px(12.))
                                 .border_1()
                                 .border_color(color("--border-subtle"))
-                                .bg(color("--background-base-lower"))
+                                .bg(solid("--background-base-lower"))
                                 .p(px(20.))
                                 .flex()
                                 .flex_col()
@@ -543,7 +544,7 @@ impl Root {
                 .bg(if on {
                     color("--control-primary-background-default")
                 } else {
-                    color("--background-base-lowest")
+                    solid("--background-base-lowest")
                 })
                 .border_1()
                 .border_color(if on {
@@ -578,7 +579,7 @@ impl Root {
                 .bg(if selected {
                     rgba(0x5865f233)
                 } else {
-                    color("--background-base-lowest")
+                    solid("--background-base-lowest")
                 })
                 .flex()
                 .items_center()
@@ -765,7 +766,7 @@ impl Root {
                         .rounded(px(12.))
                         .border_1()
                         .border_color(color("--border-subtle"))
-                        .bg(color("--background-surface-high"))
+                        .bg(solid("--background-surface-high"))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -826,7 +827,7 @@ impl Root {
                             div()
                                 .px(px(20.))
                                 .py(px(14.))
-                                .bg(color("--background-base-lower"))
+                                .bg(solid("--background-base-lower"))
                                 .border_t_1()
                                 .border_color(color("--border-subtle"))
                                 .flex()

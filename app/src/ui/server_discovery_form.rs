@@ -7,6 +7,7 @@ use super::server_discovery::{
 };
 use super::tooltip::{Side, Tip};
 use super::{Root, color, icon};
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, img, prelude::*, px,
@@ -504,7 +505,7 @@ impl Root {
             .h(px(266.))
             .flex_none()
             .rounded(px(8.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(vec![
                 gpui::BoxShadow {
                     color: gpui::hsla(0., 0., 1., 0.08),
@@ -1169,7 +1170,7 @@ impl Root {
                     .px(px(16.))
                     .py(px(12.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .cursor_pointer()
                     .child(
                         div()
