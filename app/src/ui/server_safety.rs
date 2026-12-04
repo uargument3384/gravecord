@@ -7,6 +7,7 @@
 
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, permissions};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, Stateful, deferred, div,
@@ -405,7 +406,7 @@ impl Root {
             .bg(if selected {
                 color("--background-surface-highest")
             } else {
-                color("--background-surface-high")
+                solid("--background-surface-high")
             })
             .when(disabled, |this| this.opacity(0.5))
             .when(!disabled, |this| {

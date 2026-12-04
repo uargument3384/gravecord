@@ -419,6 +419,7 @@ impl Root {
             .map(|(index, thread)| {
                 let selected = self.channel == Some(thread.id);
                 let id = thread.id;
+                let parent = thread.parent_id;
                 let guild = self.guild;
                 let mentions = self.stores.read_states.mentions(id);
                 let unread = !thread.is_muted(now) && self.stores.is_unread(id);
@@ -517,11 +518,15 @@ impl Root {
                                 ),
                         ),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(guild) = guild {
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.modifiers().shift {
+                            this.open_thread_full_view(id, cx);
+                        } else if this.channel == Some(parent) && this.threads_split_view() {
+                            this.open_thread_in_split_view(id, cx);
+                        } else if let Some(guild) = guild {
                             this.select(guild, Some(id));
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .into_any_element()
             })
@@ -861,6 +866,17 @@ impl Root {
         cx.notify();
     }
 
+    /// Capture only: the New Thread panel beside the open channel, as the threads popout's Create button opens it.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.open_new_thread(window, cx);
+        if self.new_thread.is_some() {
+            "new-thread: open".to_owned()
+        } else {
+            "new-thread: no channel".to_owned()
+        }
+    }
+
     pub(super) fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parent) = self.channel else {
             return;
@@ -1017,7 +1033,6 @@ impl Root {
     ) -> AnyElement {
         let id = thread.id;
         let parent = thread.parent_id;
-        let guild = self.guild;
         let has_faces = self
             .stores
             .thread_previews
@@ -1214,21 +1229,33 @@ impl Root {
             .bg(color("--background-surface-higher"))
             .cursor_pointer()
             .flex()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 this.thread_browser = None;
                 this.thread_modal = false;
                 // From the Threads popout a thread of the channel in view opens beside it (`openThreadAsSidebar`);
-                // from All Active Threads it opens as the channel.
+                // from All Active Threads (or Shift+Click) it opens as the channel.
                 // With Open threads in split view off it opens as the channel too.
-                if !show_channel_name && this.channel == Some(parent) && this.threads_split_view() {
+                if !event.modifiers().shift
+                    && !show_channel_name
+                    && this.channel == Some(parent)
+                    && this.threads_split_view()
+                {
                     this.open_thread_side(id, cx);
                     return;
                 }
-                if let Some(guild) = guild {
-                    this.select(guild, Some(id));
-                }
-                cx.notify();
+                this.open_thread_full_view(id, cx);
             }))
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.open_context_menu(
+                        super::context_menu::Target::Thread(id),
+                        event.position,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1503,14 +1530,10 @@ impl Root {
             .occlude()
             .w(px(width))
             .rounded(px(8.))
-            .bg(color("--background-surface-high"))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: gpui::point(px(0.), px(12.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
+            .shadow(vec![super::shadow_high()])
             .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                 if this.press_outside(super::keyboard::Layer::ThreadBrowser, cx)
                     && event.button != gpui::MouseButton::Right
@@ -1745,7 +1768,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(pose.dim(gpui::rgba(0x000000b8)))
+                    .bg(pose.dim(color("--background-scrim")))
                     .flex()
                     .items_start()
                     .justify_center()
@@ -1765,6 +1788,7 @@ impl Root {
     /// bottom the thread icon, Thread Name, Private Thread and the first message's composer.
     pub(super) fn new_thread_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.new_thread.as_ref()?;
+        let themed = super::settings::client_theme::active().is_some();
         let private = form.private;
         let from_message = form.starter.is_some();
         let starter = form.starter.as_ref().map(|message| {
@@ -1813,24 +1837,47 @@ impl Root {
                 .flex_none()
                 .w(px(480.))
                 .h_full()
-                .rounded_tl(px(12.))
-                .border_t_1()
-                .border_l_1()
                 // `container_FrbQJp`: the same border colour as the chat column's and the channel list's, over the
                 // page behind it (the capture's border pixels are the colour over the page, not over the panel).
+                .when(!themed, |panel| {
+                    panel.rounded_tl(px(12.)).border_t_1().border_l_1()
+                })
                 .border_color(color("--background-mod-subtle"))
                 .relative()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded_tl(px(11.))
-                        .bg(color("--background-base-lower")),
-                )
+                // Under a colour theme nothing covers the window's gradient behind the panel: the panel is
+                // `--background-gradient-app-frame` (189908), and so is the window around its rounded corner
+                // (`.bg_Fd0FEH`), so the fill is square and the border with its corner is laid over it.
+                .when(themed, |panel| {
+                    panel
+                        .pt(px(1.))
+                        .pl(px(1.))
+                        .when_some(
+                            super::settings::client_theme::app_frame_layer(),
+                            |panel, frame| panel.bg(frame),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_tl(px(12.))
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(color("--background-mod-subtle")),
+                        )
+                })
+                .when(!themed, |panel| {
+                    panel.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded_tl(px(11.))
+                            .bg(color("--background-base-lower")),
+                    )
+                })
                 .child(
                     div()
                         .h(px(49.))

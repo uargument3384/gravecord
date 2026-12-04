@@ -9,6 +9,7 @@
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, MouseButton, MouseDownEvent,
@@ -602,7 +603,7 @@ impl Root {
                 .id(SharedString::from(key))
                 .size(px(24.))
                 .rounded_full()
-                .bg(color("--background-base-low"))
+                .bg(solid("--background-base-low"))
                 .cursor_pointer()
                 .flex()
                 .items_center()

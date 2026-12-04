@@ -393,8 +393,105 @@ fn decode_video_preview(path: &std::path::Path) -> Option<VideoPreview> {
     })
 }
 
+pub(super) fn file_sizes(paths: &[PathBuf]) -> Vec<u64> {
+    paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .collect()
+}
+
 impl Root {
+    fn build_pending_batch(&mut self, paths: Vec<PathBuf>) -> (Vec<Pending>, Vec<PathBuf>) {
+        let mut built = Vec::new();
+        let mut video_paths = Vec::new();
+        for path in paths {
+            if let Some(pending) = Pending::new(path) {
+                // The art of the kind also draws the card of the message that sends this file.
+                self.request_image(kind_icon_key(pending.kind), kind_icon_url(pending.kind));
+                if pending.kind == "video" && pending.preview.is_none() {
+                    video_paths.push(pending.path.clone());
+                }
+                built.push(pending);
+            }
+        }
+        (built, video_paths)
+    }
+
+    fn spawn_video_previews(
+        &self,
+        video_paths: Vec<PathBuf>,
+        target_channel: Option<dc_state::Id>,
+        cx: &mut Context<Self>,
+    ) {
+        for path in video_paths {
+            cx.spawn(async move |this, cx| {
+                let worker_path = path.clone();
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move { decode_video_preview(&worker_path) })
+                    .await;
+                if let Some(decoded) = decoded {
+                    let _ = this.update(cx, |root, cx| {
+                        root.sync_channel_attachments();
+                        let apply = |list: &mut Vec<Pending>| -> bool {
+                            let mut changed = false;
+                            for item in list {
+                                if item.path == path && item.preview.is_none() {
+                                    item.preview = Some(decoded.preview.clone());
+                                    item.picture = Some(decoded.size);
+                                    item.blurred = decoded.blurred.clone();
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        };
+                        let mut updated = false;
+                        if root.channel == target_channel {
+                            updated |= apply(&mut root.pending_files);
+                        } else if let Some(ch) = target_channel
+                            && let Some(stored) = root.composer_draft.pending_files_for_mut(ch)
+                        {
+                            let _ = apply(stored);
+                        }
+                        if let Some(side) = root.thread_side.as_mut() {
+                            updated |= apply(&mut side.pending_files);
+                        }
+                        if updated {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn attach_files_for_inactive_channel(
+        &mut self,
+        channel: dc_state::Id,
+        guild: Option<dc_state::Id>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = super::plugin_hooks::auto_zipper::prepare_paths(paths);
+        let sizes = file_sizes(&paths);
+        let existing = self.composer_draft.pending_files_for(channel).len();
+        if self.refuse_upload_for(&sizes, existing, guild) {
+            cx.notify();
+            return;
+        }
+        let (built, video_paths) = self.build_pending_batch(paths);
+        self.composer_draft
+            .pending_files_entry(channel)
+            .extend(built);
+        self.spawn_video_previews(video_paths, Some(channel), cx);
+        cx.notify();
+    }
+
     pub(crate) fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         if super::plugin_hooks::better_image_editor::on()
             && let Some(purpose) = self
                 .image_crop
@@ -432,58 +529,23 @@ impl Root {
             return;
         }
         // A batch the official client refuses (empty, over the limit, too many) adds none of its files.
-        let sizes: Vec<u64> = paths
-            .iter()
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .filter(|meta| meta.is_file())
-            .map(|meta| meta.len())
-            .collect();
+        let sizes = file_sizes(&paths);
         if self.refuse_upload(&sizes) {
             cx.notify();
             return;
         }
-        let mut video_paths = Vec::new();
-        for path in paths {
-            if let Some(pending) = Pending::new(path) {
-                // The art of the kind also draws the card of the message that sends this file.
-                self.request_image(kind_icon_key(pending.kind), kind_icon_url(pending.kind));
-                if pending.kind == "video" && pending.preview.is_none() {
-                    video_paths.push(pending.path.clone());
-                }
-                self.pending_files.push(pending);
-            }
-        }
-        for path in video_paths {
-            cx.spawn(async move |this, cx| {
-                let worker_path = path.clone();
-                let decoded = cx
-                    .background_executor()
-                    .spawn(async move { decode_video_preview(&worker_path) })
-                    .await;
-                if let Some(decoded) = decoded {
-                    let _ = this.update(cx, |root, cx| {
-                        let mut updated = false;
-                        for item in &mut root.pending_files {
-                            if item.path == path && item.preview.is_none() {
-                                item.preview = Some(decoded.preview.clone());
-                                item.picture = Some(decoded.size);
-                                item.blurred = decoded.blurred.clone();
-                                updated = true;
-                            }
-                        }
-                        if updated {
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
+        let (built, video_paths) = self.build_pending_batch(paths);
+        self.pending_files.extend(built);
+        self.spawn_video_previews(video_paths, self.channel, cx);
         cx.notify();
     }
 
     /// The attach button: the system file dialog, several files allowed.
     pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
+        let target_channel = self.channel;
+        let target_guild = self.guild;
+        let target_user = self.stores.current_user.as_ref().map(|user| user.id);
         let picked = super::native_dialog::open_paths(
             PathPromptOptions {
                 files: true,
@@ -496,7 +558,18 @@ impl Root {
         );
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| this.attach_files(paths, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_channel_attachments();
+                    let current_user = this.stores.current_user.as_ref().map(|user| user.id);
+                    if target_user.is_some() && current_user != target_user {
+                        return;
+                    }
+                    if this.channel == target_channel {
+                        this.attach_files(paths, cx);
+                    } else if let Some(channel) = target_channel {
+                        this.attach_files_for_inactive_channel(channel, target_guild, paths, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -800,6 +873,7 @@ impl Root {
                                 move |this, _, _, cx| {
                                     if index < this.pending_files.len() {
                                         this.pending_files.remove(index);
+                                        this.on_pending_file_removed(index);
                                     }
                                     cx.notify();
                                 },

@@ -1274,8 +1274,10 @@ impl Root {
             .find(|known| known.id == open.guild)?;
         let page = open.page;
         let dirty = self.server_settings_dirty(cx);
+        let view = SidebarView::of(self.viewport.0);
         let mut nav = div()
-            .w(px(264.))
+            .when(view.narrow, |this| this.w_full())
+            .when(!view.narrow, |this| this.w(px(SIDEBAR_TOTAL_WIDTH)))
             .pt(px(60.))
             .pl(px(20.))
             .pr(px(6.))
@@ -1532,15 +1534,14 @@ impl Root {
             Page::Landing => self.server_landing_page(open.guild, cx),
             Page::Template => self.server_template_page(open.guild, cx),
         };
-        // ESC sits right of the content column: 835 beside Server Profile's card, 740 after a plain page,
-        // clamped inside the right pane on narrow windows so it never clips off-screen.
-        let pane_w = (self.viewport.0 - 264.).max(320.);
-        let close_left: f32 = match page {
-            Page::Profile => 835.,
-            Page::Members | Page::Landing => 837.,
-            _ => 740.,
+        // ESC sits right of the content column: 835 beside Server Profile's card, 837 after the wide custom pages,
+        // after `contentColumn_jnk11m` on the others.
+        let pane_w = view.content;
+        let close_left = match page {
+            Page::Profile => view.tools_after(835.),
+            Page::Members | Page::Landing => view.tools_after(837.),
+            _ => view.tools_left,
         };
-        let close_left = close_left.min((pane_w - 60.).max(16.));
         // Custom pages (Invites) put ESC 32px higher: their scroller starts at the window's top.
         let close_top = if matches!(
             page,
@@ -1562,49 +1563,24 @@ impl Root {
                 cx,
             ))
         });
-        let close = div()
-            .pt(px(60.))
-            .w(px(36.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .id("server-settings-close")
-                    .size(px(36.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(color("--icon-subtle"))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("settings_esc_close", 18., "--icon-subtle"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.server_settings_dirty(cx) {
-                            cx.notify();
-                            return;
-                        }
-                        if this
-                            .server_settings
-                            .as_ref()
-                            .is_some_and(|open| open.page == Page::Onboarding)
-                        {
-                            this.onboarding_leave(cx);
-                        }
-                        this.server_settings = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(color("--icon-subtle"))
-                    .child("ESC"),
-            );
+        let close = close_tools(
+            "server-settings-close",
+            cx.listener(|this, _, _, cx| {
+                if this.server_settings_dirty(cx) {
+                    cx.notify();
+                    return;
+                }
+                if this
+                    .server_settings
+                    .as_ref()
+                    .is_some_and(|open| open.page == Page::Onboarding)
+                {
+                    this.onboarding_leave(cx);
+                }
+                this.server_settings = None;
+                cx.notify();
+            }),
+        );
         let access_bar = match page {
             Page::Access => self.access_bar(open.guild, cx),
             Page::Welcome => Some(super::server_access::AccessBar {
@@ -1831,13 +1807,13 @@ impl Root {
                         })
                         .flex()
                         .gap(px(40.))
-                        // `contentColumn_jnk11m`: 660 inside its padding, except beside the card.
+                        // `contentColumn_jnk11m` inside its 40px padding, except beside the card.
                         .child(if matches!(page, Page::Profile | Page::Landing) {
                             content
                         } else {
                             div()
-                                .w_full()
-                                .max_w(px(660.))
+                                .flex_none()
+                                .w(px((view.column - 80.).max(0.)))
                                 .min_w(px(0.))
                                 .child(content)
                                 .into_any_element()
@@ -1873,20 +1849,15 @@ impl Root {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .child(
-                        div()
-                            .relative()
-                            .flex_grow(1.)
-                            .flex_shrink_0()
-                            .flex_basis(px(264.))
-                            .min_w(px(264.))
-                            .h_full()
+                        sidebar_region(view)
                             .child(
                                 div()
                                     .id("server-settings-sidebar")
                                     .size_full()
+                                    .bg(solid("--background-base-lowest"))
                                     .pr(px(8.))
                                     .overflow_y_scroll()
                                     .track_scroll(&open.sidebar_scroll)
@@ -1901,14 +1872,7 @@ impl Root {
                             )),
                     )
                     .child(
-                        div()
-                            .relative()
-                            .flex_grow(1.)
-                            .flex_shrink(1.)
-                            .flex_basis(px(800.))
-                            .min_w(px(0.))
-                            .h_full()
-                            .bg(color("--background-base-low"))
+                        content_region(view)
                             .child(body)
                             .when(!raw, |this| {
                                 this.child(super::scrollbar::auto_vertical_fade(
@@ -2099,6 +2063,182 @@ impl Root {
     }
 }
 
+/// `--custom-standard-sidebar-view-sidebar-total-width`: the nav's width and the sidebar region's flex basis.
+pub(super) const SIDEBAR_TOTAL_WIDTH: f32 = 264.;
+/// `contentRegion_jnk11m`'s flex basis.
+const CONTENT_REGION_BASIS: f32 = 800.;
+/// The `@media (max-width:780px)` block of the `_jnk11m` sheet.
+const NARROW_MAX_WIDTH: f32 = 780.;
+/// `contentRegionScroller_jnk11m` is `scrollbarGutterStable_tqapBM auto_tqapBM`: a 16px gutter is always kept.
+const CONTENT_GUTTER: f32 = 16.;
+/// `toolsContainer_jnk11m` (`flex: 0 0 36px`) and its `margin-inline-end: 21px` inside the content scroller.
+const TOOLS_WIDTH: f32 = 36.;
+const TOOLS_END_MARGIN: f32 = 21.;
+/// `contentColumn_jnk11m`: `flex: 1 1 auto`, `min-width: 460px`, `max-width: 740px`.
+const COLUMN_MIN: f32 = 460.;
+const COLUMN_MAX: f32 = 740.;
+
+/// The regions of `standardSidebarView_jnk11m` in a window `width` px wide. Above 780px `sidebarRegion` is
+/// `flex: 1 0 264px` and `contentRegion` `flex: 1 1 800px`, so both take half of any width past 1064 and only the
+/// content shrinks below it; at 780px and under they are 30% and 70%. The content column and the tools share the
+/// content scroller less its gutter, the column taking what the tools leave up to 740; under 780px the column fills the
+/// scroller and the tools are pinned to the region's right edge. `column` and `tools_left` are from the region's left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SidebarView {
+    pub(super) sidebar: f32,
+    pub(super) content: f32,
+    pub(super) column: f32,
+    pub(super) tools_left: f32,
+    pub(super) narrow: bool,
+}
+
+impl SidebarView {
+    pub(super) fn of(width: f32) -> Self {
+        let width = width.max(0.);
+        if width <= NARROW_MAX_WIDTH {
+            let sidebar = width * 0.3;
+            let content = width - sidebar;
+            return Self {
+                sidebar,
+                content,
+                column: (content - CONTENT_GUTTER).max(0.),
+                tools_left: (content - TOOLS_WIDTH).max(0.),
+                narrow: true,
+            };
+        }
+        let free = width - SIDEBAR_TOTAL_WIDTH - CONTENT_REGION_BASIS;
+        let (sidebar, content) = if free >= 0. {
+            (
+                SIDEBAR_TOTAL_WIDTH + free / 2.,
+                CONTENT_REGION_BASIS + free / 2.,
+            )
+        } else {
+            (SIDEBAR_TOTAL_WIDTH, width - SIDEBAR_TOTAL_WIDTH)
+        };
+        let column = (content - CONTENT_GUTTER - TOOLS_WIDTH - TOOLS_END_MARGIN)
+            .clamp(COLUMN_MIN, COLUMN_MAX);
+        Self {
+            sidebar,
+            content,
+            column,
+            tools_left: column,
+            narrow: false,
+        }
+    }
+
+    /// The tools of a page whose own column is wider than `contentColumn_jnk11m` (Server Profile beside its card),
+    /// at `left` while the region has room for them there.
+    pub(super) fn tools_after(self, left: f32) -> f32 {
+        if self.narrow {
+            return self.tools_left;
+        }
+        let room = self.content - CONTENT_GUTTER - TOOLS_WIDTH - TOOLS_END_MARGIN;
+        left.min(room.max(COLUMN_MIN))
+    }
+}
+
+/// The shell's backgrounds are plain `background: var(--background-base-*)` with no `--background-gradient-*` form,
+/// so under a colour theme they are the opaque mixed palette colour, never the translucent layer laid on the
+/// window's gradient (which let the main window's backdrop and its rail and channel list shades show through).
+pub(super) fn solid(token: &str) -> gpui::Rgba {
+    super::settings::client_theme::solid(token)
+}
+
+/// `sidebarRegion_jnk11m`: `flex: 1 0 264px`, or `flex: 1 1 30%` from 0 under 780px.
+pub(super) fn sidebar_region(view: SidebarView) -> gpui::Div {
+    div()
+        .relative()
+        .h_full()
+        .flex_grow(1.)
+        .map(|this| {
+            if view.narrow {
+                this.flex_shrink(1.)
+                    .flex_basis(gpui::relative(0.3))
+                    .min_w(px(0.))
+            } else {
+                this.flex_shrink_0()
+                    .flex_basis(px(SIDEBAR_TOTAL_WIDTH))
+                    .min_w(px(SIDEBAR_TOTAL_WIDTH))
+            }
+        })
+}
+
+/// `contentRegion_jnk11m`: `flex: 1 1 800px` (`70%` under 780px) on `--background-base-low`.
+pub(super) fn content_region(view: SidebarView) -> gpui::Div {
+    div()
+        .relative()
+        .h_full()
+        .flex_grow(1.)
+        .flex_shrink(1.)
+        .map(|this| {
+            if view.narrow {
+                this.flex_basis(gpui::relative(0.7))
+            } else {
+                this.flex_basis(px(CONTENT_REGION_BASIS))
+            }
+        })
+        .min_w(px(0.))
+        .bg(solid("--background-base-low"))
+}
+
+/// `toolsContainer_jnk11m` holding the close button (`closeButton_e76OBR`: 36px, 2px border, `--interactive-*`
+/// colours) and its `ESC` keybind (`keybind_e76OBR`: 6px under it, centred, `body-xs/semibold`).
+pub(super) fn close_tools(
+    id: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let group = SharedString::from(format!("{id}-tools"));
+    div()
+        .group(group.clone())
+        .pt(px(60.))
+        .w(px(TOOLS_WIDTH))
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .id(id)
+                .size(px(36.))
+                .flex_none()
+                .rounded_full()
+                .border_2()
+                .border_color(color("--interactive-text-default"))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|style| {
+                    style
+                        .bg(color("--interactive-background-hover"))
+                        .border_color(color("--interactive-text-hover"))
+                })
+                .active(|style| {
+                    style
+                        .bg(color("--interactive-background-active"))
+                        .border_color(color("--interactive-text-active"))
+                })
+                .child(
+                    icon("settings_esc_close", 18., "--interactive-text-default")
+                        .group_hover(group.clone(), |style| {
+                            style.text_color(color("--interactive-text-hover"))
+                        }),
+                )
+                .on_click(on_click),
+        )
+        .child(
+            div()
+                .mt(px(6.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(600.))
+                .text_color(color("--interactive-text-default"))
+                .group_hover(group, |style| {
+                    style.text_color(color("--interactive-text-hover"))
+                })
+                .child("ESC"),
+        )
+}
+
 /// `deleteGuild` (module 727419): `POST /guilds/{id}/delete` (`GUILD_DELETE`, module 652215), which is the route that
 /// takes the MFA step; the plain `DELETE /guilds/{id}` is not what the official client sends.
 fn delete_guild_request(guild: Id) -> Request {
@@ -2129,6 +2269,61 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_regions_split_as_the_standard_sidebar_view_does() {
+        // `guild-soundboard-darker-cozy.json` at 1280: sidebar region 372, content region 372..1280, the column
+        // 740 wide and the tools at 1112.
+        let at_1280 = SidebarView::of(1280.);
+        assert_eq!((at_1280.sidebar, at_1280.content), (372., 908.));
+        assert_eq!(at_1280.column, 740.);
+        assert_eq!(at_1280.sidebar + at_1280.tools_left, 1112.);
+        assert!(!at_1280.narrow);
+        // Maximized on 1920: half of the 856 past 1064 to each region; the column stops at 740.
+        let at_1920 = SidebarView::of(1920.);
+        assert_eq!((at_1920.sidebar, at_1920.content), (692., 1228.));
+        assert_eq!((at_1920.column, at_1920.tools_left), (740., 740.));
+        // 2560: still 740, the rest of the region stays empty.
+        let at_2560 = SidebarView::of(2560.);
+        assert_eq!((at_2560.sidebar, at_2560.content), (1012., 1548.));
+        assert_eq!(at_2560.column, 740.);
+        // At 1064 the bases fit exactly.
+        assert_eq!(SidebarView::of(1064.).sidebar, 264.);
+        assert_eq!(SidebarView::of(1064.).column, 727.);
+    }
+
+    #[test]
+    fn below_the_bases_only_the_content_shrinks() {
+        // The 940px minimum window: the sidebar keeps 264, the column gives way to the gutter and the tools.
+        let at_940 = SidebarView::of(940.);
+        assert_eq!((at_940.sidebar, at_940.content), (264., 676.));
+        assert_eq!((at_940.column, at_940.tools_left), (603., 603.));
+        // 781: the column is held at its 460 minimum.
+        let at_781 = SidebarView::of(781.);
+        assert_eq!((at_781.sidebar, at_781.content), (264., 517.));
+        assert_eq!(at_781.column, 460.);
+        assert!(!at_781.narrow);
+    }
+
+    #[test]
+    fn under_780_the_regions_are_thirty_and_seventy_percent() {
+        let at_700 = SidebarView::of(700.);
+        assert!(at_700.narrow);
+        assert!((at_700.sidebar - 210.).abs() < 1e-3 && (at_700.content - 490.).abs() < 1e-3);
+        // The column fills the scroller less its gutter; the tools sit on the region's right edge.
+        assert!((at_700.column - 474.).abs() < 1e-3);
+        assert!((at_700.tools_left - 454.).abs() < 1e-3);
+        assert!(SidebarView::of(780.).narrow);
+    }
+
+    #[test]
+    fn wide_pages_keep_their_tools_while_there_is_room() {
+        assert_eq!(SidebarView::of(1920.).tools_after(835.), 835.);
+        assert_eq!(SidebarView::of(1280.).tools_after(835.), 835.);
+        // 940: 676 - 16 - 36 - 21.
+        assert_eq!(SidebarView::of(940.).tools_after(835.), 603.);
+        assert!((SidebarView::of(700.).tools_after(835.) - 454.).abs() < 1e-3);
+    }
 
     #[test]
     fn the_profile_round_trips_as_module_9994_maps_it() {

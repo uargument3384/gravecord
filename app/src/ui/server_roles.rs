@@ -5,6 +5,7 @@
 
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px};
 
@@ -193,7 +194,7 @@ impl Root {
                     .size(px(32.))
                     .flex_none()
                     .rounded_full()
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .flex()
                     .items_center()
                     .justify_center()

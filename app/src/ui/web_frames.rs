@@ -233,9 +233,28 @@ pub(super) struct Painted {
     pub(super) layered: HashSet<String>,
     /// The region view that last built each box (keeps boxes in reused regions from hiding during paint).
     views: HashMap<String, Option<EntityId>>,
+    /// Boxes whose initial WebHost open failed on the current mount, so sweep does not spin trying every frame.
+    failed_opens: HashSet<String>,
 }
 
 impl Painted {
+    /// Records that opening `anchor`'s web host failed so `sweep` stops scheduling immediate open retries
+    /// while the box remains visible.
+    pub(super) fn mark_failed(&mut self, anchor: &str) {
+        self.failed_opens.insert(anchor.to_owned());
+    }
+
+    /// Whether any box painted a requested web page (`Some(url)`) that is not yet linked to a WebHost (and did
+    /// not already fail to open), so `sweep` knows to notify `Root` for `Root::web_frames_frame`.
+    pub(super) fn has_unlinked_frame(&self) -> bool {
+        self.last_built.iter().any(|(anchor, page)| {
+            page.is_some()
+                && self.last_placed.contains_key(anchor)
+                && !self.links.contains_key(anchor)
+                && !self.failed_opens.contains(anchor)
+        })
+    }
+
     /// A box was painted at `placement`: its view moves there now, if it is not there already.
     fn place(&mut self, anchor: &str, placement: Placement) {
         match self.placed.get_mut(anchor) {
@@ -296,6 +315,8 @@ impl Painted {
         self.hits.clear();
         self.views
             .retain(|anchor, _| self.last_built.contains_key(anchor));
+        self.failed_opens
+            .retain(|anchor| self.last_built.contains_key(anchor));
     }
 
     /// After a frame is drawn (its hitboxes are the window's last rendered frame): which of its boxes another layer
@@ -476,13 +497,18 @@ impl WebFrames {
                 let mut record = painted.borrow_mut();
                 let reused = super::regions::reused_views_this_frame();
                 record.finish(&reused);
-                if record.last_hits.is_empty() && record.layered.is_empty() {
+                let needs_open = record.has_unlinked_frame();
+                if record.last_hits.is_empty() && record.layered.is_empty() && !needs_open {
                     return;
                 }
                 drop(record);
                 let painted = painted.clone();
                 window.on_next_frame(move |window, cx| {
-                    if painted.borrow_mut().test_layers(window) {
+                    let mut record = painted.borrow_mut();
+                    let layers_changed = record.test_layers(window);
+                    let needs_open = record.has_unlinked_frame();
+                    drop(record);
+                    if layers_changed || needs_open {
                         cx.notify(root);
                     }
                 });
@@ -498,15 +524,16 @@ impl WebFrames {
 /// `utm_source=discord&utm_medium=desktop` (module 272984 `A`).
 const UTM: &str = "?utm_source=discord&utm_medium=desktop";
 
-/// The Spotify player for an embed, with its height, when the official client would draw one (265705 `K` and the
-/// test before it): a `link` embed whose provider is "Spotify" at open.spotify.com, `/intl-xx/` left out of the path,
-/// `<type>/<id>` or `user/<name>/playlist/<id>`.
-pub(super) fn spotify_frame(embed: &dc_state::Embed) -> Option<(String, f32)> {
-    if embed.kind != "link" || embed.provider.as_deref() != Some("Spotify") {
+/// Maximum number of fallback Spotify frames synthesized per message (`renderEmbeds` / chat sanity cap).
+const MAX_SPOTIFY_FALLBACKS: usize = 5;
+
+/// Parses a `https://open.spotify.com/...` URL into its Spotify embed URL and height (`M0` / `K` of modules
+/// 272984 & 265705), stripping `/intl-xx/` locale prefixes and handling `user/<name>/playlist/<id>` paths.
+pub(super) fn spotify_embed_from_url(url: &str) -> Option<(String, f32)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let url = embed.url.as_deref()?;
-    let parsed = reqwest::Url::parse(url).ok()?;
     if parsed.host_str() != Some("open.spotify.com") {
         return None;
     }
@@ -540,6 +567,171 @@ pub(super) fn spotify_frame(embed: &dc_state::Embed) -> Option<(String, f32)> {
         format!("https://open.spotify.com/embed/{kind}/{id}{UTM}"),
         height,
     ))
+}
+
+/// The Spotify player for an embed, with its height, when the official client would draw one (265705 `K` and the
+/// test before it): a `link` embed whose provider is "Spotify" at open.spotify.com, `/intl-xx/` left out of the path,
+/// `<type>/<id>` or `user/<name>/playlist/<id>`.
+pub(super) fn spotify_frame(embed: &dc_state::Embed) -> Option<(String, f32)> {
+    if embed.kind != "link"
+        || !embed
+            .provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("Spotify"))
+    {
+        return None;
+    }
+    spotify_embed_from_url(embed.url.as_deref()?)
+}
+
+/// Extracts fallback Spotify embeds directly from `message.content` when Discord's unfurler returned no matching
+/// embed, while skipping fenced code blocks, inline code spans, and angle-bracketed `<url>` suppressed links.
+pub(super) fn spotify_fallback_frames(
+    content: &str,
+    existing: &[dc_state::Embed],
+) -> Vec<(String, f32)> {
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .filter_map(spotify_frame)
+        .map(|(embed_url, _)| embed_url)
+        .collect();
+    for embed in existing {
+        if let Some(url) = embed.url.as_deref()
+            && let Some((embed_url, _)) = spotify_embed_from_url(url)
+        {
+            seen.insert(embed_url);
+        }
+    }
+
+    let mut out = Vec::new();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < MAX_SPOTIFY_FALLBACKS {
+        let line_start = i == 0 || bytes[i - 1] == b'\n';
+        if line_start {
+            // Skip up to 3 leading spaces on fenced code block lines.
+            let mut j = i;
+            let mut spaces = 0;
+            while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if j + 3 <= bytes.len() && (&bytes[j..j + 3] == b"```" || &bytes[j..j + 3] == b"~~~") {
+                let fence = bytes[j];
+                let fence_len = bytes[j..].iter().take_while(|&&b| b == fence).count();
+                // Skip past closing fence line, or end of message if unclosed.
+                if let Some(nl) = content[j + fence_len..].find('\n') {
+                    let mut line_at = j + fence_len + nl + 1;
+                    let mut closed = false;
+                    while line_at < bytes.len() {
+                        let next_nl = content[line_at..]
+                            .find('\n')
+                            .map_or(bytes.len(), |n| line_at + n + 1);
+                        let line = content[line_at..next_nl].trim_start_matches(' ');
+                        if line.bytes().take_while(|&b| b == fence).count() >= fence_len
+                            && line[line.bytes().take_while(|&b| b == fence).count()..]
+                                .trim()
+                                .is_empty()
+                        {
+                            i = next_nl;
+                            closed = true;
+                            break;
+                        }
+                        line_at = next_nl;
+                    }
+                    if closed {
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+
+        // Inline code spans (`...`).
+        if bytes[i] == b'`' && (i == 0 || bytes[i - 1] != b'\\') {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let mut scan = i + ticks;
+            let mut found_end = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
+                    if run == ticks {
+                        found_end = Some(scan + run);
+                        break;
+                    }
+                    scan += run;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end) = found_end {
+                i = end;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+
+        // Angle-bracketed autolink (`<https://...>` / `<http://...>`) suppresses embeds in Discord.
+        if bytes[i] == b'<'
+            && (i == 0 || bytes[i - 1] != b'\\')
+            && (content[i..].starts_with("<https://") || content[i..].starts_with("<http://"))
+            && let Some(gt) = content[i + 1..].find('>')
+        {
+            let inner = &content[i + 1..i + 1 + gt];
+            if !inner.chars().any(char::is_whitespace) && !inner.contains('<') {
+                i = i + 1 + gt + 1;
+                continue;
+            }
+        }
+
+        let rest = &content[i..];
+        let scheme_len = if rest.starts_with("https://") {
+            Some("https://".len())
+        } else if rest.starts_with("http://") {
+            Some("http://".len())
+        } else {
+            None
+        };
+        if let Some(scheme_len) = scheme_len {
+            let boundary_ok = i == 0 || {
+                let prev = content[..i].chars().next_back();
+                prev.is_some_and(|c| !c.is_alphanumeric() && !matches!(c, '=' | '/' | '?' | '&'))
+            };
+            if boundary_ok {
+                let body = &rest[scheme_len..];
+                let mut end = 0usize;
+                let mut parens = 0usize;
+                for (at, ch) in body.char_indices() {
+                    if ch.is_whitespace() || matches!(ch, '<' | '>') {
+                        break;
+                    }
+                    if ch == '(' {
+                        parens += 1;
+                    } else if ch == ')' {
+                        if parens == 0 {
+                            break;
+                        }
+                        parens -= 1;
+                    }
+                    end = at + ch.len_utf8();
+                }
+                let raw_url = rest[..scheme_len + end]
+                    .trim_end_matches(['.', ',', ':', ';', '"', '\'', ']', ')']);
+                if let Some((embed_url, height)) = spotify_embed_from_url(raw_url)
+                    && seen.insert(embed_url.clone())
+                {
+                    out.push((embed_url, height));
+                }
+                i += (scheme_len + end).max(1);
+                continue;
+            }
+        }
+
+        i += content[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    out
 }
 
 impl Root {
@@ -727,6 +919,7 @@ impl Root {
             }
         }
         for anchor in failed {
+            painted.mark_failed(&anchor);
             painted.unlink(&anchor);
             self.web_frames.frames.remove(&anchor);
         }
@@ -1017,5 +1210,80 @@ mod tests {
         assert!(!frames.contains_key("webframe:m0:0"));
         assert!(frames.contains_key("webframe:m_new:0"));
         assert_eq!(frames.len(), MAX_FRAMES);
+    }
+
+    #[test]
+    fn has_unlinked_frame_tracks_open_link_and_failure_state() {
+        let mut painted = Painted::default();
+        let placement = placement_of(bounds(0., 0., 400., 80.), bounds(0., 0., 800., 600.), 1.);
+
+        // A stage/custom anchor with `None` page never triggers an auto-open notification.
+        painted.built.insert("stage".into(), None);
+        painted.place("stage", placement);
+        painted.finish(&HashSet::new());
+        assert!(!painted.has_unlinked_frame());
+
+        // Newly painted Spotify box with `Some(url)` notifies Root so `web_frames_frame` opens it.
+        painted
+            .built
+            .insert("webframe:1:0".into(), Some("https://open.spotify.com/embed/track/abc".into()));
+        painted.place("webframe:1:0", placement);
+        painted.finish(&HashSet::new());
+        assert!(painted.has_unlinked_frame());
+
+        // Once linked to an open WebHost, no further notification is needed.
+        let (placer, _sent) = dc_webhost::Placer::recording();
+        painted.link("webframe:1:0", placer, placement);
+        assert!(!painted.has_unlinked_frame());
+
+        // A failed open also stops retry notify loops while the box stays painted.
+        painted.unlink("webframe:1:0");
+        painted.mark_failed("webframe:1:0");
+        assert!(!painted.has_unlinked_frame());
+    }
+
+    #[test]
+    fn spotify_fallback_frames_extracts_bare_and_masked_links_and_skips_suppressed_or_existing() {
+        let track_url = "https://open.spotify.com/track/24bnCCysWnbNRNUT4LpHcP?si=123";
+        let expected_track = "https://open.spotify.com/embed/track/24bnCCysWnbNRNUT4LpHcP?utm_source=discord&utm_medium=desktop";
+
+        assert_eq!(
+            spotify_fallback_frames(track_url, &[]),
+            vec![(expected_track.to_owned(), 80.)]
+        );
+        // Masked link without angle brackets still yields the embed without trailing `)'.
+        assert_eq!(
+            spotify_fallback_frames(
+                "[listen](https://open.spotify.com/intl-tr/album/5WrpCQmbTUZuzNxGCPUFSV)",
+                &[]
+            ),
+            vec![(
+                "https://open.spotify.com/embed/album/5WrpCQmbTUZuzNxGCPUFSV?utm_source=discord&utm_medium=desktop"
+                    .to_owned(),
+                352.
+            )]
+        );
+        // Angle-bracketed autolinks, masked angle links, inline code, and fenced code blocks are ignored.
+        let suppressed = format!(
+            "<https://open.spotify.com/track/aaa>\n\
+             [no](<https://open.spotify.com/track/bbb>)\n\
+             `https://open.spotify.com/track/ccc`\n\
+             ```\nhttps://open.spotify.com/track/ddd\n```\n\
+             check {track_url}."
+        );
+        assert_eq!(
+            spotify_fallback_frames(&suppressed, &[]),
+            vec![(expected_track.to_owned(), 80.)]
+        );
+        // Deduplicated against existing embeds from Discord.
+        let existing = vec![spotify("link", "Spotify", track_url)];
+        assert!(spotify_fallback_frames(track_url, &existing).is_empty());
+
+        // Capped at 5 fallback embeds per message.
+        let many = (0..8)
+            .map(|i| format!("https://open.spotify.com/track/id{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(spotify_fallback_frames(&many, &[]).len(), 5);
     }
 }

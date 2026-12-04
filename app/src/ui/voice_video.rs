@@ -194,6 +194,9 @@ struct Live {
     remote_quality: Option<(Option<u32>, u32)>,
     /// Module 773262: DAVE MLS stream epoch authenticator (`StreamEvent::Live { privacy_code }`).
     privacy_code: Option<String>,
+    /// The watched picture has a stream id (`StreamEvent::Video`, `RTC_CONNECTION_VIDEO`): the tile waits for its
+    /// first frame behind the spinner rather than blank.
+    video_known: bool,
 }
 
 static STREAM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -263,8 +266,8 @@ pub(super) struct Video {
     /// `ended_focus` failed instead of ending (`FAILED`): its tile is module 768088, kept while its owner still
     /// streams.
     pub(super) ended_failed: bool,
-    /// Native main window handle (HWND as usize on Windows), cached for cheap occlusion/minimize checks so a
-    /// backgrounded fullscreen stream does not keep uploading 15 MB textures and hammering `Present()` during Alt-Tab.
+    /// Native main window handle (HWND as usize on Windows), cached for occlusion/minimize checks so video only pauses
+    /// when minimized, hidden, or substantially covered by an opaque foreground window on the same monitor.
     main_hwnd: usize,
     /// Video conversion was skipped on the last check because the window was minimized/occluded or preview paused.
     was_paused: bool,
@@ -344,7 +347,7 @@ pub(super) fn client_unfocused(cx: &gpui::App) -> bool {
     cx.active_window().is_none()
 }
 
-/// Pure geometry check: whether `cover` hides at least 90% of `target`'s area.
+/// Pure geometry check: whether `cover` hides at least 95% of `target`'s area.
 fn rect_substantially_covers(target: (i32, i32, i32, i32), cover: (i32, i32, i32, i32)) -> bool {
     let tw = i64::from(target.2 - target.0);
     let th = i64::from(target.3 - target.1);
@@ -353,21 +356,44 @@ fn rect_substantially_covers(target: (i32, i32, i32, i32), cover: (i32, i32, i32
     }
     let iw = i64::from(target.2.min(cover.2) - target.0.max(cover.0)).max(0);
     let ih = i64::from(target.3.min(cover.3) - target.1.max(cover.1)).max(0);
-    iw * ih * 10 >= tw * th * 9
+    iw * ih * 100 >= tw * th * 95
 }
 
-/// On Windows, returns `true` when the main window (`hwnd`) is minimized or behind another foreground window on the
-/// same monitor (e.g. Alt-Tabbing away from a fullscreen call or switching to a maximized app/game). Multi-monitor
-/// setups keep playing when the foreground window is on a different monitor.
+/// Whether a foreground window's extended styles and layered attributes represent an opaque occluder.
+fn foreground_window_is_opaque(
+    ex_style: u32,
+    ws_ex_transparent: u32,
+    ws_ex_layered: u32,
+    layered_attrs: Option<(u8, u32)>,
+    lwa_alpha: u32,
+    lwa_colorkey: u32,
+) -> bool {
+    if (ex_style & ws_ex_transparent) != 0 {
+        return false;
+    }
+    if (ex_style & ws_ex_layered) != 0 {
+        let Some((alpha, flags)) = layered_attrs else {
+            return false;
+        };
+        if (flags & lwa_colorkey) != 0 || ((flags & lwa_alpha) != 0 && alpha < 255) {
+            return false;
+        }
+    }
+    true
+}
+
+/// On Windows, returns `true` only when the main window (`hwnd`) is minimized, hidden, or covered at least 95% by an
+/// opaque foreground window on the same monitor. Unfocused background streams behind smaller, translucent, or
+/// other-monitor windows continue updating normally.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn main_window_video_occluded(hwnd_raw: usize, fullscreen: bool) -> bool {
+fn main_window_video_occluded(hwnd_raw: usize) -> bool {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-    #[cfg(not(feature = "capture"))]
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowRect, IsIconic, IsZoomed,
+        GWL_EXSTYLE, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW,
+        GetWindowRect, IsIconic, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+        LWA_COLORKEY, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     if hwnd_raw == 0 {
@@ -388,15 +414,33 @@ fn main_window_video_occluded(hwnd_raw: usize, fullscreen: bool) -> bool {
         if fg.0.is_null() || fg == hwnd {
             return false;
         }
+        if IsIconic(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
         let same_monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
             == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if !same_monitor {
             return false;
         }
-        // In fullscreen mode on the same monitor, any other foreground window (Alt-Tab switcher, game, or app)
-        // means the user switched away from the fullscreen stream; stop hammering D3D11 Present() immediately.
-        if fullscreen || IsZoomed(fg).as_bool() {
-            return true;
+        let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        let layered_attrs = if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut alpha = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            GetLayeredWindowAttributes(fg, None, Some(&mut alpha), Some(&mut flags))
+                .ok()
+                .map(|()| (alpha, flags.0))
+        } else {
+            None
+        };
+        if !foreground_window_is_opaque(
+            ex_style,
+            WS_EX_TRANSPARENT.0,
+            WS_EX_LAYERED.0,
+            layered_attrs,
+            LWA_ALPHA.0,
+            LWA_COLORKEY.0,
+        ) {
+            return false;
         }
         let (mut our_rc, mut fg_rc) = (RECT::default(), RECT::default());
         if GetWindowRect(hwnd, &mut our_rc).is_ok() && GetWindowRect(fg, &mut fg_rc).is_ok() {
@@ -410,7 +454,7 @@ fn main_window_video_occluded(hwnd_raw: usize, fullscreen: bool) -> bool {
 }
 
 #[cfg(not(windows))]
-fn main_window_video_occluded(_hwnd_raw: usize, _fullscreen: bool) -> bool {
+fn main_window_video_occluded(_hwnd_raw: usize) -> bool {
     false
 }
 
@@ -549,16 +593,15 @@ impl Root {
         }
         // The sharer's own tile holds its picture while no window of the client is focused
         // (`pauseSelfStreamPreviewWhenUnfocused`, on unless the user turns it off: module 964404; module 555148 pauses
-        // the self stream's video then). Additionally, when the main window is minimized or covered by another
-        // foreground window on the same monitor (e.g. Alt-Tabbing out of a fullscreen call) and no popout window is
-        // open, pause all tile conversions/uploads so we stop allocating/uploading 15 MB textures and calling
-        // `Present()` behind the foreground app.
+        // the self stream's video then). Additionally, when the main window is minimized, hidden, or covered at least
+        // 95% by an opaque foreground window on the same monitor and no popout window is open, pause all tile
+        // conversions/uploads; never pause merely because a smaller or translucent window took focus over fullscreen.
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         let client_inactive = client_unfocused(cx);
         let pause_own = client_inactive && pause_own_preview_unfocused();
         let pause_all = client_inactive
             && !self.call_popped_out()
-            && main_window_video_occluded(self.video.main_hwnd, self.vv.fullscreen);
+            && main_window_video_occluded(self.video.main_hwnd);
         self.video.was_paused = pause_all || pause_own;
         let paused = |key: &Key| {
             pause_all || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
@@ -810,6 +853,7 @@ impl Root {
                 started: Some(started),
                 remote_quality: None,
                 privacy_code: None,
+                video_known: false,
             },
         );
         info!("stream: create");
@@ -820,6 +864,8 @@ impl Root {
         self.stream_watchdog(key, generation, cx);
         self.streamer_mode_on_stream(true);
         self.sync_quest_heartbeats(cx);
+        // `STREAM_START` in the overlay's notifications store: the clips reminder.
+        self.overlay_stream_started(cx);
         cx.notify();
     }
 
@@ -1090,6 +1136,7 @@ impl Root {
                 started: None,
                 remote_quality: watch.then_some((Some(1440), 60)),
                 privacy_code: None,
+                video_known: false,
             },
         );
         if watch {
@@ -1255,6 +1302,8 @@ impl Root {
         for key in own {
             self.stream_stop_key(key, cx);
         }
+        // What the desktop's picker gave ends with the stream, and the desktop stops showing it as shared.
+        dc_media::screen::forget_pick();
         // `stopStream` (`D` of module 401843) closes the stream with `canShowFeedback` (module 220162, STREAM_CLOSE).
         if stopped {
             self.possibly_show_feedback(super::feedback::Kind::Stream { streamer: true }, cx);
@@ -1305,6 +1354,7 @@ impl Root {
                 started: None,
                 remote_quality: None,
                 privacy_code: None,
+                video_known: false,
             },
         );
         // The Stream Volume and Mute of this owner, as last chosen.
@@ -1412,6 +1462,25 @@ impl Root {
                 .and_then(|started| started.icon.clone()),
             viewer_ids: live.last.viewer_ids.clone(),
         })
+    }
+
+    /// `getActiveStreamForUser` of module 616356 as a stream tile reads it: `Some` for a stream this client sends or
+    /// watches, and for one whose Watch Stream was pressed while voice still connects (`watchStream` of module 401843
+    /// dispatches `STREAM_WATCH` at once, which sets it `CONNECTING`). The value: its picture has a stream id yet
+    /// (always for our own).
+    pub(super) fn stream_watch_progress(&self, owner: u64) -> Option<bool> {
+        if let Some((_, live)) = self
+            .video
+            .streams
+            .iter()
+            .find(|(key, _)| key.owner() == owner)
+        {
+            return Some(live.last.role == Role::Send || live.video_known);
+        }
+        self.video
+            .pending_watch
+            .filter(|(pending, _)| *pending == owner)
+            .map(|_| false)
     }
 
     /// The stream we send, if any.
@@ -1641,6 +1710,7 @@ impl Root {
                     live.controls = live.controls.renew();
                     live.generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
                     live.remote_quality = None;
+                    live.video_known = false;
                     info!("stream: server named again, reconnecting");
                 } else {
                     info!("stream: both dispatches in, connecting");
@@ -1696,6 +1766,13 @@ impl Root {
         else {
             return;
         };
+        if matches!(event, StreamEvent::Video) {
+            if !live.video_known {
+                live.video_known = true;
+                cx.notify();
+            }
+            return;
+        }
         if let StreamEvent::Quality { height, fps } = event {
             live.remote_quality = Some((height, fps));
             cx.notify();
@@ -1717,6 +1794,7 @@ impl Root {
             live.controls = live.controls.renew();
             live.generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
             live.remote_quality = None;
+            live.video_known = false;
             let generation = live.generation;
             info!(
                 ?reason,
@@ -1993,10 +2071,25 @@ mod camera_text_tests {
             (0, 0, 1920, 1080),
             (0, 0, 1920, 1080)
         ));
-        // Maximized app covering 95% (leaving only taskbar strip).
+        // Maximized app covering >=95% (leaving only taskbar strip).
         assert!(rect_substantially_covers(
             (0, 0, 1920, 1080),
             (0, 0, 1920, 1040)
+        ));
+        // Floating app window centered over a fullscreen call keeps the stream visible.
+        assert!(!rect_substantially_covers(
+            (0, 0, 1920, 1080),
+            (200, 120, 1720, 960)
+        ));
+        // Taskbar focus on a fullscreen call must not pause the stream.
+        assert!(!rect_substantially_covers(
+            (0, 0, 1920, 1080),
+            (0, 1032, 1920, 1080)
+        ));
+        // Large non-maximized window leaving border margins stays below 95% and keeps playing.
+        assert!(!rect_substantially_covers(
+            (0, 0, 1920, 1080),
+            (60, 40, 1860, 1040)
         ));
         // Side-by-side half-screen window does NOT substantially cover it.
         assert!(!rect_substantially_covers(
@@ -2007,6 +2100,68 @@ mod camera_text_tests {
         assert!(!rect_substantially_covers(
             (0, 0, 1920, 1080),
             (1920, 0, 3840, 1080)
+        ));
+    }
+
+    #[test]
+    fn foreground_opacity_rejects_transparent_and_layered_overlays() {
+        use super::foreground_window_is_opaque;
+        const TRANSPARENT: u32 = 0x20;
+        const LAYERED: u32 = 0x80000;
+        const LWA_COLORKEY: u32 = 0x1;
+        const LWA_ALPHA: u32 = 0x2;
+
+        // Normal opaque window.
+        assert!(foreground_window_is_opaque(
+            0,
+            TRANSPARENT,
+            LAYERED,
+            None,
+            LWA_ALPHA,
+            LWA_COLORKEY
+        ));
+        // Click-through transparent overlay.
+        assert!(!foreground_window_is_opaque(
+            TRANSPARENT,
+            TRANSPARENT,
+            LAYERED,
+            None,
+            LWA_ALPHA,
+            LWA_COLORKEY
+        ));
+        // Layered overlay with unreadable attributes or translucency/colorkey.
+        assert!(!foreground_window_is_opaque(
+            LAYERED,
+            TRANSPARENT,
+            LAYERED,
+            None,
+            LWA_ALPHA,
+            LWA_COLORKEY
+        ));
+        assert!(!foreground_window_is_opaque(
+            LAYERED,
+            TRANSPARENT,
+            LAYERED,
+            Some((200, LWA_ALPHA)),
+            LWA_ALPHA,
+            LWA_COLORKEY
+        ));
+        assert!(!foreground_window_is_opaque(
+            LAYERED,
+            TRANSPARENT,
+            LAYERED,
+            Some((255, LWA_COLORKEY)),
+            LWA_ALPHA,
+            LWA_COLORKEY
+        ));
+        // Layered overlay at full alpha without colorkey is opaque.
+        assert!(foreground_window_is_opaque(
+            LAYERED,
+            TRANSPARENT,
+            LAYERED,
+            Some((255, LWA_ALPHA)),
+            LWA_ALPHA,
+            LWA_COLORKEY
         ));
     }
 }

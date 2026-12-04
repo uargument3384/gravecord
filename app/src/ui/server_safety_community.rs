@@ -14,6 +14,7 @@ use super::tooltip::{Side, Tip};
 use super::{Root, color, icon};
 use crate::net::Request;
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, permissions};
 use gpui::{
     AnyElement, Context, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText,
@@ -1006,7 +1007,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-normal"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .flex()
             .flex_col()
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1182,7 +1183,7 @@ fn risky_table(header: &'static str, names: &[&'static str], warning: bool) -> g
     };
     div()
         .rounded(px(4.))
-        .bg(color("--background-base-lower"))
+        .bg(solid("--background-base-lower"))
         .px(px(21.))
         .py(px(17.))
         .child(

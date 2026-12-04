@@ -11,6 +11,7 @@ use super::permission_spec::GUILD;
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, div,
@@ -1721,7 +1722,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         if let Some(state) = this
                             .server_settings
@@ -2029,7 +2030,7 @@ impl Root {
                 .bg(if chosen {
                     color("--background-mod-subtle")
                 } else {
-                    color("--background-base-low")
+                    solid("--background-base-low")
                 })
                 .overflow_hidden()
                 .flex()
@@ -2043,7 +2044,7 @@ impl Root {
                         .flex_none()
                         .w(px(142.))
                         .h(px(62.))
-                        .bg(color("--background-base-lowest"))
+                        .bg(solid("--background-base-lowest"))
                         .overflow_hidden()
                         .child(
                             div()
@@ -2109,7 +2110,7 @@ impl Root {
                                 .bg(gpui::linear_gradient(
                                     90.,
                                     gpui::linear_color_stop(gpui::transparent_black(), 0.),
-                                    gpui::linear_color_stop(color("--background-base-lowest"), 1.),
+                                    gpui::linear_color_stop(solid("--background-base-lowest"), 1.),
                                 )),
                         ),
                 )

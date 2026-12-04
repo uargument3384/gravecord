@@ -342,12 +342,8 @@ impl Root {
             return;
         };
         let paths = super::plugin_hooks::auto_zipper::prepare_paths(raw_paths.to_vec());
-        let sizes: Vec<u64> = paths
-            .iter()
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .filter(|meta| meta.is_file())
-            .map(|meta| meta.len())
-            .collect();
+        let sizes = super::uploads::file_sizes(&paths);
+        self.sync_channel_attachments();
         if self.refuse_upload(&sizes) {
             cx.notify();
             return;

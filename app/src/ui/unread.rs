@@ -225,7 +225,10 @@ impl Root {
                 .top(px(0.))
                 .left(px(8.))
                 .right(px(16.))
-                .h(px(super::motion::new_messages::BAR_HEIGHT))
+                // The clip reaches past the bar by the shadow's 2px, which falls on the messages.
+                .h(px(
+                    super::motion::new_messages::BAR_HEIGHT + ELEVATION_LOW_REACH
+                ))
                 .overflow_hidden()
                 .child(
                     div()
@@ -239,6 +242,7 @@ impl Root {
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .bg(color("--brand-500"))
+                        .shadow(elevation_low())
                         .flex()
                         .items_center()
                         .child(
@@ -260,7 +264,10 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--white"))
-                                .child(label),
+                                // `.barButtonMain_j9Vvzj, .span_j9Vvzj`: one line, cut with an ellipsis.
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(div().min_w(px(0.)).truncate().child(label)),
                         )
                         .child(
                             div()
@@ -457,6 +464,28 @@ impl Root {
     }
 }
 
+/// How far `--elevation-low` reaches under its box.
+const ELEVATION_LOW_REACH: f32 = 2.;
+
+/// `.newMessagesBar_j9Vvzj { box-shadow: var(--elevation-low) }` (stylesheet 996969), computed in the capture
+/// channel/unread as `rgba(0,0,0,.2) 0 1px 0 0, rgba(0,0,0,.04) 0 1.5px 0 0, rgba(0,0,0,.04) 0 2px 0 0`.
+fn elevation_low() -> Vec<gpui::BoxShadow> {
+    [(0.2, 1.), (0.04, 1.5), (0.04, ELEVATION_LOW_REACH)]
+        .into_iter()
+        .map(|(alpha, y)| gpui::BoxShadow {
+            color: gpui::Rgba {
+                a: alpha,
+                ..color("--black")
+            }
+            .into(),
+            offset: gpui::point(px(0.), px(y)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: false,
+        })
+        .collect()
+}
+
 /// What the open channel's unread messages look like to the bar.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct UnreadSummary {
@@ -511,6 +540,22 @@ pub(super) fn bar_text(count: usize, estimated: bool, time: &str, date: Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_has_the_low_elevation_shadow() {
+        let shadow = elevation_low();
+        let layers: Vec<(f32, f32)> = shadow
+            .iter()
+            .map(|layer| (layer.color.a, f32::from(layer.offset.y)))
+            .collect();
+        assert_eq!(layers, vec![(0.2, 1.), (0.04, 1.5), (0.04, 2.)]);
+        assert!(shadow.iter().all(|layer| layer.blur_radius == px(0.)));
+        let reach = shadow
+            .iter()
+            .map(|layer| f32::from(layer.offset.y))
+            .fold(0., f32::max);
+        assert_eq!(reach, ELEVATION_LOW_REACH);
+    }
 
     #[test]
     fn the_jump_bar_needs_a_window_detached_from_the_newest_message() {

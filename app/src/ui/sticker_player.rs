@@ -307,11 +307,11 @@ impl Cache {
         self.clips.keys().map(|(id, _)| *id)
     }
 
-    fn total_bytes(&self) -> usize {
+    pub(super) fn total_bytes(&self) -> usize {
         self.clips.values().map(Clip::bytes).sum()
     }
 
-    fn encoded_bytes(&self) -> usize {
+    pub(super) fn encoded_bytes(&self) -> usize {
         self.arts.values().map(|art| art.bytes).sum()
     }
 
@@ -1159,11 +1159,10 @@ impl Root {
 
 pub(super) type Shared = Rc<RefCell<Cache>>;
 
-/// The decoded frames and downloads this cache holds, for the perf harness.
-#[cfg(feature = "capture")]
+/// The decoded frames and downloads this cache holds, for the memory report and the perf harness.
 impl Cache {
-    pub(super) fn perf_size(&self) -> crate::perf::Size {
-        let mut size = crate::perf::Size::default();
+    pub(super) fn perf_size(&self) -> crate::mem_size::Size {
+        let mut size = crate::mem_size::Size::default();
         size.add(self.clips.len(), self.total_bytes() + self.encoded_bytes());
         size
     }

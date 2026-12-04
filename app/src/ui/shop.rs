@@ -10,13 +10,17 @@ pub(crate) mod checkout;
 pub(crate) mod checkout_review;
 pub(in crate::ui) mod collections;
 pub(super) mod data;
+mod deals;
+mod deals_view;
 mod editor_wishlist;
 mod featured;
-mod game_servers;
+pub(super) mod marketing;
 pub(crate) mod game_server_success;
+mod game_servers;
 pub(in crate::ui) mod game_shop;
 pub(crate) mod gift_cta;
 mod modal;
+mod search_hint;
 
 use super::discover::{gutter_scrollbar, text};
 use super::{Root, color, editor_style, icon};
@@ -61,9 +65,28 @@ pub(super) enum Menu {
     Balance,
 }
 
+/// The search placeholder's moving option as the header laid it out: when its 7 seconds began on the motion clock,
+/// whether it came back from focus, its words, the gradient's colours and the place it was given.
+#[derive(Default)]
+struct PlaceholderSlot {
+    live: bool,
+    since: f64,
+    resumed: bool,
+    option: String,
+    colors: [gpui::Rgba; 3],
+    bounds: Option<(gpui::Bounds<gpui::Pixels>, gpui::ContentMask<gpui::Pixels>)>,
+    /// The motion-clock time of the pending wake for the next motion.
+    wake_at: Option<f64>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    /// The desktop Shop button's marketing, as the last `POST_CONNECTION_OPEN` read it (module 457421).
+    pub entry_marketing: Option<marketing::EntryMarketing>,
+    /// The first active promotions read of the session has settled (module 412260): the button's marketing waits
+    /// for it.
+    pub promotions_settled: bool,
     pub tab: Tab,
     /// Which header entry the pointer is on, and which menu it is on; a menu stays open while either holds.
     /// The menu that is open, and the menu the pointer is in (the header entry or its popout). A menu opens and
@@ -87,8 +110,9 @@ pub(super) struct State {
     pub storefronts: HashMap<String, game_shop::Storefront>,
     pub search: Option<Entity<Editor>>,
     pub events: Option<Subscription>,
-    pub home: Home,
-    pub orbs: Home,
+    /// The Featured and Orbs Shop answers, shared with each frame's build instead of copied into it.
+    pub home: std::rc::Rc<Home>,
+    pub orbs: std::rc::Rc<Home>,
     pub collections: Vec<Category>,
     pub collections_total: u64,
     pub products: HashMap<String, Product>,
@@ -171,6 +195,52 @@ pub(super) struct State {
     /// Scroll handle for the Browse tab floating filter panel.
     pub filter_scroll: ScrollHandle,
     pub game_servers: game_servers::GameServersState,
+    /// `GET /storefront/promotions` for the collectibles storefront (`StorefrontPromotionStore`).
+    pub promotions: Vec<deals::Promotion>,
+    /// `GET /collectibles-collection-sequenced-offers` (`CollectiblesSequencedOffersStore`), and whether it answered.
+    pub sequenced: Option<deals::SequencedOffers>,
+    pub sequenced_fetched: bool,
+    /// The last daily-deals decision written to the log: the calendar read, an offer returned, the offer
+    /// matching the hero, and the experiment gate passing.
+    pub daily_deals_logged: Option<(bool, bool, bool, bool)>,
+    /// The end of the hero countdown that last ran out: hidden until the promotions change (module 643306).
+    pub promotion_ended: Option<i64>,
+    /// `CollectiblesSequencedOfferRevealStore`, read from storage on first use.
+    pub reveals: Option<deals::Reveals>,
+    /// The calendar row already scrolled to its first day.
+    pub deals_scrolled: Option<String>,
+    pub countdown_ticking: bool,
+    /// Where the countdown's digit tiles were laid out, for the main view to draw their digits over them.
+    countdown_slots: std::rc::Rc<std::cell::RefCell<deals_view::CountdownSlots>>,
+    /// The moving option of the search placeholder, for the main view to draw over the place the header left it.
+    placeholder_slot: std::rc::Rc<std::cell::RefCell<PlaceholderSlot>>,
+    /// The calendar day the pointer is over.
+    pub hover_tile: Option<i64>,
+    /// The search words of this visit (`searchSuggestions`), the one in the field (`placeholderIndex`), when it
+    /// appeared on the motion clock, and whether it came back from focus (`isResumed`).
+    pub suggestions: Vec<&'static str>,
+    pub placeholder_index: usize,
+    pub placeholder_since: Option<f64>,
+    pub placeholder_resumed: bool,
+    /// The field's focus at the last frame, the row picked with the arrows, and Escape having closed the list.
+    pub search_was_focused: bool,
+    pub suggest_selected: Option<usize>,
+    pub suggest_dismissed: bool,
+    /// The pending wake for the next moving part of the placeholder.
+    pub placeholder_wake: Option<f64>,
+    /// Whether the editor's own placeholder was last cleared for the cycling one.
+    pub search_placeholder_animated: Option<bool>,
+    /// `hasUnreadUpdate` of store 673125: a new or unclaimed Orb achievement, shown as the balance pill's dot.
+    pub orb_unread: bool,
+    /// Whether this opening already logged its first content frame and its first complete frame.
+    pub logged_content: bool,
+    pub logged_complete: bool,
+    /// How many times the page was built since it opened, and the time spent building it.
+    pub page_builds: u32,
+    pub page_build_us: u64,
+    /// The loading times of this opening (milliseconds after it): each answer, the first content frame and the first
+    /// complete frame, as the harness reports them.
+    pub timings: Vec<(String, u64)>,
 }
 
 impl State {
@@ -235,7 +305,9 @@ impl State {
             }
         } else if self.pointer_in_trigger.is_none()
             && self.pointer_in_menu.is_none()
-            && self.menu_open.is_some_and(|open| open == menu || open != Menu::Balance)
+            && self
+                .menu_open
+                .is_some_and(|open| open == menu || open != Menu::Balance)
         {
             self.menu_open = None;
             return true;
@@ -321,14 +393,31 @@ impl Root {
         self.channel_browser_open = false;
         self.discover.open = false;
         self.quests.open = false;
+        self.clear_navigation_overlays();
         self.shop_enter(cx);
     }
 
     pub(super) fn shop_enter(&mut self, cx: &mut Context<Self>) {
+        self.shop_entry_marketing_dismiss();
         self.shop_search_editor(cx);
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
         self.shop.opened_at = Some(std::time::Instant::now());
+        self.shop.logged_content = false;
+        self.shop.logged_complete = false;
+        self.shop.page_builds = 0;
+        self.shop.page_build_us = 0;
+        self.shop.timings.clear();
         self.shop.feed_visible = FEED_FIRST;
+        // Captures draw the same words every run.
+        #[cfg(feature = "capture")]
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0);
+        #[cfg(not(feature = "capture"))]
+        let mut rng = rand::rng();
+        self.shop.suggestions = search_hint::sample(&mut rng);
+        self.shop.placeholder_index = 0;
+        self.shop.placeholder_since = None;
+        self.shop.placeholder_resumed = false;
+        self.shop.suggest_selected = None;
         tracing::debug!(
             cached = self.fetched.contains_key("shop:home"),
             "shop opened"
@@ -336,6 +425,12 @@ impl Root {
         self.shop_request("shop:home", data::shop_home_route("home"));
         self.shop_request("shop:orbs", data::shop_home_route("orbs"));
         self.shop_request("shop:balance", data::BALANCE_ROUTE.to_owned());
+        // Module 923138 reads the achievements' unread state only for the `2026-07-orbchievements` treatment.
+        if self.stores.experiments.variant(ORBCHIEVEMENTS_EXPERIMENT) == Some(1) {
+            self.shop_request("shop:orb-unread", ORB_UNREAD_ROUTE.to_owned());
+        }
+        self.shop_request("shop:promotions", deals::promotions_route());
+        self.shop_request("shop:sequenced", deals::SEQUENCED_OFFERS_ROUTE.to_owned());
         self.shop_request("shop:storefronts", data::STOREFRONT_CONFIG_ROUTE.to_owned());
         self.shop_request(
             "shop:purchases",
@@ -411,6 +506,43 @@ impl Root {
     pub(super) fn shop_img_ready(&self, url: &str) -> Option<std::sync::Arc<gpui::Image>> {
         let key = format!("shop:img:{url}");
         self.images.get(&key).cloned()
+    }
+
+    /// Milliseconds since the Shop was last opened, for the loading-time logs.
+    pub(super) fn shop_since_open(&self) -> u64 {
+        self.shop
+            .opened_at
+            .map_or(0, |at| at.elapsed().as_millis() as u64)
+    }
+
+    /// Logs, once per opening, the first frame with the page's content and the first with every picture drawn.
+    pub(super) fn shop_log_progress(&mut self, content: bool) {
+        if content && !self.shop.logged_content {
+            self.shop.logged_content = true;
+            let at = self.shop_since_open();
+            self.shop
+                .timings
+                .push(("first content frame".to_owned(), at));
+            tracing::debug!(
+                since_open = self.shop_since_open(),
+                builds = self.shop.page_builds,
+                build_ms = self.shop.page_build_us / 1000,
+                "shop first content frame"
+            );
+        }
+        let asked = self.shop.img_asked.len();
+        if content && !self.shop.logged_complete && asked > 0 && self.shop.img_seen.len() >= asked {
+            self.shop.logged_complete = true;
+            let at = self.shop_since_open();
+            self.shop.timings.push(("complete frame".to_owned(), at));
+            tracing::debug!(
+                since_open = self.shop_since_open(),
+                pictures = asked,
+                builds = self.shop.page_builds,
+                build_ms = self.shop.page_build_us / 1000,
+                "shop complete frame"
+            );
+        }
     }
 
     /// The pictures the Shop asked for, drawn and still missing, with the times from asking to the first draw.
@@ -513,6 +645,21 @@ impl Root {
         let Some(body) = self.fetched.get(key).cloned() else {
             return;
         };
+        if key == marketing::MARKETING_KEY {
+            // A failed read keeps what the last one gave (`COLLECTIBLES_MARKETING_FETCH_FAILURE` changes nothing).
+            if body["fetch_failed"] != true {
+                self.shop.entry_marketing = marketing::EntryMarketing::from_answer(&body);
+            }
+            // The badge is drawn in the DM list, a cached region of its own.
+            super::regions::wake_kinds(cx, &[super::regions::Kind::Sidebar]);
+            cx.notify();
+            return;
+        }
+        let since_open = self.shop_since_open();
+        tracing::debug!(request = shop_request_kind(key), since_open, "shop answer");
+        self.shop
+            .timings
+            .push((shop_request_kind(key).to_owned(), since_open));
         if key.starts_with("shop:usenow:") {
             self.shop_use_now_answered(key, &body, cx);
             return;
@@ -541,6 +688,36 @@ impl Root {
             return;
         }
         if self.shop_game_servers_fetched(key, &body, cx) {
+            cx.notify();
+            return;
+        }
+        if key == "shop:orb-unread" {
+            self.shop.orb_unread = orb_unread(&body);
+            cx.notify();
+            return;
+        }
+        if key == "shop:sequenced" {
+            // A failed read leaves the calendar out (`COLLECTIBLES_SEQUENCED_OFFERS_FETCH_FAILURE`).
+            self.shop.sequenced_fetched = true;
+            self.shop.sequenced = if body["fetch_failed"] == true {
+                None
+            } else {
+                deals::parse_sequenced_offers(&body)
+            };
+            cx.notify();
+            return;
+        }
+        if key == "shop:promotions" {
+            if body["fetch_failed"] != true {
+                let promotions = deals::parse_promotions(&body);
+                // A new answer shows a promotion again once its end changed (module 643306).
+                if self.shop.promotion_ended.is_some()
+                    && promotions.first().and_then(|p| p.ends_at) != self.shop.promotion_ended
+                {
+                    self.shop.promotion_ended = None;
+                }
+                self.shop.promotions = promotions;
+            }
             cx.notify();
             return;
         }
@@ -597,9 +774,9 @@ impl Root {
                     }
                 }
                 if key == "shop:home" {
-                    self.shop.home = home;
+                    self.shop.home = std::rc::Rc::new(home);
                 } else {
-                    self.shop.orbs = home;
+                    self.shop.orbs = std::rc::Rc::new(home);
                 }
                 self.shop_need_products(&wanted);
             }
@@ -812,10 +989,19 @@ impl Root {
             }
         }
         written.sort();
+        let timings: Vec<String> = self
+            .shop
+            .timings
+            .iter()
+            .map(|(what, at)| format!("  {at:>6} ms {what}"))
+            .collect();
         format!(
-            "shop dump: {}\n{}",
+            "shop dump: {}\n{}\nshop timings (page built {} times, {} ms):\n{}",
             written.join(", "),
-            self.shop_image_report()
+            self.shop_image_report(),
+            self.shop.page_builds,
+            self.shop.page_build_us / 1000,
+            timings.join("\n")
         )
     }
 
@@ -876,6 +1062,42 @@ impl Root {
         "shop-error: opened".to_owned()
     }
 
+    /// Capture only: `shop-countdown <seconds>`: a live sale of 20% on the hero's collection that ends in `seconds`,
+    /// in place of the promotions read from the API.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_shop_countdown(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
+        let Some(seconds) = arg.trim().parse::<i64>().ok() else {
+            return "shop-countdown: seconds?".to_owned();
+        };
+        let Some(collection) = self.shop.home.blocks.iter().find_map(|block| match block {
+            data::Block::Hero(hero) => Some(hero.category.clone()),
+            _ => None,
+        }) else {
+            return "shop-countdown: no hero".to_owned();
+        };
+        let now = deals_view::now_ms();
+        self.shop.promotions = vec![deals::Promotion {
+            id: "0".to_owned(),
+            application_id: data::APPLICATION_ID.to_owned(),
+            sku_ids: None,
+            starts_at: Some(now - 1_000),
+            ends_at: Some(now + seconds * 1_000),
+            reward_status: None,
+            discount: Some((2, 20, true)),
+            collectibles: Some(deals::Collectibles::Sale {
+                collection_id: collection,
+                style: deals::CountdownStyle::Dark,
+                show_cta: false,
+                left: false,
+            }),
+            nav_tab: None,
+            targeted_offer: false,
+        }];
+        self.shop.promotion_ended = None;
+        cx.notify();
+        "shop-countdown: on".to_owned()
+    }
+
     #[cfg(feature = "capture")]
     pub(super) fn shop_search_editors(&self) -> Vec<Entity<Editor>> {
         if self.shop_active() {
@@ -905,7 +1127,11 @@ impl Root {
         });
         let events = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
             match event {
-                EditorEvent::Edited => {}
+                // `es`: typing reopens the list and drops the arrow selection.
+                EditorEvent::Edited => {
+                    this.shop.suggest_dismissed = false;
+                    this.shop.suggest_selected = None;
+                }
                 EditorEvent::Cancel => {
                     editor.update(cx, |editor, _| editor.set_text(""));
                     this.shop_search("", cx);
@@ -1044,13 +1270,106 @@ impl Root {
             .into_any_element()
     }
 
-    pub(super) fn shop_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The page: the header and the bar under it, drawn by the main view, over the scroller, a region of its own
+    /// (`regions::Kind::Shop`), so the header's moving placeholder does not build the page's cards again each frame.
+    pub(super) fn shop_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let in_game_shop = self.shop.game_shop.is_some() && !self.shop.wishlist_open;
-        let header = if in_game_shop {
+        let header = self.regions.place(
+            super::regions::Kind::ShopHeader,
+            super::regions::style_of(super::regions::Kind::ShopHeader),
+        );
+        let view = self.regions.place(
+            super::regions::Kind::Shop,
+            super::regions::style_of(super::regions::Kind::Shop),
+        );
+        let notice = self.shop.notice.clone().map(|message| {
+            div()
+                .absolute()
+                .bottom(px(16.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    text(14., 18., 500., "--text-strong")
+                        .px(px(16.))
+                        .py(px(10.))
+                        .rounded(px(8.))
+                        .bg(color("--background-surface-higher"))
+                        .child(message),
+                )
+        });
+        let nagbar = shop_nagbar_visible(self.shop.tab, in_game_shop, self.shop.wishlist_open)
+            .then(|| self.shop_nagbar_bar(cx))
+            .flatten();
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .relative()
+            .pt(px(1.))
+            // `.shop_Mqg79R`: the 1px top border over the page's own `--background-base-lower`.
+            .bg(color("--background-base-lower"))
+            .child(super::settings::client_theme::frame_border_overlay(
+                super::settings::client_theme::BorderOver::Painted,
+            ))
+            .child(
+                div()
+                    .parity("shop-page")
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(color("--background-base-lower"))
+                    .child(header)
+                    .child(self.shop_placeholder_option())
+                    .children(nagbar)
+                    .child(
+                        div()
+                            .parity("shop-view")
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(view)
+                            .child(self.shop_countdown_digits()),
+                    )
+                    .children(notice),
+            )
+            .into_any_element()
+    }
+
+    /// The page's header bar (the `ShopHeader` region's content): the Shop's tabs and search, or a game shop's bar.
+    pub(super) fn shop_header_region(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.shop.placeholder_slot.borrow_mut().live = false;
+        if !self.shop_active() {
+            return div().into_any_element();
+        }
+        if self.shop.game_shop.is_some() && !self.shop.wishlist_open {
             self.shop_game_header(cx)
         } else {
             self.shop_header(window, cx)
-        };
+        }
+    }
+
+    /// The scroller of the page and its scrollbar (the `Shop` region's content).
+    pub(super) fn shop_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let started = std::time::Instant::now();
+        let body = self.shop_body_inner(window, cx);
+        self.shop.page_builds += 1;
+        self.shop.page_build_us += started.elapsed().as_micros() as u64;
+        body
+    }
+
+    fn shop_body_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.shop.countdown_slots.borrow_mut().clear();
+        if !self.shop_active() {
+            return div().into_any_element();
+        }
+        let in_game_shop = self.shop.game_shop.is_some() && !self.shop.wishlist_open;
         let scroll = self.shop.scroll.clone();
         let active_key = match self.shop.tab {
             Tab::Featured => "shop:home",
@@ -1081,52 +1400,11 @@ impl Root {
             .track_scroll(&scroll)
             .pr(px(GUTTER))
             .child(body);
-        let notice = self.shop.notice.clone().map(|message| {
-            div()
-                .absolute()
-                .bottom(px(16.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    text(14., 18., 500., "--text-strong")
-                        .px(px(16.))
-                        .py(px(10.))
-                        .rounded(px(8.))
-                        .bg(color("--background-surface-higher"))
-                        .child(message),
-                )
-        });
-        let nagbar = shop_nagbar_visible(self.shop.tab, in_game_shop, self.shop.wishlist_open)
-            .then(|| self.shop_nagbar_bar(cx))
-            .flatten();
         div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .pt(px(1.))
-            .child(
-                div()
-                    .parity("shop-page")
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .bg(color("--background-base-lower"))
-                    .child(header)
-                    .children(nagbar)
-                    .child(
-                        div()
-                            .parity("shop-view")
-                            .relative()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .child(scroller)
-                            .child(gutter_scrollbar(scroll)),
-                    )
-                    .children(notice),
-            )
+            .relative()
+            .size_full()
+            .child(scroller)
+            .child(gutter_scrollbar(scroll))
             .into_any_element()
     }
 
@@ -1298,21 +1576,35 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(32.));
+        // The promotion's collection page selects the promotion's tab instead of Browse.
+        let on_promotion = deals::nav_tab(&self.shop.promotions).is_some_and(|promotion| {
+            self.shop.tab == Tab::Browse
+                && self.shop.collection.as_deref() == Some(promotion.collection_id.as_str())
+        });
         for option in &visible {
+            let (label, active) = match &option.promotion {
+                Some(promotion) => (SharedString::from(promotion.title.clone()), on_promotion),
+                None => (
+                    SharedString::from(dc_intl::tr(option.label)),
+                    !on_promotion && option.tab.is_some_and(|tab| tab == self.shop.tab),
+                ),
+            };
             nav = nav.child(self.shop_nav_item(
                 option.id,
-                dc_intl::tr(option.label),
-                option.tab.is_some_and(|tab| tab == self.shop.tab),
+                label,
+                active,
                 option.menu,
+                option.promotion.as_ref(),
                 cx,
             ));
         }
         if !overflow.is_empty() {
             nav = nav.child(self.shop_nav_item(
                 "more",
-                dc_intl::tr("More"),
+                dc_intl::tr("More").into(),
                 false,
                 Some(Menu::More),
+                None,
                 cx,
             ));
         }
@@ -1367,11 +1659,14 @@ impl Root {
     fn shop_nav_item(
         &mut self,
         id: &'static str,
-        label: &'static str,
+        label: SharedString,
         active: bool,
         menu: Option<Menu>,
+        promotion: Option<&deals::NavTab>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let collection = promotion.map(|promotion| promotion.collection_id.clone());
+        let leading = promotion.and_then(|promotion| nav_icon(promotion.icon.as_deref()));
         let open = menu.is_some() && self.shop.menu_open == menu;
         let tab = match id {
             "featured" => Some(Tab::Featured),
@@ -1381,7 +1676,7 @@ impl Root {
             _ => None,
         };
         let beta = id == "game-servers";
-        let live = tab.is_some() || menu.is_some();
+        let live = tab.is_some() || menu.is_some() || collection.is_some();
         div()
             .id(SharedString::from(format!("shop-nav-{id}")))
             .group(SharedString::from(format!("shop-nav-{id}")))
@@ -1391,6 +1686,10 @@ impl Root {
             .flex()
             .items_center()
             .when(live, |item| item.cursor_pointer())
+            .when_some(leading, |item, name| {
+                item.child(icon(name, 18., "--text-default"))
+                    .child(div().w(px(4.)))
+            })
             .child(
                 text(16., 20., 500., "--text-default")
                     .flex()
@@ -1432,7 +1731,9 @@ impl Root {
                 }
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(tab) = tab {
+                if let Some(collection) = &collection {
+                    this.shop_open_collection(collection, cx);
+                } else if let Some(tab) = tab {
                     this.shop_set_tab(tab, cx);
                 } else if let Some(menu) = menu {
                     this.shop.toggle_menu(menu);
@@ -1441,7 +1742,9 @@ impl Root {
             }))
     }
 
-    /// `searchBar`: 182 by 32 with the 12px magnifier in a 22px box.
+    /// `searchBar`: 256 by 32 (`--custom-search-bar-width`; 182 without the upgraded search) with the 12px magnifier
+    /// in a 22px box, the cycling "Shop for {option}" over the empty field, and the "Popular Searches" list under it
+    /// while the empty field has focus (`w` of module 513513).
     fn shop_search_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.shop.search.clone() else {
             return div().into_any_element();
@@ -1449,10 +1752,77 @@ impl Root {
         let focused = editor.read(cx).focus_handle(cx).is_focused(window);
         let filled = !editor.read(cx).text().is_empty();
         let border = if focused { 2. } else { 1. };
+        let upgraded = self.shop_upgraded_search();
+        let width = if upgraded {
+            search_hint::WIDE
+        } else {
+            search_hint::DEFAULT
+        };
+        let animated =
+            upgraded && !crate::ui::motion::reduced() && !self.shop.suggestions.is_empty();
+        if self.shop.search_placeholder_animated != Some(animated) {
+            self.shop.search_placeholder_animated = Some(animated);
+            let placeholder = if animated { "" } else { dc_intl::t("arz34K") };
+            editor.update(cx, |editor, _| {
+                editor.set_placeholder(placeholder.to_owned())
+            });
+        }
+        if focused != self.shop.search_was_focused {
+            self.shop.search_was_focused = focused;
+            if focused {
+                // `ea`: focus resumes the option in place and reopens the list.
+                self.shop.placeholder_resumed = true;
+                self.shop.suggest_dismissed = false;
+                self.shop.suggest_selected = None;
+            }
+        }
+        let placeholder = (animated && !filled).then(|| {
+            // Held while the window is in the background, minimised or covered: nothing there sees it move.
+            let shown =
+                window.is_window_active() && window.visibility() == gpui::WindowVisibility::Visible;
+            self.shop_search_placeholder(focused || !shown, border, cx)
+        });
+        let list_open = animated && focused && !filled && !self.shop.suggest_dismissed;
+        let suggestions = list_open.then(|| self.shop_search_suggestions(border, cx));
         div()
             .parity_with_border("shop-search", border)
+            .relative()
             .flex_none()
-            .w(px(182.))
+            .w(px(width))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.shop.suggest_dismissed {
+                        this.shop.suggest_dismissed = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .when(list_open, |field| {
+                field.capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    let count = this.shop.suggestions.len();
+                    match event.keystroke.key.as_str() {
+                        key @ ("up" | "down") => {
+                            this.shop.suggest_selected = search_hint::step_selection(
+                                this.shop.suggest_selected,
+                                key == "down",
+                                count,
+                            );
+                        }
+                        "escape" => {
+                            this.shop.suggest_dismissed = true;
+                            this.shop.suggest_selected = None;
+                        }
+                        "enter" => match this.shop.suggest_selected {
+                            Some(at) => this.shop_pick_suggestion(at, cx),
+                            None => return,
+                        },
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            })
             .h(px(32.))
             .border(px(border))
             .border_color(color(if focused {
@@ -1504,7 +1874,310 @@ impl Root {
                         .child(icon("discover_clear", 12., "--interactive-text-default")),
                 )
             })
+            .children(placeholder)
+            .children(suggestions)
             .into_any_element()
+    }
+
+    /// `H` of module 513513 (`animatedPlaceholder_AV6l5m`): "Shop for {option}" in the placeholder colour, 31px from the
+    /// field's left (`--control-item-height-sm` less 1), 12px from its right, centred. The option fades in and out over
+    /// its 7 seconds and a shine crosses it at 4s; with focus it stands still.
+    fn shop_search_placeholder(
+        &mut self,
+        focused: bool,
+        border: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let frozen = crate::ui::motion::is_frozen();
+        let now = crate::ui::motion::now();
+        let moving = !(focused || frozen);
+        if moving {
+            let since = *self.shop.placeholder_since.get_or_insert(now);
+            let t = now - since;
+            let count = self.shop.suggestions.len().max(1);
+            if t >= search_hint::CYCLE_MS {
+                let steps = (t / search_hint::CYCLE_MS).floor();
+                self.shop.placeholder_index =
+                    (self.shop.placeholder_index + steps as usize) % count;
+                self.shop.placeholder_since = Some(since + steps * search_hint::CYCLE_MS);
+                self.shop.placeholder_resumed = false;
+            }
+            // The header is built again when the option changes; the fades and the shine in between are drawn by the
+            // main view (`shop_placeholder_option`), frame by frame.
+            let since = self.shop.placeholder_since.unwrap_or(now);
+            self.shop_placeholder_wake(since + search_hint::CYCLE_MS, cx);
+        } else {
+            self.shop.placeholder_since = None;
+        }
+        let option = self
+            .shop
+            .suggestions
+            .get(self.shop.placeholder_index)
+            .map(|key| dc_intl::t(key))
+            .unwrap_or_default();
+        let whole = dc_intl::format("bRwRwX", &[("option", dc_intl::Arg::Str("\u{0}".into()))]);
+        let (before, after) = whole.split_once('\u{0}').unwrap_or((whole.as_str(), ""));
+        let placeholder = color("--input-placeholder-text-default");
+        let option_place = if moving {
+            // `animatedPlaceholderShine_AV6l5m`: the gradient's highlight and peak over the placeholder colour.
+            let colors = if super::theme() == dc_tokens::Theme::Light {
+                let brand = color("--control-primary-background-default");
+                [placeholder, brand, brand]
+            } else {
+                [placeholder, color("--text-default"), color("--text-strong")]
+            };
+            {
+                let mut slot = self.shop.placeholder_slot.borrow_mut();
+                slot.live = true;
+                slot.since = self.shop.placeholder_since.unwrap_or(now);
+                slot.resumed = self.shop.placeholder_resumed;
+                slot.option = option.to_owned();
+                slot.colors = colors;
+                slot.bounds = None;
+            }
+            let slot = self.shop.placeholder_slot.clone();
+            // The option's place, its width kept by the text drawn clear: the main view draws the option there.
+            div()
+                .flex_none()
+                .relative()
+                .text_color(gpui::transparent_black())
+                .child(option.to_owned())
+                .child(
+                    gpui::canvas(
+                        move |bounds, window, _| {
+                            slot.borrow_mut().bounds = Some((bounds, window.content_mask()));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+        } else {
+            div().flex_none().child(option.to_owned())
+        };
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            // Insets count from inside the border.
+            .left(px(31. - border))
+            .right(px(12. - border))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .text_color(placeholder)
+            .child(before.to_owned())
+            .child(option_place)
+            .when(!after.is_empty(), |row| row.child(after.to_owned()))
+            .into_any_element()
+    }
+
+    /// The moving option of the search placeholder (`PlaceholderSlot`), drawn by the main view over the place the
+    /// header left for it: its fade (`placeholderOptionFade_AV6l5m`) and its shine, each character in the gradient's
+    /// colour at its middle. While it moves it asks for the main view's next frame alone, on the shared frame clock;
+    /// between the motions it waits for the next one.
+    fn shop_placeholder_option(&self) -> AnyElement {
+        let slot = self.shop.placeholder_slot.clone();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let mut slot = slot.borrow_mut();
+                let Some((bounds, mask)) = slot.bounds.filter(|_| slot.live) else {
+                    return;
+                };
+                let now = crate::ui::motion::now();
+                let t = now - slot.since;
+                if t >= search_hint::CYCLE_MS {
+                    // The header changes the option at this time.
+                    return;
+                }
+                let opacity = search_hint::option_opacity(t, slot.resumed);
+                let shine = search_hint::shine_position(t);
+                let chars = slot.option.chars().count().max(1) as f32;
+                let mut style = window.text_style();
+                style.font_size = px(14.).into();
+                style.line_height = px(18.).into();
+                let runs: Vec<gpui::TextRun> = slot
+                    .option
+                    .chars()
+                    .enumerate()
+                    .map(|(index, ch)| {
+                        let tint = match shine {
+                            Some(position) => search_hint::shine_color(
+                                (index as f32 + 0.5) / chars,
+                                position,
+                                slot.colors,
+                            ),
+                            None => slot.colors[0],
+                        };
+                        let mut tint: gpui::Hsla = tint.into();
+                        tint.a *= opacity;
+                        let mut run = style.to_run(ch.len_utf8());
+                        run.color = tint;
+                        run
+                    })
+                    .collect();
+                if !runs.is_empty() {
+                    let text: SharedString = slot.option.clone().into();
+                    let line = window.text_system().shape_line(text, px(14.), &runs, None);
+                    window.with_content_mask(Some(mask), |window| {
+                        let _ = line.paint(
+                            bounds.origin,
+                            px(18.),
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                match search_hint::next_motion(t, slot.resumed) {
+                    None => crate::ui::motion::wake_main_paced(window, cx),
+                    Some(wait) => {
+                        let at = now + wait;
+                        if slot
+                            .wake_at
+                            .is_some_and(|pending| pending <= at && pending > now)
+                        {
+                            return;
+                        }
+                        slot.wake_at = Some(at);
+                        window
+                            .spawn(cx, async move |cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(wait.ceil() as u64 + 1))
+                                    .await;
+                                let _ = cx.update(|_, cx| super::regions::wake_main(cx));
+                            })
+                            .detach();
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    }
+
+    /// Redraws the field when the placeholder next moves, on the motion clock's `at`.
+    fn shop_placeholder_wake(&mut self, at: f64, cx: &mut Context<Self>) {
+        if self
+            .shop
+            .placeholder_wake
+            .is_some_and(|pending| pending <= at)
+        {
+            return;
+        }
+        self.shop.placeholder_wake = Some(at);
+        let wait = (at - crate::ui::motion::now()).max(0.);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(wait.ceil() as u64 + 1))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.shop.placeholder_wake == Some(at) {
+                    this.shop.placeholder_wake = None;
+                    if this.shop_active()
+                        && !super::regions::wake_kinds(cx, &[super::regions::Kind::ShopHeader])
+                    {
+                        super::regions::wake_main(cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `F` of module 513513: 8px under the field, its right edge on the field's, the field's width; "Popular
+    /// Searches" (`body-xs/semibold`, `text-subtle`) over the words (`body-sm/medium`, `text-strong`), 4px apart.
+    fn shop_search_suggestions(&mut self, border: f32, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.shop.suggest_selected;
+        let rows: Vec<AnyElement> = self
+            .shop
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(at, key)| {
+                div()
+                    .id(SharedString::from(format!(
+                        "collectibles-search-suggestions-{at}"
+                    )))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(selected == Some(at), |row| {
+                        row.bg(color("--background-mod-subtle"))
+                    })
+                    .hover(|row| row.bg(color("--background-mod-subtle")))
+                    .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                        if *inside && this.shop.suggest_selected != Some(at) {
+                            this.shop.suggest_selected = Some(at);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.shop_pick_suggestion(at, cx)))
+                    .child(text(14., 18., 500., "--text-strong").child(dc_intl::t(key)))
+                    .into_any_element()
+            })
+            .collect();
+        deferred(
+            div()
+                .id("collectibles-search-suggestions")
+                .occlude()
+                .absolute()
+                .top(px(32. + 8. - border))
+                .right(px(-border))
+                .w(px(search_hint::WIDE))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(color("--background-surface-high"))
+                .border(px(1.))
+                .border_color(color("--border-subtle"))
+                .shadow(vec![super::shadow_high()])
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                // `onMouseDown: preventDefault` keeps the focus in the field; a press anywhere else blurs it, which
+                // closes the list (a press in the field opens it again).
+                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                    window.prevent_default()
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.shop.suggest_dismissed = true;
+                    this.shop.suggest_selected = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .child(text(12., 16., 600., "--text-subtle").child(dc_intl::t("eYMbUC"))),
+                )
+                .child(div().flex().flex_col().gap(px(4.)).children(rows)),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+
+    fn shop_upgraded_search(&self) -> bool {
+        search_hint::upgraded(self.stores.experiments.variant(search_hint::EXPERIMENT))
+    }
+
+    /// `en`: the word goes into the field and runs as a search.
+    fn shop_pick_suggestion(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(word) = self.shop.suggestions.get(at).map(|key| dc_intl::t(key)) else {
+            return;
+        };
+        if let Some(editor) = self.shop.search.clone() {
+            editor.update(cx, |editor, _| editor.set_text(word));
+        }
+        self.shop.suggest_selected = None;
+        self.shop_search(word, cx);
     }
 
     /// The 32px wishlist button: it opens the current user's `FullProfileModal` on `Tab::Wishlist`.
@@ -1535,9 +2208,16 @@ impl Root {
     /// The balance pill: the Orbs mark and the amount, with the popout of module 986630 on hover.
     fn shop_balance_pill(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let amount = self.shop.balance.unwrap_or(0);
+        let unread = self.shop.orb_unread;
+        let label = dc_intl::format(
+            if unread { "AgMngw" } else { "zPaLL9" },
+            &[("balance", dc_intl::Arg::Num(amount as f64))],
+        );
         div()
             .id("shop-balance")
             .parity("shop-balance")
+            .aria_label(label)
+            .relative()
             .flex_none()
             .h(px(32.))
             .px(px(12.))
@@ -1554,12 +2234,34 @@ impl Root {
             }))
             .child(icon("shop_orb_18", 20., "--text-default"))
             .child(text(16., 20., 600., "--text-default").child(amount.to_string()))
+            // `.notificationBadge_0XT54_`: an 8px brand dot at top -1px, inset-inline-end -1px, ringed by a 2px
+            // outline of the page's background.
+            .when(unread, |pill| {
+                pill.child(
+                    div()
+                        .absolute()
+                        .top(px(-1. - 2.))
+                        .right(px(-1. - 2.))
+                        .size(px(8. + 4.))
+                        .rounded_full()
+                        .bg(color("--background-base-lower"))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(color("--background-brand")),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
     /// The header options in order (`useCollectiblesShopNavigationMenuOptions` of module 685491): Featured, Browse, the
     /// Orbs Shop, the Game Shops menu once a storefront lists itself, and Game Servers.
-    fn shop_nav_options(&self) -> Vec<NavOption> {
+    fn shop_nav_options(&self, window: &Window) -> Vec<NavOption> {
         let mut options = vec![
             NavOption::page("featured", "Featured", Tab::Featured, 62.17),
             NavOption::menu("browse", "Browse", Menu::Browse, 72.95, Some(Tab::Browse)),
@@ -1580,15 +2282,51 @@ impl Root {
             tab: Some(Tab::GameServers),
             menu: None,
             width: 148.70,
+            promotion: None,
         });
+        // The promotion's tab: its icon (`size: "sm"`, 18px) 4px from the `body-md/medium` title.
+        if let Some(promotion) = deals::nav_tab(&self.shop.promotions) {
+            let icon = nav_icon(promotion.icon.as_deref()).map_or(0., |_| 18. + 4.);
+            let mut font = gpui::font(super::SANS);
+            font.features = super::kerning();
+            font.weight = gpui::FontWeight(500.);
+            let run = gpui::TextRun {
+                len: promotion.title.len(),
+                font,
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let title = window.text_system().shape_line(
+                crate::inline::one_line(&promotion.title),
+                px(16.),
+                &[run],
+                None,
+            );
+            options.push(NavOption {
+                id: "promotion",
+                label: "",
+                tab: None,
+                menu: None,
+                width: icon + f32::from(title.width),
+                promotion: Some(promotion.clone()),
+            });
+        }
         options
     }
 
     /// The options that stay in the row and the ones that moved into More: the row is as wide as the window minus
-    /// the sidebars and the toolbar (513.5 at 1280), the gap between options 32.
+    /// the sidebars and the toolbar (439.5 at 1280), the gap between options 32.
     fn shop_nav_split(&self, window: &Window) -> (Vec<NavOption>, Vec<NavOption>) {
-        let options = self.shop_nav_options();
-        let row = f32::from(window.viewport_size().width) - 766.5;
+        let options = self.shop_nav_options(window);
+        // 766.5 is the rest of the 1280 window beside a 182px search bar; the wider bar takes its extra width.
+        let search = if self.shop_upgraded_search() {
+            search_hint::WIDE
+        } else {
+            search_hint::DEFAULT
+        };
+        let row = f32::from(window.viewport_size().width) - 766.5 - (search - search_hint::DEFAULT);
         let widths: Vec<f32> = options.iter().map(|option| option.width).collect();
         let last = data::last_visible(&widths, NAV_MORE_WIDTH, 32., row);
         if last + 1 >= options.len() {
@@ -1631,22 +2369,33 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // What a row shows and does: its label, the icon in front of it, a beta badge, the tab it opens.
-        type Row = (String, Option<String>, bool, Option<Tab>, Option<String>);
+        // A promotion's tab in More opens its collection.
+        type Row = (
+            String,
+            Option<String>,
+            bool,
+            Option<Tab>,
+            Option<String>,
+            Option<String>,
+        );
         let (left, entries): (f32, Vec<Row>) = match menu {
             Menu::Browse => (
                 179.,
-                [
-                    "Avatar Decorations",
-                    "Nameplates",
-                    "Profile Effects",
-                    "Profile Frames",
-                    "Bundles",
-                    "Collabs",
-                    "Shop All",
-                ]
-                .into_iter()
-                .map(|label| (label.to_owned(), None, false, Some(Tab::Browse), None))
-                .collect(),
+                // "Offer Eligible" leads while the account holds an earned targeted offer (module 513513 `ei`).
+                deals::offer_eligible(&self.shop.promotions)
+                    .then_some(OFFER_ELIGIBLE)
+                    .into_iter()
+                    .chain([
+                        "Avatar Decorations",
+                        "Nameplates",
+                        "Profile Effects",
+                        "Profile Frames",
+                        "Bundles",
+                        "Collabs",
+                        "Shop All",
+                    ])
+                    .map(|label| (label.to_owned(), None, false, Some(Tab::Browse), None, None))
+                    .collect(),
             ),
             Menu::GameShops => {
                 let games = self.shop.game_shops.clone();
@@ -1654,7 +2403,7 @@ impl Root {
                     self.shop_nav_left(window, "game-shops"),
                     games
                         .into_iter()
-                        .map(|game| (game.name, game.icon, false, None, Some(game.id)))
+                        .map(|game| (game.name, game.icon, false, None, Some(game.id), None))
                         .collect(),
                 )
             }
@@ -1665,12 +2414,21 @@ impl Root {
                     overflow
                         .into_iter()
                         .map(|option| {
+                            let collection = option
+                                .promotion
+                                .as_ref()
+                                .map(|promotion| promotion.collection_id.clone());
+                            let label = match &option.promotion {
+                                Some(promotion) => promotion.title.clone(),
+                                None => option.label.to_owned(),
+                            };
                             (
-                                option.label.to_owned(),
+                                label,
                                 None,
                                 option.id == "game-servers",
                                 option.tab,
                                 None,
+                                collection,
                             )
                         })
                         .collect(),
@@ -1680,9 +2438,10 @@ impl Root {
         };
         let rows: Vec<AnyElement> = entries
             .into_iter()
-            .map(|(label, icon_url, beta, tab, game)| {
+            .map(|(label, icon_url, beta, tab, game, collection)| {
                 let art = icon_url.and_then(|url| self.shop_img_box(&url, 32., 32.));
-                let shown = if game.is_some() {
+                let offer = menu == Menu::Browse && label == OFFER_ELIGIBLE;
+                let shown = if game.is_some() || collection.is_some() {
                     label.clone()
                 } else {
                     dc_intl::tr(&label).to_owned()
@@ -1696,17 +2455,28 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     // A Game Shops row opens that game's storefront page; Game Servers opens Tab::GameServers.
-                    .when(tab.is_some() || game.is_some(), |row| {
-                        row.cursor_pointer()
-                            .hover(|row| row.bg(color("--background-mod-subtle")))
-                            .on_click(cx.listener(move |this, _, _, cx| match &game {
-                                Some(app) => {
-                                    this.shop.close_menu();
-                                    this.shop_open_game_shop(app, 0, cx);
-                                }
-                                None => this.shop_menu_choose(menu, &label, tab, cx),
-                            }))
-                    })
+                    .when(
+                        tab.is_some() || game.is_some() || collection.is_some(),
+                        |row| {
+                            row.cursor_pointer()
+                                .hover(|row| row.bg(color("--background-mod-subtle")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match (&game, &collection) {
+                                        (Some(app), _) => {
+                                            this.shop.close_menu();
+                                            this.shop_open_game_shop(app, 0, cx);
+                                        }
+                                        (None, Some(collection)) => {
+                                            this.shop.close_menu();
+                                            this.shop_open_collection(collection, cx);
+                                        }
+                                        (None, None) => {
+                                            this.shop_menu_choose(menu, &label, tab, cx)
+                                        }
+                                    }
+                                }))
+                        },
+                    )
                     .children(art.map(|art| {
                         img(art)
                             .size(px(18.))
@@ -1716,6 +2486,14 @@ impl Root {
                     }))
                     .child(text(14., 18., 600., "--text-strong").child(shown))
                     .when(beta, |row| row.child(beta_badge()))
+                    // `trailingIndicator: {type: "icon", icon: TagIcon}`.
+                    .when(offer, |row| {
+                        row.child(div().flex_1()).child(div().ml(px(8.)).child(icon(
+                            "shop_tag",
+                            20.,
+                            "--interactive-text-default",
+                        )))
+                    })
                     .into_any_element()
             })
             .collect();
@@ -1793,6 +2571,8 @@ impl Root {
                 self.shop.filters.item_types.push(kind.to_owned());
             }
             self.shop.filters.collabs = label == "Collabs";
+            // `setOfferEligibleFilter`: the search sends `promotion_filter=true`.
+            self.shop.filters.offer_eligible = label == OFFER_ELIGIBLE;
             self.shop_default_sort();
         }
         if let Some(tab) = tab {
@@ -1829,12 +2609,12 @@ impl Root {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(icon("shop_orb_18", 20., "--text-strong"))
-                                .child(
-                                    text(16., 20., 600., "--text-strong").child(dc_intl::format(
+                                .child(text(16., 20., 600., "--text-strong").child(
+                                    dc_intl::format(
                                         "UDwsvL",
                                         &[("orbsCount", amount.to_string().into())],
-                                    )),
-                                ),
+                                    ),
+                                )),
                         )
                         .child(
                             text(14., 18., 400., "--text-default").child(
@@ -1989,6 +2769,8 @@ struct NavOption {
     tab: Option<Tab>,
     menu: Option<Menu>,
     width: f32,
+    /// The promotion's own tab, titled by the promotion.
+    promotion: Option<deals::NavTab>,
 }
 
 impl NavOption {
@@ -1999,6 +2781,7 @@ impl NavOption {
             tab: Some(tab),
             menu: None,
             width,
+            promotion: None,
         }
     }
 
@@ -2015,7 +2798,41 @@ impl NavOption {
             tab,
             menu: Some(menu),
             width,
+            promotion: None,
         }
+    }
+}
+
+/// A shop request's key without its ids, for the logs: `shop:skus:<first>:<count>` is `shop:skus`.
+fn shop_request_kind(key: &str) -> &str {
+    match key.match_indices(':').nth(1) {
+        Some((at, _)) => &key[..at],
+        None => key,
+    }
+}
+
+/// The experiment that turns on Orb achievements (`Hy` of module 362862).
+const ORBCHIEVEMENTS_EXPERIMENT: &str = "2026-07-orbchievements";
+
+/// `ORB_USER_CHALLENGES_UNREAD_STATE`.
+const ORB_UNREAD_ROUTE: &str = "/users/@me/achievements/unread-state";
+
+/// Whether the unread state asks for the dot: a new achievement not yet seen, or one earned and not claimed
+/// (`hasUnreadUpdate` of store 673125 before the challenges themselves are loaded).
+fn orb_unread(body: &serde_json::Value) -> bool {
+    body["has_unread_new_achievement"] == true || body["has_unclaimed_achievements"] == true
+}
+
+/// The Browse entry of an earned targeted offer (`hY8Ft1`).
+const OFFER_ELIGIBLE: &str = "Offer Eligible";
+
+/// The icon of a promotion's tab (`s` of module 22007): `TagIcon`, `NitroWheelIcon` or `OrbsIcon`.
+fn nav_icon(name: Option<&str>) -> Option<&'static str> {
+    match name? {
+        "TAG" => Some("shop_tag"),
+        "NITRO" => Some("nitro_wheel"),
+        "ORBS" => Some("shop_orb_18"),
+        _ => None,
     }
 }
 
@@ -2045,6 +2862,19 @@ mod nagbar_tests {
         assert!(!shop_nagbar_visible(Tab::Featured, false, true));
         assert_eq!(dc_intl::t("WQdkbb"), "Terms apply.");
         assert!(!dc_intl::t("WAI6xu").is_empty());
+    }
+
+    #[test]
+    fn orb_pill_dot_follows_the_unread_state() {
+        use serde_json::json;
+        assert!(!orb_unread(&json!({})));
+        assert!(!orb_unread(&json!({
+            "has_unread_new_achievement": false,
+            "has_unclaimed_achievements": false
+        })));
+        assert!(orb_unread(&json!({ "has_unread_new_achievement": true })));
+        assert!(orb_unread(&json!({ "has_unclaimed_achievements": true })));
+        assert!(!orb_unread(&json!({ "fetch_failed": true })));
     }
 
     #[test]

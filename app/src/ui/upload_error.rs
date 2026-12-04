@@ -99,7 +99,7 @@ pub(super) fn check(
             // upsell below.
             return Err(UploadError::Plain {
                 title: dc_intl::tr("Your files are too powerful"),
-                help: format!("Max file size is {}, please.", file_size(limit)),
+                help: dc_intl::t!("fxEKdS", maxSize = file_size(limit)),
             });
         }
         return Err(UploadError::Upsell { max: limit });
@@ -107,16 +107,13 @@ pub(super) fn check(
     if sizes.iter().sum::<u64>() > MESSAGE_LIMIT {
         return Err(UploadError::Plain {
             title: dc_intl::tr("Your files are too powerful"),
-            help: format!(
-                "Total message size must be less than {}",
-                file_size(MESSAGE_LIMIT)
-            ),
+            help: dc_intl::t!("tUOJdH", maxSize = file_size(MESSAGE_LIMIT)),
         });
     }
     if existing + sizes.len() > MAX_FILES {
         return Err(UploadError::Plain {
             title: dc_intl::tr("Too many uploads!"),
-            help: format!("You can only upload {MAX_FILES} files at a time!"),
+            help: dc_intl::t!("qqyp/e", limit = MAX_FILES),
         });
     }
     Ok(())
@@ -162,30 +159,41 @@ pub(super) fn header_glow(width: u32, height: u32) -> Arc<RenderImage> {
 }
 
 impl Root {
-    /// Current account/guild maximum attachment size in bytes.
-    pub(in crate::ui) fn current_upload_limit(&self) -> u64 {
-        let features = self
-            .guild
-            .and_then(|current| self.stores.guilds.iter().find(|guild| guild.id == current))
-            .map(|guild| guild.features.clone())
-            .unwrap_or_default();
-        limit(self.premium(), &features)
+    fn guild_features(&self, guild: Option<dc_state::Id>) -> &[String] {
+        guild
+            .and_then(|current| self.stores.guilds.iter().find(|g| g.id == current))
+            .map_or(&[], |g| g.features.as_slice())
     }
 
-    /// Puts the dialog up for a refused batch, or reports that the batch may join the row.
-    pub(super) fn refuse_upload(&mut self, sizes: &[u64]) -> bool {
-        let features = self
-            .guild
-            .and_then(|current| self.stores.guilds.iter().find(|guild| guild.id == current))
-            .map(|guild| guild.features.clone())
-            .unwrap_or_default();
-        match check(sizes, self.pending_files.len(), self.premium(), &features) {
+    /// Maximum attachment size in bytes for the given guild context.
+    pub(in crate::ui) fn upload_limit_for_guild(&self, guild: Option<dc_state::Id>) -> u64 {
+        limit(self.premium(), self.guild_features(guild))
+    }
+
+    /// Current account/guild maximum attachment size in bytes.
+    pub(in crate::ui) fn current_upload_limit(&self) -> u64 {
+        self.upload_limit_for_guild(self.guild)
+    }
+
+    /// Puts the dialog up for a refused batch against `existing` staged files in `guild`.
+    pub(super) fn refuse_upload_for(
+        &mut self,
+        sizes: &[u64],
+        existing: usize,
+        guild: Option<dc_state::Id>,
+    ) -> bool {
+        match check(sizes, existing, self.premium(), self.guild_features(guild)) {
             Ok(()) => false,
             Err(error) => {
                 self.upload_error = Some(error);
                 true
             }
         }
+    }
+
+    /// Puts the dialog up for a refused batch, or reports that the batch may join the row.
+    pub(super) fn refuse_upload(&mut self, sizes: &[u64]) -> bool {
+        self.refuse_upload_for(sizes, self.pending_files.len(), self.guild)
     }
 
     pub(super) fn upload_error_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -213,10 +221,10 @@ impl Root {
     /// `R` of module 16407 in the premium upsell dialog (module 831318, `premium_upsell.rs`): "Uh oh, this file
     /// exceeds the size limit.", the limits, View All Nitro Perks and Get Nitro.
     fn upload_upsell(&self, max: u64, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle: SharedString = format!(
-            "The max file size is {}. Upgrade to Discord Nitro to upload files up to {}.",
-            compact_size(max),
-            compact_size(NITRO_LIMIT)
+        let subtitle: SharedString = dc_intl::t!(
+            "+R2TzS",
+            maxSize = compact_size(max),
+            premiumMaxSize = compact_size(NITRO_LIMIT)
         )
         .into();
         self.premium_upsell(
@@ -291,7 +299,8 @@ mod tests {
         match check(&[2 * 1024 * MIB], 0, PremiumType::Nitro, &[]) {
             Err(UploadError::Plain { title, help }) => {
                 assert_eq!(title, "Your files are too powerful");
-                assert_eq!(help, "Max file size is 1 GB, please.");
+                // `fxEKdS` as the loaded catalog has it (dumps/STRINGS/en-US.json): no comma before "please".
+                assert_eq!(help, "Max file size is 1 GB please.");
             }
             _ => panic!("expected the plain dialog"),
         }

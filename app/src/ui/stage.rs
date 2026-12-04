@@ -987,7 +987,7 @@ impl Root {
 
     /// Whether the account is a teen age group blocked from speaking on Stages (`36149.js` `yM`).
     fn stage_is_teen_age_group(&self) -> bool {
-        matches!(self.stores.account.age_verification_status, Some(2 | 6))
+        self.stores.account.is_verified_or_inferred_teen()
     }
 
     /// Stage fullscreen body when the active call is inside a Stage channel (`voice_view::call_fullscreen_layer`).
@@ -3286,15 +3286,19 @@ mod hand_tests {
         // When age gate bit is set and user is unverified (None / 1), warning notice appears.
         account.age_gated_features = dc_state::Account::AGE_GATE_STAGE_SPEAKING;
         assert!(account.stage_speaking_age_gated());
-        assert!(!matches!(account.age_verification_status, Some(2 | 6)));
+        assert!(!account.is_verified_or_inferred_teen());
 
-        // Teens (2 | 6) still see the notice (info variant `iWGjcg`).
-        account.age_verification_status = Some(2);
+        // Teens (2 | 5) still see the notice (info variant `iWGjcg`).
+        account.age_verification_status = Some(dc_state::Account::AGE_STATUS_VERIFIED_TEEN);
         assert!(account.stage_speaking_age_gated());
-        assert!(matches!(account.age_verification_status, Some(2 | 6)));
+        assert!(account.is_verified_or_inferred_teen());
+        account.age_verification_status = Some(dc_state::Account::AGE_STATUS_INFERRED_TEEN);
+        assert!(account.stage_speaking_age_gated());
+        assert!(account.is_verified_or_inferred_teen());
 
         // Verified adults (3 | 4) do not see the age notice.
         account.age_verification_status = Some(3);
         assert!(!account.stage_speaking_age_gated());
+        assert!(!account.is_verified_or_inferred_teen());
     }
 }

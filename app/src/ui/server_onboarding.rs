@@ -50,6 +50,7 @@ use crate::editor::{Editor, EditorEvent, EditorStyle};
 use crate::net::Request;
 use crate::ui::motion::Posed as _;
 use crate::ui::motion::Transitions as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Channel, ChannelKind, Guild, Id, permissions};
 use gpui::{
     AnyElement, Context, Entity, EntityId, Focusable, FontWeight, HighlightStyle, IntoElement,
@@ -3513,7 +3514,7 @@ impl Root {
             .child(div().child(body))
             // `upsellOnTop_r_cyVx` is opacity .4 over one background, which this paints exactly, and no pointer events.
             .when(dim, |this| {
-                let mut veil = color("--background-base-low");
+                let mut veil = solid("--background-base-low");
                 veil.a = 0.6;
                 this.child(
                     div()
@@ -3695,7 +3696,7 @@ impl Root {
                 .bottom(px(64.))
                 .w(px(400.))
                 .rounded(px(8.))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .shadow(shadow_high())
                 .p(px(16.))
                 .flex()
@@ -3745,7 +3746,7 @@ impl Root {
                         .h(px(56.))
                         .p(px(12.))
                         .rounded(px(8.))
-                        .bg(color("--background-surface-high"))
+                        .bg(solid("--background-surface-high"))
                         .shadow(shadow_high())
                         .flex()
                         .items_center()
@@ -3904,7 +3905,7 @@ impl Root {
                     .text_size(px(64.))
                     .line_height(px(76.8))
                     .font_weight(FontWeight(600.))
-                    .text_color(color("--background-base-lowest"))
+                    .text_color(solid("--background-base-lowest"))
                     .child("\u{201C}"),
             )
             .child(
@@ -3957,7 +3958,7 @@ impl Root {
                 .flex_none()
                 .relative()
                 .rounded(px(8.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .p(px(16.))
                 .flex()
                 .flex_col()
@@ -3978,7 +3979,7 @@ impl Root {
                     .h(px(34.))
                     .px(px(12.))
                     .rounded(px(8.))
-                    .bg(color(if selected {
+                    .bg(solid(if selected {
                         "--background-base-lowest"
                     } else {
                         "--background-mod-normal"
@@ -4050,7 +4051,7 @@ impl Root {
         let task = |title: &'static str, place: &'static str| {
             div()
                 .rounded(px(8.))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .py(px(12.))
                 .px(px(20.))
                 .flex()
@@ -4061,7 +4062,7 @@ impl Root {
                         .size(px(40.))
                         .flex_none()
                         .rounded(px(20.))
-                        .bg(color("--background-base-lowest"))
+                        .bg(solid("--background-base-lowest"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4116,7 +4117,7 @@ impl Root {
                     .h(px(if index == 0 { 36. } else { 40. }))
                     .px(px(12.))
                     .rounded(px(8.))
-                    .bg(color(if selected {
+                    .bg(solid(if selected {
                         "--background-base-lowest"
                     } else {
                         "--background-mod-normal"
@@ -4222,7 +4223,7 @@ impl Root {
         div()
             .relative()
             .rounded(px(8.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .child(
                 div()
                     .pt(px(4.))
@@ -4267,7 +4268,7 @@ impl Root {
                     .top(px(-20.))
                     .size(px(48.))
                     .rounded_full()
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(picture.map(|picture| img(picture).size(px(48.)).rounded_full())),
             )
@@ -4395,7 +4396,7 @@ impl Root {
                     .min_h(px(36.))
                     .py(px(12.))
                     .px(px(16.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4586,7 +4587,7 @@ impl Root {
                     .min_h(px(36.))
                     .py(px(12.))
                     .px(px(16.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .when(index == 0, |this| this.rounded_t(px(8.)))
                     .when(index == last, |this| this.rounded_b(px(8.)))
                     .when(!followed, |this| {
@@ -4760,7 +4761,7 @@ impl Root {
             .flex_none()
             .rounded(px(12.))
             .overflow_hidden()
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .flex()
             .flex_col()
             .child(
@@ -4819,7 +4820,7 @@ impl Root {
                         div()
                             .size(px(40.))
                             .rounded_full()
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -4915,7 +4916,7 @@ impl Root {
             .mt(px(24.))
             .rounded(px(8.))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .flex()
             .flex_col()
             .child(
@@ -5011,7 +5012,7 @@ impl Root {
                     div()
                         .py(px(12.))
                         .px(px(16.))
-                        .bg(color("--background-base-lower"))
+                        .bg(solid("--background-base-lower"))
                         .flex()
                         .flex_col()
                         .child(text(12., 16., 600., "--text-muted").child("CHANNELS NOT ASSIGNED"))
@@ -5258,7 +5259,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .on_drop(cx.listener(move |this, drag: &PromptDrag, _, cx| {
                 this.onboarding_prompt_dropped(drag.0, drag_index, cx);
             }));
@@ -5456,7 +5457,7 @@ impl Root {
                     .mr(px(8.))
                     .px(px(8.))
                     .rounded(px(12.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -5733,7 +5734,7 @@ impl Root {
                 .flex_1()
                 .h(px(30.))
                 .rounded(px(8.))
-                .when(on, |this| this.bg(color("--background-surface-high")))
+                .when(on, |this| this.bg(solid("--background-surface-high")))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -5808,7 +5809,7 @@ impl Root {
                                             .h(px(51.))
                                             .flex_none()
                                             .rounded_full()
-                                            .bg(color("--background-base-lower"))
+                                            .bg(solid("--background-base-lower"))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -5884,7 +5885,7 @@ impl Root {
                             .h(px(38.))
                             .p(px(4.))
                             .rounded(px(12.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .gap(px(4.))
                             .child(tab("onboarding-tab-joiner", "Joiner", !member, false, cx))
@@ -6007,7 +6008,7 @@ impl Root {
                             .py(px(12.))
                             .px(px(16.))
                             .rounded(px(12.))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .when(error.is_some(), |this| {
                                 this.border_2().border_color(color("--red-400")).mb(px(4.))
                             })
@@ -6041,7 +6042,7 @@ impl Root {
                                     .size(px(48.))
                                     .flex_none()
                                     .rounded_full()
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(solid("--background-base-lowest"))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -6103,7 +6104,7 @@ impl Root {
                 .py(px(12.))
                 .px(px(16.))
                 .rounded(px(12.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .flex()
                 .items_center()
                 .gap(px(16.))
@@ -6114,7 +6115,7 @@ impl Root {
                         .h(px(48.))
                         .flex_none()
                         .rounded_full()
-                        .bg(color("--background-base-lowest"))
+                        .bg(solid("--background-base-lowest"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -6152,7 +6153,7 @@ impl Root {
             .border_dashed()
             .border_color(color("--border-muted"))
             .cursor_pointer()
-            .hover(|style| style.bg(color("--background-base-lower")))
+            .hover(|style| style.bg(solid("--background-base-lower")))
             .flex()
             .items_center()
             .justify_center()
@@ -6294,7 +6295,7 @@ impl Root {
                             .py(px(12.))
                             .px(px(16.))
                             .rounded(px(12.))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .when(error.is_some(), |this| {
                                 this.border_2().border_color(color("--red-400")).mb(px(4.))
                             })
@@ -6739,7 +6740,7 @@ impl Root {
                         .mt(px(16.))
                         .p(px(16.))
                         .rounded(px(8.))
-                        .bg(color("--background-base-lower"))
+                        .bg(solid("--background-base-lower"))
                         .flex()
                         .flex_col()
                         .child(heading_sm("Recent Updates"))
@@ -6763,7 +6764,7 @@ impl Root {
                                 .py(px(12.))
                                 .px(px(16.))
                                 .rounded(px(8.))
-                                .bg(color("--background-base-lowest"))
+                                .bg(solid("--background-base-lowest"))
                                 .cursor_pointer()
                                 .flex()
                                 .items_start()
@@ -6803,7 +6804,7 @@ impl Root {
                             .py(px(12.))
                             .px(px(16.))
                             .rounded_t(px(8.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -6896,7 +6897,7 @@ impl Root {
         );
         div()
             .p(px(16.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             // `content_SUjSf4` has round corners; gpui clips children square, so the last row carries them.
             .when(id == "guide", |this| this.rounded_b(px(8.)))
             .flex()
@@ -6914,7 +6915,7 @@ impl Root {
                             .size(px(40.))
                             .flex_none()
                             .rounded(px(48.))
-                            .bg(color("--background-base-lowest"))
+                            .bg(solid("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -7135,7 +7136,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.24),
                 offset: gpui::point(px(0.), px(12.)),
@@ -7551,7 +7552,7 @@ impl Root {
                                         .size(px(42.))
                                         .rounded(px(4.))
                                         .border_1()
-                                        .border_color(color("--background-base-lowest"))
+                                        .border_color(solid("--background-base-lowest"))
                                         .bg(color("--background-mod-normal"))
                                         .cursor_pointer()
                                         .flex()
@@ -8180,7 +8181,7 @@ impl Root {
                             .size(px(72.))
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(color("--background-base-lowest"))
+                            .border_color(solid("--background-base-lowest"))
                             .bg(color("--background-mod-normal"))
                             .cursor_pointer()
                             .overflow_hidden()
@@ -8805,8 +8806,8 @@ impl Root {
             .px(px(12.))
             .rounded_b(px(5.))
             .border_1()
-            .border_color(color("--background-base-lowest"))
-            .bg(color("--background-surface-high"))
+            .border_color(solid("--background-base-lowest"))
+            .bg(solid("--background-surface-high"))
             .shadow(shadow_high())
             .child(list)
             .into_any_element()
@@ -8831,7 +8832,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(shadow_high())
             .flex()
             .flex_col();
@@ -8896,7 +8897,7 @@ impl Root {
             .rounded(px(8.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(shadow_high())
             .flex()
             .flex_col()

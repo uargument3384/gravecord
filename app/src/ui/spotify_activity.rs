@@ -31,6 +31,12 @@ pub(super) struct Actions {
     speaking_turn: u64,
 }
 
+impl Actions {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
 struct Pending {
     user: Id,
     activity: Value,

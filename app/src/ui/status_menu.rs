@@ -57,10 +57,36 @@ fn status_label_and_detail(key: &str) -> (&'static str, Option<&'static str>) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedCustomStatus {
-    text: String,
-    emoji_id: Option<String>,
-    emoji_name: Option<String>,
-    animated: bool,
+    pub(super) text: String,
+    pub(super) emoji_id: Option<String>,
+    pub(super) emoji_name: Option<String>,
+    pub(super) animated: bool,
+}
+
+fn custom_status_from_activity(activity: &serde_json::Value) -> Option<ResolvedCustomStatus> {
+    let text = activity["state"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let eid = activity["emoji"]["id"]
+        .as_u64()
+        .or_else(|| activity["emoji"]["id"].as_str()?.parse().ok())
+        .filter(|&id| id != 0);
+    let emoji_name = activity["emoji"]["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if text.is_empty() && eid.is_none() && emoji_name.is_none() {
+        return None;
+    }
+    let animated = eid.is_some_and(|_| activity["emoji"]["animated"].as_bool().unwrap_or(false));
+    Some(ResolvedCustomStatus {
+        text,
+        emoji_id: eid.map(|id| id.to_string()),
+        emoji_name,
+        animated,
+    })
 }
 
 /// When a status chosen at `now_ms` for `duration` lapses; zero for never.
@@ -360,12 +386,21 @@ impl Root {
     ) {
         let state = self.stores.status_state();
         let current = state.as_ref().and_then(|state| state.custom.clone());
+        let resolved = self
+            .stores
+            .current_user
+            .as_ref()
+            .and_then(|user| self.resolve_custom_status(user.id));
+        if let Some(me) = self.stores.me().map(|user| user.id) {
+            self.fetch_user_profile(me, format!("/users/{me}/profile?type=popout&with_mutual_guilds=false&with_mutual_friends=false&with_mutual_friends_count=false"));
+            self.request_profile_images(me);
+        }
         let input = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_placeholder_message(prompt.unwrap_or(STATUS_HINT));
             editor.set_single_line(true);
             editor.set_max_utf16(STATUS_MAX);
-            if let Some(custom) = &current {
+            if let Some(custom) = &resolved {
                 editor.set_text(&custom.text);
             }
             editor
@@ -469,7 +504,15 @@ impl Root {
         cx.notify();
     }
 
-    fn resolve_custom_status(&self, user: dc_state::Id) -> Option<ResolvedCustomStatus> {
+    pub(super) fn resolve_custom_status(&self, user: dc_state::Id) -> Option<ResolvedCustomStatus> {
+        self.resolve_custom_status_in(user, None)
+    }
+
+    pub(super) fn resolve_custom_status_in(
+        &self,
+        user: dc_state::Id,
+        guild: Option<dc_state::Id>,
+    ) -> Option<ResolvedCustomStatus> {
         let guild_animated = |eid: u64| -> bool {
             self.stores
                 .guilds
@@ -478,15 +521,20 @@ impl Root {
                 .find(|emoji| emoji.id == eid)
                 .is_some_and(|emoji| emoji.animated)
         };
-        let live = self.stores.presence.get(user, None).and_then(|presence| {
-            presence
+        let live = [guild, None].into_iter().find_map(|scope| {
+            self.stores
+                .presence
+                .get(user, scope)?
                 .activities
                 .iter()
                 .find(|entry| entry["type"].as_u64() == Some(4))
         });
         let state_custom = self
             .stores
-            .status_state()
+            .current_user
+            .as_ref()
+            .filter(|current| current.id == user)
+            .and_then(|_| self.stores.status_state())
             .and_then(|state| state.custom)
             .filter(|custom| {
                 !custom.text.is_empty() || custom.emoji_id != 0 || !custom.emoji_name.is_empty()
@@ -506,32 +554,11 @@ impl Root {
                 animated,
             });
         }
-        let activity = live?;
-        let text = activity["state"]
-            .as_str()
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
-        let eid = activity["emoji"]["id"]
-            .as_u64()
-            .or_else(|| activity["emoji"]["id"].as_str()?.parse().ok())
-            .filter(|&id| id != 0);
-        let emoji_name = activity["emoji"]["name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        if text.is_empty() && eid.is_none() && emoji_name.is_none() {
-            return None;
+        let mut status = custom_status_from_activity(live?)?;
+        if let Some(id) = status.emoji_id.as_deref().and_then(|id| id.parse().ok()) {
+            status.animated |= guild_animated(id);
         }
-        let animated = eid.is_some_and(|id| {
-            activity["emoji"]["animated"].as_bool().unwrap_or(false) || guild_animated(id)
-        });
-        Some(ResolvedCustomStatus {
-            text,
-            emoji_id: eid.map(|id| id.to_string()),
-            emoji_name,
-            animated,
-        })
+        Some(status)
     }
 
     fn status_row_label(&self) -> &'static str {
@@ -746,9 +773,6 @@ impl Root {
             .filter(|bio| !bio.is_empty())
             .map(str::to_owned);
         let bio = super::dm_profile::shown_bio(user.id, bio);
-        let platform =
-            self.platform_icons(user.id, super::plugin_hooks::PlatformPlace::Profile, cx);
-        let has_platform = platform.is_some();
 
         let names = div()
             .flex()
@@ -794,7 +818,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(if has_pronouns || has_platform || has_tag {
+                    .gap_x(px(if has_pronouns || has_tag {
                         6.
                     } else {
                         9.33
@@ -830,10 +854,6 @@ impl Root {
                             line.into_any_element()
                         }
                     })
-                    .when_some(platform, |row, icons| {
-                        row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            .child(icons)
-                    })
                     .when_some(pronouns, |this, pronouns| {
                         let tip = super::tooltip::Tip::text(
                             dc_intl::t!("GI2A8C"),
@@ -844,9 +864,14 @@ impl Root {
                             .id(SharedString::from(format!("status-popout-pronouns-{}", user.id)))
                             .mr(px(2.))
                             .child(pronouns);
-                        this.when(!has_platform, |row| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                        })
+                        this.child(
+                            div()
+                                .mx(px(1.))
+                                .flex_none()
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(default),
+                        )
                         .child(self.with_tip(
                             format!("status-popout-pronouns-tip-{}", user.id),
                             tip,
@@ -1235,8 +1260,65 @@ impl Root {
         Some(deferred(layer).with_priority(1).into_any_element())
     }
 
+    pub(super) fn custom_status_actions(
+        &self,
+        group: &'static str,
+        palette: &super::dm_profile::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let surface = palette.token("--background-surface-highest");
+        let hover = palette.token("--background-mod-strong");
+        div()
+            .absolute()
+            .right_0()
+            .top(px(-18.))
+            .flex()
+            .rounded_full()
+            .px(px(3.))
+            .bg(surface)
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            .hover(|style| style.opacity(1.))
+            .children(
+                [
+                    ("edit-custom-status", "msg_edit", "Edit Status"),
+                    ("clear-custom-status", "msg_trash", "Clear Status"),
+                ]
+                .map(|(id, glyph, label)| {
+                    self.with_tip(
+                        id,
+                        super::tooltip::Tip::text(dc_intl::tr(label), super::tooltip::Side::Top),
+                        div()
+                            .id(id)
+                            .size(px(20.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(icon(glyph, 12., "--interactive-icon-default"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if id == "clear-custom-status" {
+                                    let patch = this.stores.set_custom_status(None, now_ms());
+                                    this.patch_settings(patch);
+                                    this.refresh_own_presence();
+                                    cx.notify();
+                                } else {
+                                    this.profile = None;
+                                    this.status_popout = None;
+                                    this.open_custom_status(window, cx);
+                                }
+                                cx.stop_propagation();
+                            })),
+                        cx,
+                    )
+                }),
+            )
+    }
+
     /// The custom status bubble beside the avatar: the status as set, or the prompt that opens the modal.
-    fn status_bubble(
+    pub(super) fn status_bubble(
         &self,
         custom: Option<ResolvedCustomStatus>,
         prompt: &'static str,
@@ -1276,6 +1358,7 @@ impl Root {
                 custom.emoji_id.as_deref(),
                 custom.emoji_name.as_deref(),
                 custom.animated,
+                // `statusEmoji_rmCN9_`: 32px alone, 16px before the text.
                 if emoji_only { 32. } else { 16. },
                 cx,
             )
@@ -1302,7 +1385,7 @@ impl Root {
                         .line_height(px(18.))
                         .text_color(text_color)
                         .children(emoji_el)
-                        .child(div().flex_1().min_w_0().child(custom.text))
+                        .child(div().flex_1().min_w_0().cursor_text().child(custom.text))
                         .into_any_element()
                 }
             }
@@ -1320,6 +1403,7 @@ impl Root {
             .child(
                 div()
                     .id("status-bubble")
+                    .group("own-custom-status")
                     .relative()
                     .rounded(px(16.))
                     .border_1()
@@ -1332,15 +1416,21 @@ impl Root {
                         spread_radius: px(0.),
                         inset: false,
                     }])
-                    .cursor_pointer()
+                    .when(!has_custom, |bubble| bubble.cursor_pointer())
                     .child(dot(20., 10., -8.))
                     .child(dot(10., -3., -15.))
                     .child(content)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.status_popout = None;
-                        this.open_custom_status_with(opens, window, cx);
-                        cx.stop_propagation();
-                    })),
+                    .when(has_custom, |bubble| {
+                        bubble.child(self.custom_status_actions("own-custom-status", palette, cx))
+                    })
+                    .when(!has_custom, |bubble| {
+                        bubble.on_click(cx.listener(move |this, _, window, cx| {
+                            this.profile = None;
+                            this.status_popout = None;
+                            this.open_custom_status_with(opens, window, cx);
+                            cx.stop_propagation();
+                        }))
+                    }),
             )
             .into_any_element()
     }
@@ -1437,21 +1527,15 @@ impl Root {
             .id("status-menu")
             .occlude()
             .absolute()
-            .left(px(300.))
+            .left(px(STATUS_MENU_LEFT))
             .bottom(px(79.))
             .w(px(300.))
-            .p(px(9.))
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
-            .border_color(color("--border-subtle"))
-            .shadow(vec![BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .child(row(0))
@@ -1487,21 +1571,15 @@ impl Root {
             .id("status-durations")
             .occlude()
             .absolute()
-            .left(px(595.))
+            .left(px(DURATIONS_LEFT))
             .top(px(top))
             .w(px(188.))
-            .p(px(9.))
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
-            .border_color(color("--border-subtle"))
-            .shadow(vec![BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .when_some(
@@ -1578,6 +1656,11 @@ impl Root {
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let banner = self.banner_color(&user);
         let status = self.stores.status.clone();
+        let palette = self.profile_palette(user.id, None, false);
+        let profile = self.fetched.get(&format!("profile:{}", user.id));
+        let pronouns = profile
+            .and_then(|body| body["user_profile"]["pronouns"].as_str())
+            .filter(|text| !text.is_empty());
         let text = open.input.read(cx).text().to_owned();
         let emoji = open.emoji.clone();
         let hint = dc_intl::tr(open.prompt.unwrap_or(STATUS_HINT)).to_owned();
@@ -1587,7 +1670,7 @@ impl Root {
                 self.status_emoji(id.as_deref(), Some(&emoji.name), emoji.animated, size, cx)
             })
         };
-        let bubble_emoji = emoji_art(16., cx);
+        let bubble_emoji = emoji_art(if text.trim().is_empty() { 32. } else { 16. }, cx);
         let button_emoji = emoji_art(24., cx);
         let has_emoji = emoji.is_some();
         let showing_hint = text.is_empty() && !has_emoji;
@@ -1595,12 +1678,21 @@ impl Root {
             div()
                 .relative()
                 .w(px(300.))
-                .h(px(219.))
+                .h(px(239.))
                 .rounded(px(8.))
-                .bg(color("--background-surface-high"))
+                .bg(palette.top)
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .child(div().h(px(105.)).rounded_t(px(8.)).bg(banner))
+                .child(
+                    div()
+                        .h(px(105.))
+                        .rounded_t(px(8.))
+                        .bg(banner)
+                        .overflow_hidden()
+                        .children(self.profile_banner_image(user.id).map(|picture| {
+                            img(picture).size_full().object_fit(gpui::ObjectFit::Cover)
+                        })),
+                )
                 .child(
                     div()
                         .absolute()
@@ -1664,16 +1756,40 @@ impl Root {
                                 .text_size(px(20.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--text-strong"))
+                                .text_color(palette.token("--text-strong"))
                                 .child(user.display_name().to_owned()),
                         )
                         .child(
                             div()
+                                .max_w(px(268.))
+                                .truncate()
                                 .h(px(24.))
                                 .text_size(px(14.))
                                 .line_height(px(24.))
-                                .text_color(color("--text-strong"))
-                                .child(user.username.clone()),
+                                .text_color(palette.text)
+                                .child(match pronouns {
+                                    Some(pronouns) => format!("{} · {pronouns}", user.username),
+                                    None => user.username.clone(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(268.))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(
+                                    user.tag
+                                        .as_ref()
+                                        .map(|tag| self.profile_server_tag_pill(tag, &palette)),
+                                )
+                                .children(self.badge_pill_in(
+                                    "status-preview",
+                                    user.id,
+                                    None,
+                                    &palette,
+                                    cx,
+                                )),
                         ),
                 ),
         );
@@ -1984,6 +2100,13 @@ fn status_tint(status: &str) -> &'static str {
     }
 }
 
+/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`): 296,430, 300 x 211,
+/// its rows at x 305 inside the 1px border and the scroller's 8px padding; the durations `submenu_M3qk4j` at x 591.
+const STATUS_MENU_LEFT: f32 = 296.;
+const DURATIONS_LEFT: f32 = 591.;
+/// `scroller_M3qk4j`: 8px inside the 1px border.
+const MENU_PADDING: f32 = 8.;
+
 fn status_menu_icon(status: &str) -> &'static str {
     // Not in the pinned client: ColorSighted draws every status as the plain disk (`plugin_hooks.rs`).
     if super::plugin_hooks::color_sighted() {
@@ -2008,6 +2131,30 @@ mod tests {
             name: name.to_owned(),
             animated: false,
         }
+    }
+
+    #[test]
+    fn the_status_menu_rows_start_where_the_capture_has_them() {
+        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); the 211px menu is 2 + 16 + 36 + 17 + 36 + 52 + 52.
+        assert_eq!(STATUS_MENU_LEFT + 1. + MENU_PADDING, 305.);
+        assert_eq!(2. + 2. * MENU_PADDING + 36. + 17. + 36. + 52. + 52., 211.);
+        // The durations submenu's scroller content at 600 (591 + 1 + 8).
+        assert_eq!(DURATIONS_LEFT + 1. + MENU_PADDING, 600.);
+    }
+
+    #[test]
+    fn presence_status_keeps_the_emoji_when_text_is_added() {
+        use serde_json::json;
+        let emoji = json!({"id": "77", "name": "party", "animated": true});
+        let alone = super::custom_status_from_activity(&json!({"emoji": emoji})).unwrap();
+        let with_text =
+            super::custom_status_from_activity(&json!({"state": " busy ", "emoji": emoji}))
+                .unwrap();
+        assert_eq!(with_text.text, "busy");
+        assert_eq!(with_text.emoji_id, alone.emoji_id);
+        assert_eq!(with_text.emoji_name, alone.emoji_name);
+        assert!(with_text.animated);
+        assert!(super::custom_status_from_activity(&json!({"state": "  "})).is_none());
     }
 
     #[test]

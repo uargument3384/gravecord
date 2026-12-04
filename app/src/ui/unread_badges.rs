@@ -113,6 +113,9 @@ pub(super) fn home_badge(requests: u64, offers: u64, message_requests: u64) -> u
 impl Root {
     /// Unacknowledged Nitro trial/discount offer count `o` (`396655` `nO`, 0 when subscribed or fractional active).
     pub(super) fn unacknowledged_nitro_offer_count(&self) -> u64 {
+        if super::plugin_hooks::hide_premium_offers_count() {
+            return 0;
+        }
         let Some(offer) = self.fetched.get("user-offer") else {
             return 0;
         };

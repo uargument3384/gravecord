@@ -789,7 +789,7 @@ impl Root {
         let query = query.filter(|_| self.slash.pending.is_none());
         let Some(query) = query else {
             if self.slash.list.take().is_some() {
-                cx.notify();
+                self.redraw_composer(cx);
             }
             return;
         };
@@ -800,7 +800,7 @@ impl Root {
         }
         if commands.is_empty() {
             self.slash.list = None;
-            cx.notify();
+            self.redraw_composer(cx);
             return;
         }
         let (selected, scroll) = match self.slash.list.take() {
@@ -813,7 +813,7 @@ impl Root {
             scroll,
             query: query.to_owned(),
         });
-        cx.notify();
+        self.redraw_composer(cx);
     }
 
     fn request_command_icon(&mut self, command: &Cmd) {
@@ -997,8 +997,10 @@ impl Root {
                 }
             }
             USER | MENTIONABLE => {
-                for (user, nick) in self.mention_candidates() {
-                    let label = nick.unwrap_or_else(|| user.display_name().to_owned());
+                for (user, nick) in self.mention_candidates().iter() {
+                    let label = nick
+                        .clone()
+                        .unwrap_or_else(|| user.display_name().to_owned());
                     if keep(&label) || keep(&user.username) {
                         out.push(Choice {
                             label,

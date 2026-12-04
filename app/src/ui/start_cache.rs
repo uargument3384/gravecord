@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex};
 
 /// Bumped when the stores read other fields of READY, or the files change shape.
 const VERSION: u64 = 2;
+/// Capture runs only: how long after the process started the start's pictures are still waited for.
+#[cfg(feature = "capture")]
+const START_PICTURES_WINDOW_MS: u64 = 30_000;
 /// The most an uncompressed READY cache payload may hold, in bytes.
 const MAX_READY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MESSAGES_BYTES: usize = 512 * 1024;
@@ -1190,8 +1193,13 @@ impl Root {
         } else if self.start_member_list.is_some() {
             mark("frame_cached_members");
         }
+        // Only while the start is measured: past it, a picture that never decodes (an author scrolled out of view)
+        // would have every later frame look at every message's pictures again.
         #[cfg(feature = "capture")]
-        if has_messages && !reached("frame_pictures") {
+        if has_messages
+            && !reached("frame_pictures")
+            && crate::perf::since_process_start_ms() < START_PICTURES_WINDOW_MS
+        {
             self.trace_start_pictures(window, cx);
         }
         #[cfg(not(feature = "capture"))]

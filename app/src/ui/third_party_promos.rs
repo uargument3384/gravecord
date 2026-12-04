@@ -3,7 +3,7 @@
 //! monthly countdown bar `vw`, styles `341973` `_5cFAmt`).
 //!
 //! REST endpoints (`412260` / `158476` / `264779`):
-//! - `GET /storefront/promotions?locale={locale}&platform=0`
+//! - `GET /promotions?locale={locale}&platform=0`
 //! - `GET /users/@me/outbound-promotions/codes?locale={locale}`
 //! - `POST /outbound-promotions/{promotionId}/claim`
 
@@ -154,7 +154,34 @@ pub(crate) struct ClaimedPromoCode {
     pub claimed_at: String,
 }
 
-/// Parses `GET /storefront/promotions` keeping third-party outbound (`4`) and recurring (`7`) promos.
+/// `GET /promotions` (`fetchActivePromotions`, module 158476): the platform is `DESKTOP` (0).
+pub(crate) fn active_promotions_route(locale: &str) -> String {
+    format!("/promotions?locale={locale}&platform=0")
+}
+
+/// `GET /users/@me/outbound-promotions/codes` (`fetchClaimedOutboundPromotionCodes`, module 158476).
+pub(crate) fn claimed_codes_route(locale: &str) -> String {
+    format!("/users/@me/outbound-promotions/codes?locale={locale}")
+}
+
+/// The third-party outbound promotions of an active-promotions answer; the gift page lists only these.
+pub(crate) fn outbound_only(value: &Value) -> Value {
+    let kept: Vec<Value> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(
+                item["promotion_type"].as_u64(),
+                Some(PROMO_TYPE_THIRD_PARTY_OUTBOUND | PROMO_TYPE_THIRD_PARTY_OUTBOUND_RECURRING)
+            )
+        })
+        .cloned()
+        .collect();
+    Value::Array(kept)
+}
+
+/// Parses `GET /promotions` keeping third-party outbound (`4`) and recurring (`7`) promos.
 pub(crate) fn parse_outbound_promotions(value: &Value) -> Vec<OutboundPromotion> {
     let Some(arr) = value.as_array() else {
         return Vec::new();
@@ -286,17 +313,17 @@ impl Root {
             return;
         }
         self.third_party_promos.requested = true;
-        let locale = "en-US";
+        let locale = dc_intl::locale();
         let _ = self.requests.send(Request::Rest {
             key: Some(PROMOS_LIST_KEY.to_owned()),
             method: reqwest::Method::GET,
-            route: format!("/storefront/promotions?locale={locale}&platform=0"),
+            route: active_promotions_route(locale),
             body: None,
         });
         let _ = self.requests.send(Request::Rest {
             key: Some(PROMOS_CODES_KEY.to_owned()),
             method: reqwest::Method::GET,
-            route: format!("/users/@me/outbound-promotions/codes?locale={locale}"),
+            route: claimed_codes_route(locale),
             body: None,
         });
     }
@@ -987,6 +1014,19 @@ mod tests {
                 "outbound_title": "Ignored"
             }
         ]);
+        assert_eq!(
+            outbound_only(&raw).as_array().map(Vec::len),
+            Some(2),
+            "only outbound types stay"
+        );
+        assert_eq!(
+            active_promotions_route("en-US"),
+            "/promotions?locale=en-US&platform=0"
+        );
+        assert_eq!(
+            claimed_codes_route("en-US"),
+            "/users/@me/outbound-promotions/codes?locale=en-US"
+        );
         let promos = parse_outbound_promotions(&raw);
         assert_eq!(promos.len(), 2);
         assert_eq!(promos[0].partner, PartnerId::SteelSeries);

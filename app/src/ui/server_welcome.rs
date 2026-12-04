@@ -11,6 +11,7 @@ use super::modal::{self, Tone};
 use super::server_settings::Page;
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, permissions};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, Pixels, Point, SharedString, div, img,
@@ -311,7 +312,7 @@ impl Root {
             .flex_none()
             .rounded(px(radius))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .flex()
             .items_center()
             .justify_center()
@@ -366,7 +367,7 @@ impl Root {
             .px(px(16.))
             .py(px(12.))
             .rounded(px(4.))
-            .bg(color("--background-base-low"))
+            .bg(solid("--background-base-low"))
             .cursor_grab()
             .flex()
             .items_center()
@@ -498,7 +499,7 @@ impl Root {
             .h(px(68.))
             .p(px(16.))
             .rounded_t(px(8.))
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .flex()
             .items_center()
             .child(if enabled {
@@ -634,7 +635,7 @@ impl Root {
                 div()
                     .p(px(16.))
                     .rounded_b(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .flex()
                     .flex_col()
                     .child(self.welcome_header(guild, &name, state.description.as_deref(), false))
@@ -827,7 +828,7 @@ impl Root {
                             .h(px(60.))
                             .px(px(12.))
                             .rounded(px(8.))
-                            .bg(color("--background-base-low"))
+                            .bg(solid("--background-base-low"))
                             .cursor_pointer()
                             .flex()
                             .items_center()

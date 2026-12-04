@@ -11,6 +11,7 @@
 
 use super::{Root, color, icon};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_intl::Arg;
 use dc_state::Id;
 use gpui::{
@@ -364,7 +365,7 @@ impl Root {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .px(px(16.))
                     .py(px(12.))
                     .flex()
@@ -448,7 +449,7 @@ impl Root {
                     } else {
                         color("--border-subtle")
                     })
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .p(px(16.))
                     .flex()
                     .flex_col()
@@ -640,7 +641,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .overflow_hidden()
                             .flex()
                             .flex_col()

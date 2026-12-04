@@ -11,6 +11,7 @@ use super::tooltip::{Body, Side, Tip};
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User, permissions};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, Image, ImageFormat, IntoElement, PathPromptOptions,
@@ -1083,7 +1084,7 @@ impl Root {
                 .id(SharedString::from(key))
                 .size(px(24.))
                 .rounded_full()
-                .bg(color("--background-base-low"))
+                .bg(solid("--background-base-low"))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -1099,7 +1100,7 @@ impl Root {
             .h(px(TILE_HEIGHT))
             .p(px(12.))
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .hover(|style| style.bg(color("--background-mod-normal")))
             .flex()
             .flex_col()
@@ -1448,7 +1449,7 @@ impl Root {
             .bg(if card.locked {
                 color("--background-mod-subtle")
             } else {
-                color("--background-surface-high")
+                solid("--background-surface-high")
             })
             .p(px(16.))
             .flex()

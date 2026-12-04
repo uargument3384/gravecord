@@ -9,6 +9,7 @@
 use super::{Root, color};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, div,
@@ -491,7 +492,7 @@ impl Root {
                     .mt(px(20.))
                     .p(px(16.))
                     .rounded(px(8.))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .flex()
                     .child(
                         div()

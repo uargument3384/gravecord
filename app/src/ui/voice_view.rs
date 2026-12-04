@@ -21,8 +21,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// `el.Ay` `timeout: 2e3`: the bar and header leave after this long without the pointer.
-const IDLE: Duration = Duration::from_millis(2000);
 /// The "Invite to Voice" row leaves a call by itself after this long (module 220995).
 pub(super) const INVITE_ROW_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -86,6 +84,33 @@ pub(super) fn set_call_setting(key: &str, on: bool) {
 
 pub(super) fn toggle_call_setting(key: &str) {
     storage::set(key, serde_json::json!(!call_setting(key)));
+}
+
+/// Whether Full Screen outlives the call's mode (module 540462 `componentDidUpdate` and `canFullscreen`): only the video
+/// mode has it. `ChannelRTCStore.getMode` (module 628983) keeps a guild's voice or stage channel in video mode; a DM call
+/// is in video mode while someone has a camera or a stream on, and falls back to voice when the last one ends.
+fn fullscreen_holds(guild: Id, video: bool) -> bool {
+    guild != 0 || video
+}
+
+/// Whether the call view draws its own header (module 540462 `viewProperties`): a server's call always does; a direct
+/// message's keeps the conversation's header in `MINIMUM` and `NORMAL` (`useExternalHeader`) and draws its own (module
+/// 681281) in `FULL_SCREEN` and `NO_CHAT`, the layouts the popped-out window is forced into.
+fn own_header(guild: Id, no_external_header: bool) -> bool {
+    guild != 0 || no_external_header
+}
+
+/// The double click on a tile (module 874739 passes `handleFullscreenParticipant` of module 540462 as the tiles'
+/// `onDoubleClick`; the call's root and header have none on Windows). The browser sends both presses as clicks before
+/// the `dblclick`, so the selection toggles twice and is back where it was; then `handleFullscreenParticipant` toggles
+/// it when entering Full Screen on a tile that was not selected or leaving it from the selected one, and toggles Full
+/// Screen. Here the first press has already toggled the selection and the second press runs only this: whether it
+/// toggles the selection once more for the same end state, given the selection after the first press.
+fn double_click_toggles_selection(fullscreen: bool, selected_after_first_press: bool) -> bool {
+    let selected_before = !selected_after_first_press;
+    let official = (!fullscreen && !selected_before) || (fullscreen && selected_before);
+    // Official end state: before ^ official. Here: before ^ first press ^ this.
+    !official
 }
 
 /// The glyph of the call bar's Full Screen button: `FullscreenExitIcon` while the call is full screen,
@@ -167,6 +192,57 @@ pub(super) fn spinner() -> AnyElement {
         .into_any_element()
 }
 
+/// Where a stream tile stands on the way to its picture (`StreamTile` of module 555148, the same in live-1204).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamTilePhase {
+    /// Not watched (no active stream): the preview at `streamPreviewOpacity_7NOr2f` and Watch Stream.
+    Preview,
+    /// `STREAM_WATCH` made it `CONNECTING`, but the picture has no stream id yet: the video wrapper alone, empty.
+    Connecting,
+    /// The picture has a stream id and no frame yet: module 259264's empty preview and spinner.
+    Loading,
+    /// Frames.
+    Picture,
+}
+
+/// The phase of a stream tile from what [`Root::stream_watch_progress`] says (`None` while not watched, else whether
+/// the picture has a stream id) and whether a frame is drawn. The press on Watch Stream leaves `Preview` at once:
+/// `STREAM_WATCH` is dispatched before anything is sent.
+pub(super) fn stream_tile_phase(progress: Option<bool>, picture: bool) -> StreamTilePhase {
+    match progress {
+        None => StreamTilePhase::Preview,
+        Some(_) if picture => StreamTilePhase::Picture,
+        Some(false) => StreamTilePhase::Connecting,
+        Some(true) => StreamTilePhase::Loading,
+    }
+}
+
+/// Module 259264 while it waits for a first frame with no preview passed (the tiles pass none): `wrapper_rfWwnu`
+/// (`--black`), the 16:9 `emptyPreview_rfWwnu` across it (`linear-gradient(120deg, --primary-730, --primary-660)` at
+/// .6, centred by `margin: auto`), and the spinner in the middle.
+fn stream_loading(width: f32, height: f32) -> AnyElement {
+    let box_height = (width * 9. / 16.).min(height);
+    div()
+        .absolute()
+        .inset_0()
+        .bg(mid("--black"))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .h(px(box_height))
+                .opacity(0.6)
+                .bg(linear_gradient(
+                    120.,
+                    linear_color_stop(mid("--primary-730"), 0.),
+                    linear_color_stop(mid("--primary-660"), 1.),
+                )),
+        )
+        .child(spinner())
+        .into_any_element()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Menu {
     More,
@@ -196,12 +272,12 @@ enum TileColor {
 pub(super) struct State {
     /// Channels whose chat is docked at the right.
     pub chat_open: HashSet<Id>,
-    pub last_move: Instant,
-    /// The pointer left the call area (`onForceIdle`).
-    pub forced_idle: bool,
+    /// The idle state of the call (module 461782).
+    pub idle: super::call_idle::CallIdle,
     /// A task is waiting for the idle time to run out.
     watching: bool,
-    /// Identifiers of call control regions the pointer is currently over.
+    /// Identifiers of call control regions the pointer is over; each holds the idle off (`interact-hover` of
+    /// module 447404).
     pub hovered_controls: HashSet<&'static str>,
     /// A task redraws every second for the call timer.
     ticking: bool,
@@ -248,6 +324,8 @@ pub(super) struct State {
     /// The call view is being built for a call this account has not joined (`inCall` is false): every participant
     /// has a tile, none can be focused, and the bar and its menus are left to the join buttons.
     pub outside: bool,
+    /// The pointer is over the call area (moved there since it last left): only there does the idle call hide it.
+    pub pointer_in: bool,
     /// The call-bar control the last press landed on, and whether its popup was open at that press (read in the
     /// capture phase, before a popup's press-outside closes it), so its click closes instead of reopening.
     pub opener: std::cell::Cell<Option<(&'static str, bool)>>,
@@ -274,8 +352,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             chat_open: HashSet::new(),
-            last_move: Instant::now(),
-            forced_idle: false,
+            idle: super::call_idle::CallIdle::new(super::call_idle::IDLE_TIMEOUT, Instant::now()),
             watching: false,
             ticking: false,
             menu: None,
@@ -297,6 +374,7 @@ impl Default for State {
             popout_render: false,
             popout_on_top: false,
             outside: false,
+            pointer_in: false,
             end_shows_stream: std::cell::Cell::new(false),
             controls_bottom: std::cell::Cell::new(0.),
             shown_call: (0, 0),
@@ -350,6 +428,29 @@ struct FocusCrumb {
 /// The quality half of a stream's live pill (module 872363, CSS 102137): the Nitro wheel (`premiumStreamIcon`, 14px,
 /// white, 4px before the text) when the quality is above the free tier, the resolution, 4px, the frame rate.
 pub(super) fn quality_pill(text: String) -> gpui::Div {
+    quality_pill_sized(text, BadgeSize::Small)
+}
+
+/// `size` of module 286134: `LARGE` adds `large_nFH31_` (`font-size: 14px; line-height: 15px`, stylesheet 110425,
+/// loaded after the text variants so it wins over `body-xs/semibold`); the pill stays 16px high.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum BadgeSize {
+    Small,
+    Large,
+}
+
+impl BadgeSize {
+    /// Font size and line height of the badge's text.
+    fn text(self) -> (f32, f32) {
+        match self {
+            BadgeSize::Small => (12., 16.),
+            BadgeSize::Large => (14., 15.),
+        }
+    }
+}
+
+fn quality_pill_sized(text: String, size: BadgeSize) -> gpui::Div {
+    let (font, line) = size.text();
     let premium = super::go_live::label_is_premium(&text);
     let (resolution, rate) = text
         .split_once(' ')
@@ -361,9 +462,10 @@ pub(super) fn quality_pill(text: String) -> gpui::Div {
         .px(px(6.))
         .flex()
         .items_center()
-        .bg(mid("--interactive-muted"))
-        .text_size(px(12.))
-        .line_height(px(16.))
+        // `unsafe_rawColors.PRIMARY_500` of module 872363: the same in every theme.
+        .bg(mid("--primary-500"))
+        .text_size(px(font))
+        .line_height(px(line))
         .font_weight(FontWeight(600.))
         .text_color(rgba(0xffffffff))
         .when(premium, |this| {
@@ -380,10 +482,12 @@ pub(super) fn quality_pill(text: String) -> gpui::Div {
         .child(rate)
 }
 
-/// The live indicator of a focused stream (module 872363 with `showQuality`): the quality, when the stream told it,
-/// joined to LIVE.
+/// The live indicator of a focused stream in a header (module 872363 with `showQuality`, `size: LARGE` from modules
+/// 416528 and 289287): the quality, when the stream told it, joined to LIVE.
 pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
-    let quality_pill = |text: String| quality_pill(text).rounded_l(px(16.));
+    let size = BadgeSize::Large;
+    let (font, line) = size.text();
+    let quality_pill = |text: String| quality_pill_sized(text, size).rounded_l(px(16.));
     let pill = |text: String, fill: &'static str| {
         div()
             .h(px(16.))
@@ -391,8 +495,8 @@ pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
             .flex()
             .items_center()
             .bg(mid(fill))
-            .text_size(px(12.))
-            .line_height(px(16.))
+            .text_size(px(font))
+            .line_height(px(line))
             .font_weight(FontWeight(600.))
             .text_color(rgba(0xffffffff))
             .child(text)
@@ -454,7 +558,13 @@ fn viewer_pile(viewers: &[Option<std::sync::Arc<gpui::Image>>]) -> AnyElement {
                             .rounded_full()
                             .overflow_hidden()
                             .bg(mid("--background-mod-strong"))
-                            .children(avatar.clone().map(|picture| img(picture).size(px(24.))))
+                            // The avatar is round itself (`SIZE_24` of module 97808): the box's
+                            // corners do not clip a picture drawn in it.
+                            .children(
+                                avatar
+                                    .clone()
+                                    .map(|picture| img(picture).size(px(24.)).rounded_full()),
+                            )
                             .into_any_element()
                     }
                 }),
@@ -633,8 +743,13 @@ impl Root {
         if self.channel != Some(channel) {
             self.select(guild, Some(channel));
             self.request_images();
+            // The call view mounts with its own idle state.
+            self.vv.hovered_controls.clear();
+            self.vv.pointer_in = false;
+            self.vv.idle.mount(Instant::now());
+        } else {
+            self.vv.idle.active(Instant::now());
         }
-        self.vv.last_move = Instant::now();
         self.vv.menu = None;
         self.start_voice_tick(cx);
         cx.notify();
@@ -672,53 +787,158 @@ impl Root {
         .detach();
     }
 
-    /// The pointer moved over the view: the bar shows, and a redraw is due when the two seconds are over.
+    /// `onActive` of the call's root (module 156652, a move or a press): the controls show, and the view goes idle
+    /// two seconds later unless something holds it off.
     pub(super) fn voice_view_moved(&mut self, cx: &mut Context<Self>) {
-        let was_idle = self.vv.last_move.elapsed() >= IDLE || self.vv.forced_idle;
-        self.vv.forced_idle = false;
-        self.vv.last_move = Instant::now();
-        if was_idle {
+        self.vv.pointer_in = true;
+        if self.vv.idle.active(Instant::now()) {
             cx.notify();
         }
-        if self.vv.watching {
+        self.watch_call_idle(cx);
+    }
+
+    /// Redraws once the idle timer runs out, sleeping until its deadline (moved on by every `onActive`). The pointer
+    /// resting over the call then hides as well (`cursor: none`).
+    pub(super) fn watch_call_idle(&mut self, cx: &mut Context<Self>) {
+        if self.vv.watching || self.vv.idle.deadline().is_none() {
             return;
         }
         self.vv.watching = true;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let Ok(done) = this.update(cx, |this, cx| {
-                    let done = this.vv.last_move.elapsed() >= IDLE;
-                    if done {
+                let Ok(wait) = this.update(cx, |this, _| {
+                    let deadline = this.vv.idle.deadline();
+                    if deadline.is_none() {
                         this.vv.watching = false;
-                        cx.notify();
                     }
-                    done
+                    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 }) else {
                     return;
                 };
-                if done {
+                let Some(wait) = wait else {
                     return;
+                };
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
                 }
+                let Ok(()) = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    if this
+                        .vv
+                        .idle
+                        .deadline()
+                        .is_some_and(|deadline| now >= deadline)
+                        && this.vv.idle.idle(now)
+                    {
+                        if this.call_idle_hides_pointer() {
+                            super::call_idle::hide_pointer_until_move();
+                        }
+                        cx.notify();
+                    }
+                }) else {
+                    return;
+                };
             }
         })
         .detach();
     }
 
+    /// `.root_rTsZa_.idle_rTsZa_{cursor:none}` (stylesheet 770583) applies where the idle class does (module 540462:
+    /// `idle && inCall && layout !== MINIMUM`): a call drawn on screen with its controls able to fade.
+    fn call_idle_hides_pointer(&self) -> bool {
+        // `cursor: none` is set on the call's root only: a pointer resting anywhere else stays.
+        if !self.vv.pointer_in {
+            return false;
+        }
+        let Some(call) = self.call.as_ref() else {
+            return false;
+        };
+        if self.vv.fullscreen || self.vv.popout.is_some() {
+            return true;
+        }
+        // A server's voice channel open in the main area, or a direct message's call with video (its voice-only
+        // layout keeps the controls, as the `MINIMUM` layout does).
+        self.channel == Some(call.channel) && (call.guild != 0 || self.dmc.video)
+    }
+
     /// `onMouseLeave: onForceIdle` of the call's root (module 156652): the pointer left the call area, so it is idle at
-    /// once unless something holds the idle off.
+    /// once unless something holds the idle off. The controls under the pointer were left with it.
     pub(super) fn voice_view_left(&mut self, cx: &mut Context<Self>) {
-        let hovered = !self.vv.hovered_controls.is_empty();
-        self.vv.hovered_controls.clear();
-        if !self.vv.forced_idle || hovered {
-            self.vv.forced_idle = true;
-            cx.notify();
+        self.vv.pointer_in = false;
+        let now = Instant::now();
+        for id in std::mem::take(&mut self.vv.hovered_controls) {
+            self.vv.idle.allow(id, now);
+        }
+        self.sync_call_idle_holds(now);
+        self.vv.idle.force_idle();
+        cx.notify();
+    }
+
+    /// The call's controls are drawn somewhere else (Full Screen on or off, the popped-out window opening or
+    /// closing): what was under the pointer no longer is, as the browser's `mouseleave` after a layout change has
+    /// it, and the press that did it counts as activity. A control the pointer is over in the new place says so on
+    /// the next frame.
+    pub(super) fn call_controls_moved(&mut self) {
+        let hovered = std::mem::take(&mut self.vv.hovered_controls);
+        self.vv.idle.controls_moved(hovered, Instant::now());
+    }
+
+    /// Harness `call fullscreen`: the bar's Full Screen.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_call_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        if self.call.is_none() {
+            return "call fullscreen: not in a call".to_owned();
+        }
+        self.toggle_call_fullscreen(window, cx);
+        format!("call fullscreen: {}", self.vv.fullscreen)
+    }
+
+    /// Harness `callsim tile <peer>`: the phase of `owner`'s stream tile in the call shown.
+    #[cfg(feature = "capture")]
+    pub(crate) fn stream_tile_phase_name(&self, owner: u64) -> &'static str {
+        let (guild, channel) = self.vv.shown_call;
+        let picture = self
+            .participants(guild, channel)
+            .iter()
+            .find(|person| person.tile.user == owner && person.tile.kind == TileKind::Stream)
+            .is_some_and(|person| matches!(self.tile_media_for(person), TileMedia::Video(_)));
+        match stream_tile_phase(self.stream_watch_progress(owner), picture) {
+            StreamTilePhase::Preview => "preview",
+            StreamTilePhase::Connecting => "connecting",
+            StreamTilePhase::Loading => "loading",
+            StreamTilePhase::Picture => "picture",
         }
     }
 
-    fn set_control_hover(&mut self, id: &'static str, inside: bool, cx: &mut Context<Self>) {
+    /// Harness `call idle`: the idle state and what holds it off.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_call_idle(&self) -> String {
+        let now = Instant::now();
+        let shown = self.controls_shown();
+        format!(
+            "{} holds={:?} hovered={:?} deadline_ms={:?}",
+            if shown { "shown" } else { "idle" },
+            self.vv.idle.holds(),
+            self.vv.hovered_controls.iter().collect::<Vec<_>>(),
+            self.vv
+                .idle
+                .deadline()
+                .map(|deadline| deadline.saturating_duration_since(now).as_millis()),
+        )
+    }
+
+    /// The pointer entered or left a control region of the call (`interact-hover` of module 447404).
+    pub(super) fn set_control_hover(
+        &mut self,
+        id: &'static str,
+        inside: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
         let changed = if inside {
             self.vv.hovered_controls.insert(id)
         } else {
@@ -726,11 +946,40 @@ impl Root {
         };
         if changed {
             if inside {
-                self.vv.forced_idle = false;
-                self.vv.last_move = Instant::now();
+                self.vv.idle.prevent(id);
+            } else {
+                self.vv.idle.allow(id, now);
+                self.watch_call_idle(cx);
             }
             cx.notify();
         }
+    }
+
+    /// The holds that follow what is open rather than a pointer event: the call's menus (`onPreventIdle("menu")`), a
+    /// popout of the call bar or the soundboard tip (`"popup"`, modules 246356 and 222643), the zoom controls hovered
+    /// or dragged (`"interact"`, module 117029), and a focused search of the header (`:focus-within`). Each one's end
+    /// starts the full idle time again.
+    fn sync_call_idle_holds(&self, now: Instant) {
+        let idle = &self.vv.idle;
+        idle.hold("menu", self.vv.menu.is_some(), now);
+        idle.hold(
+            "audio-menu",
+            self.audio_menu.as_ref().is_some_and(|menu| menu.call),
+            now,
+        );
+        idle.hold("popup", self.panel.popout.is_some(), now);
+        idle.hold("soundboard-tip", self.vv.soundboard_nux_up.get(), now);
+        idle.hold(
+            "interact",
+            self.stream_zoom.box_hover || self.stream_zoom.held(),
+            now,
+        );
+        idle.hold(
+            "focus",
+            self.search.as_ref().is_some_and(|search| search.focused)
+                || self.search_filters.is_some(),
+            now,
+        );
     }
 
     /// How far the idle fade has gone back in, 1 shown and 0 idle: one value for the header, the bar and the
@@ -759,17 +1008,9 @@ impl Root {
         if self.dmc.pin_controls {
             return true;
         }
-        // The zoom controls hold the idle off while hovered or pressed (`onPreventIdle("interact")`, 117029).
-        (self.vv.last_move.elapsed() < IDLE && !self.vv.forced_idle)
-            || self.search.as_ref().is_some_and(|search| search.focused)
-            || self.search_filters.is_some()
-            || !self.vv.hovered_controls.is_empty()
-            || self.vv.menu.is_some()
-            || self.audio_menu.as_ref().is_some_and(|menu| menu.call)
-            || self.panel.popout.is_some()
-            || self.vv.soundboard_nux_up.get()
-            || self.stream_zoom.box_hover
-            || self.stream_zoom.held()
+        let now = Instant::now();
+        self.sync_call_idle_holds(now);
+        !self.vv.idle.idle(now)
     }
 
     pub(super) fn user_of(&self, id: Id) -> User {
@@ -1309,8 +1550,15 @@ impl Root {
         }
         self.vv.fullscreen = !self.vv.fullscreen;
         self.vv.menu = None;
+        // The call is drawn in another layer now: the bar button that was pressed is no longer under the pointer,
+        // so its hover stops holding the idle off and the view fades two seconds later.
+        self.call_controls_moved();
+        self.watch_call_idle(cx);
         if window.is_fullscreen() != self.vv.fullscreen {
             window.toggle_fullscreen();
+        }
+        if self.vv.fullscreen {
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -1341,6 +1589,19 @@ impl Root {
                 .any(|person| person.video)
                 || self.call.as_ref().is_some_and(|call| call.camera);
         }
+        if !fullscreen_holds(guild, self.dmc.video) {
+            // `componentDidUpdate` of module 540462: the mode went from video to voice (the last stream or camera
+            // of a DM call ended), so the document leaves fullscreen and the layout goes back to the one before.
+            self.vv.fullscreen = false;
+            self.vv.menu = None;
+            self.call_controls_moved();
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            cx.notify();
+            return None;
+        }
+        self.watch_call_idle(cx);
         let body = self
             .stage_fullscreen_body(guild, channel, width, cx)
             .unwrap_or_else(|| self.call_view(guild, channel, width, height, cx));
@@ -1444,7 +1705,11 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let outside = self.vv.outside;
+        // `FULL_SCREEN` and `NO_CHAT` (the popped-out window is always one of them) have no external header.
+        let no_external_header = self.vv.fullscreen || self.dmc.no_chat || self.vv.popout_render;
         let shown = self.controls_shown();
+        // A hold that ended while drawing (a menu closed) starts the idle time again: a redraw is due at its end.
+        self.watch_call_idle(cx);
         let everyone = self.participants(guild, channel);
         self.vv.shown_call = (guild, channel);
         // A stream nobody here watches shows its preview behind Watch Stream; one that ended is forgotten.
@@ -1565,6 +1830,14 @@ impl Root {
         if activity_stage {
             self.activities.stage_seen = true;
         }
+        let members_toggle = (!activity_stage)
+            .then_some(focused)
+            .flatten()
+            .and_then(|index| self.focus_members_toggle(&people, index, width, height, shown, cx));
+        // The toggle went with the focus while the pointer was on it: nothing reports that it left.
+        if members_toggle.is_none() && self.vv.hovered_controls.remove("call-members-toggle") {
+            self.vv.idle.allow("call-members-toggle", Instant::now());
+        }
         let grid = if activity_stage {
             // Module 12830 (`VoiceChannelAppSurface`): 16:9 embedded app stage over `--black`.
             self.render_voice_channel_app_surface(
@@ -1610,10 +1883,8 @@ impl Root {
                     .child(fade(true))
                     .child(fade(false)),
             )
-            .children((!activity_stage).then_some(focused).flatten().and_then(|index| {
-                self.focus_members_toggle(&people, index, width, height, shown, cx)
-            }))
-            .when(guild != 0, |this| {
+            .children(members_toggle)
+            .when(own_header(guild, no_external_header), |this| {
                 // `q` of module 416528: with the non-video participants hidden, the header counts the users.
                 let members = (!show_non_video).then_some(user_count);
                 this.child(self.call_header(channel, shown, focus_head, members, cx))
@@ -1978,9 +2249,16 @@ impl Root {
         let outside = self.vv.outside;
         let media = self.tile_media_for(person);
         let video = matches!(media, TileMedia::Video(_));
-        let waiting = stream_tile && stream.is_none() && !person.hidden && !person.ended;
+        let phase = stream_tile_phase(
+            stream_tile
+                .then(|| self.stream_watch_progress(user_id))
+                .flatten(),
+            video,
+        );
+        let waiting =
+            stream_tile && phase == StreamTilePhase::Preview && !person.hidden && !person.ended;
         let loading = if stream_tile {
-            stream.is_some() && !video
+            phase == StreamTilePhase::Loading
         } else {
             video_tiles::shows_video(&person.tile) && !video
         };
@@ -2211,7 +2489,7 @@ impl Root {
                             // Screen, and the same tile again leaves both. The first press of the pair has already
                             // run `handleSelectParticipant`, as a browser sends click before dblclick.
                             let selected = this.vv.focus.tile == Some((user_id, kind));
-                            if this.vv.fullscreen == selected {
+                            if double_click_toggles_selection(this.vv.fullscreen, selected) {
                                 this.vv.focus.click(user_id, kind);
                             }
                             this.toggle_call_fullscreen(window, cx);
@@ -2226,7 +2504,9 @@ impl Root {
                 this.child(self.tile_media(media, person, layout))
             })
             .when(person.hidden, |this| {
-                this.child(self.hidden_stream_content(layout, is_focus, cx))
+                // `selected` is the strip's copy of the focused participant (module 163432); the focused tile
+                // itself is drawn `focused` with `selected` false (module 699707), so it keeps Watch Stream.
+                this.child(self.hidden_stream_content(layout, false, cx))
             })
             .when(person.ended, |this| {
                 this.child(if self.video.ended_failed {
@@ -2239,14 +2519,20 @@ impl Root {
                 this.child(self.camera_failed_content(user_id, layout.tile_width, is_focus, cx))
             })
             .when(loading && !person.hidden && !camera_failed, |this| {
-                this.child(spinner())
+                this.child(if stream_tile {
+                    stream_loading(layout.tile_width, layout.tile_height)
+                } else {
+                    spinner()
+                })
             })
             .when(waiting, |this| {
                 let (guild, channel) = self.vv.shown_call;
                 this.children(
                     self.stream_preview_image(guild, channel, user_id)
                         .map(|picture| {
-                            div().absolute().inset_0().child(
+                            // `absoluteFill_7NOr2f streamPreviewOpacity_7NOr2f` around `image_hELJz2`
+                            // (`object-fit: contain`, no blur) over the tile's `--primary-700`.
+                            div().absolute().inset_0().opacity(0.15).child(
                                 img(picture)
                                     .w(px(layout.tile_width))
                                     .h(px(layout.tile_height))
@@ -2715,10 +3001,13 @@ impl Root {
             .into_any_element()
     }
 
-    /// `Watch Stream` over a stream nobody here watches yet (module 555148: a secondary button; `Watch` under 175px).
+    /// `Watch Stream` over a stream nobody here watches yet (module 555148: a secondary button, `sm` under 195px and
+    /// `md` from there; `Watch` under 175px).
     fn watch_overlay(&self, owner: u64, width: f32, cx: &mut Context<Self>) -> AnyElement {
         // The call being drawn (`call_view` sets it first), so the popped-out window watches in its own call.
         let (guild, channel) = self.vv.shown_call;
+        let small = width < 195.;
+        let height = if small { 32. } else { 40. };
         div()
             .absolute()
             .inset_0()
@@ -2728,8 +3017,8 @@ impl Root {
             .child(
                 div()
                     .id(SharedString::from(format!("vstream-watch-{owner}")))
-                    .h(px(40.))
-                    .px(px(16.))
+                    .h(px(height))
+                    .px(px(if small { 12. } else { 16. }))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(mid("--control-secondary-border-default"))
@@ -2738,8 +3027,8 @@ impl Root {
                     .items_center()
                     .cursor_pointer()
                     .hover(|style| style.bg(mid("--control-secondary-background-hover")))
-                    .text_size(px(16.))
-                    .line_height(px(20.))
+                    .text_size(px(if small { 14. } else { 16. }))
+                    .line_height(px(if small { 18. } else { 20. }))
                     .font_weight(FontWeight(500.))
                     .text_color(mid("--control-secondary-text-default"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2762,7 +3051,7 @@ impl Root {
                             .id(SharedString::from(format!(
                                 "vstream-watch-multiple-{owner}"
                             )))
-                            .size(px(40.))
+                            .size(px(height))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(mid("--control-secondary-border-default"))
@@ -2941,11 +3230,32 @@ impl Root {
         members: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = self
-            .current_channel()
-            .map(|channel| channel.name.clone())
-            .unwrap_or_default();
-        let chat_open = self.vv.chat_open.contains(&channel);
+        // Module 681281: a direct message's header is its `AtIcon` ("Direct Message", or "Group DM" for a group) and the
+        // conversation's name; it has no Show Chat (`isGuildVocalOrThread` in 416528).
+        let private = self
+            .stores
+            .private_channels
+            .iter()
+            .find(|known| known.id == channel);
+        let (glyph, name, label) = match private {
+            Some(private) => (
+                "inbox_at",
+                self.private_channel_name(private),
+                Some(dc_intl::t(if private.kind == 1 {
+                    "jN2DfZ"
+                } else {
+                    "e5y+gm"
+                })),
+            ),
+            None => (
+                "voice_view_channel",
+                self.current_channel()
+                    .map(|channel| channel.name.clone())
+                    .unwrap_or_default(),
+                None,
+            ),
+        };
+        let show_chat = private.is_none() && !self.vv.chat_open.contains(&channel);
         let chat = div()
             .id("voice-show-chat")
             .size(px(24.))
@@ -2956,6 +3266,7 @@ impl Root {
             }))
             .child(icon("voice_view_chat", 24., "--interactive-icon-default"));
         div()
+            .id("call-header")
             .absolute()
             .top_0()
             .left_0()
@@ -2964,6 +3275,11 @@ impl Root {
             .px(px(16.))
             .flex()
             .items_center()
+            // `renderHeader` of module 540462 wraps the header in module 447404: the pointer over it holds the idle
+            // off (`interact-hover`).
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                this.set_control_hover("call-header", *inside, cx);
+            }))
             // `topControls_rTsZa_` while idle: opacity 0 and 8px up, `.2s ease-in-out` (stylesheet 770583).
             .opacity(self.call_idle_t(shown))
             .mt(px(-8. * (1. - self.call_idle_t(shown))))
@@ -2977,7 +3293,15 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(mid("--text-strong"))
-                    .child(icon("voice_view_channel", 20., "--channels-default"))
+                    .child(match label {
+                        Some(label) => div()
+                            .id("call-header-channel-icon")
+                            .aria_label(label)
+                            .flex()
+                            .child(icon(glyph, 20., "--channels-default"))
+                            .into_any_element(),
+                        None => icon(glyph, 20., "--channels-default").into_any_element(),
+                    })
                     .child(name)
                     // `eA` of module 681281 / 665691 `bG`: All Participants Verified ShieldLockIcon
                     // (`QyZ4Td` tooltip, `VHXh8a` aria-label) when DAVE E2EE is active and all
@@ -3086,7 +3410,6 @@ impl Root {
             )
             // Module 416528: the clips indicator, then the focused stream's quality and LIVE.
             .children(self.clips_enabled_badge(cx))
-            .children(members.map(|count| self.call_participants_button(count, cx)))
             // Module 416528: the warning of the focused stream (275731) or our focused camera (289552) before LIVE.
             .children(self.vv.focus.tile.and_then(|(owner, kind)| {
                 let me = self.stores.current_user.as_ref().map(|me| me.id);
@@ -3102,10 +3425,13 @@ impl Root {
                     .filter(|crumb| crumb.stream)
                     .map(|crumb| div().mr(px(16.)).child(live_indicator(crumb.quality))),
             )
+            // Module 416528 pushes the participants count (`call-members-popout`, while the participants are hidden)
+            // after the warning and LIVE of the focused tile.
+            .children(members.map(|count| self.call_participants_button(count, cx)))
             // Module 977851 (`V`): drawn only while the chat is closed (`er` of 416528 and `!c` of 482877 both require
             // it), so its label is always Show Chat; "Hide Chat" and "Chat in the popout is coming soon." need the chat
             // open or an `inPopout` that no caller passes (nothing dispatches SHOW_TEXT_IN_VOICE_POPOUT_COMING_SOON_TIP).
-            .when(!chat_open, |this| {
+            .when(show_chat, |this| {
                 this.child(self.with_tip(
                     "voice-show-chat-tip",
                     Tip::text(dc_intl::tr("Show Chat"), Side::Bottom),
@@ -4652,7 +4978,7 @@ impl Root {
             .values()
             .filter(|u| Some(u.id) != me && !u.bot && !in_vc.contains(&u.id))
             .map(|u| {
-                let rank = match self.stores.presences.get(&u.id).map(String::as_str) {
+                let rank = match self.stores.known_status(u.id).map(String::as_str) {
                     Some("online") => 0,
                     Some("idle") => 1,
                     Some("dnd") => 2,
@@ -5142,6 +5468,9 @@ impl Root {
     /// The first row of a voice channel's chat: "Welcome to General!".
     /// Whether the call view or Stage view currently shows the docked chat.
     pub(super) fn voice_chat_docked(&self) -> bool {
+        if self.vv.fullscreen && self.call.is_some() {
+            return false;
+        }
         let in_voice = self.voice_view_open()
             && self.channel.is_some_and(|ch| {
                 let popped_here = self
@@ -5534,6 +5863,65 @@ fn focus_toggle_top(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_stream_tile_leaves_its_preview_when_watch_stream_is_pressed() {
+        use super::{StreamTilePhase as Phase, stream_tile_phase as phase};
+        // Not watched: preview and Watch Stream, whatever is drawn.
+        assert_eq!(phase(None, false), Phase::Preview);
+        // The press (`STREAM_WATCH`, or a watch waiting for voice): connecting at once, before any reply.
+        assert_eq!(phase(Some(false), false), Phase::Connecting);
+        // The picture's stream id came (`RTC_CONNECTION_VIDEO`): the spinner until a frame.
+        assert_eq!(phase(Some(true), false), Phase::Loading);
+        assert_eq!(phase(Some(true), true), Phase::Picture);
+        // A frame drawn before the id was noted is still the picture.
+        assert_eq!(phase(Some(false), true), Phase::Picture);
+    }
+
+    /// The end state of a double click on a tile, run the way this view gets it: the first press as a click, the
+    /// second as the double click.
+    fn double_click(fullscreen: bool, selected: bool) -> (bool, bool) {
+        let after_first = !selected;
+        let after_second = if super::double_click_toggles_selection(fullscreen, after_first) {
+            !after_first
+        } else {
+            after_first
+        };
+        (!fullscreen, after_second)
+    }
+
+    /// The same double click as the browser runs it: two clicks, then `handleFullscreenParticipant` (module 540462).
+    fn double_click_official(fullscreen: bool, selected: bool) -> (bool, bool) {
+        // Both clicks toggle the selection: it is back where it was.
+        let at_dblclick = selected;
+        let toggles = (!fullscreen && !at_dblclick) || (fullscreen && at_dblclick);
+        (
+            !fullscreen,
+            if toggles { !at_dblclick } else { at_dblclick },
+        )
+    }
+
+    #[test]
+    fn a_double_click_on_a_tile_ends_as_the_official_one() {
+        for fullscreen in [false, true] {
+            for selected in [false, true] {
+                assert_eq!(
+                    double_click(fullscreen, selected),
+                    double_click_official(fullscreen, selected),
+                    "fullscreen {fullscreen}, selected {selected}"
+                );
+            }
+        }
+        // Into Full Screen on a tile, with it selected; out of it from the selected tile, with nothing selected.
+        assert_eq!(double_click(false, false), (true, true));
+        assert_eq!(double_click(true, true), (false, false));
+    }
+
+    #[test]
+    fn the_header_live_badge_is_large() {
+        assert_eq!(super::BadgeSize::Large.text(), (14., 15.));
+        assert_eq!(super::BadgeSize::Small.text(), (12., 16.));
+    }
+
+    #[test]
     fn the_full_screen_button_swaps_its_glyph_with_the_state() {
         assert_eq!(fullscreen_glyph(false), "voice_view_fullscreen");
         assert_eq!(fullscreen_glyph(true), "fullscreen_exit");
@@ -5541,6 +5929,28 @@ mod tests {
             let path = format!("{}/assets/icons/{name}.svg", env!("CARGO_MANIFEST_DIR"));
             assert!(std::path::Path::new(&path).exists(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_dm_call_leaves_full_screen_when_its_last_stream_or_camera_ends() {
+        // A DM call with a stream or camera on is in video mode and keeps Full Screen.
+        assert!(fullscreen_holds(0, true));
+        // The sharer left and nobody has video: the mode is voice, Full Screen ends.
+        assert!(!fullscreen_holds(0, false));
+        // A server's voice channel is always in video mode: the grid stays full screen with its bars.
+        assert!(fullscreen_holds(42, false));
+        assert!(fullscreen_holds(42, true));
+    }
+
+    #[test]
+    fn a_dm_call_draws_its_own_header_without_the_conversations() {
+        assert!(!own_header(0, false));
+        assert!(own_header(0, true));
+        assert!(own_header(42, false));
+        assert!(own_header(42, true));
+        let path = format!("{}/assets/icons/inbox_at.svg", env!("CARGO_MANIFEST_DIR"));
+        assert!(std::path::Path::new(&path).exists(), "{path}");
+        assert_eq!(dc_intl::t("jN2DfZ"), "Direct Message");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::tag_badges_extra::EXTRA_LOCKED_BADGES;
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, Image, ImageFormat, IntoElement, SharedString,
@@ -710,7 +711,7 @@ impl Root {
                                     .rounded(px(4.))
                                     .border_1()
                                     .border_color(color("--border-subtle"))
-                                    .bg(color("--background-base-lowest"))
+                                    .bg(solid("--background-base-lowest"))
                                     .pl(px(16.))
                                     .flex()
                                     .items_center()
@@ -857,7 +858,7 @@ impl Root {
             .flex_none()
             .p(px(12.))
             .rounded(px(4.))
-            .bg(color("--background-base-lowest"))
+            .bg(solid("--background-base-lowest"))
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -916,7 +917,7 @@ impl Root {
             div()
                 .p(px(12.))
                 .rounded(px(4.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .flex()
                 .items_center()
                 .justify_between()

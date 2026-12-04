@@ -14,6 +14,41 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, list, prelude::*, px,
 };
 
+/// The "Replying to {userHook}" line (`8E4GxS`) as the one run of text the official bar cuts at its end (`text_rE8-46`:
+/// `white-space: nowrap; text-overflow: ellipsis`), and where its hook run (the name) sits in it, wherever the
+/// language puts the name.
+pub(super) fn reply_line(name: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    reply_line_from(dc_intl::format_runs("8E4GxS", &[("userHook", name.into())]))
+}
+
+fn reply_line_from(runs: Vec<(String, Option<Box<str>>)>) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::new();
+    let mut hooks = Vec::new();
+    for (run, tag) in runs {
+        let start = text.len();
+        text.push_str(&run);
+        if tag.is_some() {
+            hooks.push(start..text.len());
+        }
+    }
+    (text, hooks)
+}
+
+/// The reply bar's label: one text element, so the ellipsis lands at the end of the whole line.
+pub(super) fn reply_label(name: &str, name_color: Option<gpui::Hsla>) -> gpui::StyledText {
+    let (text, hooks) = reply_line(name);
+    gpui::StyledText::new(text).with_highlights(hooks.into_iter().map(|range| {
+        (
+            range,
+            gpui::HighlightStyle {
+                font_weight: Some(FontWeight(600.)),
+                color: name_color,
+                ..Default::default()
+            },
+        )
+    }))
+}
+
 /// The panel's width at its default size (`design/dom/channel/thread-view`: 480 of the 905px page).
 pub(super) const WIDTH: f32 = 480.;
 /// The narrowest the resize handle takes the panel.
@@ -205,6 +240,7 @@ impl Root {
 
     /// Files picked from the panel's attach button join the panel's composer.
     fn pick_thread_files(&mut self, cx: &mut Context<Self>) {
+        let target_thread = self.thread_side.as_ref().map(|side| side.thread);
         let picked = super::native_dialog::open_paths(
             gpui::PathPromptOptions {
                 files: true,
@@ -217,7 +253,13 @@ impl Root {
         );
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| this.attach_thread_files(paths, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if target_thread.is_some()
+                        && this.thread_side.as_ref().map(|side| side.thread) == target_thread
+                    {
+                        this.attach_thread_files(paths, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -229,6 +271,7 @@ impl Root {
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.sync_channel_attachments();
         let Some(side) = self.thread_side.as_mut() else {
             return;
         };
@@ -273,6 +316,51 @@ impl Root {
     pub(super) fn close_thread_side(&mut self, cx: &mut Context<Self>) {
         self.thread_side = None;
         cx.notify();
+    }
+
+    pub(super) fn open_thread_full_view(&mut self, id: Id, cx: &mut Context<Self>) {
+        let is_forum_post = self
+            .guild_of_channel(id)
+            .or(self.guild)
+            .and_then(|g| self.stores.guild(g))
+            .and_then(|guild| {
+                let thread = guild.threads.iter().find(|t| t.id == id)?;
+                guild.channels.iter().find(|c| c.id == thread.parent_id)
+            })
+            .is_some_and(dc_state::Channel::is_forum);
+        if is_forum_post {
+            self.open_forum_post_full_view(id, cx);
+            return;
+        }
+        if let Some(guild) = self.guild_of_channel(id).or(self.guild) {
+            self.select(guild, Some(id));
+        }
+        self.thread_side = None;
+        cx.notify();
+    }
+
+    pub(super) fn open_thread_in_split_view(&mut self, id: Id, cx: &mut Context<Self>) {
+        let found = self.guild_of_channel(id).or(self.guild).and_then(|g| {
+            let guild = self.stores.guild(g)?;
+            let thread = guild.threads.iter().find(|t| t.id == id)?;
+            let is_forum = guild
+                .channels
+                .iter()
+                .find(|c| c.id == thread.parent_id)
+                .is_some_and(dc_state::Channel::is_forum);
+            Some((g, thread.parent_id, is_forum))
+        });
+        let Some((guild, parent_id, is_forum)) = found else {
+            return;
+        };
+        if is_forum {
+            self.open_forum_post_split_view(id, cx);
+            return;
+        }
+        if self.channel != Some(parent_id) {
+            self.select(guild, Some(parent_id));
+        }
+        self.open_thread_side(id, cx);
     }
 
     /// Runs `f` with the thread's channel and rows standing in for the chat's, and the message width of the panel.
@@ -353,6 +441,7 @@ impl Root {
             gpui::div()
                 .id(id)
                 .group(id)
+                .relative()
                 .size(px(32.))
                 .flex_none()
                 .flex()
@@ -377,6 +466,7 @@ impl Root {
             .child(icon("threads_title", 20., "--channels-default"))
             .child(
                 gpui::div()
+                    .id("thread-side-title")
                     .ml(px(9.))
                     .flex_1()
                     .min_w(px(0.))
@@ -385,6 +475,24 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_thread_full_view(thread, cx);
+                    }))
+                    .on_mouse_up(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.context.thread_surface =
+                                super::context_menu::ThreadMenuSurface::Toolbar;
+                            this.open_context_menu(
+                                super::context_menu::Target::Thread(thread),
+                                event.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(name.clone()),
             )
             .child(
@@ -392,8 +500,47 @@ impl Root {
                     .pl(px(8.))
                     .flex()
                     .gap(px(8.))
-                    .child(tool("thread-side-notifications", "bell"))
-                    .child(tool("thread-side-more", "more_horizontal"))
+                    .child({
+                        let slashed = self.thread_bell_slashed(thread);
+                        self.with_tip(
+                            "thread-side-notifications",
+                            super::tooltip::Tip::text(
+                                dc_intl::tr("Notification Settings"),
+                                super::tooltip::Side::Bottom,
+                            ),
+                            tool(
+                                "thread-side-notifications",
+                                if slashed { "bell_muted" } else { "bell" },
+                            )
+                            .child(self.anchor_probe("thread-side-notifications")),
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.toggle_thread_notify_menu(
+                                    thread,
+                                    "thread-side-notifications",
+                                    event.modifiers().shift,
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
+                    .child(
+                        tool("thread-side-more", "more_horizontal").on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.context.thread_surface =
+                                    super::context_menu::ThreadMenuSurface::Toolbar;
+                                this.open_context_menu(
+                                    super::context_menu::Target::Thread(thread),
+                                    event.position(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
                     .child(
                         tool("thread-side-close", "modal_close")
                             .on_click(cx.listener(|this, _, _, cx| this.close_thread_side(cx))),
@@ -414,20 +561,15 @@ impl Root {
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .text_color(color("--text-default"))
-                .children(
-                    dc_intl::format_runs(
-                        "8E4GxS",
-                        &[("userHook", message.author.display_name().into())],
-                    )
-                    .into_iter()
-                    .map(|(text, tag)| {
-                        gpui::div()
-                            .whitespace_nowrap()
-                            .when(tag.is_some(), |this| this.font_weight(FontWeight(600.)))
-                            .child(text)
-                    }),
+                // `text_rE8-46` in the `1fr` column of `replyBar_rE8-46`: `overflow: hidden; text-overflow: ellipsis;
+                // white-space: nowrap`: the whole line is one run of text, cut at its end before the mention toggle.
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(reply_label(message.author.display_name(), None)),
                 )
-                .child(gpui::div().flex_1())
                 .children((!own).then(|| {
                     gpui::div()
                         .flex()
@@ -768,8 +910,28 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_channel, dragged_width, floating, reply_in_panel};
+    use super::{action_channel, dragged_width, floating, reply_in_panel, reply_line_from};
     use dc_state::Id;
+
+    #[test]
+    fn the_reply_line_is_one_run_with_the_name_marked_wherever_it_sits() {
+        let runs = |parts: &[(&str, bool)]| {
+            parts
+                .iter()
+                .map(|(text, hook)| ((*text).to_owned(), hook.then(|| "$b".into())))
+                .collect::<Vec<_>>()
+        };
+        let (text, hooks) = reply_line_from(runs(&[("Replying to ", false), ("Ayşe", true)]));
+        assert_eq!(text, "Replying to Ayşe");
+        assert_eq!(&text[hooks[0].clone()], "Ayşe");
+        // A language that opens with the name keeps it first, and the whole line is still one string to cut.
+        let (text, hooks) = reply_line_from(runs(&[
+            ("Ayşe", true),
+            (" kişisine yanıt veriliyor", false),
+        ]));
+        assert_eq!(text, "Ayşe kişisine yanıt veriliyor");
+        assert_eq!(&text[hooks[0].clone()], "Ayşe");
+    }
 
     #[test]
     fn an_edit_or_menu_command_on_a_panel_message_targets_the_thread() {
@@ -805,5 +967,65 @@ mod tests {
         assert_eq!(dragged_width(480., 800., 760., 905.), 497.);
         assert_eq!(dragged_width(480., 800., 900., 905.), 400.);
         assert_eq!(dragged_width(480., 800., 100., 1545.), 1137.);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod layout_tests {
+    use super::reply_label;
+    use gpui::{
+        Bounds, Context, IntoElement, Pixels, Render, Window, canvas, div, prelude::*, px, size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Bar {
+        name: &'static str,
+        label: Rc<Cell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let slot = self.label.clone();
+            div()
+                .flex()
+                .w(px(200.))
+                .items_start()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(reply_label(self.name, None))
+                        .child(
+                            canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+        }
+    }
+
+    fn laid_out(cx: &mut gpui::TestAppContext, name: &'static str) -> Bounds<Pixels> {
+        let label = Rc::new(Cell::new(None));
+        let view = Bar {
+            name,
+            label: label.clone(),
+        };
+        cx.open_window(size(px(300.), px(60.)), |_, _| view);
+        cx.run_until_parked();
+        label.get().expect("label laid out")
+    }
+
+    #[gpui::test]
+    fn a_long_reply_line_stays_one_line_inside_its_column(cx: &mut gpui::TestAppContext) {
+        let bounds = laid_out(
+            cx,
+            "A very long display name that cannot possibly fit in two hundred pixels",
+        );
+        assert_eq!(bounds.size.width, px(200.));
+        assert_eq!(bounds.size.height, px(18.), "one line");
     }
 }

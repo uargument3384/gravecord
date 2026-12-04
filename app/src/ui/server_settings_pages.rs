@@ -11,6 +11,7 @@ use super::channel_settings_pages::expires_in;
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, div, img,
@@ -786,7 +787,7 @@ impl Root {
                                         .flex_none()
                                         .rounded_full()
                                         .overflow_hidden()
-                                        .bg(color("--background-surface-high"))
+                                        .bg(solid("--background-surface-high"))
                                         .children(picture.map(|picture| {
                                             img(picture).size(px(48.)).rounded_full()
                                         })),
@@ -1177,7 +1178,7 @@ impl Root {
                                 .size(px(24.))
                                 .flex_none()
                                 .rounded(px(4.))
-                                .bg(color("--background-base-lower"))
+                                .bg(solid("--background-base-lower"))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()

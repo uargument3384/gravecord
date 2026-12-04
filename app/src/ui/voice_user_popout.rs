@@ -150,10 +150,10 @@ struct EmbeddedApp {
 
 /// What `S.P` needs of a stream: its channel and owner.
 #[derive(Clone, Copy)]
-struct StreamOf {
-    guild: Id,
-    channel: Id,
-    owner: Id,
+pub(super) struct StreamOf {
+    pub(super) guild: Id,
+    pub(super) channel: Id,
+    pub(super) owner: Id,
 }
 
 impl Root {
@@ -663,7 +663,7 @@ impl Root {
 
     /// Module 711589 `K` for a stream: the action's words, whether it can be watched, whether it is this account's own
     /// and whether this client watches it.
-    fn voice_watch_state(
+    pub(super) fn voice_watch_state(
         &self,
         stream: StreamOf,
         channel: &Channel,
@@ -709,7 +709,7 @@ impl Root {
     }
 
     /// `eS` of module 340851: select the stream's channel (joining it, unless the stream is one's own) and watch.
-    fn voice_watch_stream(&mut self, guild: Id, channel: Id, owner: Id, cx: &mut Context<Self>) {
+    pub(super) fn voice_watch_stream(&mut self, guild: Id, channel: Id, owner: Id, cx: &mut Context<Self>) {
         self.voice_hover_dismiss(cx);
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         if me == Some(owner) {

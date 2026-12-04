@@ -63,6 +63,8 @@ impl Root {
             Action::CheckUpdates => {
                 crate::updater::request_check();
             }
+            // The window's root view brings the window back (`shell.rs`), where the window is at hand.
+            Action::Show => {}
         }
     }
     #[cfg(feature = "capture")]
