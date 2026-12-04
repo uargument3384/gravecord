@@ -1798,7 +1798,19 @@ pub(crate) fn connection_debug_from_rtc_stats(
                 outbound: outbound_streams_from_stats(&s.outbound, false, true, s.connected, false),
                 inbound: inbound_map_from_stats(&s.inbound, &[], fallback.me),
                 camera: None,
-                screenshare: None,
+                screenshare: s.screenshare.as_ref().map(|ss| {
+                    let mut map = BTreeMap::new();
+                    map.insert(
+                        "screenshareFrames".to_owned(),
+                        StatValue::Uint(ss.screenshare_frames),
+                    );
+                    map.insert("hdrFrames".to_owned(), StatValue::Uint(ss.hdr_frames));
+                    map.insert(
+                        "hdrFramesCapable".to_owned(),
+                        StatValue::Bool(ss.hdr_capable),
+                    );
+                    map
+                }),
                 clips: None,
             }
         })
@@ -3361,6 +3373,11 @@ mod tests {
                 owner_id: 42,
                 sending: true,
                 connected: true,
+                screenshare: Some(dc_voice::rtc_stats::ScreenshareStats {
+                    screenshare_frames: 120,
+                    hdr_frames: 90,
+                    hdr_capable: true,
+                }),
                 transport: dc_voice::rtc_stats::TransportStats {
                     hostname: Some("ams01.discord.media".into()),
                     local_address: Some("192.168.1.44:50001".into()),
@@ -3402,6 +3419,10 @@ mod tests {
                 .and_then(|st| st.local_address.as_deref()),
             Some("192.168.1.44:50001")
         );
+        let screen = streams[0].screenshare.as_ref().expect("screenshare stats");
+        assert_eq!(screen.get("screenshareFrames"), Some(&StatValue::Uint(120)));
+        assert_eq!(screen.get("hdrFrames"), Some(&StatValue::Uint(90)));
+        assert_eq!(screen.get("hdrFramesCapable"), Some(&StatValue::Bool(true)));
 
         let (safe_def, safe_streams) = connection_debug_from_rtc_stats(&snap, &fallback, true);
         assert_eq!(
