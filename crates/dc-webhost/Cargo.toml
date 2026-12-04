@@ -14,6 +14,8 @@ rand.workspace = true
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
+# A share of the screen hears the web view's browser process (`screen::EmbeddedProcess`).
+dc-media.workspace = true
 # The system webview (WebView2), pinned exactly: a child surface of the app window for web-only content. Elsewhere the
 # crate builds without one and makes no surface.
 wry = "=0.57.1"
