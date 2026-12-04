@@ -91,6 +91,10 @@ pub enum Event {
 pub struct Config {
     /// Pipe names to try in order (the first free one is served).
     pub pipe_names: Vec<String>,
+    /// More places the same server answers, each a list of names tried in order like `pipe_names`: the folders a game
+    /// in a Flatpak or Snap sandbox looks in, where it cannot see `pipe_names` (Unix only). None by default; the app
+    /// gives [`sandbox_names`].
+    pub sandbox_names: Vec<Vec<String>>,
     /// Local loopback ports to try for WebSocket / HTTP browser RPC (`6463..=6472`).
     pub web_ports: Option<std::ops::RangeInclusive<u16>>,
     /// `MAX_CONNECTIONS`.
@@ -106,6 +110,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             pipe_names: default_names(),
+            sandbox_names: Vec::new(),
             web_ports: Some(web::DEFAULT_PORTS),
             max_connections: 100,
             handshake_timeout: HANDSHAKE_TIMEOUT,
@@ -136,6 +141,37 @@ fn default_names() -> Vec<String> {
 
 #[cfg(not(any(windows, unix)))]
 fn default_names() -> Vec<String> {
+    Vec::new()
+}
+
+/// `app/com.discordapp.Discord` under the socket folder, where Discord's Flatpak serves and where Flatpak games are
+/// given access (`xdg-run/app/com.discordapp.Discord`), and `snap.discord` where Discord's Snap serves, when that
+/// folder exists (snapd makes it). The RPC libraries games use look in both after the folder itself.
+#[cfg(unix)]
+pub fn sandbox_names() -> Vec<Vec<String>> {
+    let base = socket::base_dir();
+    let mut folders = vec![base.join("app/com.discordapp.Discord")];
+    let snap = base.join("snap.discord");
+    if snap.is_dir() {
+        folders.push(snap);
+    }
+    folders
+        .into_iter()
+        .map(|folder| {
+            (0..10)
+                .map(|index| {
+                    folder
+                        .join(format!("discord-ipc-{index}"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+pub fn sandbox_names() -> Vec<Vec<String>> {
     Vec::new()
 }
 
@@ -230,6 +266,8 @@ pub struct Server {
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     web_task: Option<tokio::task::JoinHandle<()>>,
+    /// The sandbox folders' sockets (`Config::sandbox_names`).
+    sandbox_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Server {
@@ -257,6 +295,7 @@ impl Server {
                 stop,
                 task,
                 web_task,
+                sandbox_tasks: Vec::new(),
             })
         }
         #[cfg(unix)]
@@ -264,6 +303,8 @@ impl Server {
             let shared = Arc::new(Shared::new(dir, events, config));
             let (stop, watcher) = watch::channel(false);
             let (name, task) = socket::bind(shared.clone(), watcher.clone())?;
+            // A sandbox folder that cannot be served (a Flatpak Discord serving it) leaves the main socket serving.
+            let sandbox_tasks = socket::bind_sandboxes(shared.clone(), watcher.clone());
             let (web_port, web_task) = shared
                 .config
                 .web_ports
@@ -276,6 +317,7 @@ impl Server {
                 stop,
                 task,
                 web_task,
+                sandbox_tasks,
             })
         }
         #[cfg(not(any(windows, unix)))]
@@ -304,6 +346,9 @@ impl Server {
         let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
         if let Some(web_task) = self.web_task {
             let _ = tokio::time::timeout(Duration::from_secs(5), web_task).await;
+        }
+        for task in self.sandbox_tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         }
     }
 }
