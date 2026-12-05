@@ -308,12 +308,14 @@ mod tests {
 
     #[test]
     fn the_dialog_opens_on_downloads_with_the_file_name_and_its_type() {
-        let request = save_request(
-            "lawleis-prompt.txt",
-            None,
-            Some(PathBuf::from(r"C:\Users\demo")),
-        );
-        assert_eq!(request.directory, PathBuf::from(r"C:\Users\demo\Downloads"));
+        // The home directory is a Windows path on Windows and a Unix path elsewhere:
+        // joining "Downloads" uses the platform separator either way.
+        #[cfg(windows)]
+        let (home, expected) = (r"C:\Users\demo", r"C:\Users\demo\Downloads");
+        #[cfg(not(windows))]
+        let (home, expected) = ("/home/demo", "/home/demo/Downloads");
+        let request = save_request("lawleis-prompt.txt", None, Some(PathBuf::from(home)));
+        assert_eq!(request.directory, PathBuf::from(expected));
         assert_eq!(request.file_name, "lawleis-prompt.txt");
         assert_eq!(
             request.filters,
@@ -354,7 +356,11 @@ mod tests {
     }
 
     fn ask(prompt: &dyn SavePrompt, kind: SaveKind, file_name: &str) -> Choice {
-        let request = save_request(file_name, None, Some(PathBuf::from(r"C:\Users\demo")));
+        #[cfg(windows)]
+        let home = r"C:\Users\demo";
+        #[cfg(not(windows))]
+        let home = "/home/demo";
+        let request = save_request(file_name, None, Some(PathBuf::from(home)));
         choice(kind, prompt.ask(&request).try_recv().unwrap())
     }
 
@@ -367,21 +373,33 @@ mod tests {
         assert_eq!(ask(&cancel, SaveKind::File, "a.txt"), Choice::Cancelled);
         assert_eq!(cancel.asked.borrow()[0].file_name, "a.txt");
 
-        let path = PathBuf::from(r"D:\notes\prompt.txt");
+        // The chosen path is a Windows path on Windows and a Unix path elsewhere:
+        // its parent folder is what the "save-as:file:" key remembers.
+        #[cfg(windows)]
+        let (path, done) = (
+            PathBuf::from(r"D:\notes\prompt.txt"),
+            r"save-as:file:D:\notes".to_owned(),
+        );
+        #[cfg(not(windows))]
+        let (path, done) = (
+            PathBuf::from("/tmp/notes/prompt.txt"),
+            "save-as:file:/tmp/notes".to_owned(),
+        );
         let chosen = Scripted {
             answer: Some(path.clone()),
             asked: Default::default(),
         };
         assert_eq!(
             ask(&chosen, SaveKind::File, "lawleis-prompt.txt"),
-            Choice::Save {
-                path,
-                done: r"save-as:file:D:\notes".to_owned()
-            }
+            Choice::Save { path, done }
         );
+        #[cfg(windows)]
+        let home = r"C:\Users\demo";
+        #[cfg(not(windows))]
+        let home = "/home/demo";
         assert_eq!(
             chosen.asked.borrow()[0].directory,
-            PathBuf::from(r"C:\Users\demo\Downloads")
+            PathBuf::from(home).join("Downloads")
         );
         assert_eq!(
             choice(SaveKind::Image, Err(anyhow::anyhow!("no dialog"))),
