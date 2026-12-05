@@ -100,6 +100,11 @@ jobs:
           GRAVECORD_UPDATE_REPOSITORY: "https://github.com/uargument3384/gravecord"
           GRAVECORD_RELEASE_KEYS: ${{ runner.temp }}/gravecord-release-keys
           RELEASE_SEED: ${{ secrets.GRAVECORD_RELEASE_SEED }}
+          # The AppImage container runs as rootful docker, not the auto-picked
+          # rootless podman: under podman the sharun tarball extraction fails
+          # with "tar: stubs: Cannot change mode ... Operation not permitted"
+          # (build #19), and pacman shows the same chmod failures.
+          GRAVECORD_APPIMAGE_CONTAINER: "docker"
         run: |
           if [ -z "$RELEASE_SEED" ]; then
             echo "::error::The GRAVECORD_RELEASE_SEED secret is not set on this repository."
