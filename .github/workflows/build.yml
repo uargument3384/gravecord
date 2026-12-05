@@ -80,16 +80,6 @@ jobs:
           GRAVECORD_UPDATE_REPOSITORY: "https://github.com/uargument3384/gravecord"
         run: cargo build --release -p gravecord --target-dir target/dist-linux
 
-      # TEMPORARY diagnostic for the #17 failure ("M Cargo.lock" at the Package step):
-      # shows exactly what cargo changed in the lockfile, so the lock can be fixed
-      # and committed instead of guessed at. Remove once the drift is understood.
-      - name: Diagnose Cargo.lock drift after build
-        if: always()
-        run: |
-          echo "--- git status:"; git status --porcelain
-          echo "--- lock diff stat:"; git diff --numstat Cargo.lock
-          echo "--- lock diff:"; git diff Cargo.lock | head -200
-
       - name: Test (release profile, reuses the build's artifacts)
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
@@ -97,15 +87,6 @@ jobs:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           GRAVECORD_UPDATE_REPOSITORY: "https://github.com/uargument3384/gravecord"
         run: cargo test --release -p gravecord -p dc-hotkey -p dc-media -p dc-overlay -p dc-detect -p xtask --target-dir target/dist-linux
-
-      # TEMPORARY diagnostic (see above): same dump after the test step, in case
-      # the test run is the one that rewrites the lock.
-      - name: Diagnose Cargo.lock drift after test
-        if: always()
-        run: |
-          echo "--- git status:"; git status --porcelain
-          echo "--- lock diff stat:"; git diff --numstat Cargo.lock
-          echo "--- lock diff:"; git diff Cargo.lock | head -200
 
       # The release seed comes from the GRAVECORD_RELEASE_SEED secret (hex, 64 chars). Without
       # it package-linux would mint a fresh key in the runner and every installed copy would
