@@ -142,7 +142,63 @@ fn describe(connection: &Conn, window: u32) -> Option<Foreground> {
         pid,
         client,
         fullscreen: fullscreen_type(connection, window, client),
+        kind: crate::decision::window_kind(&window_class(connection, window), false),
+        root: root_ancestor(connection, window) as isize,
     })
+}
+
+/// The WM_CLASS of a window (its class part), for [`crate::decision::window_kind`]. WM_CLASS is
+/// "instance\0class\0"; X11 has no Alt+Tab query, so `alt_tab` is always false on this side.
+fn window_class(connection: &Conn, window: u32) -> String {
+    let property = atom(connection, "WM_CLASS");
+    if property == 0 {
+        return String::new();
+    }
+    let bytes = xproto::get_property(
+        connection,
+        false,
+        window,
+        property,
+        xproto::AtomEnum::STRING.into(),
+        0,
+        64,
+    )
+    .ok()
+    .and_then(|cookie| cookie.reply().ok())
+    .map(|reply| reply.value.to_vec())
+    .unwrap_or_default();
+    let mut parts = bytes.split(|byte| *byte == 0);
+    let _instance = parts.next();
+    parts
+        .next()
+        .map(|class| String::from_utf8_lossy(class).into_owned())
+        .unwrap_or_default()
+}
+
+/// The top-level ancestor of a window: the child of the screen root it belongs to. This is the X11
+/// counterpart of `GetAncestor(hwnd, GA_ROOT)` on the Windows side, which the overlay uses to
+/// recognise its own window.
+fn root_ancestor(connection: &Conn, window: u32) -> u32 {
+    let root = connection
+        .setup()
+        .roots
+        .first()
+        .map(|screen| screen.root)
+        .unwrap_or(0);
+    let mut current = window;
+    for _ in 0..16 {
+        let Some(tree) = xproto::query_tree(connection, current)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            break;
+        };
+        if tree.parent == root || tree.parent == 0 {
+            break;
+        }
+        current = tree.parent;
+    }
+    current
 }
 
 fn foreground_on(connection: &Conn) -> Option<Foreground> {
