@@ -18,7 +18,7 @@
 //! Nothing here reads input or another process's memory: only window positions, properties and the owning
 //! process id.
 
-use crate::decision::{Foreground, FullscreenType, Rect};
+use crate::decision::{Foreground, FullscreenType, Rect, Watch};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -234,7 +234,7 @@ pub struct Watcher {
 /// watcher polls `_NET_ACTIVE_WINDOW` and the foreground's own state; the overlay's rectangle check runs
 /// at the same rate, so nothing it acts on is seen later than it would check anyway.
 pub fn watch(
-    on_change: impl Fn(Option<Foreground>) + Send + Sync + 'static,
+    on_change: impl Fn(Watch) + Send + Sync + 'static,
 ) -> Result<Watcher, &'static str> {
     let connection = connect().ok_or("Could not reach the X server")?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -263,7 +263,9 @@ pub fn watch(
                         _ => false,
                     };
                     if changed {
-                        on_change(now);
+                        // X11 has no move/size events: only foreground changes are reported; the
+                        // overlay's own poll re-checks the game's rectangle meanwhile.
+                        on_change(Watch::Front(now));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -447,6 +449,115 @@ pub fn window_alive(window: isize) -> bool {
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .is_some()
+}
+
+/// What the window's frame adds around its client area now: nothing once [`style`] took the frame off.
+pub fn frame_of_window(window: isize) -> (i32, i32, i32, i32) {
+    let Some(connection) = connect() else {
+        return (0, 0, 0, 0);
+    };
+    frame_of(&connection, window as u32)
+        .map(|(_, frame)| frame)
+        .unwrap_or((0, 0, 0, 0))
+}
+
+/// Whether another application's ordinary window lies over the middle of `target`'s client area: a
+/// window above it in the stacking order, of another process, mapped, neither a dock nor a desktop
+/// window, whose rectangle holds that point. The X11 counterpart of the Windows module's
+/// `ChildWindowFromPointEx` probe at the same point; only top-level windows are walked, so a
+/// covering child window is seen through its top-level parent.
+pub fn covered(target: isize) -> bool {
+    let target = target as u32;
+    let Some(connection) = connect() else {
+        return false;
+    };
+    let Some(client) = client_rect(&connection, target) else {
+        return false;
+    };
+    let middle = (
+        client.x + client.width / 2,
+        client.y + client.height / 2,
+    );
+    let pid = pid_of(&connection, target);
+    let root = connection
+        .setup()
+        .roots
+        .first()
+        .map(|screen| screen.root)
+        .unwrap_or(0);
+    let Ok(tree) = xproto::query_tree(&connection, root)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return false;
+    };
+    // Children come bottom-to-top: walk from the topmost down to the target.
+    for window in tree.children.iter().rev() {
+        let window = *window;
+        if window == target {
+            return false;
+        }
+        if covers_point(&connection, window, pid, middle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `window` lies over `middle` and counts as another application's window: mapped, of a
+/// process other than `target_pid`, not a dock or desktop window.
+fn covers_point(connection: &Conn, window: u32, target_pid: u32, middle: (i32, i32)) -> bool {
+    let Ok(attrs) = xproto::get_window_attributes(connection, window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return false;
+    };
+    if attrs.map_state != xproto::MapState::VIEWABLE {
+        return false;
+    }
+    if target_pid != 0 && pid_of(connection, window) == target_pid {
+        return false;
+    }
+    let kinds = property32(
+        connection,
+        window,
+        "_NET_WM_WINDOW_TYPE",
+        xproto::AtomEnum::ATOM.into(),
+    );
+    let dock = atom(connection, "_NET_WM_WINDOW_TYPE_DOCK");
+    let desktop = atom(connection, "_NET_WM_WINDOW_TYPE_DESKTOP");
+    if (dock != 0 && kinds.contains(&dock)) || (desktop != 0 && kinds.contains(&desktop)) {
+        return false;
+    }
+    let Ok(geometry) = xproto::get_geometry(connection, window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return false;
+    };
+    let Ok(origin) = xproto::translate_coordinates(connection, window, attrs.root, 0, 0)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return false;
+    };
+    let x = i32::from(origin.dst_x);
+    let y = i32::from(origin.dst_y);
+    middle.0 >= x
+        && middle.0 < x + i32::from(geometry.width)
+        && middle.1 >= y
+        && middle.1 < y + i32::from(geometry.height)
+}
+
+/// Puts the window back on top of every other (the native module does it on each tick of its timer).
+pub fn raise(window: isize) {
+    let Some(connection) = connect() else {
+        return;
+    };
+    let values = xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
+    let _ = connection.configure_window(window as u32, &values);
+    let _ = connection.flush();
 }
 
 pub fn hide(window: isize) {
