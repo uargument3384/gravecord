@@ -68,7 +68,7 @@ use anyhow::{Context as _, Result};
 use dc_proto::identity::Identity;
 use dc_proto::secrets::Token;
 use gpui::{
-    App, AssetSource, Bounds, SharedString, TextRenderingMode, TitlebarOptions, WindowDecorations,
+    App, AssetSource, Bounds, SharedString, TextRenderingMode, TitlebarOptions,
     WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
@@ -639,20 +639,6 @@ fn run() -> Result<()> {
                             appears_transparent: true,
                             ..Default::default()
                         }),
-                        // The title bar is the app's own; on Linux ask for client decorations so the
-                        // window manager does not add a second frame around it (gpui defaults to server).
-                        window_decorations: if cfg!(target_os = "linux") {
-                            Some(WindowDecorations::Client)
-                        } else {
-                            None
-                        },
-                        // On Linux the desktop matches the window to the installed gravecord.desktop
-                        // by app id, and the taskbar icon comes from the window icon below.
-                        app_id: if cfg!(target_os = "linux") {
-                            Some("gravecord".to_owned())
-                        } else {
-                            None
-                        },
                         icon: if cfg!(target_os = "linux") {
                             window_icon()
                         } else {
