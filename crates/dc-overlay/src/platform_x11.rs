@@ -536,7 +536,13 @@ fn covers_point(connection: &Conn, window: u32, target_pid: u32, middle: (i32, i
     else {
         return false;
     };
-    let Some(origin) = xproto::translate_coordinates(connection, window, attrs.root, 0, 0)
+    let root = connection
+        .setup()
+        .roots
+        .first()
+        .map(|screen| screen.root)
+        .unwrap_or(0);
+    let Some(origin) = xproto::translate_coordinates(connection, window, root, 0, 0)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
     else {
