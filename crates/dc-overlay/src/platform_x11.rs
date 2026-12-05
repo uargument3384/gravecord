@@ -159,7 +159,7 @@ fn window_class(connection: &Conn, window: u32) -> String {
         false,
         window,
         property,
-        xproto::AtomEnum::STRING.into(),
+        u32::from(xproto::AtomEnum::STRING),
         0,
         64,
     )
