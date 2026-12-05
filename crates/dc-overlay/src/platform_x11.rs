@@ -485,7 +485,7 @@ pub fn covered(target: isize) -> bool {
         .first()
         .map(|screen| screen.root)
         .unwrap_or(0);
-    let Ok(tree) = xproto::query_tree(&connection, root)
+    let Some(tree) = xproto::query_tree(&connection, root)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
     else {
@@ -507,7 +507,7 @@ pub fn covered(target: isize) -> bool {
 /// Whether `window` lies over `middle` and counts as another application's window: mapped, of a
 /// process other than `target_pid`, not a dock or desktop window.
 fn covers_point(connection: &Conn, window: u32, target_pid: u32, middle: (i32, i32)) -> bool {
-    let Ok(attrs) = xproto::get_window_attributes(connection, window)
+    let Some(attrs) = xproto::get_window_attributes(connection, window)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
     else {
@@ -530,13 +530,13 @@ fn covers_point(connection: &Conn, window: u32, target_pid: u32, middle: (i32, i
     if (dock != 0 && kinds.contains(&dock)) || (desktop != 0 && kinds.contains(&desktop)) {
         return false;
     }
-    let Ok(geometry) = xproto::get_geometry(connection, window)
+    let Some(geometry) = xproto::get_geometry(connection, window)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
     else {
         return false;
     };
-    let Ok(origin) = xproto::translate_coordinates(connection, window, attrs.root, 0, 0)
+    let Some(origin) = xproto::translate_coordinates(connection, window, attrs.root, 0, 0)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
     else {
@@ -556,7 +556,7 @@ pub fn raise(window: isize) {
         return;
     };
     let values = xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
-    let _ = connection.configure_window(window as u32, &values);
+    let _ = xproto::configure_window(&connection, window as u32, &values);
     let _ = connection.flush();
 }
 
