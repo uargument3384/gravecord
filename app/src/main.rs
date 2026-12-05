@@ -114,7 +114,9 @@ fn find_upwards(name: &str) -> Option<PathBuf> {
 /// capture build, or a `--capture` run. An installed or portable release looks beside its exe and nowhere else, so a
 /// stray `C:\app\assets` further up is never picked up.
 fn development_run() -> bool {
-    cfg!(debug_assertions) || storage::is_capture_run()
+    // Tests run in release mode on CI, where debug_assertions is off: the test
+    // binaries still need the assets beside the checkout to render icons.
+    cfg!(debug_assertions) || cfg!(test) || storage::is_capture_run()
 }
 
 /// `app/assets` beside the exe, or for development runs up from the working directory.
