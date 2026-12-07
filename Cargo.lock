@@ -2027,6 +2027,7 @@ dependencies = [
  "anyhow",
  "dc-http",
  "dc-proto",
+ "flate2",
  "futures-util",
  "rand 0.9.5",
  "serde_json",
@@ -2226,6 +2227,7 @@ dependencies = [
  "rtrb",
  "rustls",
  "serde_json",
+ "socket2",
  "sonora",
  "sonora-agc2",
  "sonora-simd",
@@ -3903,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3937,6 +3939,7 @@ dependencies = [
  "iana-time-zone",
  "image",
  "ksni",
+ "log",
  "md-5",
  "openh264",
  "percent-encoding",
@@ -7813,8 +7816,6 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 [[package]]
 name = "rasterlottie"
 version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ab1a292bf8f8e5591ddcede853c2b6c5cf1bb297163c3988fa28c4ea4ddce9c"
 dependencies = [
  "rustc-hash 2.1.3",
  "serde",
