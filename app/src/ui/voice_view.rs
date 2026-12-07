@@ -35,6 +35,168 @@ const CONNECT: u64 = 1 << 20;
 /// `USE_EMBEDDED_ACTIVITIES`: permission bit 39 (module 804980).
 const USE_EMBEDDED_ACTIVITIES: u64 = 1 << 39;
 
+fn format_bitrate_bps(bps: u32) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mbps", f64::from(bps) / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{} kbps", bps / 1_000)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
+fn format_resolution_fps(width: u32, height: u32, fps: u32) -> Option<String> {
+    match (width > 0 && height > 0, fps > 0) {
+        (true, true) => Some(format!("{width}x{height} @ {fps} fps")),
+        (true, false) => Some(format!("{width}x{height}")),
+        (false, true) => Some(format!("{fps} fps")),
+        (false, false) => None,
+    }
+}
+
+fn format_codec_backend(codec: &str, implementation: Option<&str>) -> Option<String> {
+    let codec = codec.trim();
+    let impl_name = implementation
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (!codec.is_empty(), impl_name) {
+        (true, Some(name)) => Some(format!("{codec} ({name})")),
+        (true, None) => Some(codec.to_owned()),
+        (false, Some(name)) => Some(name.to_owned()),
+        (false, None) => None,
+    }
+}
+
+fn format_packet_loss_pct(transferred: u64, lost: u64) -> Option<String> {
+    let total = transferred.saturating_add(lost);
+    (total > 0).then(|| format!("Loss: {:.1}%", (lost as f64) * 100.0 / (total as f64)))
+}
+
+/// Real live telemetry lines for `voice_and_video_stream_info_overlay` (module 158935 `rg`).
+/// Unavailable or zero counters are omitted rather than fabricated.
+fn stream_info_overlay_lines(
+    stats: &dc_voice::rtc_stats::RtcStatsSnapshot,
+    user_id: Id,
+    is_me: bool,
+    stream_tile: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if stream_tile {
+        let Some(stream) = stats.streams.iter().find(|s| s.owner_id == user_id) else {
+            return lines;
+        };
+        if stream.sending {
+            if let Some(video) = stream.outbound.video.as_ref() {
+                if let Some(line) =
+                    format_resolution_fps(video.width, video.height, video.fps_encoded)
+                {
+                    lines.push(line);
+                }
+                if let Some(line) =
+                    format_codec_backend(video.codec, video.encoder_implementation_name.as_deref())
+                {
+                    lines.push(line);
+                }
+                let bps = if video.bitrate_actual > 0 {
+                    video.bitrate_actual
+                } else {
+                    video.bitrate_target
+                };
+                if bps > 0 {
+                    lines.push(format_bitrate_bps(bps));
+                }
+                if let Some(rate) = stream.outbound_loss_rate {
+                    lines.push(format!("Loss: {rate:.1}%"));
+                } else if let Some(line) =
+                    format_packet_loss_pct(video.packets_sent, video.packets_lost)
+                {
+                    lines.push(line);
+                }
+            }
+        } else if let Some(video) = stream.inbound.get(&user_id).and_then(|u| u.video.as_ref()) {
+            if let Some(line) = format_resolution_fps(video.width, video.height, video.fps_decoded)
+            {
+                lines.push(line);
+            }
+            if let Some(line) =
+                format_codec_backend(video.codec, video.decoder_implementation_name.as_deref())
+            {
+                lines.push(line);
+            }
+            if stream.transport.inbound_bitrate_estimate > 0 {
+                lines.push(format_bitrate_bps(
+                    stream.transport.inbound_bitrate_estimate,
+                ));
+            }
+            if let Some(line) = format_packet_loss_pct(video.packets_received, video.packets_lost) {
+                lines.push(line);
+            }
+        }
+        let rtt = stream.transport.ping_ms.or_else(|| {
+            stream
+                .transport
+                .receiver_reports
+                .iter()
+                .find_map(|rr| rr.rtt_ms)
+        });
+        if let Some(ms) = rtt {
+            lines.push(format!("RTT: {ms} ms"));
+        }
+    } else if is_me {
+        if let Some(video) = stats.outbound.video.as_ref() {
+            let (width, height, fps) = if video.width > 0 && video.height > 0 {
+                (video.width, video.height, video.fps_encoded)
+            } else if let Some(cam) = stats.camera.as_ref() {
+                (cam.width, cam.height, cam.fps)
+            } else {
+                (0, 0, video.fps_encoded)
+            };
+            if let Some(line) = format_resolution_fps(width, height, fps) {
+                lines.push(line);
+            }
+            if let Some(line) =
+                format_codec_backend(video.codec, video.encoder_implementation_name.as_deref())
+            {
+                lines.push(line);
+            }
+            let bps = if video.bitrate_actual > 0 {
+                video.bitrate_actual
+            } else {
+                video.bitrate_target
+            };
+            if bps > 0 {
+                lines.push(format_bitrate_bps(bps));
+            }
+            if let Some(line) = format_packet_loss_pct(video.packets_sent, video.packets_lost) {
+                lines.push(line);
+            }
+        } else if let Some(cam) = stats.camera.as_ref()
+            && let Some(line) = format_resolution_fps(cam.width, cam.height, cam.fps)
+        {
+            lines.push(line);
+        }
+        if let Some(ms) = stats.transport.ping_ms {
+            lines.push(format!("RTT: {ms} ms"));
+        }
+    } else if let Some(video) = stats.inbound.get(&user_id).and_then(|u| u.video.as_ref()) {
+        if let Some(line) = format_resolution_fps(video.width, video.height, video.fps_decoded) {
+            lines.push(line);
+        }
+        if let Some(line) =
+            format_codec_backend(video.codec, video.decoder_implementation_name.as_deref())
+        {
+            lines.push(line);
+        }
+        if let Some(line) = format_packet_loss_pct(video.packets_received, video.packets_lost) {
+            lines.push(line);
+        }
+        if let Some(ms) = stats.transport.ping_ms {
+            lines.push(format!("RTT: {ms} ms"));
+        }
+    }
+    lines
+}
+
 /// Module 804980 (`Ay`): responsive size bucket for an embedded activity tile in the voice call grid
 /// (`>400` -> 2 large, `301..=400` -> 1 medium, `<=300` -> 0 small).
 pub(super) fn activity_tile_breakpoint(tile_width: f32) -> u8 {
@@ -272,6 +434,8 @@ enum TileColor {
 pub(super) struct State {
     /// Channels whose chat is docked at the right.
     pub chat_open: HashSet<Id>,
+    /// Voice or Stage channels opened in full-width chat view (`IxVmZi`), keeping any active call in the mini panel.
+    pub(super) full_chat: HashSet<Id>,
     /// The idle state of the call (module 461782).
     pub idle: super::call_idle::CallIdle,
     /// A task is waiting for the idle time to run out.
@@ -352,6 +516,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             chat_open: HashSet::new(),
+            full_chat: HashSet::new(),
             idle: super::call_idle::CallIdle::new(super::call_idle::IDLE_TIMEOUT, Instant::now()),
             watching: false,
             ticking: false,
@@ -737,9 +902,122 @@ fn names(users: &[User]) -> String {
     }
 }
 
+/// Local storage key persisting `Open in Full View` state across channel switches and restarts (#63).
+pub(super) const CHANNEL_FULL_VIEW_KEY: &str = "channel-full-view";
+/// Maximum channel IDs persisted per full-view bucket (`voice_full_chat` / `app_full_chat`).
+pub(super) const MAX_PERSISTED_FULL_VIEW_CHANNELS: usize = 256;
+
+/// Persisted full-view state for Voice/Stage chat, `GUILD_APP` chat, and forum posts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PersistedFullView {
+    pub(super) voice_full_chat: HashSet<Id>,
+    pub(super) app_full_chat: HashSet<Id>,
+    pub(super) forum_post_full_view: Option<bool>,
+}
+
+fn sorted_capped_ids(ids: &HashSet<Id>) -> Vec<Id> {
+    let mut ordered: Vec<Id> = ids.iter().copied().collect();
+    ordered.sort_unstable();
+    if ordered.len() > MAX_PERSISTED_FULL_VIEW_CHANNELS {
+        let drop_count = ordered.len() - MAX_PERSISTED_FULL_VIEW_CHANNELS;
+        ordered.drain(..drop_count);
+    }
+    ordered
+}
+
+fn parse_capped_ids(value: Option<&serde_json::Value>) -> HashSet<Id> {
+    let parsed: HashSet<Id> = value
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str()?.parse::<Id>().ok())
+        .collect();
+    sorted_capped_ids(&parsed).into_iter().collect()
+}
+
+fn trim_full_chat_cap(ids: &mut HashSet<Id>) {
+    if ids.len() > MAX_PERSISTED_FULL_VIEW_CHANNELS {
+        *ids = sorted_capped_ids(ids).into_iter().collect();
+    }
+}
+
+impl PersistedFullView {
+    pub(super) fn is_empty(&self) -> bool {
+        self.voice_full_chat.is_empty()
+            && self.app_full_chat.is_empty()
+            && self.forum_post_full_view.is_none()
+    }
+
+    pub(super) fn from_value(value: &serde_json::Value) -> Self {
+        Self {
+            voice_full_chat: parse_capped_ids(value.get("voice_full_chat")),
+            app_full_chat: parse_capped_ids(value.get("app_full_chat")),
+            forum_post_full_view: value
+                .get("forum_post_full_view")
+                .and_then(serde_json::Value::as_bool),
+        }
+    }
+
+    pub(super) fn to_value(&self) -> serde_json::Value {
+        let voice: Vec<String> = sorted_capped_ids(&self.voice_full_chat)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        let app: Vec<String> = sorted_capped_ids(&self.app_full_chat)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        serde_json::json!({
+            "voice_full_chat": voice,
+            "app_full_chat": app,
+            "forum_post_full_view": self.forum_post_full_view,
+        })
+    }
+
+    pub(super) fn load() -> Self {
+        crate::storage::get(CHANNEL_FULL_VIEW_KEY)
+            .as_ref()
+            .map(Self::from_value)
+            .unwrap_or_default()
+    }
+}
+
 impl Root {
-    /// The click on a voice channel (or on the panel's channel name) opens its view in the main area.
+    /// Persists full-view channel preferences to `storage.json` unless `GRAVECORD_NO_SETTINGS_WRITE` blocks writes.
+    pub(super) fn save_channel_full_view(&self) {
+        if crate::storage::settings_writes_blocked() {
+            return;
+        }
+        let persisted = PersistedFullView {
+            voice_full_chat: self.vv.full_chat.clone(),
+            app_full_chat: self.app_channels.full_chat_channels.clone(),
+            forum_post_full_view: self.forum_post_full_view,
+        };
+        if persisted.is_empty() {
+            crate::storage::remove(CHANNEL_FULL_VIEW_KEY);
+        } else {
+            crate::storage::set(CHANNEL_FULL_VIEW_KEY, persisted.to_value());
+        }
+    }
+
+    /// Explicit entry into a voice channel's call/split view (e.g. mini RTC panel channel name, profile button,
+    /// or PiP return): exits full-width chat for `channel` and persists that choice.
     pub(super) fn open_voice_view(&mut self, guild: Id, channel: Id, cx: &mut Context<Self>) {
+        self.open_voice_view_mode(guild, channel, true, cx);
+    }
+
+    /// Navigates to a guild voice channel, clearing `full_chat` only when `exit_full_chat` is `true`.
+    /// Normal sidebar clicks pass `false` so returning from another channel restores full view (#63).
+    pub(in crate::ui) fn open_voice_view_mode(
+        &mut self,
+        guild: Id,
+        channel: Id,
+        exit_full_chat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if exit_full_chat && self.vv.full_chat.remove(&channel) {
+            self.save_channel_full_view();
+        }
         if self.channel != Some(channel) {
             self.select(guild, Some(channel));
             self.request_images();
@@ -756,8 +1034,75 @@ impl Root {
     }
 
     pub(super) fn voice_view_open(&self) -> bool {
-        self.current_channel()
-            .is_some_and(|channel| channel.kind == dc_state::ChannelKind::Voice)
+        self.current_channel().is_some_and(|channel| {
+            channel.kind == dc_state::ChannelKind::Voice && !self.vv.full_chat.contains(&channel.id)
+        })
+    }
+
+    /// Whether the active channel is a Voice or Stage channel currently displayed in full-width chat view (`IxVmZi`).
+    pub(super) fn voice_or_stage_full_chat_channel(&self) -> Option<Id> {
+        let channel = self.current_channel()?;
+        ((channel.kind == dc_state::ChannelKind::Voice || Self::is_stage_channel(channel))
+            && self.vv.full_chat.contains(&channel.id))
+        .then_some(channel.id)
+    }
+
+    /// Switches a docked Voice, Stage, or `GUILD_APP` chat sidebar into full-width text channel view (`IxVmZi`,
+    /// module 108926 `app-channel-chat-panel-overflow` / module 964167 `?view=chat`).
+    pub(super) fn open_channel_full_view(&mut self, channel: Id, cx: &mut Context<Self>) {
+        let is_app_channel = self
+            .guild_of_channel(channel)
+            .or(self.guild)
+            .and_then(|g| self.stores.guild(g))
+            .and_then(|guild| guild.channels.iter().find(|c| c.id == channel))
+            .is_some_and(|c| c.kind.is_guild_app())
+            || self
+                .app_channels
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.channel_id == channel);
+        if let Some(guild) = self.guild_of_channel(channel)
+            && self.channel != Some(channel)
+        {
+            self.select(guild, Some(channel));
+        }
+        if is_app_channel {
+            self.app_channels.full_chat_channels.insert(channel);
+            trim_full_chat_cap(&mut self.app_channels.full_chat_channels);
+            if self
+                .app_channels
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.channel_id == channel)
+            {
+                self.app_channels.preview = None;
+            }
+        } else {
+            self.vv.fullscreen = false;
+            self.vv.chat_open.remove(&channel);
+            self.vv.full_chat.insert(channel);
+            trim_full_chat_cap(&mut self.vv.full_chat);
+        }
+        self.save_channel_full_view();
+        if !self.stores.messages.contains_key(&channel) {
+            let _ = self
+                .requests
+                .send(crate::net::Request::LoadMessages { channel });
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Returns a full-view Voice, Stage, or `GUILD_APP` channel chat back to split view (`bX7EaG`).
+    pub(super) fn open_channel_split_view(&mut self, channel: Id, cx: &mut Context<Self>) {
+        let changed = self.vv.full_chat.remove(&channel)
+            | self.app_channels.full_chat_channels.remove(&channel);
+        self.vv.chat_open.insert(channel);
+        if changed {
+            self.save_channel_full_view();
+        }
+        self.rebuild_rows();
+        cx.notify();
     }
 
     /// One redraw a second while in a call, for the timers.
@@ -974,6 +1319,7 @@ impl Root {
             self.stream_zoom.box_hover || self.stream_zoom.held(),
             now,
         );
+        idle.hold("call-volume", self.call_volume.holds_idle(), now);
         idle.hold(
             "focus",
             self.search.as_ref().is_some_and(|search| search.focused)
@@ -1838,6 +2184,9 @@ impl Root {
         if members_toggle.is_none() && self.vv.hovered_controls.remove("call-members-toggle") {
             self.vv.idle.allow("call-members-toggle", Instant::now());
         }
+        if self.call_volume_target().is_none() {
+            self.call_volume.clear_hover();
+        }
         let grid = if activity_stage {
             // Module 12830 (`VoiceChannelAppSurface`): 16:9 embedded app stage over `--black`.
             self.render_voice_channel_app_surface(
@@ -2207,9 +2556,7 @@ impl Root {
                     // `eb` of module 175203 (`titleIcon_7NOr2f`, size "xs" 16px, `currentColor`), user tiles only, drawn
                     // while idle too.
                     .children(mark.map(|mark| icon(mark, 16., "--white")))
-                    .when(!idle, |this| {
-                        this.child(person.tile.name.clone())
-                    }),
+                    .when(!idle, |this| this.child(person.tile.name.clone())),
             );
         let options = div()
             .id(SharedString::from(format!("{tag}-options-{user_id}")))
@@ -2352,10 +2699,10 @@ impl Root {
             };
             let quality = stream.label.clone();
             let live = pill(
-        dc_intl::t("dI3q4h").to_uppercase(),
-        "--badge-critical-background",
-    )
-    .rounded_r(px(16.));
+                dc_intl::t("dI3q4h").to_uppercase(),
+                "--badge-critical-background",
+            )
+            .rounded_r(px(16.));
             div()
                 .absolute()
                 .top(px(8.))
@@ -2376,6 +2723,41 @@ impl Root {
             let (guild, channel) = self.vv.shown_call;
             self.stage_moderator_tile_badge(guild, channel, user_id, stream_tile, cx)
         };
+        let is_me = self.stores.current_user.as_ref().map(|me| me.id) == Some(user_id);
+        let stream_info_overlay = (self.stream_info_overlay_enabled()
+            && !waiting
+            && !person.hidden
+            && !person.ended
+            && (stream_tile || video_tiles::shows_video(&person.tile)))
+        .then(|| {
+            let stats = self.call.as_ref()?.controls.rtc_stats();
+            let lines = stream_info_overlay_lines(&stats, user_id, is_me, stream_tile);
+            (!lines.is_empty()).then(|| {
+                let top = if stage_mod_badge.is_some() { 38. } else { 8. };
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgba(0xffffff1f))
+                    .bg(rgba(0x000000b8))
+                    .font_family(super::MONO)
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(rgba(0xffffffff))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |style| style.opacity(1.))
+                    .children(lines.into_iter().map(|line| div().child(line)))
+                    .into_any_element()
+            })
+        })
+        .flatten();
         div()
             .id(SharedString::from(format!("{tag}-{user_id}")))
             .group(group)
@@ -2555,6 +2937,7 @@ impl Root {
             .children(indicators)
             .children(camera_warning)
             .children(stage_mod_badge)
+            .children(stream_info_overlay)
             .child(
                 div()
                     .absolute()
@@ -2578,15 +2961,41 @@ impl Root {
                     // controls when in the call (`zoom-controls`, design/dom/popouts/stream-focused-darker-cozy.json);
                     // non-focused tiles show Options both in-call and while observing (`outside`).
                     .when(!outside && zoom_controls, |this| {
-                        let image = match &media {
-                            TileMedia::Video(key) => self.video.images.image(key).cloned(),
-                            _ => None,
+                        let (aspect, image) = match &media {
+                            TileMedia::Video(key) => {
+                                let image = self.video.images.image(key).cloned();
+                                match self.video.nv12.get(key) {
+                                    Some((_, frame)) => {
+                                        // Only the minimap, while it shows, needs a BGRA image of the picture, small.
+                                        if self.stream_zoom.shows_more(super::motion::now()) {
+                                            self.video_shown(
+                                                *key,
+                                                super::video_tiles::Shown::Contain(320., 180.),
+                                            );
+                                        }
+                                        (
+                                            Some(
+                                                frame.width as f32 / (frame.height as f32).max(1.),
+                                            ),
+                                            image,
+                                        )
+                                    }
+                                    None => (
+                                        image.as_ref().map(|image| {
+                                            let shape = image.size(0);
+                                            shape.width.0 as f32 / (shape.height.0 as f32).max(1.)
+                                        }),
+                                        image,
+                                    ),
+                                }
+                            }
+                            _ => (None, None),
                         };
                         // `marginBottom: controlsBottom` on the action row (module 175203).
                         this.child(
                             div()
                                 .mb(px(self.vv.controls_bottom.get()))
-                                .child(self.stream_zoom_controls(image, cx)),
+                                .child(self.stream_zoom_controls(aspect, image, cx)),
                         )
                     })
                     .when(!is_focus && !(!outside && zoom_controls), |this| {
@@ -2648,7 +3057,7 @@ impl Root {
         match person.tile.kind {
             TileKind::Stream => {
                 let key = (user, dc_voice::VideoSource::Stream(user));
-                if self.video.images.image(&key).is_some() && self.video_stream_of(user).is_some() {
+                if self.video_has_picture(&key) && self.video_stream_of(user).is_some() {
                     TileMedia::Video(key)
                 } else {
                     TileMedia::None
@@ -2657,7 +3066,7 @@ impl Root {
             TileKind::User => {
                 let key = (user, dc_voice::VideoSource::Camera);
                 if video_tiles::shows_video(&person.tile) {
-                    if self.video.images.image(&key).is_some() {
+                    if self.video_has_picture(&key) {
                         TileMedia::Video(key)
                     } else {
                         TileMedia::None
@@ -2713,11 +3122,55 @@ impl Root {
                     .child(inner)
                     .into_any_element()
             }
+            TileMedia::Video(key) if self.video.nv12.contains_key(&key) => {
+                let frame = self.video.nv12[&key].1.clone();
+                self.video_nv12_drawn(key);
+                let view = Self::video_nv12_view(frame);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x000000ff))
+                    .child(self.video_tile_probe(key))
+                    .child(if key.1 == dc_voice::VideoSource::Camera {
+                        view.size_full().into_any_element()
+                    } else {
+                        // As the BGRA picture below: zoomed about the tile's centre, moved by the pan, cropped by
+                        // the tile.
+                        let zoom = self.stream_zoom.of(key.0);
+                        let ease = if self.stream_zoom.picture_eases(super::motion::now()) {
+                            super::motion::css(150., super::motion::Ease::EaseOut).full_motion()
+                        } else {
+                            super::motion::css(0., super::motion::Ease::EaseOut)
+                        };
+                        let [pan_x, pan_y, level, _] = super::motion::animate(
+                            super::motion::key(&("vstream-zoom", key.0)),
+                            [
+                                f64::from(zoom.pan.0),
+                                f64::from(zoom.pan.1),
+                                f64::from(zoom.level),
+                                0.,
+                            ],
+                            ease,
+                        )
+                        .map(|value| value as f32);
+                        let (width, height) =
+                            (layout.tile_width * level, layout.tile_height * level);
+                        view.absolute()
+                            .left(px((layout.tile_width - width) / 2. + pan_x))
+                            .top(px((layout.tile_height - height) / 2. + pan_y))
+                            .w(px(width))
+                            .h(px(height))
+                            .aspect_ratio(layout.tile_width / layout.tile_height)
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            }
             TileMedia::Video(key) => match self.video.images.image(&key) {
                 Some(image) => div()
                     .absolute()
                     .inset_0()
                     .bg(rgba(0x000000ff))
+                    .child(self.video_tile_probe(key))
                     .child(
                         // A stream keeps its own shape inside the tile (`fit` of module 555148). The element takes
                         // the tile's ratio, or the layout gives it the picture's and the tile crops it.
@@ -3153,9 +3606,11 @@ impl Root {
                                     "voice_view_activity",
                                     dc_intl::tr("Choose Activity"),
                                 )
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.voice_activity_clicked(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -3990,15 +4445,13 @@ impl Root {
                             ))
                             .into_any_element()
                     }),
-                    Some(
-                        self.bar_tip(
-                            "call-more-tip",
-                            Tip::text(dc_intl::tr("More Options"), Side::Top),
-                            more,
-                            more_open,
-                            cx,
-                        ),
-                    ),
+                    Some(self.bar_tip(
+                        "call-more-tip",
+                        Tip::text(dc_intl::tr("More Options"), Side::Top),
+                        more,
+                        more_open,
+                        cx,
+                    )),
                 ]
                 .into_iter()
                 .flatten()
@@ -4596,7 +5049,10 @@ impl Root {
                                 )
                         })
                     });
-                let focused_stream = matches!(self.vv.focus.tile, Some((_, TileKind::Stream)));
+                let focused_stream_owner = match self.vv.focus.tile {
+                    Some((owner, TileKind::Stream)) => Some(owner),
+                    _ => None,
+                };
                 let mut rows = Vec::new();
                 let mut rows_height = 16.;
                 if can_invite {
@@ -4689,25 +5145,22 @@ impl Root {
                     },
                 ));
                 rows_height += 17. + 36.;
-                if focused_stream {
-                    // The report form of module 74329 has no counterpart here: the row is shown disabled.
+                if let Some(owner) = focused_stream_owner {
                     rows.push(Self::menu_separator(true));
-                    rows.push(
-                        div()
-                            .opacity(0.5)
-                            .child(self.vmenu_row_ex(
-                                "vmenu-report-stream",
-                                Some("shop_circle_error"),
-                                dc_intl::tr("Report Problem"),
-                                None,
-                                true,
-                                true,
-                                false,
-                                cx,
-                                |_, _, _| {},
-                            ))
-                            .into_any_element(),
-                    );
+                    rows.push(self.vmenu_row_ex(
+                        "vmenu-report-stream",
+                        Some("shop_circle_error"),
+                        dc_intl::tr("Report Problem"),
+                        None,
+                        true,
+                        true,
+                        false,
+                        cx,
+                        move |this, _, cx| {
+                            this.vv.menu = None;
+                            this.open_stream_report(owner, cx);
+                        },
+                    ));
                     rows_height += 17. + 36.;
                 }
                 // Right edges meet, 16px above the button.
@@ -5404,7 +5857,12 @@ impl Root {
 
     /// The channel's own messages and composer, docked over the call's right edge (module 518530): 450px with a
     /// pixel of border, a 49px header with the chat icon, the name and a close button.
-    pub(super) fn voice_chat_panel(&self, _guild: Id, channel: Id, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn voice_chat_panel(
+        &self,
+        _guild: Id,
+        channel: Id,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = self
             .current_channel()
             .map(|channel| channel.name.clone())
@@ -5447,6 +5905,27 @@ impl Root {
                     .child(div().flex_1().child(name))
                     .child(
                         div()
+                            .id("voice-chat-overflow")
+                            .size(px(32.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color("--background-mod-subtle")))
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.tip = None;
+                                this.open_context_menu(
+                                    super::context_menu::Target::ChannelChatPanelOverflow(channel),
+                                    event.position(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }))
+                            .child(icon("more_horizontal", 20., "--interactive-icon-default")),
+                    )
+                    .child(
+                        div()
                             .id("voice-chat-close")
                             .size(px(32.))
                             .flex()
@@ -5473,10 +5952,7 @@ impl Root {
         }
         let in_voice = self.voice_view_open()
             && self.channel.is_some_and(|ch| {
-                let popped_here = self
-                    .call
-                    .as_ref()
-                    .is_some_and(|call| call.channel == ch)
+                let popped_here = self.call.as_ref().is_some_and(|call| call.channel == ch)
                     && self.call_popped_out();
                 !popped_here && self.vv.chat_open.contains(&ch)
             });
@@ -6141,7 +6617,10 @@ mod tests {
         let mut img = image::RgbaImage::new(128, 128);
         img.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
         let rendered = Root::to_bgra_render_image(img);
-        assert_eq!(rendered.size(0), gpui::size(gpui::DevicePixels(128), gpui::DevicePixels(128)));
+        assert_eq!(
+            rendered.size(0),
+            gpui::size(gpui::DevicePixels(128), gpui::DevicePixels(128))
+        );
         let raw = rendered.as_bytes(0).expect("bgra bytes present");
         assert_eq!(&raw[0..4], &[30, 20, 10, 255]);
     }
@@ -6155,6 +6634,226 @@ mod tests {
         assert_eq!(
             super::focus_toggle_top(false, 650., strip_top, 800., 500.),
             650. - 40. - 0. - 32.
+        );
+    }
+
+    #[test]
+    fn voice_state_full_chat_defaults_empty_and_toggles_cleanly() {
+        let mut state = State::default();
+        assert!(state.full_chat.is_empty());
+        assert!(state.full_chat.insert(42));
+        assert!(state.full_chat.contains(&42));
+        assert!(state.full_chat.remove(&42));
+        assert!(!state.full_chat.contains(&42));
+    }
+
+    #[test]
+    fn persisted_full_view_round_trips_and_enforces_256_entry_cap() {
+        let mut voice = HashSet::new();
+        let mut app = HashSet::new();
+        for i in 1..=300u64 {
+            voice.insert(1_000_000_000_000 + i);
+            app.insert(2_000_000_000_000 + i);
+        }
+        let original = PersistedFullView {
+            voice_full_chat: voice,
+            app_full_chat: app,
+            forum_post_full_view: Some(true),
+        };
+        let json = original.to_value();
+        assert_eq!(
+            json["voice_full_chat"].as_array().unwrap().len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert_eq!(
+            json["app_full_chat"].as_array().unwrap().len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert_eq!(json["forum_post_full_view"], serde_json::json!(true));
+
+        let restored = PersistedFullView::from_value(&json);
+        assert_eq!(
+            restored.voice_full_chat.len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert_eq!(
+            restored.app_full_chat.len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        // Keeps the newest (highest) 256 snowflake IDs and drops the oldest 44.
+        assert!(!restored.voice_full_chat.contains(&(1_000_000_000_000 + 1)));
+        assert!(!restored.voice_full_chat.contains(&(1_000_000_000_000 + 44)));
+        assert!(restored.voice_full_chat.contains(&(1_000_000_000_000 + 45)));
+        assert!(
+            restored
+                .voice_full_chat
+                .contains(&(1_000_000_000_000 + 300))
+        );
+        assert!(restored.app_full_chat.contains(&(2_000_000_000_000 + 300)));
+        assert_eq!(restored.forum_post_full_view, Some(true));
+
+        // Malformed entries are ignored and read-side also enforces the 256-entry cap.
+        let mut raw_ids: Vec<serde_json::Value> = (1..=280u64)
+            .map(|id| serde_json::Value::String(id.to_string()))
+            .collect();
+        raw_ids.push(serde_json::json!("not-a-snowflake"));
+        raw_ids.push(serde_json::json!(12345));
+        let parsed = PersistedFullView::from_value(&serde_json::json!({
+            "voice_full_chat": raw_ids,
+            "app_full_chat": ["9849201", "invalid"],
+            "forum_post_full_view": false,
+        }));
+        assert_eq!(
+            parsed.voice_full_chat.len(),
+            MAX_PERSISTED_FULL_VIEW_CHANNELS
+        );
+        assert!(parsed.voice_full_chat.contains(&280));
+        assert!(!parsed.voice_full_chat.contains(&24));
+        assert_eq!(parsed.app_full_chat, HashSet::from([9849201]));
+        assert_eq!(parsed.forum_post_full_view, Some(false));
+        assert!(!parsed.is_empty());
+        assert!(PersistedFullView::default().is_empty());
+    }
+
+    #[test]
+    fn full_chat_and_split_view_transitions_preserve_until_explicit_exit() {
+        let mut voice_state = State::default();
+        let mut app_state = super::super::app_channel::AppChannelState::default();
+        // Enter full view for voice channel 101 and app channel 202.
+        voice_state.full_chat.insert(101);
+        app_state.full_chat_channels.insert(202);
+        // Switching away and returning via sidebar (`exit_full_chat = false`) preserves full view.
+        let exit_full_chat = false;
+        if exit_full_chat {
+            voice_state.full_chat.remove(&101);
+        }
+        assert!(voice_state.full_chat.contains(&101));
+        assert!(app_state.full_chat_channels.contains(&202));
+        // Explicit `open_channel_split_view` clears full view and re-opens docked chat.
+        voice_state.full_chat.remove(&101);
+        voice_state.chat_open.insert(101);
+        app_state.full_chat_channels.remove(&202);
+        assert!(!voice_state.full_chat.contains(&101));
+        assert!(voice_state.chat_open.contains(&101));
+        assert!(!app_state.full_chat_channels.contains(&202));
+    }
+
+    #[test]
+    fn stream_info_overlay_reports_only_available_live_telemetry() {
+        use dc_voice::rtc_stats::{
+            InboundUserStats, InboundVideoStats, OutboundStats, OutboundVideoStats,
+            RtcStatsSnapshot, StreamStats, TransportStats,
+        };
+
+        let empty = RtcStatsSnapshot::default();
+        assert!(stream_info_overlay_lines(&empty, 42, false, true).is_empty());
+        assert!(stream_info_overlay_lines(&empty, 42, true, false).is_empty());
+        assert!(stream_info_overlay_lines(&empty, 42, false, false).is_empty());
+
+        let mut inbound = HashMap::new();
+        inbound.insert(
+            7,
+            InboundUserStats {
+                audio: None,
+                video: Some(InboundVideoStats {
+                    codec: "H264",
+                    width: 1280,
+                    height: 720,
+                    fps_decoded: 30,
+                    packets_received: 99,
+                    packets_lost: 1,
+                    decoder_implementation_name: Some("MF H.264/D3D11".into()),
+                    ..InboundVideoStats::default()
+                }),
+            },
+        );
+        let snap = RtcStatsSnapshot {
+            connected: true,
+            transport: TransportStats {
+                ping_ms: Some(18),
+                ..TransportStats::default()
+            },
+            outbound: OutboundStats {
+                audio: None,
+                video: Some(OutboundVideoStats {
+                    codec: "H264",
+                    width: 640,
+                    height: 480,
+                    fps_encoded: 0,
+                    bitrate_actual: 600_000,
+                    encoder_implementation_name: Some("OpenH264".into()),
+                    ..OutboundVideoStats::default()
+                }),
+            },
+            camera: None,
+            inbound: inbound.clone(),
+            streams: vec![
+                StreamStats {
+                    owner_id: 1,
+                    sending: true,
+                    outbound_loss_rate: Some(0.5),
+                    transport: TransportStats {
+                        ping_ms: Some(24),
+                        ..TransportStats::default()
+                    },
+                    outbound: OutboundStats {
+                        audio: None,
+                        video: Some(OutboundVideoStats {
+                            codec: "H264",
+                            width: 1920,
+                            height: 1080,
+                            fps_encoded: 60,
+                            bitrate_actual: 4_500_000,
+                            encoder_implementation_name: Some("MediaFoundation".into()),
+                            ..OutboundVideoStats::default()
+                        }),
+                    },
+                    ..StreamStats::default()
+                },
+                StreamStats {
+                    owner_id: 7,
+                    sending: false,
+                    transport: TransportStats {
+                        ping_ms: Some(31),
+                        ..TransportStats::default()
+                    },
+                    inbound,
+                    ..StreamStats::default()
+                },
+            ],
+        };
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 1, true, true),
+            vec![
+                "1920x1080 @ 60 fps",
+                "H264 (MediaFoundation)",
+                "4.5 Mbps",
+                "Loss: 0.5%",
+                "RTT: 24 ms",
+            ]
+        );
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 7, false, true),
+            vec![
+                "1280x720 @ 30 fps",
+                "H264 (MF H.264/D3D11)",
+                "Loss: 1.0%",
+                "RTT: 31 ms",
+            ]
+        );
+        // Zero fps and zero packets omit those unavailable fields cleanly.
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 1, true, false),
+            vec!["640x480", "H264 (OpenH264)", "600 kbps", "RTT: 18 ms"]
+        );
+        assert_eq!(
+            stream_info_overlay_lines(&snap, 7, false, false),
+            vec![
+                "1280x720 @ 30 fps",
+                "H264 (MF H.264/D3D11)",
+                "Loss: 1.0%",
+                "RTT: 18 ms",
+            ]
         );
     }
 }

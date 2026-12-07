@@ -480,7 +480,14 @@ impl Root {
                 .hover_popout_region(key.clone(), Region::Body, body, cx)
                 .into_any_element(),
             caret: self
-                .hover_popout_region(key.clone(), Region::Caret, caret(Side::Top), cx)
+                .hover_popout_region(
+                    key.clone(),
+                    Region::Caret,
+                    // Extend the hit area 3px downward to meet `anchor.top()` (body.bottom + 8 + 3 = SPACING 11)
+                    // without shifting the SVG caret or overlapping the icon below it.
+                    div().pb(px(3.)).child(caret(Side::Top)),
+                    cx,
+                )
                 .into_any_element(),
             scale: 1.,
             shake: (0., 0.),
@@ -612,13 +619,18 @@ pub(super) fn badge_image(guild: &Guild) -> Option<Arc<Image>> {
     badge_image_sized(guild, 18)
 }
 
-/// The guild badge at `side` pixels (module 714991 `tr.A` takes a size).
-pub(super) fn badge_image_sized(guild: &Guild, side: u32) -> Option<Arc<Image>> {
-    let svg = badge_svg(guild.badge(), guild.premium(), side)?;
+/// The guild badge at `side` pixels for explicit badge kind and boost state (module 554783 table `V`).
+pub(super) fn badge_image_for(badge: Badge, premium: bool, side: u32) -> Option<Arc<Image>> {
+    let svg = badge_svg(badge, premium, side)?;
     Some(Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         svg.into_bytes(),
     )))
+}
+
+/// The guild badge at `side` pixels (module 714991 `tr.A` takes a size).
+pub(super) fn badge_image_sized(guild: &Guild, side: u32) -> Option<Arc<Image>> {
+    badge_image_for(guild.badge(), guild.premium(), side)
 }
 
 impl Root {
@@ -1276,7 +1288,7 @@ impl Root {
                         inverted: None,
                         flipped: false,
                     })
-                    .with_priority(200)
+                    .with_priority(230)
                     .into_any_element(),
                 )
             })
@@ -1373,15 +1385,13 @@ mod layout_tests {
                     div()
                         .relative()
                         .child(
-                            frame_unbounded()
-                                .p(px(7.))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(px(252.))
-                                        .h(px(120.))
-                                        .child(probe(self.card_inner.clone())),
-                                ),
+                            frame_unbounded().p(px(7.)).child(
+                                div()
+                                    .relative()
+                                    .w(px(252.))
+                                    .h(px(120.))
+                                    .child(probe(self.card_inner.clone())),
+                            ),
                         )
                         .child(probe(self.card_outer.clone())),
                 )

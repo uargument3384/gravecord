@@ -143,6 +143,8 @@ pub(super) struct State {
     pub notice: Option<String>,
     pub checkout: Option<modal::Checkout>,
     pub(crate) fiat_checkout: Option<checkout::FiatCheckout>,
+    /// Animated `STANDARD_BOX` Wumpus Lottie player shared across `Send a gift` modals.
+    pub(in crate::ui) gift_box: std::rc::Rc<std::cell::RefCell<super::gift_box_player::Player>>,
     /// The sort of the "Find your style" feed, its select being open, and how many times Shuffle was pressed.
     /// The feed's chosen sort; `None` is the block's default ("For You" when it has recommendations).
     pub feed_sort: Option<Sort>,
@@ -238,6 +240,8 @@ pub(super) struct State {
     /// How many times the page was built since it opened, and the time spent building it.
     pub page_builds: u32,
     pub page_build_us: u64,
+    /// Animated `shop_animated_media` tile keys whose bounds intersected `content_mask` on their last paint.
+    pub anim_visible: std::rc::Rc<std::cell::RefCell<HashSet<String>>>,
     /// The loading times of this opening (milliseconds after it): each answer, the first content frame and the first
     /// complete frame, as the harness reports them.
     pub timings: Vec<(String, u64)>,
@@ -246,6 +250,49 @@ pub(super) struct State {
 impl State {
     pub(super) fn pointer_has_menu(&self, menu: Menu) -> bool {
         self.pointer_in_trigger == Some(menu) || self.pointer_in_menu == Some(menu)
+    }
+
+    /// Drops parsed Shop catalog structures while closed so idle memory is returned. Callers must also clear the
+    /// matching `shop:*` keys from `Root::fetched` and `Root::requested` so reopening re-fetches cleanly.
+    pub(super) fn release_idle_catalog(&mut self, keep_skus: &HashSet<String>) {
+        if !self.home.blocks.is_empty() || !self.home.categories.is_empty() {
+            self.home = std::rc::Rc::default();
+        }
+        if !self.orbs.blocks.is_empty() || !self.orbs.categories.is_empty() {
+            self.orbs = std::rc::Rc::default();
+        }
+        self.collections = Vec::new();
+        self.collections_total = 0;
+        self.catalog_pages = 0;
+        self.collection = None;
+        self.results = None;
+        self.results_key = String::new();
+        self.feed = Vec::new();
+        self.storefronts = HashMap::new();
+        self.game_shops = Vec::new();
+        self.storefront_apps = Vec::new();
+        self.sku_batches = HashMap::new();
+        self.absent = HashSet::new();
+        self.img_asked = HashMap::new();
+        self.img_seen = HashMap::new();
+        self.shelf_glide = HashMap::new();
+        self.anim_visible.borrow_mut().clear();
+        if keep_skus.is_empty() {
+            self.products = HashMap::new();
+        } else {
+            self.products.retain(|sku, product| {
+                keep_skus.contains(sku)
+                    || product
+                        .variants
+                        .iter()
+                        .any(|variant| keep_skus.contains(&variant.sku_id))
+            });
+            if self.products.is_empty() {
+                self.products = HashMap::new();
+            } else {
+                self.products.shrink_to_fit();
+            }
+        }
     }
 
     pub(super) fn close_menu(&mut self) {
@@ -394,10 +441,12 @@ impl Root {
         self.discover.open = false;
         self.quests.open = false;
         self.clear_navigation_overlays();
+        self.trim_offscreen_on_route_change(cx);
         self.shop_enter(cx);
     }
 
     pub(super) fn shop_enter(&mut self, cx: &mut Context<Self>) {
+        self.shop.anim_visible.borrow_mut().clear();
         self.shop_entry_marketing_dismiss();
         self.shop_search_editor(cx);
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
@@ -439,6 +488,15 @@ impl Root {
         if let Some(user) = self.stores.current_user.as_ref().map(|user| user.id) {
             self.shop_request("shop:profile", data::own_profile_route(user));
         }
+        if self.shop.tab == Tab::Browse {
+            self.shop_browse_enter();
+        }
+        if let Some(app) = self.shop.game_shop.as_ref().map(|view| view.app.clone()) {
+            self.shop_request(
+                &game_shop::storefront_key(&app),
+                game_shop::storefront_route(&app),
+            );
+        }
         cx.notify();
     }
 
@@ -461,15 +519,17 @@ impl Root {
 
     pub(super) fn shop_set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.shop.tab = tab;
+        self.shop.anim_visible.borrow_mut().clear();
         self.shop.game_shop = None;
         self.shop.wishlist_open = false;
         self.shop.close_menu();
         self.shop.modal = None;
         self.shop.scroll.set_offset(point(px(0.), px(0.)));
-        if tab == Tab::Browse {
-            self.shop_browse_enter();
-        } else if tab == Tab::GameServers {
-            self.shop_game_servers_enter();
+        match tab {
+            Tab::Featured => self.shop_request("shop:home", data::shop_home_route("home")),
+            Tab::Orbs => self.shop_request("shop:orbs", data::shop_home_route("orbs")),
+            Tab::Browse => self.shop_browse_enter(),
+            Tab::GameServers => self.shop_game_servers_enter(),
         }
         cx.notify();
     }
@@ -964,7 +1024,16 @@ impl Root {
         recipient_id: Option<dc_state::Id>,
         cx: &mut Context<Self>,
     ) {
-        self.shop_buy_for(sku, true, recipient_id, cx);
+        self.shop_buy_for(sku, true, recipient_id, false, cx);
+    }
+
+    pub(super) fn shop_open_wishlist_gift(
+        &mut self,
+        sku: &str,
+        recipient_id: dc_state::Id,
+        cx: &mut Context<Self>,
+    ) {
+        self.shop_buy_for(sku, true, Some(recipient_id), true, cx);
     }
 
     /// Asks for a read again after an error.
@@ -1117,9 +1186,9 @@ impl Root {
             let mut style = editor_style();
             style.size = 14.;
             style.line_height = 18.;
-            style.text = super::hsla("--input-text-default");
-            style.caret = super::hsla("--input-text-default");
-            style.placeholder = super::hsla("--input-placeholder-text-default");
+            style.text = "--input-text-default".into();
+            style.caret = "--input-text-default".into();
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder(dc_intl::tr("Search the Shop").into());
             editor.set_reports_all_edits(true);
@@ -2672,13 +2741,22 @@ impl Root {
         url: Option<&str>,
         box_aspect: f32,
     ) -> Option<AnyElement> {
-        let image = self.shop_img_box(url?, 865., 865. / box_aspect)?;
-        let aspect = image::ImageReader::new(std::io::Cursor::new(image.bytes()))
-            .with_guessed_format()
-            .ok()
-            .and_then(|reader| reader.into_dimensions().ok())
-            .filter(|(_, height)| *height > 0)
-            .map(|(width, height)| width as f32 / height as f32);
+        let url = url?;
+        let image = self.shop_img_box(url, 865., 865. / box_aspect)?;
+        let aspect = if let Some(&cached) = self.shop.img_aspect.get(url) {
+            Some(cached)
+        } else {
+            let measured = image::ImageReader::new(std::io::Cursor::new(image.bytes()))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+                .filter(|(width, height)| *width > 0 && *height > 0)
+                .map(|(width, height)| width as f32 / height as f32);
+            if let Some(ratio) = measured {
+                self.shop.img_aspect.insert(url.to_owned(), ratio);
+            }
+            measured
+        };
         match aspect {
             Some(aspect) if aspect > box_aspect => Some(
                 div()

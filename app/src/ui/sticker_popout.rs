@@ -235,6 +235,8 @@ pub(super) fn shell() -> gpui::Div {
         .rounded(px(8.))
         .overflow_hidden()
         .bg(background)
+        // `backdrop-filter: blur(8px)` of `popoutContainer_j9Vvzj`: what shows through the 90% background is blurred.
+        .backdrop_blur(px(8.))
         .occlude()
         .shadow(vec![
             BoxShadow {

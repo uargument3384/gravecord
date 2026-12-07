@@ -47,6 +47,7 @@ mod soundboard;
 pub(super) mod streamer;
 mod streamer_cover;
 mod tester;
+pub(in crate::ui) use render::plain_switch_with;
 pub(crate) use render::radio_dot;
 mod high_contrast_tokens;
 mod swatches;
@@ -58,7 +59,10 @@ pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
 pub(super) use keybinds::Source as KeybindSource;
-pub(super) use voice::{Profile, VoiceState, set_soundboard_volume, soundboard_volume};
+pub(super) use voice::{
+    Profile, RawModifierTrack, VoiceState, set_soundboard_volume, set_soundmoji_volume,
+    soundboard_volume, soundmoji_volume,
+};
 
 use super::motion::Transitions as _;
 use super::{Root, SANS, avatar_source, color, kerning, motion, scrollbar};
@@ -378,6 +382,8 @@ pub(super) struct Open {
     linked: bool,
     /// The Accessibility preview's own scroller.
     preview_scroll: ScrollHandle,
+    /// Shared scroll handle for the currently open settings select dropdown (`listBox_b5PEJH`).
+    pub(super) select_scroll: ScrollHandle,
     /// When the preview's messages were made, and with which `renderReactions`: `createMessage` stamps them when the
     /// decoration mounts and again when that setting changes (`useMemo` on it).
     preview_made: Cell<Option<(i64, bool)>>,
@@ -407,6 +413,7 @@ impl Open {
             spy: Rc::default(),
             linked: true,
             preview_scroll: ScrollHandle::new(),
+            select_scroll: ScrollHandle::new(),
             preview_made: Cell::new(None),
         }
     }
@@ -426,6 +433,7 @@ impl Open {
             spy: Rc::default(),
             linked: false,
             preview_scroll: ScrollHandle::new(),
+            select_scroll: ScrollHandle::new(),
             preview_made: Cell::new(None),
         }
     }
@@ -2312,56 +2320,49 @@ impl Root {
             .and_then(|body| body["user_sessions"].as_array())
             .map(|list| devices(list.len()));
         let mut security_rows = vec![
-                Row::new(dc_intl::tr("Password")).trailing(opens(
-                    "password",
-                    "settings-edit-password",
-                    dc_intl::tr("Edit"),
-                    ButtonKind::Secondary,
-                    cx,
-                )),
-                Row::new(dc_intl::tr("Multi-Factor Authentication"))
-                    .link(Some(
-                        if account.mfa_enabled {
-                            dc_intl::tr("Enabled")
-                        } else {
-                            dc_intl::tr("Set up")
-                        }
-                        .to_owned(),
-                    ))
-                    .press(
-                        "account-mfa",
-                        cx.listener(|this, _, _, cx| {
-                            this.account_panel_open(account_panels::Panel::Mfa, cx);
-                            let _ = this.requests.send(mfa::credentials());
-                            cx.notify();
-                        }),
-                    ),
-                Row::new(dc_intl::tr("Logged-in Devices"))
-                    .link(sessions)
-                    .press(
-                        "account-sessions",
-                        cx.listener(|this, _, _, cx| {
-                            this.account_panel_open(account_panels::Panel::Sessions, cx);
-                        }),
-                    ),
+            Row::new(dc_intl::tr("Password")).trailing(opens(
+                "password",
+                "settings-edit-password",
+                dc_intl::tr("Edit"),
+                ButtonKind::Secondary,
+                cx,
+            )),
+            Row::new(dc_intl::tr("Multi-Factor Authentication"))
+                .link(Some(
+                    if account.mfa_enabled {
+                        dc_intl::tr("Enabled")
+                    } else {
+                        dc_intl::tr("Set up")
+                    }
+                    .to_owned(),
+                ))
+                .press(
+                    "account-mfa",
+                    cx.listener(|this, _, _, cx| {
+                        this.account_panel_open(account_panels::Panel::Mfa, cx);
+                        let _ = this.requests.send(mfa::credentials());
+                        cx.notify();
+                    }),
+                ),
+            Row::new(dc_intl::tr("Logged-in Devices"))
+                .link(sessions)
+                .press(
+                    "account-sessions",
+                    cx.listener(|this, _, _, cx| {
+                        this.account_panel_open(account_panels::Panel::Sessions, cx);
+                    }),
+                ),
         ];
         if super::plugin_hooks::login_with_qr::on() {
-            security_rows.push(
-                Row::new(dc_intl::t("RC0kJz"))
-                    .link(None)
-                    .press(
-                        "account-scan-qr",
-                        cx.listener(|this, _, _, cx| {
-                            this.open_login_with_qr_modal(cx);
-                        }),
-                    ),
-            );
+            security_rows.push(Row::new(dc_intl::t("RC0kJz")).link(None).press(
+                "account-scan-qr",
+                cx.listener(|this, _, _, cx| {
+                    this.open_login_with_qr_modal(cx);
+                }),
+            ));
         }
-        let security = category_marked(
-            dc_intl::tr("Password & Security"),
-            marker(1),
-            security_rows,
-        );
+        let security =
+            category_marked(dc_intl::tr("Password & Security"), marker(1), security_rows);
         let standing = self.standing();
         let (tile_icon, tile_tint, tile_background) = account_nested::tile_look(standing);
         let root = cx.weak_entity();
@@ -2387,7 +2388,10 @@ impl Root {
         };
         let age_description: &[(&str, bool)] = match age_group {
             dc_state::AccountAgeGroup::Adult => &[
-                ("You\u{2019}re in the adult age group (18+) and have access to ", false),
+                (
+                    "You\u{2019}re in the adult age group (18+) and have access to ",
+                    false,
+                ),
                 ("age-restricted content, spaces, and settings", true),
                 (".", false),
             ],
@@ -2405,7 +2409,10 @@ impl Root {
                 (".", false),
             ],
             dc_state::AccountAgeGroup::Unverified => &[
-                ("Your age group hasn\u{2019}t been confirmed yet, so ", false),
+                (
+                    "Your age group hasn\u{2019}t been confirmed yet, so ",
+                    false,
+                ),
                 ("some content and settings", true),
                 (
                     " meant for adults aren\u{2019}t available until you ",
@@ -3007,6 +3014,38 @@ impl Root {
         // At 1080 CSS pixels and under the modal fills the window (`modal__F9ieB`): no margin, border, radius or
         // shadow, the 32px top bar kept clear above it and a 1px `--border-muted` line under that.
         let full = f32::from(window.viewport_size().width) <= FULL_WINDOW_MODAL;
+        // Resting, the dialog is opaque (its background is solid and its opacity 1): what it covers of the app is hidden,
+        // less its 1px border, whose colour may be translucent, and its rounded corners.
+        if pose.scrim >= 1.
+            && pose.opacity >= 1.
+            && pose.scale >= 1.
+            && !motion::is_leaving("settings")
+            && motion::settled(&motion::pose_keys("settings"))
+        {
+            let (width, height) = (
+                f32::from(window.viewport_size().width),
+                f32::from(window.viewport_size().height),
+            );
+            self.video_cover(if full {
+                super::video_tiles::Cover {
+                    rect: (0., 0., width, height),
+                    radius: 0.,
+                }
+            } else {
+                let pad = modal_padding(width);
+                let modal_width = (width - 2. * pad).min(1400.);
+                let left = (width - modal_width) / 2.;
+                super::video_tiles::Cover {
+                    rect: (
+                        left + 1.,
+                        pad + 1.,
+                        left + modal_width - 1.,
+                        height - pad - 1.,
+                    ),
+                    radius: 12.,
+                }
+            });
+        }
         let modal = div()
             .parity_with_border("settings-modal", if full { 0. } else { 1. })
             .id("settings-modal")

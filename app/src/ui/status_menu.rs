@@ -157,6 +157,11 @@ impl Default for StatusPopout {
     }
 }
 
+/// `DismissibleContent.DISPLAY_NAME_STYLES_FLYWHEEL_EDIT_PROFILE_NEW_BADGE`: the NEW on Edit Profile.
+const EDIT_PROFILE_NEW_BADGE: u16 = 773;
+/// The account popout's Orbs row (module 362862).
+const ORBCHIEVEMENTS: &str = "2026-07-orbchievements";
+
 pub(super) fn format_orbs_label(wallet: Option<u64>, currency: u64, shop: Option<i64>) -> String {
     let balance = wallet
         .filter(|&w| w > 0)
@@ -906,12 +911,15 @@ impl Root {
                 "status-edit-profile",
                 pencil,
                 dc_intl::t!("s5vZlQ"),
-                Some(new_badge),
+                // `en` of module 680030: NEW until `DISPLAY_NAME_STYLES_FLYWHEEL_EDIT_PROFILE_NEW_BADGE` is dismissed,
+                // which opening the editor does (`TAKE_ACTION`).
+                (!self.stores.content_dismissed(EDIT_PROFILE_NEW_BADGE)).then_some(new_badge),
                 false,
                 &palette,
                 cx,
                 |this, _, cx| {
                     this.status_popout = None;
+                    this.dismiss_profile_content(EDIT_PROFILE_NEW_BADGE);
                     this.open_profile_editor(cx);
                 },
                 Submenu::None,
@@ -960,7 +968,9 @@ impl Root {
                 Submenu::PluginStatusPresets,
             ));
         }
-        if !super::plugin_hooks::declutter::hides_account_badges() {
+        // Module 680030: Badges needs `2026-08-badge-management` (module 643056) and the Orbs row
+        // `2026-07-orbchievements` (module 362862).
+        if self.badge_management() && !super::plugin_hooks::declutter::hides_account_badges() {
             let badge_target = user.id;
             let badge_username = display_name.clone();
             first_rows.extend([
@@ -987,7 +997,9 @@ impl Root {
                 ),
             ]);
         }
-        if !super::plugin_hooks::declutter::hides_account_orbs() {
+        if self.stores.experiments.variant(ORBCHIEVEMENTS) == Some(1)
+            && !super::plugin_hooks::declutter::hides_account_orbs()
+        {
             let orbs_label = format_orbs_label(
                 self.orb_wallet.balance,
                 self.quests.currency.shown(),
