@@ -169,7 +169,7 @@ fn banner_url(profile: &Profile) -> Option<String> {
 }
 
 /// A hex colour (`#rrggbb`) as the banner's base colour.
-fn parse_hex(text: &str) -> Option<[u8; 3]> {
+pub(in crate::ui) fn parse_hex(text: &str) -> Option<[u8; 3]> {
     let text = text.strip_prefix('#').unwrap_or(text);
     if text.len() != 6 {
         return None;
@@ -584,8 +584,14 @@ impl Root {
             .flex_none()
             .w_full()
             .h(px(120.))
+            .rounded_t(px(15.))
             .overflow_hidden()
-            .children(picture.map(|image| img(image).size_full().object_fit(ObjectFit::Cover)))
+            .children(picture.map(|image| {
+                img(image)
+                    .size_full()
+                    .rounded_t(px(15.))
+                    .object_fit(ObjectFit::Cover)
+            }))
             .into_any_element()
     }
 
@@ -611,16 +617,17 @@ impl Root {
                             .size(px(64.))
                             .rounded(px(19.))
                             .overflow_hidden()
-                            .bg(color("--background-mod-subtle"))
+                            .bg(color("--background-base-lowest"))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(match picture {
                                 Some(image) => img(image)
                                     .size_full()
+                                    .rounded(px(19.))
                                     .object_fit(ObjectFit::Cover)
                                     .into_any_element(),
-                                None => text(18., 22., 500., "--text-default")
+                                None => text(16., 20., 600., "--text-strong")
                                     .child(initials)
                                     .into_any_element(),
                             }),
@@ -645,42 +652,18 @@ impl Root {
         )
     }
 
-    /// Module 877126: the 18px flower for a verified or partnered server, the discoverable community mark otherwise.
+    /// Module 877126 / 554783 table `V`: the 18px guild badge matching the server's feature precedence.
     pub(in crate::ui) fn profile_badge(profile: &Profile) -> Option<AnyElement> {
-        let partner = profile.has("PARTNERED");
-        let verified = profile.has("VERIFIED");
-        if !(partner || verified || profile.has("DISCOVERABLE") || profile.has("COMMUNITY")) {
-            return None;
-        }
-        let tint = if partner && !verified {
-            "--brand-500"
-        } else {
-            "--green-360"
-        };
-        let inner = if partner && !verified {
-            "discover_flower_partner"
-        } else {
-            "discover_flower_check"
-        };
+        let badge = dc_state::Badge::from_features(&profile.features);
+        let premium = profile.boosts > 0 || profile.tier > 0;
+        let image = crate::ui::tooltip::badge_image_for(badge, premium, 18)?;
         Some(
             div()
                 .flex_none()
                 .w(px(20.))
                 .h(px(18.))
                 .pl(px(1.))
-                .child(
-                    div()
-                        .relative()
-                        .size(px(18.))
-                        .child(icon("discover_flower", 18., tint))
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(2.5))
-                                .left(px(2.5))
-                                .child(icon(inner, 13., "--white")),
-                        ),
-                )
+                .child(img(image).size(px(18.)).flex_none())
                 .into_any_element(),
         )
     }
