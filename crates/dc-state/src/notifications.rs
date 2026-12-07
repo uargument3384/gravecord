@@ -49,6 +49,8 @@ pub struct DecisionContext {
     /// `getCurrentEmbeddedActivity`: the running activity's application id and the channel it was launched in. A
     /// message from that application in that channel does not notify.
     pub embedded_activity: Option<(Id, Id)>,
+    /// `ignoreStatus` of `lx` (411238 `$`): Do Not Disturb does not silence the message.
+    pub ignore_status: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,6 +212,24 @@ pub fn message_decision(
     )
 }
 
+/// `lx(message, channel, true, true)` (411238 `$`), as the overlay's activity toasts ask it: whatever the status, and
+/// a message in the open channel counts too.
+pub fn activity_should_notify(stores: &Stores, message: &Value, now: DateTime<Utc>) -> bool {
+    message_decision_with(
+        stores,
+        message,
+        None,
+        false,
+        DeviceSettings::default(),
+        now,
+        DecisionContext {
+            ignore_status: true,
+            ..DecisionContext::default()
+        },
+    )
+    .desktop
+}
+
 pub fn message_decision_with(
     stores: &Stores,
     message: &Value,
@@ -229,7 +249,7 @@ pub fn message_decision_with(
     ) else {
         return silent;
     };
-    if stores.status == "dnd"
+    if (stores.status == "dnd" && !context.ignore_status)
         || device.quiet_mode
         || device.restricted_hours
         || device.required_action

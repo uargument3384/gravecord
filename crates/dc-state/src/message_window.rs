@@ -405,6 +405,54 @@ impl<T: Windowed> ChannelWindow<T> {
         self.has_more_before = true;
     }
 
+    /// Discards cached `before`/`after` scroll history and drops oldest non-protected entries from
+    /// `array` down to `keep` non-protected items, intended solely for closed/unshown channels.
+    /// Every entry where `is_protected(item)` returns `true` (e.g. unsent, failed, ephemeral, or
+    /// message-logger entries) stays intact. Marks `has_more_before` / `has_more_after` when
+    /// history on that side was discarded so reopening fetches seamlessly from the API.
+    pub fn discard_history_to(
+        &mut self,
+        array: &mut Vec<T>,
+        keep: usize,
+        is_protected: impl Fn(&T) -> bool,
+    ) -> usize {
+        let mut dropped = 0;
+        if !self.before.is_empty() {
+            dropped += self.before.len();
+            self.before = Cache::default();
+            self.has_more_before = true;
+        } else if self.before.messages.capacity() > 0 {
+            self.before = Cache::default();
+        }
+        if !self.after.is_empty() {
+            dropped += self.after.len();
+            self.after = Cache::default();
+            self.has_more_after = true;
+        } else if self.after.messages.capacity() > 0 {
+            self.after = Cache::default();
+        }
+        let unprotected = array.iter().filter(|item| !is_protected(item)).count();
+        if unprotected > keep {
+            let mut to_drop = unprotected - keep;
+            let before_len = array.len();
+            array.retain(|item| {
+                if to_drop > 0 && !is_protected(item) {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            let removed = before_len - array.len();
+            dropped += removed;
+            if removed > 0 {
+                self.has_more_before = true;
+            }
+        }
+        crate::shrink_vec_if_sparse(array);
+        dropped
+    }
+
     /// `ChannelMessages.truncateBottom(keep)`: the newest go to the after cache and the window detaches.
     pub fn truncate_bottom(&mut self, array: &mut Vec<T>, keep: usize) {
         if array.len() <= keep {
@@ -496,15 +544,23 @@ impl<T: Windowed> ChannelWindow<T> {
 
     /// `jumpToPresent(limit)` from the caches, when `has_present`.
     pub fn jump_to_present(&mut self, array: &mut Vec<T>, limit: usize) {
-        let mut newer = self.after.extract_all();
+        let had_more_before = self.has_more_before;
+        let before_at_edge = !had_more_before;
+        let newer = self.after.extract_all();
+        self.after.was_at_edge = false;
         self.has_more_after = false;
-        let split = newer.len().saturating_sub(limit);
-        let keep = newer.split_off(split);
-        let window = std::mem::take(array);
-        self.before.cache(true, window, false);
-        self.before.cache(true, newer, false);
+        // Combine the live window with `after` (contiguous tail) before slicing the newest `limit` messages so
+        // jumping to present when `after` is empty (already at present) or smaller than `limit` never wipes the
+        // window or leaves it under-filled with leading skeletons.
+        let mut combined = std::mem::take(array);
+        combined.extend(newer);
+        let split = combined.len().saturating_sub(limit);
+        let keep = combined.split_off(split);
+        if !combined.is_empty() {
+            self.before.cache(true, combined, before_at_edge);
+        }
         self.merge(array, keep, false, false);
-        self.has_more_before = !self.before.is_empty();
+        self.has_more_before = had_more_before || !self.before.is_empty();
         self.jumped = true;
         self.jump_target_id = None;
         self.jump_target_offset = 0;
@@ -1082,6 +1138,45 @@ mod tests {
     }
 
     #[test]
+    fn jump_to_present_with_empty_or_short_after_cache_keeps_full_window_and_edge() {
+        // Already at present (`after` empty, e.g. scrolled up slightly within loaded history): never empties `array`.
+        let mut window = ready();
+        window.has_more_before = false;
+        let mut array = range(1, 50);
+        assert!(window.has_present());
+        window.jump_to_present(&mut array, 30);
+        assert_eq!(ids(&array), (21..=50).collect::<Vec<_>>());
+        assert!(window.has_more_before);
+        assert!(window.before_cache().was_at_edge());
+        assert_eq!(
+            ids(window.before_cache().messages()),
+            (1..=20).collect::<Vec<_>>()
+        );
+
+        // Short complete channel: does not invent `has_more_before` skeletons.
+        let mut short_win = ready();
+        short_win.has_more_before = false;
+        let mut short_arr = range(1, 12);
+        short_win.jump_to_present(&mut short_arr, 50);
+        assert_eq!(ids(&short_arr), (1..=12).collect::<Vec<_>>());
+        assert!(!short_win.has_more_before);
+        assert!(short_win.before_cache().is_empty());
+
+        // Short `after` cache (< limit): backfills from the live window to keep a full `limit` page.
+        let mut partial_win = ready();
+        partial_win.has_more_before = true;
+        let mut partial_arr = range(1, 60);
+        partial_win.after.cache(false, range(61, 70), true);
+        partial_win.has_more_after = true;
+        assert!(partial_win.has_present());
+        partial_win.jump_to_present(&mut partial_arr, 30);
+        assert_eq!(ids(&partial_arr), (41..=70).collect::<Vec<_>>());
+        assert!(!partial_win.has_more_after);
+        assert!(partial_win.has_more_before);
+        assert!(!partial_win.after_cache().was_at_edge());
+    }
+
+    #[test]
     fn jump_plan_uses_the_window_when_it_covers_the_message() {
         let mut window = ready();
         window.has_more_after = true;
@@ -1140,5 +1235,50 @@ mod tests {
         assert!(!window.jumped);
         assert!(!window.jumped_to_present);
         assert_eq!(window.jump_target_id, None);
+    }
+
+    #[test]
+    fn discard_history_to_clears_caches_sets_edges_and_keeps_protected_items() {
+        let mut window = ready();
+        window.has_more_before = false;
+        window.has_more_after = false;
+        let mut array = range(1, 200);
+        // Active scroll puts 100 items into `before` and 40 into `after`.
+        window.truncate_top(&mut array, 100);
+        window.truncate_bottom(&mut array, 60);
+        assert_eq!(window.before_cache().len(), 100);
+        assert_eq!(window.after_cache().len(), 40);
+        window.has_more_before = false;
+        window.has_more_after = false;
+
+        // Protect one old item inside `array` (id 102) and trim non-protected down to 10.
+        let dropped = window.discard_history_to(&mut array, 10, |m| m.0 == 102);
+        assert_eq!(dropped, 100 + 40 + (59 - 10));
+        assert!(window.before_cache().is_empty());
+        assert!(window.after_cache().is_empty());
+        assert!(window.has_more_before);
+        assert!(window.has_more_after);
+        let mut expected = vec![102];
+        expected.extend(151..=160);
+        assert_eq!(ids(&array), expected);
+
+        // No-op when caches are already empty and unprotected count <= keep.
+        window.has_more_before = false;
+        window.has_more_after = false;
+        assert_eq!(window.discard_history_to(&mut array, 10, |m| m.0 == 102), 0);
+        assert!(!window.has_more_before);
+        assert!(!window.has_more_after);
+    }
+
+    #[test]
+    fn discard_history_to_shrinks_sparse_backing_buffer() {
+        let mut window = ready();
+        let mut array = range(1, 400);
+        assert!(array.capacity() >= 400);
+        let dropped = window.discard_history_to(&mut array, 50, |_| false);
+        assert_eq!(dropped, 350);
+        assert_eq!(array.len(), 50);
+        assert!(window.has_more_before);
+        assert!(array.capacity() <= 200);
     }
 }

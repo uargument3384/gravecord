@@ -131,6 +131,41 @@ impl GuildMembers {
                     .get(guild, member.user.id)
                     .and_then(|known| known.premium_since.clone());
             }
+            if value.get("nick").is_none() {
+                member.nick = self
+                    .get(guild, member.user.id)
+                    .and_then(|known| known.nick.clone());
+            }
+            if value.get("display_name_styles").is_none() {
+                member.display_name_styles = self
+                    .get(guild, member.user.id)
+                    .and_then(|known| known.display_name_styles.clone());
+            }
+            if value.get("flags").is_none()
+                && let Some(known) = self.get(guild, member.user.id)
+            {
+                member.flags = known.flags;
+            }
+            if value.get("communication_disabled_until").is_none() {
+                member.timeout_until = self
+                    .get(guild, member.user.id)
+                    .and_then(|known| known.timeout_until.clone());
+            }
+            let user_value = user.unwrap_or(&value["user"]);
+            if let Some(known) = self.get(guild, member.user.id) {
+                if user_value.get("display_name_styles").is_none() {
+                    member.user.display_name_styles = known.user.display_name_styles.clone();
+                }
+                if user_value.get("collectibles").is_none() {
+                    member.user.nameplate = known.user.nameplate.clone();
+                }
+                if user_value.get("avatar_decoration_data").is_none() {
+                    member.user.avatar_decoration = known.user.avatar_decoration.clone();
+                }
+                if user_value.get("primary_guild").is_none() && user_value.get("clan").is_none() {
+                    member.user.tag = known.user.tag.clone();
+                }
+            }
             self.upsert(guild, member);
         }
     }
@@ -165,6 +200,74 @@ impl GuildMembers {
         self.index.remove(&guild);
     }
 
+    /// Total cached member entries across all guilds.
+    pub fn total_len(&self) -> usize {
+        self.guilds.values().map(Vec::len).sum()
+    }
+
+    /// Every user id present in any cached guild member list.
+    pub(crate) fn user_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.guilds
+            .values()
+            .flat_map(|list| list.iter().map(|member| member.user.id))
+    }
+
+    /// Prunes oldest unprotected member entries down to `max_members`, evicting non-active guilds first,
+    /// rebuilding indices, dropping empty guilds, and shrinking sparse backing allocations.
+    pub fn prune_to(
+        &mut self,
+        max_members: usize,
+        active_guilds: &std::collections::HashSet<Id>,
+        is_protected: impl Fn(Id, Id) -> bool,
+    ) -> usize {
+        let total = self.total_len();
+        let mut removed = 0;
+        if total > max_members {
+            let excess = total - max_members;
+            let mut candidates: Vec<(bool, usize, Id, Id)> = Vec::new();
+            for (&guild, list) in &self.guilds {
+                let active = active_guilds.contains(&guild);
+                for (pos, member) in list.iter().enumerate() {
+                    if !is_protected(guild, member.user.id) {
+                        candidates.push((active, pos, guild, member.user.id));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            let mut drop_by_guild: HashMap<Id, std::collections::HashSet<Id>> = HashMap::new();
+            for (_, _, guild, user) in candidates.into_iter().take(excess) {
+                drop_by_guild.entry(guild).or_default().insert(user);
+            }
+            let mut empty_guilds = Vec::new();
+            for (guild, users) in drop_by_guild {
+                if let (Some(list), Some(index)) =
+                    (self.guilds.get_mut(&guild), self.index.get_mut(&guild))
+                {
+                    let before = list.len();
+                    list.retain(|member| !users.contains(&member.user.id));
+                    removed += before - list.len();
+                    if list.is_empty() {
+                        empty_guilds.push(guild);
+                    } else {
+                        index.clear();
+                        for (pos, member) in list.iter().enumerate() {
+                            index.insert(member.user.id, pos);
+                        }
+                        crate::shrink_vec_if_sparse(list);
+                        crate::shrink_map_if_sparse(index);
+                    }
+                }
+            }
+            for guild in empty_guilds {
+                self.guilds.remove(&guild);
+                self.index.remove(&guild);
+            }
+        }
+        crate::shrink_map_if_sparse(&mut self.guilds);
+        crate::shrink_map_if_sparse(&mut self.index);
+        removed
+    }
+
     /// `GUILD_MEMBERS_CHUNK`, `GUILD_CREATE` and anything else that carries a `members` array for one guild.
     pub fn apply_list(&mut self, guild: Id, members: &Value) {
         for member in members.as_array().into_iter().flatten() {
@@ -188,20 +291,49 @@ impl GuildMembers {
         }
     }
 
+    fn apply_voice_state_member(&mut self, guild: Id, state: &Value) {
+        let member = &state["member"];
+        // A full embedded member is available before a profile lookup or member-list update.
+        // Some events carry only the account. Leave those to the usual member lookup.
+        if member["roles"].is_array() && id(&member["user"]["id"]) == id(&state["user_id"]) {
+            self.apply_member(guild, member, None);
+        }
+    }
+
     pub fn dispatch(&mut self, name: &str, data: &Value) {
+        if name == "READY_SUPPLEMENTAL" {
+            for guild in data["guilds"].as_array().into_iter().flatten() {
+                if let (Some(guild_id), Some(states)) =
+                    (id(&guild["id"]), guild["voice_states"].as_array())
+                {
+                    for state in states {
+                        self.apply_voice_state_member(guild_id, state);
+                    }
+                }
+            }
+            return;
+        }
         let Some(guild) = id(&data["guild_id"]).or_else(|| id(&data["id"])) else {
             return;
         };
         match name {
-            "GUILD_CREATE" => self.apply_list(guild, &data["members"]),
-            "VOICE_STATE_UPDATE" => {
-                let member = &data["member"];
-                // A full embedded member is available before a profile lookup or member-list update.
-                // Some events carry only the account. Leave those to the usual member lookup.
-                if member["roles"].is_array() && id(&member["user"]["id"]) == id(&data["user_id"]) {
-                    self.apply_member(guild, member, None);
+            "GUILD_CREATE" => {
+                self.apply_list(guild, &data["members"]);
+                for state in data["voice_states"].as_array().into_iter().flatten() {
+                    self.apply_voice_state_member(guild, state);
                 }
             }
+            "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => {
+                self.apply_list(guild, &data["updated_members"]);
+                for state in data["updated_voice_states"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    self.apply_voice_state_member(guild, state);
+                }
+            }
+            "VOICE_STATE_UPDATE" => self.apply_voice_state_member(guild, data),
             "GUILD_MEMBERS_CHUNK" => {
                 self.apply_list(guild, &data["members"]);
                 // Asked for by id and not a member (any more): what was known of them is gone.
@@ -222,6 +354,12 @@ impl GuildMembers {
             "GUILD_DELETE" => self.drop_guild(guild),
             "MESSAGE_CREATE" if data["member"].is_object() => {
                 self.apply_member(guild, &data["member"], Some(&data["author"]));
+            }
+            "TYPING_START" if data["member"].is_object() => {
+                let member = &data["member"];
+                if member["user"].is_object() {
+                    self.apply_member(guild, member, None);
+                }
             }
             _ => {}
         }
@@ -250,6 +388,29 @@ mod tests {
             &json!({"guild_id": "9", "user": {"id": "1", "username": "ann"}, "roles": []}),
         );
         assert!(store.of(9)[0].roles.is_empty());
+    }
+
+    #[test]
+    fn typing_start_ingests_embedded_member_in_large_guilds() {
+        let mut store = GuildMembers::default();
+        store.dispatch(
+            "TYPING_START",
+            &json!({
+                "guild_id": "42",
+                "channel_id": "99",
+                "user_id": "7",
+                "member": {
+                    "user": {"id": "7", "username": "bob", "avatar": "avhash"},
+                    "nick": "Bobby",
+                    "avatar": "gavhash",
+                    "roles": ["11"]
+                }
+            }),
+        );
+        let m = store.get(42, 7).expect("embedded typing member stored");
+        assert_eq!(m.nick.as_deref(), Some("Bobby"));
+        assert_eq!(m.avatar.as_deref(), Some("gavhash"));
+        assert_eq!(m.roles, vec![11]);
     }
 
     #[test]
@@ -496,5 +657,42 @@ mod tests {
             Some(&user),
         );
         assert!(store.get(9, 77).unwrap().premium_since.is_none());
+    }
+
+    #[test]
+    fn prune_to_evicts_inactive_guilds_first_and_preserves_protected_members() {
+        let mut store = GuildMembers::default();
+        for user in 1..=6u64 {
+            let u = json!({"id": user.to_string(), "username": format!("u{user}")});
+            store.apply_member(10, &json!({"roles": ["1"]}), Some(&u));
+        }
+        for user in 101..=106u64 {
+            let u = json!({"id": user.to_string(), "username": format!("u{user}")});
+            store.apply_member(20, &json!({"roles": ["2"]}), Some(&u));
+        }
+        let active = std::collections::HashSet::from([10u64]);
+        // Protect self (101) in inactive guild 20 and visible author (1) in active guild 10.
+        let removed = store.prune_to(7, &active, |guild, user| {
+            (guild == 20 && user == 101) || (guild == 10 && user == 1)
+        });
+        assert_eq!(removed, 5);
+        assert_eq!(store.total_len(), 7);
+        // All 5 unprotected members of inactive guild 20 were evicted before touching active guild 10.
+        assert_eq!(store.of(20).len(), 1);
+        assert!(store.get(20, 101).is_some());
+        assert_eq!(store.of(10).len(), 6);
+        for (pos, member) in store.of(10).iter().enumerate() {
+            assert_eq!(store.get(10, member.user.id), Some(&store.of(10)[pos]));
+        }
+
+        // Pruning further evicts oldest unprotected members of active guild 10 while keeping protected ones.
+        let removed = store.prune_to(3, &active, |guild, user| {
+            (guild == 20 && user == 101) || (guild == 10 && user == 1)
+        });
+        assert_eq!(removed, 4);
+        assert_eq!(store.total_len(), 3);
+        assert!(store.get(20, 101).is_some());
+        assert!(store.get(10, 1).is_some());
+        assert!(store.get(10, 6).is_some());
     }
 }

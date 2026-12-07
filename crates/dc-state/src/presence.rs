@@ -116,6 +116,191 @@ impl PresenceStore {
                 .contains(&user)
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_user(&self, user: Id) -> bool {
+        self.by_user.contains_key(&user)
+    }
+
+    pub fn latest_revision(&self, user: Id) -> u64 {
+        self.by_user
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| self.entries.get(&(*scope, user)))
+            .map(|presence| presence.revision)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns `user`'s latest Spotify activity across all non-offline scopes (preferring a scope
+    /// carrying a `spotify:` party activity so per-guild `activity_restricted_guild_ids` updates
+    /// never mask an active session). If the unrestricted friend scope (`None`) was updated more
+    /// recently than every guild scope carrying Spotify and has no Spotify activity, returns `None`
+    /// so a genuine host pause is not masked by a stale unsubscribed guild entry.
+    pub fn spotify_activity_merged(&self, user: Id) -> Option<(Option<Id>, &Value)> {
+        self.mark_asked(user);
+        fn find_spotify(presence: &Presence) -> Option<&Value> {
+            presence.activities.iter().find(|activity| {
+                activity["party"]["id"]
+                    .as_str()
+                    .is_some_and(|party| party.starts_with("spotify:"))
+            })
+        }
+        if self.me == Some(user)
+            && let Some(own) = &self.own
+        {
+            return find_spotify(own).map(|activity| (None, activity));
+        }
+        let scopes = self.by_user.get(&user)?;
+        let friend = self
+            .entries
+            .get(&(None, user))
+            .filter(|presence| !Self::offline(&presence.status));
+        let best_guild = scopes
+            .iter()
+            .filter_map(|scope| {
+                let gid = (*scope)?;
+                Some((gid, self.entries.get(&(*scope, user))?))
+            })
+            .filter(|(_, presence)| !Self::offline(&presence.status))
+            .filter_map(|(gid, presence)| {
+                find_spotify(presence).map(|activity| (presence.revision, Some(gid), activity))
+            })
+            .max_by_key(|(rev, _, _)| *rev);
+        if let Some(friend) = friend {
+            if let Some(activity) = find_spotify(friend) {
+                return match best_guild {
+                    Some((guild_rev, guild_scope, guild_act)) if guild_rev > friend.revision => {
+                        Some((guild_scope, guild_act))
+                    }
+                    _ => Some((None, activity)),
+                };
+            }
+            if let Some((guild_rev, guild_scope, guild_act)) = best_guild {
+                return (guild_rev > friend.revision).then_some((guild_scope, guild_act));
+            }
+            return None;
+        }
+        best_guild.map(|(_, scope, activity)| (scope, activity))
+    }
+
+    /// Whether every known presence scope for `user` is offline/invisible (or absent).
+    pub fn is_user_offline(&self, user: Id) -> bool {
+        if self.me == Some(user)
+            && let Some(own) = &self.own
+        {
+            return Self::offline(&own.status);
+        }
+        let Some(scopes) = self.by_user.get(&user) else {
+            return true;
+        };
+        scopes.iter().all(|scope| {
+            self.entries
+                .get(&(*scope, user))
+                .is_none_or(|presence| Self::offline(&presence.status))
+        })
+    }
+
+    /// Every guild scope currently holding a presence entry for `user`.
+    pub fn user_scopes(&self, user: Id) -> Vec<Id> {
+        self.by_user
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| *scope)
+            .collect()
+    }
+
+    /// Deduplicated user IDs currently advertising a non-offline activity matching `party_id`.
+    /// Does not mark `asked_all`, preserving view-driven redraw filtering.
+    pub fn party_members(&self, party_id: &str) -> Vec<Id> {
+        let mut members = Vec::new();
+        let has_party = |presence: &Presence| {
+            !Self::offline(&presence.status)
+                && presence
+                    .activities
+                    .iter()
+                    .any(|activity| activity["party"]["id"].as_str() == Some(party_id))
+        };
+        if let (Some(me), Some(own)) = (self.me, self.own.as_ref())
+            && has_party(own)
+        {
+            members.push(me);
+        }
+        for (&(_, user), presence) in &self.entries {
+            if self.me == Some(user) && self.own.is_some() {
+                continue;
+            }
+            if has_party(presence) && !members.contains(&user) {
+                members.push(user);
+            }
+        }
+        members.sort_unstable();
+        members
+    }
+
+    #[cfg(test)]
+    pub fn asked_len(&self) -> usize {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Evicts oldest unprotected guild-scoped presence entries down to `max_entries` (non-active guilds first),
+    /// keeping friend-scope (`None`), the signed-in account, and `protected_users`. Also bounds `asked` to
+    /// prevent unbounded multi-day growth without dropping any protected user or retained presence user.
+    pub fn prune_to(
+        &mut self,
+        max_entries: usize,
+        active_guilds: &HashSet<Id>,
+        protected_users: &HashSet<Id>,
+    ) -> usize {
+        let mut removed = 0;
+        if self.entries.len() > max_entries {
+            let excess = self.entries.len() - max_entries;
+            let mut candidates: Vec<(bool, u64, Id, Id)> = self
+                .entries
+                .iter()
+                .filter_map(|(&(scope, user), presence)| {
+                    let guild = scope?;
+                    if self.me == Some(user) || protected_users.contains(&user) {
+                        return None;
+                    }
+                    Some((active_guilds.contains(&guild), presence.revision, guild, user))
+                })
+                .collect();
+            candidates.sort_unstable();
+            for (_, _, guild, user) in candidates.into_iter().take(excess) {
+                self.remove_entry(Some(guild), user);
+                removed += 1;
+            }
+        }
+        crate::shrink_map_if_sparse(&mut self.entries);
+        crate::shrink_map_if_sparse(&mut self.by_user);
+
+        let mut asked = self
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if asked.len() > max_entries {
+            let me = self.me;
+            let by_user = &self.by_user;
+            asked.retain(|user| {
+                me == Some(*user) || protected_users.contains(user) || by_user.contains_key(user)
+            });
+            crate::shrink_set_if_sparse(&mut asked);
+        }
+        removed
+    }
+
     fn remove_entry(&mut self, scope: Option<Id>, user: Id) {
         if self.entries.remove(&(scope, user)).is_some()
             && let Some(scopes) = self.by_user.get_mut(&user)
@@ -568,5 +753,51 @@ mod tests {
             assert!(store.get(user, None).is_some());
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn prune_to_bounds_entries_and_asked_while_keeping_friends_and_protected_users() {
+        let mut store = PresenceStore::default();
+        store.set_current_user(Some(1));
+        store.dispatch(
+            "PRESENCE_UPDATE",
+            &json!({"user":{"id":"2"},"status":"online"}),
+        );
+        for user in 10..60u64 {
+            store.dispatch(
+                "PRESENCE_UPDATE",
+                &real(&user.to_string(), "100", "online", json!({}), json!([])),
+            );
+            store.mark_asked(user);
+        }
+        for user in 60..70u64 {
+            store.dispatch(
+                "PRESENCE_UPDATE",
+                &real(&user.to_string(), "200", "online", json!({}), json!([])),
+            );
+            store.mark_asked(user);
+        }
+        // Offline user still visible on screen.
+        store.mark_asked(999);
+        // Long-gone offline users no longer protected.
+        for ghost in 1000..1500u64 {
+            store.mark_asked(ghost);
+        }
+
+        let active = HashSet::from([200u64]);
+        let protected = HashSet::from([10u64, 999u64]);
+        let removed = store.prune_to(15, &active, &protected);
+        assert!(removed > 0);
+        assert_eq!(store.len(), 15);
+        assert!(store.get(2, None).is_some(), "friend scope stays");
+        assert!(store.get(10, Some(100)).is_some(), "protected user stays");
+        // All 10 active guild (200) entries stay before any inactive guild (100) entry.
+        for user in 60..70u64 {
+            assert!(store.get(user, Some(200)).is_some());
+        }
+        // `asked` dropped unreferenced ghosts while retaining protected offline user 999.
+        assert!(store.was_asked(999));
+        assert!(!store.was_asked(1200));
+        assert!(store.asked_len() <= 20);
     }
 }
