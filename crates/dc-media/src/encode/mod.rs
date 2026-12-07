@@ -41,6 +41,7 @@ pub enum Backend {
 pub(crate) enum Profile {
     Baseline,
     Main,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,25 +78,39 @@ impl Config {
         Ok(())
     }
 
-    /// Pictures from one keyframe to the next when nothing asks for one: two seconds, our own rule. Measured against
-    /// one keyframe a minute (`quality::quality_of_a_long_group_of_pictures`, hardware encoder, 9 Mb/s): without the
-    /// periodic ones the 4-second mean is 2 to 3 dB higher at 1440p 60 (each periodic keyframe comes out about 11 dB
-    /// below the pictures before it), but when the share opens at 2 Mb/s and then climbs, as a real one does, still
-    /// text in the last second is 0.7 to 1.2 dB lower: the encoder leaves unchanged blocks alone, so only a keyframe
-    /// redraws a page at the higher rate. The clip buffer also cuts its windows at keyframes. So they stay.
+    /// Pictures from one keyframe to the next when nothing asks for one. A camera keeps two seconds, our own rule.
+    ///
+    /// A screen share makes keyframes only when asked for, as the official engine does by default (`keyframeInterval=0`
+    /// in module 31595; only the server's `keyframe_interval` turns periodic ones on, and the sender then asks for
+    /// them). The encoder APIs have no portable "never", so the interval is [`SCREEN_GOP`] pictures. The two-second
+    /// group it replaces cost the stream its bandwidth: on the hardware encoder a periodic keyframe of a still screen
+    /// is 24 to 37 average pictures, four times a requested one (`bench::bench_screen_keyframe_sizes_by_rate`,
+    /// `bench_screen_requested_keyframe_payback`), and every one of them read as congestion to the delay-based
+    /// estimate (dc-voice's `video::lossy::a_screen_share_without_periodic_keyframes_keeps_its_estimate_near_the_link`:
+    /// on a 1.2 Mb/s link with 1% loss the target sat on its 500 kb/s floor). It also lowered the picture: the 4-second mean is 2 to 3 dB higher without
+    /// it at 1440p 60, as each periodic keyframe comes out about 11 dB below the pictures before it
+    /// (`quality::quality_of_a_long_group_of_pictures`). What it still did, the clip buffer's cut points, the stream
+    /// asks for while clipping is on.
     fn gop(&self) -> u32 {
         #[cfg(test)]
-        if LONG_GOP.with(std::cell::Cell::get) {
-            return self.fps * 60;
+        if TWO_SECOND_GOP.with(std::cell::Cell::get) {
+            return self.fps * 2;
         }
-        self.fps * 2
+        match self.content {
+            Content::Camera => self.fps * 2,
+            Content::Screen => SCREEN_GOP,
+        }
     }
 }
 
+/// The group of pictures of a screen share: 65 535 pictures, 18 minutes at 60 fps.
+const SCREEN_GOP: u32 = u16::MAX as u32;
+
 #[cfg(test)]
 thread_local! {
-    /// Encoders opened on this thread make a keyframe a minute instead of every two seconds (the quality comparison).
-    pub(crate) static LONG_GOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Encoders opened on this thread make a keyframe every two seconds, as screen shares did before (the quality
+    /// comparison).
+    pub(crate) static TWO_SECOND_GOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The hardware encoder has stalled when it took this many pictures in a row and gave nothing back for
@@ -156,6 +171,15 @@ pub(crate) struct Encoder {
     oversized_keyframe: bool,
     /// Optional GOP length override (`Some(0)` = encoder default, `Some(n)` = n frames).
     gop_override: Option<u32>,
+    /// Standalone archival Clips encoder preset (never enabled for live Go Live WebRTC streams).
+    clips_preset: bool,
+    #[cfg(windows)]
+    preferred_luid: Option<u64>,
+    #[cfg(windows)]
+    preferred_vendor: Option<u32>,
+    /// Raw `IMFDXGIDeviceManager` pointer while zero-copy D3D11 input is enabled for this session.
+    #[cfg(windows)]
+    d3d11_manager: Option<usize>,
 }
 
 /// A live rate change smaller than this share of the current rate (one twentieth) waits for a larger one. libwebrtc
@@ -179,35 +203,124 @@ impl Encoder {
 
     /// [`Self::new`] with an explicit GOP interval in frames (`Some(0)` keeps encoder default).
     pub(crate) fn new_with_gop(config: Config, gop_override: Option<u32>) -> Result<Self> {
-        config.validate()?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(windows)]
         {
-            match hw::Encoder::new_with_gop(config, gop_override) {
-                Ok(hardware) => {
-                    return Ok(Self {
-                        config,
-                        target: config.bitrate,
-                        bitrate: config.bitrate,
-                        inputs: std::collections::VecDeque::new(),
-                        hardware: Some(hardware),
-                        software: None,
-                        empty_run: 0,
-                        last_output: std::time::Instant::now(),
-                        reopened_at: None,
-                        applied_target: config.bitrate,
-                        fell_back: false,
-                        retry_at: None,
-                        retry_interval: HARDWARE_RETRY,
-                        origin: std::time::Instant::now(),
-                        live_refused: false,
-                        oversized_keyframe: false,
-                        gop_override,
-                    });
-                }
-                Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
-            }
+            Self::new_with_d3d11(config, gop_override, None, None, None)
         }
-        Self::software_with_gop(config, gop_override)
+        #[cfg(not(windows))]
+        {
+            config.validate()?;
+            #[cfg(target_os = "linux")]
+            {
+                match hw::Encoder::new_with_gop(config, gop_override) {
+                    Ok(hardware) => {
+                        return Ok(Self {
+                            config,
+                            target: config.bitrate,
+                            bitrate: config.bitrate,
+                            inputs: std::collections::VecDeque::new(),
+                            hardware: Some(hardware),
+                            software: None,
+                            empty_run: 0,
+                            last_output: std::time::Instant::now(),
+                            reopened_at: None,
+                            applied_target: config.bitrate,
+                            fell_back: false,
+                            retry_at: None,
+                            retry_interval: HARDWARE_RETRY,
+                            origin: std::time::Instant::now(),
+                            live_refused: false,
+                            oversized_keyframe: false,
+                            gop_override,
+                            clips_preset: false,
+                        });
+                    }
+                    Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
+                }
+            }
+            Self::software_with_gop(config, gop_override)
+        }
+    }
+
+    /// Opens a Windows hardware encoder preferring `(preferred_luid, preferred_vendor)` and optionally binding
+    /// `d3d11_manager` (`IMFDXGIDeviceManager` raw pointer) for zero-copy D3D11 NV12 surface input.
+    ///
+    /// Falls back cleanly to CPU-memory Media Foundation encoding and then openh264 when D3D11 or hardware encoding is
+    /// unavailable; callers must inspect [`Self::uses_d3d11`] before feeding D3D11 textures.
+    #[cfg(windows)]
+    pub(crate) fn new_with_d3d11(
+        config: Config,
+        gop_override: Option<u32>,
+        preferred_luid: Option<u64>,
+        preferred_vendor: Option<u32>,
+        d3d11_manager: Option<usize>,
+    ) -> Result<Self> {
+        Self::new_with_d3d11_preset(
+            config,
+            gop_override,
+            preferred_luid,
+            preferred_vendor,
+            d3d11_manager,
+            false,
+        )
+    }
+
+    /// Like [`Self::new_with_d3d11`], with an explicit `clips_preset` flag for standalone archival Clips recording
+    /// (`false` keeps live Go Live WebRTC low-latency CBR untouched).
+    #[cfg(windows)]
+    pub(crate) fn new_with_d3d11_preset(
+        config: Config,
+        gop_override: Option<u32>,
+        preferred_luid: Option<u64>,
+        preferred_vendor: Option<u32>,
+        d3d11_manager: Option<usize>,
+        clips_preset: bool,
+    ) -> Result<Self> {
+        config.validate()?;
+        let options = mf::OpenOptions {
+            gop_override,
+            preferred: mf::AdapterPreference {
+                luid: preferred_luid,
+                vendor_id: preferred_vendor,
+            },
+            d3d11_manager,
+            clips_preset,
+            bt709: None,
+        };
+        match mf::Encoder::new_with_options(config, options) {
+            Ok(hardware) => {
+                let active_manager = hardware.uses_d3d11().then_some(d3d11_manager).flatten();
+                return Ok(Self {
+                    config,
+                    target: config.bitrate,
+                    bitrate: config.bitrate,
+                    inputs: std::collections::VecDeque::new(),
+                    hardware: Some(hardware),
+                    software: None,
+                    empty_run: 0,
+                    last_output: std::time::Instant::now(),
+                    reopened_at: None,
+                    applied_target: config.bitrate,
+                    fell_back: false,
+                    retry_at: None,
+                    retry_interval: HARDWARE_RETRY,
+                    origin: std::time::Instant::now(),
+                    live_refused: false,
+                    oversized_keyframe: false,
+                    gop_override,
+                    clips_preset,
+                    preferred_luid,
+                    preferred_vendor,
+                    d3d11_manager: active_manager,
+                });
+            }
+            Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
+        }
+        let mut sw = Self::software_with_gop(config, gop_override)?;
+        sw.clips_preset = clips_preset;
+        sw.preferred_luid = preferred_luid;
+        sw.preferred_vendor = preferred_vendor;
+        Ok(sw)
     }
 
     /// openh264 only, whatever the machine offers.
@@ -236,7 +349,76 @@ impl Encoder {
             live_refused: false,
             oversized_keyframe: false,
             gop_override,
+            clips_preset: false,
+            #[cfg(windows)]
+            preferred_luid: None,
+            #[cfg(windows)]
+            preferred_vendor: None,
+            #[cfg(windows)]
+            d3d11_manager: None,
         })
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn open_hw(&self, config: Config) -> Result<hw::Encoder> {
+        #[cfg(windows)]
+        {
+            mf::Encoder::new_with_options(
+                config,
+                mf::OpenOptions {
+                    gop_override: self.gop_override,
+                    preferred: mf::AdapterPreference {
+                        luid: self.preferred_luid,
+                        vendor_id: self.preferred_vendor,
+                    },
+                    d3d11_manager: self.d3d11_manager,
+                    clips_preset: self.clips_preset,
+                    bt709: None,
+                },
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            hw::Encoder::new_with_gop(config, self.gop_override)
+        }
+    }
+
+    /// Whether the active hardware encoder accepts GPU-resident D3D11 NV12 surfaces directly.
+    #[cfg(windows)]
+    pub(crate) fn uses_d3d11(&self) -> bool {
+        self.hardware.as_ref().is_some_and(mf::Encoder::uses_d3d11)
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn d3d11_input_pool_stats(&self) -> Option<(usize, usize)> {
+        self.hardware.as_ref().map(mf::Encoder::input_pool_stats)
+    }
+
+    /// Permanently disables D3D11 surface mode for this encoder session and reopens in CPU hardware mode (or openh264
+    /// if unavailable) whenever the current transform is still D3D11-bound.
+    #[cfg(windows)]
+    pub(crate) fn disable_d3d11(&mut self) -> Result<()> {
+        self.d3d11_manager = None;
+        if !self.uses_d3d11() {
+            return Ok(());
+        }
+        self.hardware = None;
+        self.empty_run = 0;
+        let cfg = self.current_config();
+        match self.open_hw(cfg) {
+            Ok(hardware) => {
+                self.hardware = Some(hardware);
+                self.software = None;
+                self.last_output = std::time::Instant::now();
+                self.oversized_keyframe = true;
+                Ok(())
+            }
+            Err(_) => {
+                self.fall_back()?;
+                self.oversized_keyframe = true;
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn backend(&self) -> Backend {
@@ -289,9 +471,9 @@ impl Encoder {
     /// restarts it. A hardware encoder that refused a live change is kept at the target.
     fn update_rate(&mut self) -> Result<bool> {
         #[cfg(any(windows, target_os = "linux"))]
-        let paced = !(self.hardware.is_some() && self.live_refused);
+        let paced = !self.clips_preset && !(self.hardware.is_some() && self.live_refused);
         #[cfg(not(any(windows, target_os = "linux")))]
-        let paced = true;
+        let paced = !self.clips_preset;
         let bitrate = if paced {
             paced_rate(self.target, self.config.fps, self.input_fps())
         } else {
@@ -316,15 +498,32 @@ impl Encoder {
                     self.applied_target = self.target;
                     return Ok(false);
                 }
+                tracing::debug!(
+                    bitrate,
+                    target = self.target,
+                    "hardware H.264 encoder refused live bitrate change; reopening at target"
+                );
                 self.live_refused = true;
             }
             // Reopen a native encoder that refuses a live change, at the caller's target (a paced rate it refused may
             // be beyond what it opens at; pacing is off from now on); release the scarce session first.
             self.hardware = None;
             let config = self.current_config();
-            match hw::Encoder::new_with_gop(config, self.gop_override) {
-                Ok(hardware) => self.hardware = Some(hardware),
-                Err(_) => self.fall_back()?,
+            match self.open_hw(config) {
+                Ok(hardware) => {
+                    #[cfg(windows)]
+                    if !hardware.uses_d3d11() {
+                        self.d3d11_manager = None;
+                    }
+                    self.hardware = Some(hardware);
+                }
+                Err(_) => {
+                    #[cfg(windows)]
+                    {
+                        self.d3d11_manager = None;
+                    }
+                    self.fall_back()?;
+                }
             }
             return Ok(true);
         }
@@ -400,9 +599,9 @@ impl Encoder {
                         self.reopened_at.map(|at| now.saturating_duration_since(at)),
                     ) {
                         None => {
-                            if force_keyframe {
-                                self.oversized_keyframe = true;
-                            }
+                            // `mf::Encoder::prepare_input` already persisted `force_next_keyframe` if
+                            // `ProcessInput` did not accept the frame, or submitted `ForceKeyFrame=1`
+                            // into the async GPU pipeline; do not re-force a second back-to-back IDR.
                             return Ok(None);
                         }
                         Some(StallStep::Reopen) => {
@@ -411,11 +610,13 @@ impl Encoder {
                             self.hardware = None;
                             self.empty_run = 0;
                             self.reopened_at = Some(now);
-                            match hw::Encoder::new_with_gop(
-                                self.current_config(),
-                                self.gop_override,
-                            ) {
+                            let cfg = self.current_config();
+                            match self.open_hw(cfg) {
                                 Ok(hardware) => {
+                                    #[cfg(windows)]
+                                    if !hardware.uses_d3d11() {
+                                        self.d3d11_manager = None;
+                                    }
                                     self.hardware = Some(hardware);
                                     self.last_output = std::time::Instant::now();
                                     // The new session starts a new reference chain.
@@ -443,6 +644,168 @@ impl Encoder {
         self.encode_software(yuv, chroma, force_keyframe, at)
     }
 
+    /// Encodes one GPU-resident `DXGI_FORMAT_NV12` surface when [`Self::uses_d3d11`] is `true`.
+    ///
+    /// On D3D11 failure, stall fallback, or reopen into CPU mode, permanently clears D3D11 mode for this session,
+    /// switches this encoder to CPU hardware (or openh264), and returns `Err` so the caller can read back this frame
+    /// and continue on [`Self::encode_at`] without losing the stream.
+    #[cfg(windows)]
+    pub(crate) fn encode_d3d11_at(
+        &mut self,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        force_keyframe: bool,
+        at: std::time::Duration,
+    ) -> Result<Option<Output>> {
+        self.record_input(at);
+        if self.update_rate()? {
+            self.oversized_keyframe = true;
+        }
+        if !self.uses_d3d11() {
+            self.d3d11_manager = None;
+            return Err(Error::unavailable(
+                "D3D11 hardware H.264 encoder switched to CPU mode",
+            ));
+        }
+        let force_keyframe = force_keyframe || std::mem::take(&mut self.oversized_keyframe);
+        let outcome = match self.hardware.as_mut() {
+            Some(hardware) => hardware.encode_d3d11_at(texture, force_keyframe, at),
+            None => Err(Error::unavailable("no hardware H.264 encoder is running")),
+        };
+        match outcome {
+            Ok(Some(output)) if output.data.len() <= self.config.max_bytes => {
+                self.empty_run = 0;
+                self.last_output = std::time::Instant::now();
+                Ok(Some(output))
+            }
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    "hardware H.264 picture exceeded max_bytes; dropping and requesting keyframe"
+                );
+                self.oversized_keyframe = true;
+                Ok(None)
+            }
+            Ok(None) => {
+                self.empty_run += 1;
+                let now = std::time::Instant::now();
+                match stall_step(
+                    self.empty_run,
+                    now.saturating_duration_since(self.last_output),
+                    self.reopened_at.map(|at| now.saturating_duration_since(at)),
+                ) {
+                    None => {
+                        // `mf::Encoder::prepare_input` already tracks whether `ProcessInput` accepted
+                        // the forced keyframe; do not re-force a duplicate IDR while it is in flight.
+                        Ok(None)
+                    }
+                    Some(StallStep::Reopen) => {
+                        tracing::warn!("D3D11 hardware H.264 encoder stalled; reopening it");
+                        self.hardware = None;
+                        self.empty_run = 0;
+                        self.reopened_at = Some(now);
+                        let cfg = self.current_config();
+                        match self.open_hw(cfg) {
+                            Ok(hardware) if hardware.uses_d3d11() => {
+                                self.hardware = Some(hardware);
+                                self.last_output = std::time::Instant::now();
+                                self.oversized_keyframe = true;
+                                Ok(None)
+                            }
+                            Ok(hardware) => {
+                                self.d3d11_manager = None;
+                                self.hardware = Some(hardware);
+                                self.last_output = std::time::Instant::now();
+                                self.oversized_keyframe = true;
+                                Err(Error::unavailable(
+                                    "D3D11 hardware H.264 encoder reopened in CPU mode",
+                                ))
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "D3D11 hardware H.264 encoder did not reopen ({error}); using openh264"
+                                );
+                                self.d3d11_manager = None;
+                                self.fall_back()?;
+                                self.oversized_keyframe = true;
+                                Err(error)
+                            }
+                        }
+                    }
+                    Some(StallStep::FallBack) => {
+                        tracing::warn!(
+                            "D3D11 hardware H.264 encoder stalled again after a reopen; using openh264"
+                        );
+                        self.d3d11_manager = None;
+                        self.fall_back()?;
+                        self.oversized_keyframe = true;
+                        Err(Error::failed("D3D11 hardware H.264 encoder stalled"))
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "D3D11 hardware H.264 encoder failed ({error}); falling back to CPU path"
+                );
+                self.disable_d3d11()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Opens the running encoder again (a fresh session starts a new reference chain with a keyframe), or with
+    /// `software` hands the stream to openh264. For an encoder that stopped answering keyframe requests.
+    pub(crate) fn restart(&mut self, software: bool) -> Result<()> {
+        self.oversized_keyframe = true;
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.hardware.is_some() {
+            if software {
+                #[cfg(windows)]
+                {
+                    self.d3d11_manager = None;
+                }
+                self.fall_back()?;
+                self.oversized_keyframe = true;
+                return Ok(());
+            }
+            // Release the scarce session before opening its replacement.
+            self.hardware = None;
+            self.empty_run = 0;
+            self.reopened_at = Some(std::time::Instant::now());
+            let cfg = self.current_config();
+            match self.open_hw(cfg) {
+                Ok(hardware) => {
+                    #[cfg(windows)]
+                    if !hardware.uses_d3d11() {
+                        self.d3d11_manager = None;
+                    }
+                    self.hardware = Some(hardware);
+                    self.last_output = std::time::Instant::now();
+                    self.oversized_keyframe = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "hardware H.264 encoder did not reopen ({error}); using openh264"
+                    );
+                    #[cfg(windows)]
+                    {
+                        self.d3d11_manager = None;
+                    }
+                    self.fall_back()?;
+                    self.oversized_keyframe = true;
+                    return Ok(());
+                }
+            }
+        }
+        let _ = software;
+        self.bitrate = self.target;
+        self.software = Some(software_encoder(
+            self.config,
+            self.bitrate,
+            self.gop_override,
+        )?);
+        Ok(())
+    }
+
     /// The configuration a reopened encoder starts with: the caller's target, paced again once pictures arrive.
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn current_config(&mut self) -> Config {
@@ -458,6 +821,10 @@ impl Encoder {
     #[cfg(any(windows, target_os = "linux"))]
     fn fall_back(&mut self) -> Result<()> {
         self.hardware = None;
+        #[cfg(windows)]
+        {
+            self.d3d11_manager = None;
+        }
         self.fell_back = true;
         self.empty_run = 0;
         self.oversized_keyframe = false;
@@ -478,8 +845,13 @@ impl Encoder {
         if !retry_due(self.fell_back, self.retry_at, now) {
             return;
         }
-        match hw::Encoder::new_with_gop(self.current_config(), self.gop_override) {
+        let cfg = self.current_config();
+        match self.open_hw(cfg) {
             Ok(hardware) => {
+                #[cfg(windows)]
+                if !hardware.uses_d3d11() {
+                    self.d3d11_manager = None;
+                }
                 tracing::debug!("hardware H.264 encoder reopened; leaving openh264");
                 self.hardware = Some(hardware);
                 self.software = None;
@@ -648,13 +1020,24 @@ fn next_retry(interval: std::time::Duration) -> std::time::Duration {
     interval.saturating_mul(2).min(HARDWARE_RETRY_MAX)
 }
 
+/// Maximum scale factor [`paced_rate`] applies when `input_fps` falls below `configured`. Uncapped `60 / 5 = 12x`
+/// scaling hands hardware encoders 100+ Mb/s on a still 2 fps screen share, inflating requested keyframes into huge
+/// bursts that trip delay-based congestion control and risk H.264 level/bitrate refusal.
+const MAX_PACED_RATE_FACTOR: f64 = 3.0;
+/// Ceiling for paced bitrate inflation unless the caller's own `target` already exceeds it (e.g. custom high-bitrate
+/// overrides).
+const MAX_PACED_BITRATE: u32 = 25_000_000;
+
 /// The rate to give an encoder that spends `rate / configured` per picture so that pictures arriving at `input_fps`
-/// still add up to `target` a second, as libwebrtc does by handing the encoder the measured frame rate.
+/// still receive generous per-picture budget without inflating still-screen keyframes into excessive bursts.
 fn paced_rate(target: u32, configured: u32, input_fps: f64) -> u32 {
     let configured = f64::from(configured.max(1));
     let input = input_fps.clamp(SLOWEST_INPUT_FPS.min(configured), configured);
-    (f64::from(target) * configured / input)
+    let factor = (configured / input).min(MAX_PACED_RATE_FACTOR);
+    let ceiling = f64::from(target.max(MAX_PACED_BITRATE));
+    (f64::from(target) * factor)
         .round()
+        .min(ceiling)
         .min(f64::from(u32::MAX)) as u32
 }
 
@@ -673,6 +1056,9 @@ fn software_encoder(
     bitrate: u32,
     gop_override: Option<u32>,
 ) -> Result<SoftwareEncoder> {
+    if !crate::openh264_enabled() {
+        return Err(Error::unavailable("openh264 encoder is disabled"));
+    }
     // The colour of the pictures (`convert.rs`), written into the SPS as the hardware encoder writes it: BT.601 limited
     // range, BT.709 (sRGB) primaries and transfer, so a viewer that reads the VUI converts back with the same matrix.
     let colour = VuiConfig::new()
@@ -690,6 +1076,7 @@ fn software_encoder(
         .profile(match config.profile {
             Profile::Baseline => SoftwareProfile::Baseline,
             Profile::Main => SoftwareProfile::Main,
+            Profile::High => SoftwareProfile::High,
         });
     let settings = match config.content {
         Content::Camera => settings
@@ -918,11 +1305,14 @@ pub(crate) mod tests {
     fn the_input_rate_paces_the_hardware_budget() {
         use std::time::Duration;
         let ms = Duration::from_millis;
-        // At the configured rate nothing changes; a quarter of it gets four times the per-picture budget.
+        // At the configured rate nothing changes; slower input scales up to 3x (and at most 25 Mb/s unless target is
+        // higher) so still-screen keyframes stay crisp without inflating to 100+ Mb/s bursts.
         assert_eq!(paced_rate(4_000_000, 60, 60.), 4_000_000);
-        assert_eq!(paced_rate(4_000_000, 60, 15.), 16_000_000);
-        // Never below a 5 fps share, never under the target for a faster input.
-        assert_eq!(paced_rate(4_000_000, 60, 0.5), 48_000_000);
+        assert_eq!(paced_rate(4_000_000, 60, 30.), 8_000_000);
+        assert_eq!(paced_rate(4_000_000, 60, 15.), 12_000_000);
+        assert_eq!(paced_rate(4_000_000, 60, 0.5), 12_000_000);
+        assert_eq!(paced_rate(9_000_000, 60, 2.), 25_000_000);
+        assert_eq!(paced_rate(40_000_000, 60, 2.), 40_000_000);
         assert_eq!(paced_rate(4_000_000, 60, 144.), 4_000_000);
         assert_eq!(paced_rate(4_000_000, 5, 1.), 4_000_000);
 
@@ -981,6 +1371,29 @@ pub(crate) mod tests {
         assert!(!encoder.set_bitrate(2_100_000).unwrap());
         assert!(encoder.set_bitrate(1_000_000).unwrap());
         assert!(!encoder.set_bitrate(1_000_000).unwrap());
+    }
+
+    #[test]
+    fn a_restarted_encoder_answers_with_a_keyframe() {
+        let mut encoder = Encoder::software(config(64, 64)).unwrap();
+        let yuv = vec![128u8; 64 * 64 * 3 / 2];
+        let first = encoder
+            .encode(&yuv, Chroma::Planar, false)
+            .unwrap()
+            .unwrap();
+        assert!(first.keyframe);
+        let delta = encoder.encode(&yuv, Chroma::Planar, false).unwrap();
+        assert!(delta.is_none_or(|output| !output.keyframe));
+        encoder.restart(true).unwrap();
+        assert_eq!(encoder.backend(), Backend::Software);
+        let after = encoder
+            .encode(&yuv, Chroma::Planar, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.keyframe,
+            "the first picture after a restart starts a new chain"
+        );
     }
 
     #[test]
@@ -1070,5 +1483,20 @@ pub(crate) mod tests {
         );
         assert_eq!(next_retry(s(10)), s(20));
         assert_eq!(next_retry(s(200)), HARDWARE_RETRY_MAX);
+    }
+
+    #[test]
+    fn software_encoder_refuses_to_open_when_openh264_is_disabled() {
+        let config = Config {
+            width: 64,
+            height: 64,
+            fps: 30,
+            bitrate: 200_000,
+            max_bytes: 65_536,
+            profile: Profile::Baseline,
+            content: Content::Screen,
+        };
+        let err = crate::with_openh264_override(false, || Encoder::software(config).err());
+        assert!(matches!(err, Some(Error::Unavailable(_))), "{err:?}");
     }
 }
