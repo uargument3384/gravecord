@@ -774,6 +774,7 @@ fn metrics(log: &str) -> BTreeMap<String, f64> {
         for (field, name) in [
             ("heap", "heap_mb"),
             ("heap_peak", "heap_peak_mb"),
+            ("private_ws", "private_ws_mb"),
             ("commit_image", "commit_image_mb"),
             ("commit_mapped", "commit_mapped_mb"),
             ("commit_private", "commit_private_mb"),
