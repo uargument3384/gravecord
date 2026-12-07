@@ -212,6 +212,7 @@ impl Root {
         if let Some(Some(old)) = self.clips.engine.ui.pictures.borrow_mut().remove(&id) {
             cx.drop_image(old, None);
         }
+        self.clips.engine.ui.thumb_fallback.borrow_mut().forget(&id);
         cx.notify();
     }
 
@@ -785,6 +786,11 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.clips.set_clips_capture_mode(next_enabled, next_auto);
+                    this.clips_sync_engine();
+                    this.sync_clips_hook();
+                    if let Some(call) = this.call.as_ref() {
+                        this.send_voice_state(call.guild, Some(call.channel));
+                    }
                     cx.notify();
                 }))
         };

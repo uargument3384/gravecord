@@ -17,6 +17,7 @@ use super::*;
 pub(in crate::ui) use actions::ShareClip;
 pub(in crate::ui) use gallery::Facet;
 use gpui::deferred;
+pub(in crate::ui) use player::decode_keyframe;
 #[cfg(windows)]
 pub(in crate::ui) use reminder::clip_session_key;
 use std::cell::RefCell;
@@ -34,6 +35,8 @@ pub(in crate::ui) struct State {
     pub quick_bar_open: bool,
     /// Thumbnails by clip id, decoded from the clips data URLs when first drawn.
     pub pictures: RefCell<HashMap<String, Option<Arc<gpui::RenderImage>>>>,
+    /// Bounded background fallback queue for clips whose stored metadata thumbnail is empty.
+    pub thumb_fallback: RefCell<panels::ThumbFallback>,
     /// The gallery modal (module 657766), open while a clip is edited or the gallery is shown.
     pub modal: Option<Modal>,
     /// What the last write of a clip's document did, for the harness.
@@ -843,6 +846,14 @@ impl Root {
                                                     let (enabled, auto) = mode.to_settings();
                                                     this.clips
                                                         .set_clips_capture_mode(enabled, auto);
+                                                    this.clips_sync_engine();
+                                                    this.sync_clips_hook();
+                                                    if let Some(call) = this.call.as_ref() {
+                                                        this.send_voice_state(
+                                                            call.guild,
+                                                            Some(call.channel),
+                                                        );
+                                                    }
                                                     this.clips.engine.ui.coachmark = None;
                                                 } else if is_expressive {
                                                     this.clips.engine.ui.coachmark = None;
