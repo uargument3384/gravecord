@@ -1,6 +1,9 @@
 //! H.264 RTP sending: packetizer, pacer, retransmission history and the loss-based rate control, shared by the camera
 //! and Go Live. Adapted from Serein `crates/discord-voice/src/video.rs` (MIT OR Apache-2.0).
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 use tokio::time::Instant;
 
 const MTU: usize = 1200;
@@ -52,11 +55,11 @@ const REPAIR_WINDOW: Duration = Duration::from_millis(500);
 
 /// The most packets the pacer holds, a memory bound of ours: two of the largest access units.
 const MAX_QUEUED_PACKETS: usize = 2 * MAX_FRAGMENTS;
-/// The pacer may run up a debt of this much time at its rate before it waits for the debt to drain
-/// (`send_burst_interval_`, from the pacer config's `PacerConfig::kDefaultTimeInterval`, 40 ms), but never more than
-/// `kMaxBurstSize` (63 000 bytes) in one burst.
-const BURST_INTERVAL: Duration = Duration::from_millis(40);
-const MAX_BURST_BYTES: f64 = 63_000.0;
+/// Pace in compact 5 ms / 10 KB bursts (driven by our 1 ms `PacerClock`) instead of 40 ms / 63 KB
+/// sledgehammers that blow default OS UDP buffers and induce home-router queue spikes that starve voice
+/// and trip delay-based congestion control.
+const BURST_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_BURST_BYTES: f64 = 10_000.0;
 /// `kMaxElapsedTime` of `pacing_controller.cc`: the longest gap one update accounts for.
 const MAX_ELAPSED: Duration = Duration::from_secs(2);
 
@@ -151,6 +154,13 @@ impl Pacer {
     }
     pub fn stale(&self, now: Instant) -> bool {
         !self.is_empty() && now.duration_since(self.progress) >= Duration::from_millis(500)
+    }
+    /// Packets waiting and the age of the oldest.
+    pub fn state(&self, now: Instant) -> (usize, Duration) {
+        let age = self.packets.front().map_or(Duration::ZERO, |(_, queued)| {
+            now.saturating_duration_since(*queued)
+        });
+        (self.packets.len(), age)
     }
     pub fn queue(&mut self, packets: Vec<Packet>, now: Instant, bitrate: u32) {
         if self.packets.is_empty() {
@@ -321,6 +331,19 @@ pub(crate) struct Rate {
     delay: Option<u32>,
     /// The target last handed to the encoder.
     reported: u32,
+    /// For the log: the last REMB (wire rate) and loss fraction taken, and how often each limit lowered the target.
+    pub last_remb: Option<u32>,
+    pub last_loss: Option<u8>,
+    pub cuts: RateCuts,
+}
+
+/// How often each limit lowered the target, for the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RateCuts {
+    pub delay: u64,
+    pub probe: u64,
+    pub loss: u64,
+    pub remb: u64,
 }
 /// Fractions lost over 256: libwebrtc's low (2%) and high (10%) loss thresholds.
 const LOW_LOSS: u8 = 5;
@@ -337,11 +360,26 @@ impl Rate {
             estimate: None,
             delay: None,
             reported: maximum,
+            last_remb: None,
+            last_loss: None,
+            cuts: RateCuts::default(),
         }
     }
     /// No delay-based estimate any more: only the loss-based control and REMB bound the target.
     pub fn clear_delay_based(&mut self) {
         self.delay = None;
+    }
+    /// Updates the rate bounds in place (live resolution / frame-rate switch), clamping the active target into the new
+    /// range without discarding the learned bandwidth estimate.
+    pub fn reconfigure(&mut self, minimum: u32, maximum: u32) {
+        let minimum = minimum.min(maximum);
+        self.minimum = minimum;
+        self.maximum = maximum;
+        self.target = self.target.clamp(minimum, maximum);
+        if let Some(delay) = self.delay.as_mut() {
+            *delay = (*delay).max(minimum);
+        }
+        self.reported = self.target;
     }
     /// The rate the estimation starts from (`SetBitrates` with a start rate): the target until feedback moves it. The
     /// encoder hears it on the next [`Self::tick`].
@@ -352,13 +390,17 @@ impl Rate {
     /// only as the loss-based control lets it.
     pub fn delay_based(&mut self, estimate: u32) {
         self.delay = Some(estimate);
-        self.target = self.target.min(estimate).clamp(self.minimum, self.maximum);
+        let target = self.target.min(estimate).clamp(self.minimum, self.maximum);
+        self.cuts.delay += u64::from(target < self.target);
+        self.target = target;
     }
     /// A probe's result (`SetSendBitrate`, then `UpdateDelayBasedEstimate` with the same rate): the target is set to it
     /// at once, up or down, and it caps the target from then on.
     pub fn set_send_bitrate(&mut self, bitrate: u32) {
         self.delay = Some(bitrate);
-        self.target = bitrate.clamp(self.minimum, self.maximum);
+        let target = bitrate.clamp(self.minimum, self.maximum);
+        self.cuts.probe += u64::from(target < self.target);
+        self.target = target;
     }
     /// The delay-based estimate, for the log.
     pub fn delay_limit(&self) -> Option<u32> {
@@ -367,10 +409,13 @@ impl Rate {
     pub fn observe(&mut self, loss: Option<u8>, estimate: Option<u32>) {
         if let Some(loss) = loss {
             self.loss = Some(self.loss.map_or(loss, |old| old.max(loss)));
+            self.last_loss = Some(loss);
         }
         if let Some(estimate) = estimate {
-            // REMB describes the wire rate; leave room for RTP/AEAD and bounded repairs.
-            let estimate = (u64::from(estimate) * 4 / 5) as u32;
+            self.last_remb = Some(estimate);
+            // REMB describes the wire rate; `payload_bitrate` already subtracts RTP/AEAD/FU-A overhead, so reserve 10%
+            // for bounded RTX repairs rather than taxing the stream by 20%.
+            let estimate = (u64::from(estimate) * 9 / 10) as u32;
             self.estimate = Some(self.estimate.map_or(estimate, |old| old.min(estimate)));
         }
     }
@@ -398,9 +443,15 @@ impl Rate {
             .map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
             .min(self.delay.unwrap_or(u32::MAX))
             .max(self.minimum);
+        let remb_ceiling = self
+            .limit
+            .filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
+            .is_some_and(|(limit, _)| limit < self.target);
+        self.cuts.remb += u64::from(remb_ceiling);
         let mut target = self.target.min(ceiling);
         match loss {
             Some(loss) if loss > HIGH_LOSS => {
+                self.cuts.loss += 1;
                 // bitrate * (1 - loss / 2), loss over 256.
                 target = (u64::from(target) * (512 - u64::from(loss)) / 512) as u32;
             }
@@ -417,6 +468,8 @@ impl Rate {
 const HISTORY_PACKETS: usize = 2048;
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const HISTORY_AGE: Duration = Duration::from_secs(1);
+/// Upper bound for RTT-scaled packet history retention so bufferbloated links still prune promptly.
+const MAX_HISTORY_AGE: Duration = Duration::from_secs(10);
 /// Resends of one packet; a request past this costs a keyframe instead. The receiver asks at most ten times
 /// (libwebrtc's `kMaxNackRetries`), and libwebrtc's sender sets no lower bound of its own.
 const MAX_RESENDS: u8 = 10;
@@ -439,8 +492,15 @@ impl Sent {
 #[derive(Default)]
 pub(crate) struct History {
     packets: VecDeque<Sent>,
+    /// Monotonic slot id corresponding to `packets[0]`.
+    head: u64,
+    /// O(1) lookup from RTP sequence number to monotonic slot id inside `packets`.
+    index: HashMap<u16, u64>,
     bytes: usize,
     pending: VecDeque<u16>,
+    pending_set: HashSet<u16>,
+    /// A second request for the same packet can cross the first repair in flight.
+    repair_rtt: Option<Duration>,
     /// The packet padding resends (`PaddingMode::kRecentLargePacket`, which libwebrtc's RTP module uses): the newest one
     /// about as large as the largest seen, kept after it left the history.
     large: Option<Packet>,
@@ -460,10 +520,55 @@ const RTX_HEADER: usize = 2;
 /// `kMaxPaddingLength` of `rtp_sender.h`: the padding of one padding-only packet (`PaddingBytesInPacket` always uses
 /// all of it for video).
 const MAX_PADDING_LENGTH: usize = 255;
+fn packet_sequence(packet: &Packet) -> u16 {
+    u16::from_be_bytes([packet.header[2], packet.header[3]])
+}
+
 impl History {
+    pub fn set_round_trip(&mut self, rtt: Option<Duration>) {
+        self.repair_rtt = rtt;
+    }
+
+    fn retry_spacing(&self) -> Duration {
+        RESEND_SPACING.saturating_add(self.repair_rtt.unwrap_or(Duration::ZERO))
+    }
+
+    fn max_age(&self) -> Duration {
+        self.retry_spacing()
+            .saturating_mul(3)
+            .clamp(HISTORY_AGE, MAX_HISTORY_AGE)
+    }
+
+    fn pop_oldest(&mut self) {
+        if let Some(evicted) = self.packets.pop_front() {
+            let slot = self.head;
+            self.head = self.head.wrapping_add(1);
+            self.bytes -= evicted.bytes();
+            let seq = packet_sequence(&evicted.packet);
+            if self.index.get(&seq) == Some(&slot) {
+                self.index.remove(&seq);
+            }
+        }
+    }
+
+    fn get(&self, seq: u16) -> Option<&Sent> {
+        let &slot = self.index.get(&seq)?;
+        let offset = usize::try_from(slot.checked_sub(self.head)?).ok()?;
+        self.packets.get(offset)
+    }
+
+    fn get_mut(&mut self, seq: u16) -> Option<&mut Sent> {
+        let &slot = self.index.get(&seq)?;
+        let offset = usize::try_from(slot.checked_sub(self.head)?).ok()?;
+        self.packets.get_mut(offset)
+    }
+
     pub fn clear(&mut self) {
         self.packets.clear();
+        self.head = 0;
+        self.index.clear();
         self.pending.clear();
+        self.pending_set.clear();
         self.bytes = 0;
         self.large = None;
     }
@@ -511,15 +616,17 @@ impl History {
         out
     }
     pub fn expire(&mut self, now: Instant) {
+        let max_age = self.max_age();
         while self
             .packets
             .front()
-            .is_some_and(|sent| now.duration_since(sent.at) >= HISTORY_AGE)
+            .is_some_and(|sent| now.saturating_duration_since(sent.at) >= max_age)
         {
-            self.bytes -= self.packets.pop_front().unwrap().bytes();
+            self.pop_oldest();
         }
         if self.packets.is_empty() {
             self.pending.clear();
+            self.pending_set.clear();
         }
     }
     pub fn remember(&mut self, packet: Packet, now: Instant) {
@@ -530,11 +637,10 @@ impl History {
             packet.header[6],
             packet.header[7],
         ]));
+        let seq = packet_sequence(&packet);
         let replace = self.large.as_ref().is_none_or(|large| {
-            let newer = u16::from_be_bytes([packet.header[2], packet.header[3]]).wrapping_sub(
-                u16::from_be_bytes([large.header[2], large.header[3]])
-                    .wrapping_add(MAX_OLD_PADDING_SEQUENCE),
-            );
+            let newer =
+                seq.wrapping_sub(packet_sequence(large).wrapping_add(MAX_OLD_PADDING_SEQUENCE));
             packet.payload.len() + PADDING_SIZE_HYSTERESIS > large.payload.len()
                 || (newer != 0 && newer < 0x8000)
         });
@@ -555,21 +661,20 @@ impl History {
             return;
         }
         while self.packets.len() >= HISTORY_PACKETS || self.bytes + bytes > HISTORY_BYTES {
-            self.bytes -= self.packets.pop_front().unwrap().bytes();
+            self.pop_oldest();
         }
+        let slot = self.head + self.packets.len() as u64;
         self.bytes += bytes;
         self.packets.push_back(sent);
+        self.index.insert(seq, slot);
     }
     /// A cache miss needs an IDR instead of resending media outside the repair window.
     pub fn request(&mut self, sequences: &[u16], now: Instant) -> bool {
         self.expire(now);
+        let retry_spacing = self.retry_spacing();
         let mut missing = false;
         for &seq in sequences.iter().take(128) {
-            let Some(sent) = self
-                .packets
-                .iter()
-                .find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-            else {
+            let Some(sent) = self.get(seq) else {
                 missing = true;
                 continue;
             };
@@ -578,12 +683,13 @@ impl History {
                 continue;
             }
             if self.pending.len() < 128
-                && !self.pending.contains(&seq)
+                && !self.pending_set.contains(&seq)
                 && sent
                     .last_retry
-                    .is_none_or(|at| now.duration_since(at) >= RESEND_SPACING)
+                    .is_none_or(|at| now.saturating_duration_since(at) >= retry_spacing)
             {
                 self.pending.push_back(seq);
+                self.pending_set.insert(seq);
             }
         }
         missing
@@ -599,11 +705,8 @@ impl History {
         // Drain stale requests in this bounded pass, rather than charging an MTU
         // of repair budget for each one and blocking newer useful retransmissions.
         while let Some(seq) = self.pending.pop_front() {
-            let Some(sent) = self
-                .packets
-                .iter_mut()
-                .find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-            else {
+            self.pending_set.remove(&seq);
+            let Some(sent) = self.get_mut(seq) else {
                 continue;
             };
             if sent.retries >= MAX_RESENDS {
@@ -765,7 +868,7 @@ mod tests {
         // No feedback, no growth; a REMB ceiling holds for five seconds; the floor is the official minimum.
         let mut rate = Rate::new(500_000, 9_000_000, start);
         rate.observe(None, Some(1_000_000));
-        assert_eq!(rate.tick(second(1)), Some(800_000));
+        assert_eq!(rate.tick(second(1)), Some(900_000));
         for n in 2..=5 {
             rate.observe(Some(0), None);
             assert_eq!(rate.tick(second(n)), None, "held under the ceiling");
@@ -794,6 +897,97 @@ mod tests {
         // Half a second after the first, the window has room again.
         let later = start + Duration::from_millis(900);
         assert!(pacer.allow_repair(later, 1_000_000));
+    }
+
+    #[test]
+    fn repeating_a_nack_does_not_retry_before_the_prior_repair_can_arrive() {
+        let start = Instant::now();
+        let mut history = History::default();
+        let mut repair_sequence = 100;
+        let rtt = Duration::from_millis(70);
+        history.set_round_trip(Some(rtt));
+        history.remember(
+            Packet {
+                header: crate::rtp::video_header(crate::rtp::H264_PAYLOAD_TYPE, true, 42, 5, 9),
+                payload: vec![1, 2, 3],
+            },
+            start,
+        );
+        assert!(!history.request(&[42], start));
+        assert!(history.repair(11, &mut repair_sequence, start).is_some());
+
+        let before_rtt = start + Duration::from_millis(30);
+        assert!(!history.request(&[42], before_rtt));
+        assert!(
+            history
+                .repair(11, &mut repair_sequence, before_rtt)
+                .is_none()
+        );
+
+        let at_rtt = start + rtt;
+        assert!(!history.request(&[42], at_rtt));
+        assert!(
+            history.repair(11, &mut repair_sequence, at_rtt).is_none(),
+            "cooldown is base + rtt so a retry at rtt alone is still suppressed"
+        );
+
+        let at_cooldown = start + RESEND_SPACING + rtt;
+        assert!(!history.request(&[42], at_cooldown));
+        assert!(
+            history
+                .repair(11, &mut repair_sequence, at_cooldown)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn history_prune_age_scales_with_rtt_and_index_stays_consistent() {
+        let start = Instant::now();
+        let make = |seq: u16, byte: u8| Packet {
+            header: crate::rtp::video_header(crate::rtp::H264_PAYLOAD_TYPE, true, seq, 5, 9),
+            payload: vec![byte; 4],
+        };
+        let mut history = History::default();
+        // RTT 500 ms -> cooldown 520 ms -> retention 3 * 520 ms = 1560 ms (> 1 s base).
+        history.set_round_trip(Some(Duration::from_millis(500)));
+        history.remember(make(10, 1), start);
+        assert!(!history.request(&[10], start + Duration::from_millis(1_559)));
+        assert!(history.request(&[10], start + Duration::from_millis(1_560)));
+        assert!(history.index.is_empty());
+        assert!(history.pending_set.is_empty());
+
+        // Extreme RTT is clamped to MAX_HISTORY_AGE (10 s).
+        history.set_round_trip(Some(Duration::from_secs(5)));
+        history.remember(make(11, 2), start);
+        assert!(!history.request(&[11], start + Duration::from_millis(9_999)));
+        assert!(history.request(&[11], start + MAX_HISTORY_AGE));
+
+        // Capacity eviction stays bounded at HISTORY_PACKETS and keeps O(1) lookup exact across wraparound.
+        history.set_round_trip(None);
+        let base = 65_000u16;
+        for i in 0..(HISTORY_PACKETS as u16 + 5) {
+            history.remember(make(base.wrapping_add(i), (i & 0xff) as u8), start);
+        }
+        assert_eq!(history.packets.len(), HISTORY_PACKETS);
+        assert_eq!(history.index.len(), HISTORY_PACKETS);
+        assert!(history.request(&[base, base.wrapping_add(4)], start));
+        let mut rtx_seq = 1u16;
+        let oldest_kept = base.wrapping_add(5);
+        assert!(!history.request(&[oldest_kept, oldest_kept], start));
+        assert_eq!(history.pending.len(), 1);
+        let repaired = history.repair(11, &mut rtx_seq, start).unwrap();
+        assert_eq!(&repaired.payload[..2], &oldest_kept.to_be_bytes());
+        assert!(history.pending_set.is_empty());
+
+        // Duplicate sequence insertion does not drop the newer entry when the older entry evicts.
+        let mut dup = History::default();
+        dup.remember(make(7, 0xaa), start);
+        dup.remember(make(7, 0xbb), start + Duration::from_millis(500));
+        dup.expire(start + HISTORY_AGE);
+        assert_eq!(dup.packets.len(), 1);
+        assert!(!dup.request(&[7], start + HISTORY_AGE));
+        let repaired = dup.repair(11, &mut rtx_seq, start + HISTORY_AGE).unwrap();
+        assert_eq!(&repaired.payload[2..], &[0xbb; 4]);
     }
 
     #[test]

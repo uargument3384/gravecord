@@ -437,6 +437,21 @@ pub(crate) struct Setup {
     /// Transport-wide feedback reports a packet that turned up after a message called it missing (libwebrtc's back
     /// window); `false` is the behaviour before, where it stayed lost.
     pub late_feedback: bool,
+    /// Independent loss, in percent, of every media datagram past the bottleneck (a lossy last mile).
+    pub loss: f64,
+    /// Pictures from one periodic keyframe of [`Pictures::Cbr`] to the next; 0 makes keyframes only when asked for.
+    pub gop: u64,
+    /// A periodic keyframe's size in average pictures, when it differs from a requested one (0: the same). The
+    /// hardware encoder makes periodic ones several times larger (`bench_screen_keyframe_sizes_by_rate`).
+    pub periodic_key: f64,
+    /// The congestion window's pushback drops pictures (`VideoSender::set_congestion_window`).
+    pub cwnd: bool,
+    /// Independent loss, in percent, of every RTCP message on the way back to the sender.
+    pub feedback_loss: f64,
+    /// From which second until which no RTCP message reaches the sender.
+    pub feedback_outage: Option<(u64, u64)>,
+    /// Mixed into the random source of loss, reordering, picture sizes and wakes; 0 is the runs' usual draw.
+    pub seed: u32,
 }
 
 /// What the encoder makes.
@@ -476,6 +491,13 @@ const ORIGINAL: Setup = Setup {
     gate: Gate::Idle,
     reorder: None,
     late_feedback: true,
+    loss: 0.0,
+    gop: GOP,
+    periodic_key: 0.0,
+    cwnd: false,
+    feedback_loss: 0.0,
+    feedback_outage: None,
+    seed: 0,
 };
 /// As it is now: probing, the call's start rate, the screen share's pacing and the pacer clock.
 const NOW: Setup = Setup {
@@ -492,6 +514,13 @@ const NOW: Setup = Setup {
     gate: Gate::Intervals(2),
     reorder: None,
     late_feedback: true,
+    loss: 0.0,
+    gop: GOP,
+    periodic_key: 0.0,
+    cwnd: true,
+    feedback_loss: 0.0,
+    feedback_outage: None,
+    seed: 0,
 };
 
 /// What [`run_capacity`] saw.
@@ -507,6 +536,8 @@ pub(crate) struct LinkRun {
     pub shown_at: Vec<u64>,
     /// Each media packet's arrival less its picture's capture and the one-way delay: (arrival ms, delay ms).
     pub delays: Vec<(u64, u64)>,
+    /// Bytes no feedback had described at the end (the congestion window's data in flight).
+    pub in_flight: usize,
 }
 
 /// One second of [`run_capacity`].
@@ -524,6 +555,8 @@ pub(crate) struct LinkSecond {
     /// the one-way delay: the sender's queue and the bottleneck's together.
     pub sender_ms: u64,
     pub dropped: u64,
+    /// What of `delivered` was the RTX stream: retransmissions and padding.
+    pub repair: u32,
 }
 
 /// A Go Live sender through a bandwidth-limited link, every piece real but the encoder and the clock: the sender
@@ -546,14 +579,17 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
     sender.set_pacing(setup.pacing);
     sender.set_framerate(FPS as u32);
     sender.set_gate(setup.gate);
+    sender.set_congestion_window(setup.cwnd);
     let (mut skipped_at, mut shown_at, mut delays) = (Vec::new(), Vec::new(), Vec::new());
     let mut waiting: std::collections::VecDeque<(Vec<u8>, u32, bool)> = Default::default();
     let mut held = false;
     let mut encoded = 0u64;
+    // Pictures still paying a keyframe back, and the share of an average picture each gives up.
+    let mut payback = (0u64, 0.0f64);
     let mut samples = Vec::new();
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
-    let mut random = Random(0x2545_F491);
+    let mut random = Random(0x2545_F491 ^ setup.seed.wrapping_mul(0x9E37_79B9));
     let mut receivers = Receivers::default();
     receivers.announce(1, SSRC, RTX).unwrap();
     receivers.drop_late_feedback = !setup.late_feedback;
@@ -580,6 +616,9 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
     let mut last_report = None::<u64>;
     // The pacer's next wake, in microseconds, for the deadline it was computed from.
     let mut wake: Option<(Instant, u64)> = None;
+    // Bytes of retransmissions and padding (the RTX stream) that reached the receiver.
+    let mut repair_bytes = 0u64;
+    let mut repair_second = 0u64;
     for now_ms in 0..end {
         let now = at(now_ms);
         let now_us = now_ms as f64 * 1000.0;
@@ -593,7 +632,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
                 force_key = true;
             }
             if now_ms >= setup.media_from_ms {
-                if held {
+                if held || !sender.take_picture() {
                     skipped_at.push(now_ms);
                 } else {
                     let average = f64::from(sender.encoder_bitrate()) / 8.0 / FPS as f64;
@@ -610,12 +649,36 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
                             (force_key, size)
                         }
                         Pictures::Cbr { key, vbv } => {
-                            let keyframe = force_key || encoded.is_multiple_of(GOP);
-                            let key = vbv.map_or(key, |vbv| key.min(vbv));
-                            let delta = (GOP as f64 - key) / (GOP as f64 - 1.0);
+                            let periodic = setup.gop > 0 && encoded.is_multiple_of(setup.gop);
+                            let keyframe = force_key || periodic;
+                            let cap = |ratio: f64| vbv.map_or(ratio, |vbv| ratio.min(vbv));
+                            let requested = cap(key);
+                            let scheduled = cap(if setup.periodic_key > 0.0 {
+                                setup.periodic_key
+                            } else {
+                                key
+                            });
+                            let ratio = if periodic && !force_key {
+                                scheduled
+                            } else {
+                                requested
+                            };
+                            let delta = if setup.gop > 0 {
+                                (setup.gop as f64 - scheduled) / (setup.gop as f64 - 1.0)
+                            } else if payback.0 > 0 {
+                                payback.0 -= 1;
+                                (1.0 - payback.1).max(0.2)
+                            } else {
+                                1.0
+                            };
+                            if keyframe && setup.gop == 0 {
+                                // Without a group of pictures the rate control pays a keyframe back over the second
+                                // after it (`bench_screen_requested_keyframe_payback`).
+                                payback = (FPS, (ratio - 1.0).max(0.0) / FPS as f64);
+                            }
                             let spread = 0.9 + f64::from(random.next() % 2001) / 10_000.0;
                             let size = if keyframe {
-                                average * key
+                                average * ratio
                             } else {
                                 average * delta * spread
                             };
@@ -678,6 +741,9 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
                     let departs = link_free.max(now_us) + wire.len() as f64 * 8e6 / capacity;
                     queue_us = queue_us.max(departs - now_us);
                     link_free = departs;
+                    if setup.loss > 0.0 && random.chance(setup.loss) {
+                        return Ok(());
+                    }
                     order += 1;
                     let held_back = setup
                         .reorder
@@ -694,6 +760,10 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
             let std::cmp::Reverse((_, _, wire)) = air.pop().unwrap();
             delivered += wire.len() as u64 * 8;
             let rtp = rx.open(&wire).unwrap();
+            if rtp.payload_type == rtp::H264_RTX_PAYLOAD_TYPE {
+                repair_bytes += wire.len() as u64;
+                repair_second += wire.len() as u64 * 8;
+            }
             if rtp.payload_type == rtp::H264_PAYLOAD_TYPE
                 && let Some(&handed_ms) = handed.get(&rtp.timestamp)
             {
@@ -720,6 +790,12 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
                 }
             };
             if !keep {
+                continue;
+            }
+            let outage = setup
+                .feedback_outage
+                .is_some_and(|(from, until)| now_ms >= from * 1000 && now_ms < until * 1000);
+            if outage || (setup.feedback_loss > 0.0 && random.chance(setup.feedback_loss)) {
                 continue;
             }
             if setup.returned == Returned::AllPaddedTwcc
@@ -767,13 +843,15 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
                 queue_ms: (queue_us / 1000.0) as u64,
                 sender_ms,
                 dropped,
+                repair: repair_second as u32,
             });
             (delivered, queue_us, sender_ms, dropped) = (0, 0.0, 0, 0);
+            repair_second = 0;
             handed.retain(|_, handed_ms| *handed_ms + 10_000 > now_ms);
         }
     }
     let estimation = sender.estimation(Some(&tx));
-    println!("{setup:?}: {estimation:?}");
+    println!("{setup:?}: {estimation:?}; RTX bytes delivered {repair_bytes}");
     LinkRun {
         seconds,
         samples,
@@ -781,6 +859,7 @@ pub(crate) fn run_capacity(phases: &[(u64, u32)], setup: Setup) -> LinkRun {
         skipped_at,
         shown_at,
         delays,
+        in_flight: tx.sent.in_flight(),
     }
 }
 
@@ -847,11 +926,18 @@ fn smoothness(run: &LinkRun, from_ms: u64) -> Smoothness {
 
 fn print_link(label: &str, seconds: &[LinkSecond]) {
     println!("{label}");
-    println!("  s  capacity   target  delivered  queue ms  sender ms  dropped");
+    println!("  s  capacity   target  delivered  queue ms  sender ms  dropped   repair");
     for s in seconds {
         println!(
-            "{:3} {:9} {:8} {:10} {:9} {:10} {:8}",
-            s.second, s.capacity, s.target, s.delivered, s.queue_ms, s.sender_ms, s.dropped
+            "{:3} {:9} {:8} {:10} {:9} {:10} {:8} {:8}",
+            s.second,
+            s.capacity,
+            s.target,
+            s.delivered,
+            s.queue_ms,
+            s.sender_ms,
+            s.dropped,
+            s.repair
         );
     }
 }
@@ -903,9 +989,10 @@ fn the_sender_settles_under_a_narrowed_link_and_recovers_when_it_widens() {
     assert_eq!(after[17..].iter().map(|s| s.dropped).sum::<u64>(), 0);
     assert!(drops(&after) * 20 < drops(&before));
     // A second after the drop the target is under the capacity, and stays there, but for the additive increase that
-    // reaches it again after half a minute.
+    // reaches it again: with the congestion window's pushback the queue of the drop is gone within five seconds
+    // instead of nineteen, so the climb starts sooner and touches the link once, about 24 s after the drop.
     let narrow = &after[16..45];
-    assert!(narrow.iter().all(|s| s.target < 1_530_000), "{narrow:#?}");
+    assert!(narrow.iter().all(|s| s.target < 1_550_000), "{narrow:#?}");
     // What the half second of detection queued drains (the target holds while the delay falls) and the queue stays
     // short; without the estimator the buffer stays full and drops.
     let worst = narrow.iter().map(|s| s.queue_ms).max().unwrap();
@@ -1416,12 +1503,21 @@ fn packets_reordered_past_a_feedback_message_are_not_loss_to_the_sender() {
     };
     for (percent, ms) in [(1.0, 30), (3.0, 30), (3.0, 80)] {
         let reorder = Some((percent, ms));
-        let now = run_capacity(&phases, Setup { reorder, ..NOW });
+        // The feedback alone is compared: pictures dropped for the congestion window would change what is sent.
+        let now = run_capacity(
+            &phases,
+            Setup {
+                reorder,
+                cwnd: false,
+                ..NOW
+            },
+        );
         let before = run_capacity(
             &phases,
             Setup {
                 reorder,
                 late_feedback: false,
+                cwnd: false,
                 ..NOW
             },
         );
@@ -1440,4 +1536,297 @@ fn packets_reordered_past_a_feedback_message_are_not_loss_to_the_sender() {
         );
         assert!(mean_from(&now, 20_000) >= mean_from(&before, 20_000));
     }
+}
+
+#[test]
+fn a_congested_low_link_with_screen_keyframes_does_not_freeze() {
+    // The estimate held near its floor while screen keyframes (60 times a delta picture) crossed a lossy link of a
+    // few hundred kb/s. A keyframe sat in the bottleneck's queue for seconds after it left the pacer; every keyframe
+    // request in that time sent another one behind it, the viewer never got a whole one, and the picture froze for
+    // up to 23 s at a time (9 s at 1.2 Mb/s) with five seconds of delay. A keyframe now answers requests until the
+    // feedback shows it could have arrived. At 3 % loss most keyframes still lose a packet whose repair waits behind
+    // the keyframe in the bottleneck: gaps of up to 17 s are down to under 10 s there, not gone.
+    for (link, loss, longest) in [
+        (700_000u32, 1.0, 3_500),
+        (700_000, 3.0, 10_000),
+        (1_200_000, 1.0, 3_500),
+    ] {
+        let run = run_capacity(
+            &[(10, 9_000_000), (120, link)],
+            Setup {
+                pictures: Pictures::Cbr {
+                    key: 60.0,
+                    vbv: None,
+                },
+                loss,
+                // Measured before the congestion window's pushback; periodic keyframes of this size are no longer
+                // made (`a_congested_low_link_plays_smoothly_once_the_queue_of_the_drop_has_drained`).
+                cwnd: false,
+                ..NOW
+            },
+        );
+        let smooth = smoothness(&run, 15_000);
+        let shown = run.shown_at.iter().filter(|at| **at >= 15_000).count();
+        println!("{link} b/s, {loss}% loss: shown {shown} {smooth:?}");
+        assert!(
+            smooth.longest_gap_ms < longest,
+            "{link} {loss}%: {smooth:?}"
+        );
+        assert!(smooth.delay_p50_ms < 500, "{link} {loss}%: {smooth:?}");
+        assert!(shown > 3_000, "{link} {loss}%: {shown} pictures shown");
+    }
+}
+
+#[test]
+fn a_stable_link_with_random_loss_keeps_the_estimate_near_capacity() {
+    // 1 % random loss is below the loss-based control's 2 % threshold and must not pull the estimate down.
+    let run = run_capacity(
+        &[(10, 8_000_000), (120, 8_000_000)],
+        Setup {
+            pictures: Pictures::Cbr {
+                key: 8.5,
+                vbv: None,
+            },
+            loss: 1.0,
+            ..NOW
+        },
+    );
+    let late: Vec<u32> = run
+        .seconds
+        .iter()
+        .filter(|second| second.second >= 30)
+        .map(|second| second.target)
+        .collect();
+    let low = late.iter().copied().min().unwrap_or(0);
+    let mean = late.iter().map(|t| u64::from(*t)).sum::<u64>() / late.len().max(1) as u64;
+    assert!(low >= 4_000_000, "lowest target {low}");
+    assert!(mean >= 6_000_000, "mean target {mean}");
+}
+
+/// A still screen share over a link with 1% loss, with keyframe sizes measured on the hardware encoder at 1080p 60
+/// (`dc-media`'s `bench_screen_keyframe_sizes_by_rate` and `bench_screen_requested_keyframe_payback`): a requested
+/// keyframe is some 6 average pictures, a periodic one of the two-second group 24 to 37. Each periodic keyframe left
+/// as a burst that the delay-based estimate read as congestion; without them the estimate holds near the link and no
+/// picture is skipped. Before (2 s group) and after (keyframes on request only), mean target from 30 s on:
+/// 8 Mb/s 6.40 -> 7.33 Mb/s (2.07 -> 0 skipped a second, 57 -> 2 overuses), 2 Mb/s 0.91 -> 1.81 Mb/s,
+/// 1.2 Mb/s 0.53 (the 500 kb/s floor) -> 1.07 Mb/s. The pacing factor is not what cut it: at 1.0 and 1.5 the
+/// periodic keyframes cost as much, and 1.0 skips some 8 pictures a second behind them.
+#[test]
+fn a_screen_share_without_periodic_keyframes_keeps_its_estimate_near_the_link() {
+    for (link, periodic_key, key) in [
+        (8_000_000u32, 24.0, 5.6),
+        (2_000_000, 37.0, 6.7),
+        (1_200_000, 26.0, 6.1),
+    ] {
+        let run = |gop| {
+            let run = run_capacity(
+                &[(10, 9_000_000), (120, link)],
+                Setup {
+                    pictures: Pictures::Cbr { key, vbv: None },
+                    loss: 1.0,
+                    gop,
+                    periodic_key,
+                    ..NOW
+                },
+            );
+            let late: Vec<u64> = run
+                .seconds
+                .iter()
+                .filter(|s| s.second >= 30)
+                .map(|s| u64::from(s.target))
+                .collect();
+            let mean = late.iter().sum::<u64>() / late.len().max(1) as u64;
+            (mean, smoothness(&run, 15_000), run.estimation.overuses)
+        };
+        let (before, before_smooth, before_overuses) = run(GOP);
+        let (after, after_smooth, after_overuses) = run(0);
+        println!(
+            "{link} b/s: periodic {before} b/s {before_smooth:?} {before_overuses} overuses; on request {after} b/s {after_smooth:?} {after_overuses} overuses"
+        );
+        assert!(after * 10 >= u64::from(link) * 8, "{link}: {after}");
+        assert!(
+            after > before + u64::from(link) / 16,
+            "{link}: {after} against {before}"
+        );
+        assert!(
+            after_overuses * 2 < before_overuses,
+            "{link}: overuses {after_overuses} against {before_overuses}"
+        );
+        assert!(
+            after_smooth.skipped_per_second < 0.5,
+            "{link}: {after_smooth:?}"
+        );
+    }
+}
+
+/// Feedback lost on the way back: 5% of RTCP messages, and none at all for three seconds from 40 s, over links with
+/// 1% loss. A packet only a lost transport-wide message described stayed in flight until the history forgot it, so
+/// the congestion window read as overfilled and kept dropping pictures; the next message now takes every packet up to
+/// the newest it describes out of flight (`TransportFeedbackAdapter`'s `last_ack_seq_num_`). Before and after, from
+/// 50 s: 8 Mb/s 30 -> 0 pictures skipped a second (every second one), encoder rate at the end 3.58 -> 7.21 Mb/s,
+/// 420 -> 97 kB in flight; 2 Mb/s 30 -> 0 skipped a second, 0.93 -> 1.68 Mb/s, 639 -> 23 kB in flight.
+#[test]
+fn lost_feedback_leaves_nothing_in_flight_once_a_later_message_arrives() {
+    for (link, key) in [(8_000_000u32, 5.6), (2_000_000, 6.7)] {
+        let run = run_capacity(
+            &[(10, 9_000_000), (90, link)],
+            Setup {
+                pictures: Pictures::Cbr { key, vbv: None },
+                loss: 1.0,
+                gop: 0,
+                feedback_loss: 5.0,
+                feedback_outage: Some((40, 43)),
+                ..NOW
+            },
+        );
+        let late: Vec<u64> = run
+            .seconds
+            .iter()
+            .filter(|s| s.second >= 50)
+            .map(|s| u64::from(s.target))
+            .collect();
+        let mean = late.iter().sum::<u64>() / late.len().max(1) as u64;
+        let smooth = smoothness(&run, 50_000);
+        println!(
+            "FEEDBACK {link} b/s: mean target {mean} b/s, {smooth:?}, {} bytes in flight at the end",
+            run.in_flight
+        );
+        assert!(
+            run.in_flight < link as usize / 8 / 4,
+            "{link}: {} bytes in flight",
+            run.in_flight
+        );
+        assert!(smooth.skipped_per_second < 0.5, "{link}: {smooth:?}");
+        assert!(mean * 10 >= u64::from(link) * 8, "{link}: {mean}");
+    }
+}
+
+/// The congested low links of `a_congested_low_link_with_screen_keyframes_does_not_freeze` with the keyframes the
+/// screen share makes now: on request only, some 10 average pictures at 700 kb/s and 6 at 1.2 Mb/s, paid back over the
+/// second after (`dc-media`'s keyframe benches), over several draws of the loss. The longest gap is no longer a
+/// keyframe livelock but the drain of what the 9 Mb/s sender put into the bottleneck's 5.7 s of buffer when the link
+/// fell; once that has drained, no gap is longer than a few frames at either loss. The congestion window's pushback
+/// (the pinned engine's default `QueueSize:350,MinBitrate:30000,DropFrame:true`) drops pictures while the data in
+/// flight overfills the window, and drains the drop sooner: TABLE lines give the medians with and without it.
+#[test]
+fn a_congested_low_link_plays_smoothly_once_the_queue_of_the_drop_has_drained() {
+    const SEEDS: u32 = 5;
+    let median = |mut values: Vec<u64>| {
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    for (link, loss, key, longest) in [
+        (700_000u32, 1.0, 10.0, 3_500),
+        (700_000, 3.0, 10.0, 3_500),
+        (1_200_000, 1.0, 6.1, 1_000),
+    ] {
+        let runs = |cwnd: bool| {
+            let (mut gaps, mut delays, mut drains, mut after) = (vec![], vec![], vec![], 0u64);
+            for seed in 0..SEEDS {
+                let run = run_capacity(
+                    &[(10, 9_000_000), (120, link)],
+                    Setup {
+                        pictures: Pictures::Cbr { key, vbv: None },
+                        loss,
+                        gop: 0,
+                        cwnd,
+                        seed,
+                        ..NOW
+                    },
+                );
+                let whole = smoothness(&run, 15_000);
+                let drained = smoothness(&run, 40_000);
+                gaps.push(whole.longest_gap_ms);
+                delays.push(whole.delay_p95_ms);
+                drains.push(
+                    run.seconds
+                        .iter()
+                        .skip(12)
+                        .find(|s| s.queue_ms < 100)
+                        .map_or(u64::MAX, |s| s.second),
+                );
+                after = after.max(drained.longest_gap_ms);
+                assert!(
+                    drained.delay_p95_ms < 100,
+                    "{link} {loss}% {seed}: {drained:?}"
+                );
+            }
+            (median(gaps), median(delays), median(drains), after)
+        };
+        let (gap, delay, drain, after) = runs(true);
+        let (gap_off, delay_off, drain_off, after_off) = runs(false);
+        println!(
+            "TABLE {link} b/s {loss}%: median longest gap {gap_off} -> {gap} ms, p95 delay {delay_off} -> {delay} ms, drained at {drain_off} -> {drain} s, longest gap after 40 s {after_off} -> {after} ms"
+        );
+        assert!(gap < longest, "{link} {loss}%: {gap} ms");
+        assert!(
+            drain < drain_off,
+            "{link} {loss}%: drained at {drain} s against {drain_off} s"
+        );
+        assert!(after < 400, "{link} {loss}%: {after} ms after the drain");
+    }
+}
+#[test]
+#[ignore = "prints one link run second by second; set L, P, K, G, F"]
+fn explore_one_link() {
+    let var = |name: &str, default: f64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let seeds = var("S", 1.0) as u32;
+    let (mut gaps, mut p95s, mut skipped, mut means, mut drains) =
+        (vec![], vec![], 0.0, 0u64, vec![]);
+    for seed in 0..seeds {
+        let run = run_capacity(
+            &[
+                (var("D", 10.0) as u64, 9_000_000),
+                (120, var("L", 700_000.0) as u32),
+            ],
+            Setup {
+                pictures: Pictures::Cbr {
+                    key: var("K", 10.0),
+                    vbv: None,
+                },
+                loss: var("P", 3.0),
+                gop: var("G", 0.0) as u64,
+                cwnd: var("C", 0.0) > 0.0,
+                seed,
+                pacing: Pacing {
+                    factor: var("F", 2.5),
+                    ..SCREEN_PACING
+                },
+                ..NOW
+            },
+        );
+        if seeds == 1 {
+            print_link("ONE", &run.seconds);
+        }
+        let smooth = smoothness(&run, 15_000);
+        gaps.push(smooth.longest_gap_ms);
+        p95s.push(smooth.delay_p95_ms);
+        skipped += smooth.skipped_per_second;
+        let late: Vec<u64> = run
+            .seconds
+            .iter()
+            .filter(|s| s.second >= 30)
+            .map(|s| u64::from(s.target))
+            .collect();
+        means += late.iter().sum::<u64>() / late.len().max(1) as u64;
+        // The first second from 12 s on whose queue is under 100 ms: how long the drop took to drain.
+        drains.push(
+            run.seconds
+                .iter()
+                .skip(12)
+                .find(|s| s.queue_ms < 100)
+                .map_or(999, |s| s.second),
+        );
+    }
+    gaps.sort_unstable();
+    println!(
+        "ONE seeds {seeds}: gaps {gaps:?} p95 {p95s:?} drained at {drains:?} skipped/s {:.2} mean target {}",
+        skipped / f64::from(seeds),
+        means / u64::from(seeds)
+    );
 }

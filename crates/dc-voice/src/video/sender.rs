@@ -17,8 +17,13 @@ use crate::{
     rtp::{Feedback, Transport},
 };
 use dc_media::EncodedFrame;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use tokio::time::Instant;
+
+/// Reorder grace window before a transport-wide feedback gap counts as packet loss for rate control
+/// (matching `outbound_loss.rs`), preventing late/reordered packets at the 1 s boundary from tripping
+/// spurious loss cuts.
+const LOSS_REORDER_GRACE: Duration = Duration::from_millis(250);
 
 /// A viewer's keyframe request is honoured at most this often (libwebrtc's `EncoderRtcpFeedback`,
 /// `kMinKeyframeSendInterval` of 300 ms).
@@ -41,6 +46,11 @@ const QUEUE_ALLOWANCE_MIN: Duration = Duration::from_millis(40);
 /// trip (`kDefaultRtt`, as none is measured) and the request interval as a margin. Our own rule: a request that
 /// crossed the keyframe in flight must not queue another one behind it.
 const KEYFRAME_SETTLE: Duration = Duration::from_millis(DEFAULT_RTT.as_millis() as u64 + 300);
+/// What a keyframe that left needs beyond the time packets now take to be reported back (`flight`) before a viewer
+/// that still asks has really missed it.
+const KEYFRAME_SETTLE_MARGIN: Duration = Duration::from_millis(300);
+/// The longest a keyframe that left is taken to still be on its way.
+const KEYFRAME_SETTLE_MAX: Duration = Duration::from_secs(4);
 
 /// When the sender takes the next picture from the capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +87,9 @@ pub(crate) struct VideoSender {
     /// The last packet of a keyframe still in the pacer, and when the last keyframe left.
     keyframe_queued: Option<u16>,
     keyframe_left: Option<Instant>,
+    /// How long the newest packet of the last transport-wide feedback took from leaving to being reported: the round
+    /// trip with the bottleneck's queue in it.
+    flight: Option<Duration>,
     /// Frames refused because the pacer's queue was full, for the log.
     pub dropped: u64,
     /// Retransmissions sent, for the log.
@@ -104,9 +117,10 @@ pub(crate) struct VideoSender {
     pub padding: u64,
     receiver_reports: u64,
     rembs: u64,
-    /// Packets transport-wide feedback reported, and how many of them lost, since the last loss update.
-    expected: u64,
-    lost: u64,
+    /// Unique arrivals and outstanding holes (with first-seen timestamp) since the last loss update.
+    /// A late arrival clears its hole; holes younger than `LOSS_REORDER_GRACE` carry into the next window.
+    acked: u64,
+    missing: HashMap<u64, Instant>,
     next_loss_update: Instant,
     packets_sent: u64,
     bytes_sent: u64,
@@ -115,6 +129,52 @@ pub(crate) struct VideoSender {
     nacks: u64,
     plis: u64,
     last_timestamp: u32,
+    /// What became of the viewers' keyframe requests and repair requests, for the log.
+    pub keyframes: KeyframeTally,
+    /// The congestion window's pushback, when the source can drop pictures for it.
+    cwnd: crate::bwe::CongestionWindow,
+    cwnd_enabled: bool,
+    /// Every this many pictures one is dropped for the window; the capture counts them as `cwnd_frame_counter_` counts.
+    cwnd_drop: Option<u32>,
+    /// The simulations' picture counter for the window.
+    #[cfg(test)]
+    cwnd_counter: u32,
+    /// The encoder rate last handed out by [`Self::tick_rate`].
+    reported_encoder: Option<u32>,
+}
+
+/// The keyframe side of a sender, for the log: requests taken, answered and held back, and why.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyframeTally {
+    /// PLIs received, and NACKed packets no longer in the history (each such request asks for a keyframe).
+    pub plis: u64,
+    pub rtx_not_in_history: u64,
+    /// Requests that asked the encoder for a keyframe; held back because one was still leaving or had just left; held
+    /// back by the 300 ms rate limit.
+    pub honored: u64,
+    pub answered_already: u64,
+    pub rate_limited: u64,
+    /// Keyframes and pictures queued for the pacer.
+    pub queued: u64,
+    pub pictures: u64,
+}
+
+impl KeyframeTally {
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            plis: self.plis.saturating_sub(earlier.plis),
+            rtx_not_in_history: self
+                .rtx_not_in_history
+                .saturating_sub(earlier.rtx_not_in_history),
+            honored: self.honored.saturating_sub(earlier.honored),
+            answered_already: self
+                .answered_already
+                .saturating_sub(earlier.answered_already),
+            rate_limited: self.rate_limited.saturating_sub(earlier.rate_limited),
+            queued: self.queued.saturating_sub(earlier.queued),
+            pictures: self.pictures.saturating_sub(earlier.pictures),
+        }
+    }
 }
 
 /// libwebrtc's `kLossUpdateInterval` (GoogCC, 1 s): how often the loss transport-wide feedback reports is handed to the
@@ -167,6 +227,10 @@ pub(crate) struct Estimation {
     pub target: u32,
     pub encoder_rate: u32,
     pub dropped_pictures: u64,
+    /// The last REMB and loss fraction (over 256) the rate control took, and how often each limit lowered the target.
+    pub last_remb: Option<u32>,
+    pub last_loss: Option<u8>,
+    pub cuts: super::send::RateCuts,
 }
 
 impl VideoSender {
@@ -193,6 +257,7 @@ impl VideoSender {
             last_keyframe: None,
             keyframe_queued: None,
             keyframe_left: None,
+            flight: None,
             dropped: 0,
             repairs: 0,
             delay: DelayBased::new(start, minimum, now),
@@ -210,8 +275,8 @@ impl VideoSender {
             padding: 0,
             receiver_reports: 0,
             rembs: 0,
-            expected: 0,
-            lost: 0,
+            acked: 0,
+            missing: HashMap::new(),
             next_loss_update: now + LOSS_UPDATE,
             packets_sent: 0,
             bytes_sent: 0,
@@ -220,6 +285,13 @@ impl VideoSender {
             nacks: 0,
             plis: 0,
             last_timestamp: 0,
+            keyframes: KeyframeTally::default(),
+            cwnd: crate::bwe::CongestionWindow::default(),
+            cwnd_enabled: false,
+            cwnd_drop: None,
+            #[cfg(test)]
+            cwnd_counter: 0,
+            reported_encoder: None,
         };
         sender.rate.set_start(start);
         sender
@@ -277,6 +349,30 @@ impl VideoSender {
         self.fps = fps.max(1);
     }
 
+    /// Updates resolution/FPS rate bounds for an in-place source reconfigure without resetting the learned bandwidth
+    /// estimate, drops stale packets from the previous encoder session, triggers an allocation probe when `maximum`
+    /// grows, and returns the payload bitrate the replacement encoder should open at.
+    pub fn reconfigure_limits(&mut self, minimum: u32, maximum: u32, fps: u32, now: Instant) -> u32 {
+        let minimum = minimum.min(maximum);
+        self.minimum = minimum;
+        self.maximum = maximum;
+        self.fps = fps.max(1);
+        self.rate.reconfigure(minimum, maximum);
+        self.delay.set_minimum(minimum);
+        self.clear();
+        if self.started.is_some() {
+            let allocated = self
+                .probes
+                .on_max_total_allocated(f64::from(maximum), now);
+            self.add_probes(&allocated, now);
+        }
+        self.reported_network = None;
+        self.network_changed(now);
+        let encoder = self.encoder_bitrate();
+        self.reported_encoder = Some(encoder);
+        encoder
+    }
+
     /// The simulation's "before" runs: another pacing.
     #[cfg(test)]
     pub fn set_pacing(&mut self, pacing: super::send::Pacing) {
@@ -303,6 +399,10 @@ impl VideoSender {
 
     /// `MaybeTriggerOnNetworkChanged`: the target or the detector's verdict moved; the probe controller and the
     /// application-limited budget follow.
+    ///
+    /// `update_pushback` is intentionally NOT called here: `tick_rate()` calls `network_changed()` at 50 Hz,
+    /// whereas `CongestionWindow::pushback()` decays `ratio` by 0.9x per call and must only step when real
+    /// transport feedback updates `cwnd` (not 5-10 times inside a single RTT on stale `outstanding` bytes).
     fn network_changed(&mut self, now: Instant) {
         if self.started.is_none() {
             return;
@@ -318,6 +418,53 @@ impl VideoSender {
             .probes
             .set_estimated_bitrate(f64::from(target), cause, now);
         self.add_probes(&clusters, now);
+    }
+
+    /// The congestion window's verdict on the target (`MaybeTriggerOnNetworkChanged` with the window in drop-frame-only
+    /// mode): the target stays, and the share the window takes off is dropped as whole pictures.
+    fn update_pushback(&mut self) {
+        if !self.cwnd_enabled || !self.feedback_seen {
+            self.cwnd_drop = None;
+            return;
+        }
+        let target = self.rate.target;
+        let pushed = self.cwnd.pushback(target, self.minimum);
+        let reduce = f64::from(target.saturating_sub(pushed)) / f64::from(target.max(1));
+        self.cwnd_drop = crate::bwe::cwnd_drop_interval(target, reduce, self.minimum);
+    }
+
+    /// The congestion window's pushback drops pictures of this source (`QueueSize:350,MinBitrate:30000,DropFrame:true`,
+    /// on by default in the pinned engine). Only a source that can skip a picture before encoding takes it.
+    pub fn set_congestion_window(&mut self, enabled: bool) {
+        self.cwnd_enabled = enabled;
+        self.update_pushback();
+    }
+
+    /// Bytes the connection sent that no transport-wide feedback described yet (`UpdateOutstandingData`).
+    pub fn set_in_flight(&mut self, bytes: usize) {
+        self.cwnd.set_outstanding(bytes);
+    }
+
+    pub fn set_round_trip(&mut self, rtt: Option<Duration>) {
+        self.delay.set_round_trip(rtt.unwrap_or(DEFAULT_RTT));
+        self.history.set_round_trip(rtt);
+    }
+
+    /// One picture in this many is dropped for the congestion window, when it drops any.
+    pub fn cwnd_drop_interval(&self) -> Option<u32> {
+        self.cwnd_drop
+    }
+
+    /// The simulations' capture: whether the next picture is encoded, false for every picture the congestion window
+    /// drops (`cwnd_frame_counter_++ % cwnd_frame_drop_interval_ == 0`).
+    #[cfg(test)]
+    pub fn take_picture(&mut self) -> bool {
+        let Some(interval) = self.cwnd_drop else {
+            return true;
+        };
+        let drop = self.cwnd_counter.is_multiple_of(interval);
+        self.cwnd_counter = self.cwnd_counter.wrapping_add(1);
+        !drop
     }
 
     /// The simulation's "before" run: loss-based control only, as this sender was without the delay-based estimator.
@@ -355,6 +502,9 @@ impl VideoSender {
             target: self.rate.target,
             encoder_rate: self.encoder_bitrate(),
             dropped_pictures: self.dropped,
+            last_remb: self.rate.last_remb,
+            last_loss: self.rate.last_loss,
+            cuts: self.rate.cuts,
         }
     }
 
@@ -395,9 +545,14 @@ impl VideoSender {
         self.rate.target
     }
 
-    /// The encoder's rate: the target less the packets' overhead.
+    /// The encoder's rate: the target less the packets' overhead, and less the share of pictures the congestion window
+    /// drops, so each picture keeps its size.
     pub fn encoder_bitrate(&self) -> u32 {
-        payload_bitrate(self.rate.target, self.fps)
+        let target = self.rate.target;
+        let target = self
+            .cwnd_drop
+            .map_or(target, |interval| target - target / interval.max(1));
+        payload_bitrate(target, self.fps)
     }
 
     /// Whether the next encoded frame can be taken: the pacer's queue is within its time limit. A loop that checked
@@ -478,8 +633,10 @@ impl VideoSender {
             self.last_keyframe = Some(now);
             self.keyframe_queued = Some(self.sequence.wrapping_sub(1));
             self.keyframes_encoded += 1;
+            self.keyframes.queued += 1;
         }
         self.frames_encoded += 1;
+        self.keyframes.pictures += 1;
         Ok(true)
     }
 
@@ -548,6 +705,7 @@ impl VideoSender {
             if due <= now + MAX_EARLY_PROBE {
                 let result = self.probe(now, transport, &mut send);
                 transport.sent.probe = None;
+                self.set_in_flight(transport.sent.in_flight());
                 result?;
             }
             if self.probe_due().is_some() {
@@ -563,6 +721,7 @@ impl VideoSender {
             self.bytes_sent += wire.len() as u64;
             self.media_sent(packet, now);
         }
+        self.set_in_flight(transport.sent.in_flight());
         Ok(())
     }
 
@@ -642,6 +801,7 @@ impl VideoSender {
             .iter()
             .map(|report| transport.sent.feedback(report))
             .collect();
+        self.set_in_flight(transport.sent.in_flight());
         self.feedback_resolved(feedback, &transport_packets, now)
     }
 
@@ -659,11 +819,22 @@ impl VideoSender {
         self.nacks += feedback.nacks.len() as u64;
         self.rate.observe(feedback.loss, feedback.bitrate);
         for packets in transport_packets {
-            self.expected += packets.len() as u64;
-            self.lost += packets
+            if let Some(newest) = packets
                 .iter()
-                .filter(|packet| packet.received.is_none())
-                .count() as u64;
+                .filter(|packet| packet.received.is_some())
+                .map(|packet| packet.sent)
+                .max()
+            {
+                self.flight = Some(now.saturating_duration_since(newest));
+            }
+            for packet in packets {
+                if packet.received.is_some() {
+                    self.acked += 1;
+                    self.missing.remove(&packet.seq_id);
+                } else {
+                    self.missing.entry(packet.seq_id).or_insert(now);
+                }
+            }
             if !self.feedback_seen && !self.fallback {
                 tracing::debug!("transport-wide feedback received; send-side estimation runs");
             }
@@ -678,8 +849,10 @@ impl VideoSender {
                 self.probes.set_alr_ended_time(now);
             }
             self.previously_in_alr = alr_start.is_some();
+            self.cwnd.feedback(packets, self.rate.target, now);
             let update = self.delay.feedback(packets, now, alr_start.is_some());
             if !self.delay_enabled {
+                self.update_pushback();
                 continue;
             }
             if let Some(estimate) = update.estimate {
@@ -689,6 +862,7 @@ impl VideoSender {
                     self.rate.delay_based(estimate);
                 }
             }
+            self.update_pushback();
             self.network_changed(now);
             if update.recovered && self.probing {
                 self.probes.set_alr_start_time(alr_start);
@@ -696,25 +870,52 @@ impl VideoSender {
                 self.add_probes(&clusters, now);
             }
         }
-        if now >= self.next_loss_update && self.expected > 0 {
-            // Q8 like a report block's fraction lost (`UpdatePacketsLost`).
-            let fraction = (self.lost * 256 / self.expected).min(255) as u8;
-            self.rate.observe(Some(fraction), None);
-            self.expected = 0;
-            self.lost = 0;
-            self.next_loss_update = now + LOSS_UPDATE;
+        if now >= self.next_loss_update {
+            let mut matured_missing = 0u64;
+            self.missing.retain(|_, first_seen| {
+                if now.saturating_duration_since(*first_seen) >= LOSS_REORDER_GRACE {
+                    matured_missing += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            let expected = self.acked + matured_missing;
+            if let Some(q8) = (matured_missing * 256).checked_div(expected) {
+                // Q8 like a report block's fraction lost (`UpdatePacketsLost`).
+                let fraction = q8.min(255) as u8;
+                self.rate.observe(Some(fraction), None);
+                self.acked = 0;
+                self.next_loss_update = now + LOSS_UPDATE;
+            }
         }
         let missing = self.history.request(&feedback.nacks, now);
-        // A keyframe still leaving, or one that left too recently for the viewer to have seen it, already answers.
+        self.keyframes.plis += u64::from(feedback.keyframe);
+        self.keyframes.rtx_not_in_history += u64::from(missing);
+        if !(feedback.keyframe || missing) {
+            return false;
+        }
+        // A keyframe still leaving, or one that left too recently for the viewer to have seen it, already answers. On a
+        // congested path the keyframe sits in the bottleneck's queue for seconds after it left; asking for another one
+        // then only queues more keyframes behind it, and the viewer never gets a whole one.
+        let settle = self.flight.map_or(KEYFRAME_SETTLE, |flight| {
+            (flight + KEYFRAME_SETTLE_MARGIN).clamp(KEYFRAME_SETTLE, KEYFRAME_SETTLE_MAX)
+        });
         let answered = self.keyframe_queued.is_some()
             || self
                 .keyframe_left
-                .is_some_and(|left| now.saturating_duration_since(left) < KEYFRAME_SETTLE);
-        if (feedback.keyframe || missing) && !answered && now >= self.next_keyframe {
-            self.next_keyframe = now + KEYFRAME_INTERVAL;
-            return true;
+                .is_some_and(|left| now.saturating_duration_since(left) < settle);
+        if answered {
+            self.keyframes.answered_already += 1;
+            return false;
         }
-        false
+        if now < self.next_keyframe {
+            self.keyframes.rate_limited += 1;
+            return false;
+        }
+        self.next_keyframe = now + KEYFRAME_INTERVAL;
+        self.keyframes.honored += 1;
+        true
     }
 
     /// The encoder's new rate ([`Self::encoder_bitrate`]) when rate control moved the target; also the probe
@@ -729,11 +930,7 @@ impl VideoSender {
         {
             self.enter_fallback();
         }
-        let fps = self.fps;
-        let moved = self
-            .rate
-            .tick(now)
-            .map(|target| payload_bitrate(target, fps));
+        let moved = self.rate.tick(now).is_some();
         if self.probing && self.started.is_some() {
             // No periodic probe in the region before feedback shows the far end measures it.
             let alr_start = self.alr.start().filter(|_| self.feedback_seen);
@@ -742,7 +939,17 @@ impl VideoSender {
             self.add_probes(&clusters, now);
         }
         self.network_changed(now);
-        moved
+        let encoder = self.encoder_bitrate();
+        if moved
+            || self
+                .reported_encoder
+                .is_some_and(|reported| reported != encoder)
+        {
+            self.reported_encoder = Some(encoder);
+            return Some(encoder);
+        }
+        self.reported_encoder.get_or_insert(encoder);
+        None
     }
 
     /// Drops everything in flight: the encryption epoch changed, or the pacer stalled.
@@ -756,12 +963,51 @@ impl VideoSender {
     pub fn stale(&self, now: Instant) -> bool {
         self.pacer.stale(now)
     }
+
+    /// Packets in the pacer's queue and how long the oldest has waited, for the log.
+    pub fn queue_state(&self, now: Instant) -> (usize, Duration) {
+        self.pacer.state(now)
+    }
+
+    /// How long ago the last keyframe was queued.
+    pub fn since_keyframe(&self, now: Instant) -> Option<Duration> {
+        self.last_keyframe
+            .map(|at| now.saturating_duration_since(at))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rtp::{H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, Mode};
+
+    #[test]
+    fn a_late_transport_ack_clears_the_loss_before_the_rate_update() {
+        let now = Instant::now();
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[3; 32]);
+        wire.sent.sent(1200, now);
+        wire.sent.sent(1200, now);
+        let mut feedback = Feedback {
+            transport: vec![crate::bwe::TransportCc {
+                base: 0,
+                reference: 1,
+                count: 0,
+                arrivals: vec![None, Some(250)],
+            }],
+            ..Feedback::default()
+        };
+        sender.feedback(&feedback, &mut wire, now + Duration::from_millis(100));
+        assert_eq!(sender.missing.len(), 1);
+        feedback.transport[0].count = 1;
+        feedback.transport[0].arrivals = vec![Some(500), Some(250)];
+        sender.feedback(
+            &feedback,
+            &mut wire,
+            now + LOSS_UPDATE + Duration::from_millis(10),
+        );
+        assert_eq!(sender.rate.last_loss, Some(0));
+    }
 
     /// At a pacing factor of 1 a keyframe takes many frame intervals to leave; a repair still goes ahead of it within
     /// about one packet's time, and the pictures behind it queue instead of being dropped.
@@ -906,5 +1152,55 @@ mod tests {
         sender.feedback(&late, &mut wire, first + Duration::from_secs(5));
         assert!(!sender.estimation(None).fallback);
         assert!(sender.estimation(None).transport_cc);
+    }
+
+    #[test]
+    fn probe_burst_updates_congestion_window_in_flight_before_early_return() {
+        let mut wire = Transport::new(Mode::Aes256GcmRtpSize, &[6u8; 32]);
+        let start = Instant::now();
+        let mut sender = VideoSender::new(10, 11, 500_000, CALL_START_BITRATE, 9_000_000);
+        sender.set_screen_share(true);
+        sender.set_congestion_window(true);
+        let mut keyframe = vec![0x55u8; 40_000];
+        keyframe[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+        assert!(sender.offer_plain(&keyframe, 0, true, start).unwrap());
+        assert!(sender.probe_due().is_some());
+        let mut bytes_sent = 0usize;
+        sender
+            .flush(start, &mut wire, |data| {
+                bytes_sent += data.len();
+                Ok(())
+            })
+            .unwrap();
+        assert!(bytes_sent > 0);
+        assert!(
+            sender.probe_due().is_some(),
+            "first probe burst leaves the cluster active and returns early"
+        );
+        assert_eq!(sender.cwnd.outstanding(), wire.sent.in_flight());
+        assert_eq!(sender.cwnd.outstanding(), bytes_sent);
+    }
+
+    #[test]
+    fn reconfigure_limits_preserves_estimate_across_quality_switches() {
+        let start = Instant::now();
+        let mut sender = VideoSender::new(10, 11, 500_000, 6_500_000, 9_000_000);
+        sender.set_screen_share(true);
+        sender.set_framerate(60);
+        let mut keyframe = vec![0x44u8; 4_000];
+        keyframe[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+        assert!(sender.offer_plain(&keyframe, 0, true, start).unwrap());
+        assert!(!sender.idle());
+
+        // Switching 1440p60 -> 720p30 (max 4 Mb/s) clamps cleanly and drops stale queued packets.
+        let down = sender.reconfigure_limits(500_000, 4_000_000, 30, start + Duration::from_secs(1));
+        assert!(sender.idle(), "stale old-resolution packets are cleared");
+        assert_eq!(sender.bitrate(), 4_000_000);
+        assert_eq!(down, sender.encoder_bitrate());
+
+        // Switching 720p30 -> 1080p60 (max 9 Mb/s) keeps the 4 Mb/s estimate (no reset to 600 kb/s).
+        let up = sender.reconfigure_limits(500_000, 9_000_000, 60, start + Duration::from_secs(2));
+        assert_eq!(sender.bitrate(), 4_000_000);
+        assert_eq!(up, sender.encoder_bitrate());
     }
 }
