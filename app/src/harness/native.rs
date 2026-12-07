@@ -175,6 +175,33 @@ pub(crate) fn minimize_or_restore(window: &gpui::Window, minimize: bool) -> Resu
     }
 }
 
+/// Posts `WM_SIZE` with `SIZE_MINIMIZED` to the hidden window: a minimized window can be sent another one before it
+/// is restored.
+pub(crate) fn post_minimized_size(window: &gpui::Window) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, SIZE_MINIMIZED, WM_SIZE},
+        };
+        let hwnd = owned_hidden_window(window)?;
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_SIZE,
+                WPARAM(SIZE_MINIMIZED as usize),
+                LPARAM(0),
+            )
+        }
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Err("native window test requires Windows".into())
+    }
+}
+
 #[cfg(windows)]
 mod trace {
     use std::sync::Mutex;
