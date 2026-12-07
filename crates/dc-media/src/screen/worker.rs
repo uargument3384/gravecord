@@ -49,14 +49,18 @@ struct State {
     preview: Mutex<Option<Picture>>,
     /// The owner's own view of the share.
     local: Mutex<Option<LocalSink>>,
+    /// Whether the owner's local stream preview tile is currently visible and requesting readbacks.
+    local_preview_enabled: AtomicBool,
+    /// Whether pictures handed to `local` are encoded in BT.709 (GPU NV12 at `height >= 720`).
+    local_bt709: Arc<AtomicBool>,
     /// Microseconds since `origin` of the last `take_preview`.
     preview_taken: AtomicU64,
     /// When the pacing gate takes the next frame.
     cadence: Cadence,
-    /// A frame is waiting for the encoder.
-    pending: AtomicBool,
     /// The network side is behind: frames are skipped before they are encoded, never after.
     held: AtomicBool,
+    /// One picture in this many is not encoded (the sender's congestion window); 0 drops none.
+    drop_every: AtomicU32,
     /// System audio capture (`AudioCapture`) failed to start while video capture kept running.
     soundshare_failed: AtomicBool,
     origin: Instant,
@@ -105,10 +109,12 @@ impl Worker {
             error: Mutex::new(None),
             preview: Mutex::new(None),
             local: Mutex::new(None),
+            local_preview_enabled: AtomicBool::new(true),
+            local_bt709: Arc::new(AtomicBool::new(false)),
             preview_taken: AtomicU64::new(0),
             cadence: Cadence::new(settings.fps),
-            pending: AtomicBool::new(false),
             held: AtomicBool::new(false),
+            drop_every: AtomicU32::new(0),
             soundshare_failed: AtomicBool::new(false),
             origin: Instant::now(),
         });
@@ -197,6 +203,14 @@ impl Worker {
         self.state.held.store(held, Ordering::Release);
     }
 
+    /// Drops one picture in `interval` before it is encoded, at most every second one, for the sender's congestion
+    /// window: the encoder's rate falls by the same share, so the pictures that go keep their quality. `None` drops
+    /// none.
+    pub fn drop_every(&self, interval: Option<u32>) {
+        let interval = interval.map_or(0, |interval| interval.max(2));
+        self.state.drop_every.store(interval, Ordering::Release);
+    }
+
     /// Makes the next picture a keyframe: a viewer asked for one, or joined.
     pub fn force_keyframe(&self) {
         self.state.keyframe.store(true, Ordering::Release);
@@ -206,6 +220,19 @@ impl Worker {
     /// planes are copied; the UI converts them on its worker and keeps only the newest frame. `None` stops it.
     pub fn set_local_sink(&self, sink: Option<LocalSink>) {
         *self.state.local.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    /// Gates local preview GPU->CPU readback and delivery (`false` while unfocused, occluded, or hidden).
+    /// When `false`, zero NV12 staging copies or CPU readbacks occur on the encode thread.
+    pub fn set_local_preview_enabled(&self, enabled: bool) {
+        self.state
+            .local_preview_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Shared flag reporting whether pictures delivered to `local` use HD BT.709 (`height >= 720` GPU NV12).
+    pub fn local_bt709_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.local_bt709)
     }
 
     /// The newest preview (at most 640 wide, RGBA), once; `None` when there is nothing new. Calling this is what keeps
@@ -284,6 +311,9 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        *self.state.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.state.local.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::trim_scratch();
     }
 }
 
@@ -376,7 +406,7 @@ fn drain_pending_outputs(
 ) -> Result<()> {
     while let Some(out) = encoder.take_pending_output()? {
         state.encoded.fetch_add(1, Ordering::AcqRel);
-        stats.drained(out.data.len());
+        stats.drained(out.data.len(), out.keyframe, Instant::now());
         // Stamped with the capture time of the picture it encodes, never the time it came out: a drained output
         // stamped "now" sits a frame or two late against its neighbours and the viewer's playout judders.
         video(EncodedFrame {
@@ -406,6 +436,56 @@ fn rising(captured: Duration, previous: Option<Duration>) -> Duration {
     }
 }
 
+fn gop_override_for(settings: &Settings) -> Option<u32> {
+    settings.overrides.keyframe_interval_ms.map(|ms| {
+        if ms == 0 {
+            0
+        } else {
+            ((u64::from(settings.fps) * ms + 500) / 1000).clamp(1, u64::from(u32::MAX)) as u32
+        }
+    })
+}
+
+fn open_encoder(
+    capture: &Capture,
+    config: Config,
+    bitrate: u32,
+    gop_override: Option<u32>,
+    clips_preset: bool,
+) -> Result<Encoder> {
+    #[cfg(windows)]
+    {
+        Encoder::new_with_d3d11_preset(
+            Config { bitrate, ..config },
+            gop_override,
+            capture.adapter_luid(),
+            capture.adapter_vendor(),
+            None,
+            clips_preset,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (capture, clips_preset);
+        Encoder::new_with_gop(Config { bitrate, ..config }, gop_override)
+    }
+}
+
+fn should_admit_frame(
+    ready: bool,
+    stop: bool,
+    held: bool,
+    gpu_mode: bool,
+    pending: bool,
+    cadence: &Cadence,
+    now: u64,
+) -> bool {
+    if !ready || stop || held || (gpu_mode && pending) {
+        return false;
+    }
+    cadence.admit(now)
+}
+
 fn run(
     state: &Arc<State>,
     settings: Settings,
@@ -414,26 +494,34 @@ fn run(
 ) -> Result<()> {
     let _unthrottled = crate::throttle::Guard::acquire();
     let (frames_send, frames) = mpsc::sync_channel::<Frame>(1);
+    let handoff = Arc::new(Handoff::default());
+    // Hold frame admission briefly on Windows until the GPU-direct encoder check completes so the first frame skips
+    // full-resolution staging allocation when zero-copy NV12 mode activates.
+    let ready = Arc::new(AtomicBool::new(!cfg!(windows)));
+    let gpu_active = Arc::new(AtomicBool::new(false));
     let gate = state.clone();
+    let ready_gate = ready.clone();
+    let gpu_gate = gpu_active.clone();
+    let pending_gate = handoff.clone();
     let want = move || {
-        if gate.stop.load(Ordering::Acquire)
-            || gate.pending.load(Ordering::Acquire)
-            || gate.held.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        gate.cadence.admit(micros(gate.origin).max(1))
+        should_admit_frame(
+            ready_gate.load(Ordering::Acquire),
+            gate.stop.load(Ordering::Acquire),
+            gate.held.load(Ordering::Acquire),
+            gpu_gate.load(Ordering::Acquire),
+            pending_gate.has_pending(),
+            &gate.cadence,
+            micros(gate.origin).max(1),
+        )
     };
     let delivered = state.clone();
+    let newer = handoff.clone();
     let deliver = move |frame: Frame| {
-        delivered.pending.store(true, Ordering::Release);
         delivered.captured.fetch_add(1, Ordering::AcqRel);
         if frame.hdr {
             delivered.hdr_frames.fetch_add(1, Ordering::AcqRel);
         }
-        if frames_send.try_send(frame).is_err() {
-            delivered.pending.store(false, Ordering::Release);
-        }
+        newer.deliver(frame, &frames_send);
     };
     let closed = state.clone();
     let on_closed = move || {
@@ -441,8 +529,10 @@ fn run(
             Some("The shared window or display was closed".into());
         closed.stop.store(true, Ordering::Release);
     };
-    // Dropped when this function returns, which removes the handlers before the channel goes away.
-    let capture = Capture::start(
+    // Declared BEFORE `last_frame` and `encoder` so reverse declaration drop order ALWAYS releases `encoder` (which
+    // borrows `capture`'s `IMFDXGIDeviceManager`) and any pooled GPU `last_frame` strictly before `capture` drops.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut capture = Capture::start(
         settings.source,
         settings.cursor,
         settings.fps,
@@ -456,21 +546,77 @@ fn run(
         .store(capture.hdr_capable(), Ordering::Release);
     let _ = started.try_send(Ok(()));
 
+    let clips_preset = settings.overrides.clips_preset;
     let config = Config {
         width: settings.width,
         height: settings.height,
         fps: settings.fps,
         bitrate: settings.bitrate,
         max_bytes: h264::MAX_ACCESS_UNIT,
-        profile: Profile::Main,
+        profile: if clips_preset {
+            Profile::High
+        } else {
+            Profile::Main
+        },
         content: Content::Screen,
     };
-    let mut encoder: Option<Encoder> = None;
-    let mut yuv = vec![0u8; settings.width as usize * settings.height as usize * 3 / 2];
+    let gop_override = gop_override_for(&settings);
+    let yuv_len = settings.width as usize * settings.height as usize * 3 / 2;
+    let mut yuv: Vec<u8> = Vec::new();
     let mut last_frame: Option<Frame> = None;
+    let mut encoder: Option<Encoder> = None;
+    #[cfg(windows)]
+    let mut gpu_mode = false;
+    #[cfg(windows)]
+    {
+        if super::capture::gpu_encode_enabled()
+            && let Some(manager_raw) = capture.d3d11_manager_raw()
+        {
+            let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
+            match Encoder::new_with_d3d11_preset(
+                Config { bitrate, ..config },
+                gop_override,
+                capture.adapter_luid(),
+                capture.adapter_vendor(),
+                Some(manager_raw),
+                clips_preset,
+            ) {
+                Ok(mut enc) => {
+                    if enc.uses_d3d11()
+                        && capture.set_gpu_output(Some((settings.width, settings.height)))
+                    {
+                        gpu_mode = true;
+                        gpu_active.store(true, Ordering::Release);
+                        state.local_bt709.store(
+                            crate::picture::is_hd_bt709(settings.height),
+                            Ordering::Release,
+                        );
+                        tracing::info!(
+                            width = settings.width,
+                            height = settings.height,
+                            clips_preset,
+                            bt709 = crate::picture::is_hd_bt709(settings.height),
+                            separate_encode_device = capture.uses_separate_encode_device(),
+                            "enabled zero-copy GPU WGC -> NV12 -> Media Foundation H.264 encode"
+                        );
+                    } else if enc.uses_d3d11() {
+                        let _ = enc.disable_d3d11();
+                    }
+                    encoder = Some(enc);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "D3D11 hardware encoder startup unavailable ({error}); using CPU path"
+                    );
+                }
+            }
+        }
+        ready.store(true, Ordering::Release);
+    }
     let mut last_encoded = Instant::now();
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
     let mut initial_preview_sent = false;
+    let mut initial_preview_attempts: u8 = 0;
     let mut keyframe_wait: Option<Instant> = None;
     let mut stats = ShareStats::new();
     let mut last_at: Option<Duration> = None;
@@ -478,6 +624,7 @@ fn run(
     // The last fresh frame and the stale-source steps taken since.
     let mut last_fresh = Instant::now();
     let mut stale_taken = 0u32;
+    let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
         capture.pump_events();
@@ -492,10 +639,8 @@ fn run(
         } else {
             Duration::from_millis(50)
         };
-        let fresh = match frames.recv_timeout(timeout) {
-            Ok(frame) => Some(frame),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let Ok(fresh) = handoff.take(&frames, timeout) else {
+            break;
         };
         capture.pump_events();
         if state.stop.load(Ordering::Acquire) || !capture.is_source_alive() {
@@ -508,12 +653,13 @@ fn run(
         let captured_at = fresh.as_ref().map_or_else(Instant::now, |frame| frame.at);
         let frame = match fresh {
             Some(frame) => {
-                // Allow the capture thread to read back the next cadence-admitted frame in parallel with YUV/encode.
-                state.pending.store(false, Ordering::Release);
                 keyframe_wait = None;
                 last_fresh = Instant::now();
                 stale_taken = 0;
                 last_frame = Some(frame);
+                if !window.fresh(state.drop_every.load(Ordering::Acquire)) {
+                    continue;
+                }
                 last_frame.as_mut()
             }
             None => {
@@ -526,6 +672,15 @@ fn run(
                         &mut stats,
                         &mut last_out,
                     )?;
+                    #[cfg(windows)]
+                    {
+                        capture.poll_encode_releases();
+                        if gpu_mode && !enc.uses_d3d11() {
+                            gpu_mode = false;
+                            gpu_active.store(false, Ordering::Release);
+                            capture.set_gpu_output(None);
+                        }
+                    }
                 }
                 // Held frames are skipped on purpose; only a source that stopped delivering is stale.
                 if state.held.load(Ordering::Acquire) {
@@ -542,7 +697,10 @@ fn run(
                 }
                 // A still desktop: repeat the last picture for a keyframe request or to keep the stream alive.
                 let wanted = state.keyframe.load(Ordering::Acquire);
-                let due = if wanted {
+                let frame_interval = Duration::from_secs(1) / settings.fps.max(1);
+                let due = if window.idle(last_fresh.elapsed(), frame_interval) {
+                    true
+                } else if wanted {
                     let since = *keyframe_wait.get_or_insert_with(Instant::now);
                     since.elapsed() >= KEYFRAME_WAIT
                 } else if state.held.load(Ordering::Acquire) {
@@ -563,6 +721,7 @@ fn run(
             }
         };
         let Some(frame) = frame else { continue };
+        window.encoding();
         let (frame_w, frame_h) = (frame.width, frame.height);
 
         let taken = state.preview_taken.load(Ordering::Acquire);
@@ -572,52 +731,200 @@ fn run(
         let preview_due = active && last_preview.elapsed() >= PREVIEW_INTERVAL;
         if preview_due {
             last_preview = Instant::now();
-            initial_preview_sent = true;
         }
 
         if encoder.is_none() {
             // Opened at the rate asked for now, not the top: the first keyframe is sized for it.
             let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
-            let gop_override = settings.overrides.keyframe_interval_ms.map(|ms| {
-                if ms == 0 {
-                    0
-                } else {
-                    ((u64::from(settings.fps) * ms + 500) / 1000).clamp(1, u64::from(u32::MAX))
-                        as u32
-                }
-            });
-            encoder = Some(Encoder::new_with_gop(
-                Config { bitrate, ..config },
+            encoder = Some(open_encoder(
+                &capture,
+                config,
+                bitrate,
                 gop_override,
+                clips_preset,
             )?);
         }
         let Some(encoder) = encoder.as_mut() else {
             continue;
         };
         encoder.set_bitrate(settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire)))?;
-        let chroma = encoder.chroma();
-        let converting = Instant::now();
-        to_yuv420_vec(
-            &mut frame.data,
-            SourceMeta {
-                width: frame_w as usize,
-                height: frame_h as usize,
-                stride: frame_w as usize * 4,
-                order: PixelOrder::Bgra,
-            },
-            settings.width as usize,
-            settings.height as usize,
-            chroma,
-            &mut yuv,
-        )?;
+        #[cfg(windows)]
+        if gpu_mode && (!encoder.uses_d3d11() || frame.gpu.is_none()) {
+            gpu_mode = false;
+            gpu_active.store(false, Ordering::Release);
+            capture.set_gpu_output(None);
+            encoder.disable_d3d11()?;
+        }
+
         let force = state.keyframe.swap(false, Ordering::AcqRel);
-        let encoding = Instant::now();
+        if force {
+            stats.keyframes.asked(Instant::now());
+        }
+        // An encoder that keeps ignoring keyframe requests (the viewers wait for one, and every picture until it is
+        // dropped) is opened again, and after a second time handed to openh264, which always answers.
+        if let Some(step) = stats.keyframes.overdue(Instant::now()) {
+            tracing::warn!(
+                ?step,
+                waited_ms = stats.keyframes.waited_ms(Instant::now()),
+                backend = ?encoder.backend(),
+                "screen share encoder does not answer keyframe requests"
+            );
+            match encoder.restart(step == KeyframeStep::Software) {
+                Ok(()) => {
+                    tracing::info!(backend = ?encoder.backend(), "screen share encoder restarted")
+                }
+                Err(error) => tracing::warn!("screen share encoder restart failed: {error}"),
+            }
+            #[cfg(windows)]
+            if gpu_mode && !encoder.uses_d3d11() {
+                gpu_mode = false;
+                gpu_active.store(false, Ordering::Release);
+                capture.set_gpu_output(None);
+            }
+        }
+
         let at = rising(captured_at.saturating_duration_since(state.origin), last_at);
         last_at = Some(at);
-        let output = encoder.encode_at(&yuv, chroma, force, at)?;
+
+        let local_wanted = state.local_preview_enabled.load(Ordering::Acquire);
+        let local = if local_wanted {
+            state
+                .local
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let mut encoded_on_gpu = false;
+        #[cfg(windows)]
+        let mut local_nv12_ready = false;
+        #[cfg(windows)]
+        let (convert_elapsed, encode_elapsed, output, local_chroma) = if gpu_mode
+            && let Some(gpu) = frame.gpu.as_ref()
+        {
+            // Schedule non-blocking double-buffered NV12 readback BEFORE submitting to async NVENC so we never race
+            // against the encoder or allocate/stall when own preview is unfocused, occluded, or hidden.
+            if local.is_some() {
+                local_nv12_ready = capture
+                    .read_nv12_frame_async(gpu, &mut yuv)
+                    .unwrap_or(false);
+            } else {
+                capture.clear_local_staging();
+                if !yuv.is_empty() {
+                    yuv = Vec::new();
+                }
+            }
+            let encoding = Instant::now();
+            let encode_tex = capture.prepare_encode_gpu(gpu);
+            let encoded = encoder.encode_d3d11_at(&encode_tex, force, at);
+            capture.finish_encode_gpu(gpu);
+            match encoded {
+                Ok(output) => {
+                    encoded_on_gpu = true;
+                    (
+                        Duration::ZERO,
+                        encoding.elapsed(),
+                        output,
+                        Chroma::Interleaved,
+                    )
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "disabling zero-copy GPU encode after failure ({error}); switching to CPU path"
+                    );
+                    gpu_mode = false;
+                    gpu_active.store(false, Ordering::Release);
+                    capture.set_gpu_output(None);
+                    encoder.disable_d3d11()?;
+                    let converting = Instant::now();
+                    if capture.read_nv12_frame(gpu, &mut yuv).is_err() {
+                        last_frame = None;
+                        state.keyframe.store(true, Ordering::Release);
+                        continue;
+                    }
+                    let convert_elapsed = converting.elapsed();
+                    let re_encoding = Instant::now();
+                    let output = encoder.encode_at(&yuv, Chroma::Interleaved, true, at)?;
+                    (
+                        convert_elapsed,
+                        re_encoding.elapsed(),
+                        output,
+                        Chroma::Interleaved,
+                    )
+                }
+            }
+        } else if let Some(gpu) = frame.gpu.as_ref() {
+            // In-flight GPU frame or idle repeat right after disabling GPU mode: read back NV12 directly.
+            let converting = Instant::now();
+            if capture.read_nv12_frame(gpu, &mut yuv).is_err() {
+                last_frame = None;
+                continue;
+            }
+            let convert_elapsed = converting.elapsed();
+            let encoding = Instant::now();
+            let output = encoder.encode_at(&yuv, Chroma::Interleaved, force, at)?;
+            (
+                convert_elapsed,
+                encoding.elapsed(),
+                output,
+                Chroma::Interleaved,
+            )
+        } else {
+            if yuv.len() != yuv_len {
+                yuv.resize(yuv_len, 0);
+            }
+            let chroma = encoder.chroma();
+            let converting = Instant::now();
+            to_yuv420_vec(
+                &mut frame.data,
+                SourceMeta {
+                    width: frame_w as usize,
+                    height: frame_h as usize,
+                    stride: frame_w as usize * 4,
+                    order: PixelOrder::Bgra,
+                },
+                settings.width as usize,
+                settings.height as usize,
+                chroma,
+                &mut yuv,
+            )?;
+            let convert_elapsed = converting.elapsed();
+            let encoding = Instant::now();
+            let output = encoder.encode_at(&yuv, chroma, force, at)?;
+            (convert_elapsed, encoding.elapsed(), output, chroma)
+        };
+
+        #[cfg(not(windows))]
+        let (convert_elapsed, encode_elapsed, output, local_chroma) = {
+            if yuv.len() != yuv_len {
+                yuv.resize(yuv_len, 0);
+            }
+            let chroma = encoder.chroma();
+            let converting = Instant::now();
+            to_yuv420_vec(
+                &mut frame.data,
+                SourceMeta {
+                    width: frame_w as usize,
+                    height: frame_h as usize,
+                    stride: frame_w as usize * 4,
+                    order: PixelOrder::Bgra,
+                },
+                settings.width as usize,
+                settings.height as usize,
+                chroma,
+                &mut yuv,
+            )?;
+            let convert_elapsed = converting.elapsed();
+            let encoding = Instant::now();
+            let output = encoder.encode_at(&yuv, chroma, force, at)?;
+            (convert_elapsed, encoding.elapsed(), output, chroma)
+        };
+
         stats.frame(
-            encoding - converting,
-            encoding.elapsed(),
+            convert_elapsed,
+            encode_elapsed,
             output.as_ref().map_or(0, |output| output.data.len()),
         );
         state.backend.store(
@@ -631,10 +938,15 @@ fn run(
             .fell_back
             .store(encoder.fell_back(), Ordering::Release);
         last_encoded = Instant::now();
+        if let Some(output) = &output {
+            stats.keyframes.output(output.keyframe, Instant::now());
+        }
         match output {
             Some(output) => {
-                if force && !output.keyframe {
-                    // The encoder did not honor it (a fallback in progress); ask again.
+                if force && !output.keyframe && encoder.backend() == Backend::Software {
+                    // Synchronous software encoder did not honor it; ask again. Asynchronous HW
+                    // encoders (`mf::Encoder`) may emit the preceding delta frame `N-1` while frame
+                    // `N`'s forced IDR is still in flight—re-arming here triggers 2-3 back-to-back IDRs.
                     state.keyframe.store(true, Ordering::Release);
                 }
                 state.encoded.fetch_add(1, Ordering::AcqRel);
@@ -645,7 +957,7 @@ fn run(
                 });
             }
             None => {
-                if force {
+                if force && encoder.backend() == Backend::Software {
                     state.keyframe.store(true, Ordering::Release);
                 }
             }
@@ -658,6 +970,15 @@ fn run(
             &mut stats,
             &mut last_out,
         )?;
+        #[cfg(windows)]
+        {
+            capture.poll_encode_releases();
+            if gpu_mode && !encoder.uses_d3d11() {
+                gpu_mode = false;
+                gpu_active.store(false, Ordering::Release);
+                capture.set_gpu_output(None);
+            }
+        }
         stats.report(
             (frame_w, frame_h),
             (settings.width, settings.height),
@@ -665,27 +986,80 @@ fn run(
             settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire)),
         );
 
-        let local = state
-            .local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        #[cfg(windows)]
+        if encoded_on_gpu {
+            state.local_bt709.store(
+                crate::picture::is_hd_bt709(settings.height),
+                Ordering::Release,
+            );
+            if local_nv12_ready
+                && let Some(sink) = local
+            {
+                publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
+            }
+        } else if let Some(sink) = local {
+            state.local_bt709.store(false, Ordering::Release);
+            publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
+        }
+        #[cfg(not(windows))]
         if let Some(sink) = local {
-            publish_local(&sink, settings.width, settings.height, chroma, &yuv);
+            publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
         }
         if preview_due {
-            let raw = Raw {
-                width: frame_w as usize,
-                height: frame_h as usize,
-                stride: frame_w as usize * 4,
-                order: PixelOrder::Bgra,
-                data: &frame.data,
-            };
-            if let Ok(downscaled) = downscale_rgba(raw, PREVIEW_WIDTH, PREVIEW_HEIGHT) {
-                *state.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(downscaled);
+            let mut produced_preview = false;
+            #[cfg(windows)]
+            if let Some(gpu) = frame.gpu.as_ref() {
+                if let Some(downscaled) = capture.read_gpu_preview(
+                    gpu,
+                    frame_w,
+                    frame_h,
+                    PREVIEW_WIDTH,
+                    PREVIEW_HEIGHT,
+                ) {
+                    *state.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(downscaled);
+                    produced_preview = true;
+                }
+            } else {
+                let raw = Raw {
+                    width: frame_w as usize,
+                    height: frame_h as usize,
+                    stride: frame_w as usize * 4,
+                    order: PixelOrder::Bgra,
+                    data: &frame.data,
+                };
+                if let Ok(downscaled) = downscale_rgba(raw, PREVIEW_WIDTH, PREVIEW_HEIGHT) {
+                    *state.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(downscaled);
+                    produced_preview = true;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let raw = Raw {
+                    width: frame_w as usize,
+                    height: frame_h as usize,
+                    stride: frame_w as usize * 4,
+                    order: PixelOrder::Bgra,
+                    data: &frame.data,
+                };
+                if let Ok(downscaled) = downscale_rgba(raw, PREVIEW_WIDTH, PREVIEW_HEIGHT) {
+                    *state.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(downscaled);
+                    produced_preview = true;
+                }
+            }
+            if produced_preview {
+                initial_preview_sent = true;
+            } else if !initial_preview_sent {
+                initial_preview_attempts = initial_preview_attempts.saturating_add(1);
+                if initial_preview_attempts >= 6 {
+                    initial_preview_sent = true;
+                }
             }
         }
     }
+    // Always release the encoder and any pooled GPU frame before tearing down capture's D3D11 device & manager.
+    drop(encoder);
+    drop(last_frame);
+    drop(capture);
     if let Some(error) = state
         .error
         .lock()
@@ -707,6 +1081,84 @@ struct ShareStats {
     bytes: usize,
     convert: Duration,
     encode: Duration,
+    /// Kept across reports.
+    keyframes: KeyframeWatch,
+}
+
+/// A keyframe asked of the encoder that has not come after this long, while this many pictures went through it, is
+/// overdue: an encoder answers within a picture or two. Our own rule.
+const KEYFRAME_OVERDUE: Duration = Duration::from_millis(1500);
+const KEYFRAME_OVERDUE_PICTURES: u32 = 10;
+/// A second overdue keyframe this soon after a restart hands the stream to openh264.
+const KEYFRAME_RESTART_GRACE: Duration = Duration::from_secs(60);
+
+/// What to do about an encoder that does not answer keyframe requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyframeStep {
+    Reopen,
+    Software,
+}
+
+/// Keyframes asked of the encoder and given back, and whether one is overdue.
+#[derive(Default)]
+struct KeyframeWatch {
+    asked: Option<Instant>,
+    pictures: u32,
+    restarted: Option<Instant>,
+    requested: u64,
+    produced: u64,
+    restarts: u64,
+    last_keyframe: Option<Instant>,
+    /// Counts at the last report.
+    reported: (u64, u64),
+}
+
+impl KeyframeWatch {
+    fn asked(&mut self, now: Instant) {
+        self.requested += 1;
+        if self.asked.is_none() {
+            self.asked = Some(now);
+            self.pictures = 0;
+        }
+    }
+
+    fn output(&mut self, keyframe: bool, now: Instant) {
+        if keyframe {
+            self.produced += 1;
+            self.last_keyframe = Some(now);
+            self.asked = None;
+        } else if self.asked.is_some() {
+            self.pictures += 1;
+        }
+    }
+
+    fn waited_ms(&self, now: Instant) -> u64 {
+        self.asked
+            .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64)
+    }
+
+    /// The step to take now when a requested keyframe is overdue; the wait then starts again.
+    fn overdue(&mut self, now: Instant) -> Option<KeyframeStep> {
+        let asked = self.asked?;
+        if now.saturating_duration_since(asked) < KEYFRAME_OVERDUE
+            || self.pictures < KEYFRAME_OVERDUE_PICTURES
+        {
+            return None;
+        }
+        let step = if self
+            .restarted
+            .is_some_and(|at| now.saturating_duration_since(at) < KEYFRAME_RESTART_GRACE)
+        {
+            KeyframeStep::Software
+        } else {
+            KeyframeStep::Reopen
+        };
+        self.restarted = Some(now);
+        self.restarts += 1;
+        self.asked = Some(now);
+        self.pictures = 0;
+        Some(step)
+    }
 }
 
 impl ShareStats {
@@ -719,6 +1171,7 @@ impl ShareStats {
             bytes: 0,
             convert: Duration::ZERO,
             encode: Duration::ZERO,
+            keyframes: KeyframeWatch::default(),
         }
     }
 
@@ -730,8 +1183,9 @@ impl ShareStats {
     }
 
     /// An output that came out after its own picture's encode call: its bytes count, it is not another picture.
-    fn drained(&mut self, bytes: usize) {
+    fn drained(&mut self, bytes: usize, keyframe: bool, now: Instant) {
         self.bytes += bytes;
+        self.keyframes.output(keyframe, now);
     }
 
     fn report(&mut self, source: (u32, u32), sent: (u32, u32), backend: Backend, target: u32) {
@@ -741,6 +1195,23 @@ impl ShareStats {
         }
         let seconds = elapsed.as_secs_f64();
         let per_frame = |total: Duration| total.as_secs_f64() * 1000. / f64::from(self.frames);
+        let now = Instant::now();
+        let watch = &mut self.keyframes;
+        let (requested, produced) = (
+            watch.requested - watch.reported.0,
+            watch.produced - watch.reported.1,
+        );
+        watch.reported = (watch.requested, watch.produced);
+        tracing::debug!(
+            keyframes_requested = requested,
+            keyframes_encoded = produced,
+            since_keyframe_ms = watch
+                .last_keyframe
+                .map(|at| now.saturating_duration_since(at).as_millis() as u64),
+            keyframe_waited_ms = watch.waited_ms(now),
+            encoder_restarts = watch.restarts,
+            "screen share keyframes"
+        );
         tracing::debug!(
             source = %format!("{}x{}", source.0, source.1),
             sent = %format!("{}x{}", sent.0, sent.1),
@@ -752,7 +1223,9 @@ impl ShareStats {
             encode_ms = %format!("{:.2}", per_frame(self.encode)),
             "screen share"
         );
+        let keyframes = std::mem::take(&mut self.keyframes);
         *self = Self::new();
+        self.keyframes = keyframes;
     }
 }
 
@@ -764,20 +1237,25 @@ pub(super) fn thumbnail(
 ) -> Result<Picture> {
     let (send, receive) = mpsc::sync_channel::<Frame>(1);
     let cancel = AtomicBool::new(false);
-    let _capture = Capture::start(
+    let captured = Arc::new(AtomicBool::new(false));
+    let want_flag = Arc::clone(&captured);
+    let capture = Capture::start(
         source,
         false,
         30,
         &cancel,
-        || true,
+        move || !want_flag.load(Ordering::Acquire),
         move |frame| {
-            let _ = send.try_send(frame);
+            if !captured.swap(true, Ordering::AcqRel) {
+                let _ = send.try_send(frame);
+            }
         },
         || {},
     )?;
     let frame = receive
         .recv_timeout(Duration::from_secs(3))
         .map_err(|_| Error::unavailable("the source produced no picture"))?;
+    drop(capture);
     thumbnail_from(
         &frame.data,
         frame.width,
@@ -788,21 +1266,205 @@ pub(super) fn thumbnail(
 }
 
 fn publish_local(sink: &LocalSink, width: u32, height: u32, chroma: Chroma, planes: &[u8]) {
-    sink(Picture {
+    sink(Picture::from_bytes(
         width,
         height,
-        layout: match chroma {
+        match chroma {
             Chroma::Interleaved => Layout::Nv12,
             Chroma::Planar => Layout::I420,
         },
-        data: planes.to_vec(),
-    });
+        planes.to_vec(),
+    ));
+}
+
+/// Pictures from the capture thread to the encoder. The channel holds one; a picture that arrives while it is full
+/// waits here in place of any older one, so the encoder takes the newest. Screen capture only delivers changes: a
+/// change skipped because the encoder was busy would otherwise leave viewers with the picture before it for as long
+/// as the screen stays still.
+struct Handoff<T> {
+    newest: Mutex<Option<T>>,
+    /// Set before queuing a frame into `channel`/`newest` and cleared once `worker::run` consumes it,
+    /// so GPU-direct `want()` skips extra `VideoProcessorBlt` + `Flush()` work while a fresh frame waits.
+    pending: AtomicBool,
+}
+
+impl<T> Default for Handoff<T> {
+    fn default() -> Self {
+        Self {
+            newest: Mutex::new(None),
+            pending: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<T> Handoff<T> {
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn deliver(&self, frame: T, channel: &mpsc::SyncSender<T>) {
+        // Publish `pending = true` before `try_send` so a concurrent consumer cannot clear it
+        // first and leave `pending` stuck `true` on an empty queue.
+        self.pending.store(true, Ordering::Release);
+        match channel.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(frame)) => {
+                *self.newest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.pending.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn take(
+        &self,
+        channel: &mpsc::Receiver<T>,
+        timeout: Duration,
+    ) -> std::result::Result<Option<T>, mpsc::RecvTimeoutError> {
+        match channel.recv_timeout(timeout) {
+            Ok(frame) => {
+                let latest = self.newer().unwrap_or(frame);
+                self.pending.store(false, Ordering::Release);
+                Ok(Some(latest))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let latest = self.newer();
+                self.pending.store(false, Ordering::Release);
+                Ok(latest)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.pending.store(false, Ordering::Release);
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            }
+        }
+    }
+
+    /// The picture that came while the channel was full, if any.
+    fn newer(&self) -> Option<T> {
+        self.newest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// The sender's congestion window drops one fresh picture in `every`, as libwebrtc's `VideoStreamEncoder::OnFrame` does
+/// with `cwnd_frame_counter_++ % cwnd_frame_drop_interval_ == 0`. A dropped picture is still read back and kept as the
+/// last one: a capturer that only delivers changes sends nothing more on a still screen, so the change that was
+/// dropped goes out once two picture intervals pass without a newer one.
+#[derive(Default)]
+struct WindowDrop {
+    counter: u32,
+    unsent: bool,
+}
+
+impl WindowDrop {
+    /// Whether a fresh picture is encoded under a window that drops one in `every` (0 drops none).
+    fn fresh(&mut self, every: u32) -> bool {
+        let dropped = every != 0 && self.counter.is_multiple_of(every);
+        self.counter = self.counter.wrapping_add(1);
+        self.unsent = dropped;
+        !dropped
+    }
+
+    /// Whether the last picture, dropped by the window `since_fresh` ago, is due: no newer one came in two picture
+    /// intervals, so the source has gone still.
+    fn idle(&self, since_fresh: Duration, frame_interval: Duration) -> bool {
+        self.unsent && since_fresh >= frame_interval * 2
+    }
+
+    fn encoding(&mut self) {
+        self.unsent = false;
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_that_comes_while_the_encoder_is_busy_replaces_the_waiting_one() {
+        let (send, receive) = mpsc::sync_channel::<u32>(1);
+        let handoff = Handoff::default();
+        handoff.deliver(1, &send);
+        // The encoder is busy: the channel is full, and later changes wait, the newest last.
+        handoff.deliver(2, &send);
+        handoff.deliver(3, &send);
+        let taken = receive
+            .try_recv()
+            .ok()
+            .map(|older| handoff.newer().unwrap_or(older));
+        assert_eq!(
+            taken,
+            Some(3),
+            "the newest change is encoded, not the first"
+        );
+        assert_eq!(handoff.newer(), None);
+        assert!(receive.try_recv().is_err());
+        // A change that lands in the slot just after the encoder took the channel's is found on its next wait.
+        handoff.deliver(4, &send);
+        handoff.deliver(5, &send);
+        assert_eq!(receive.try_recv().ok(), Some(4));
+        assert_eq!(handoff.newer(), Some(5));
+    }
+
+    #[test]
+    fn a_change_dropped_by_the_congestion_window_goes_out_once_the_screen_is_still() {
+        let interval = Duration::from_millis(16);
+        let mut window = WindowDrop::default();
+        // One in two: the first, third and fifth pictures are dropped, as libwebrtc counts.
+        let encoded: Vec<bool> = (0..6).map(|_| window.fresh(2)).collect();
+        assert_eq!(encoded, [false, true, false, true, false, true]);
+        assert!(
+            !window.idle(Duration::from_secs(10), interval),
+            "the last one was sent"
+        );
+        // The last change before a still screen is dropped: it waits while newer pictures may still come, then goes.
+        assert!(!window.fresh(2));
+        assert!(!window.idle(interval, interval));
+        assert!(window.idle(interval * 2, interval));
+        window.encoding();
+        assert!(!window.idle(Duration::from_secs(10), interval), "sent once");
+        // No window drops nothing.
+        let mut window = WindowDrop::default();
+        assert!((0..100).all(|_| window.fresh(0)));
+        assert!(!window.idle(Duration::from_secs(10), interval));
+    }
+
     use super::*;
     use crate::screen::{AudioMode, AudioSelection};
+
+    #[test]
+    fn an_ignored_keyframe_request_reopens_the_encoder_then_falls_back() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut watch = KeyframeWatch::default();
+        watch.asked(at(0));
+        for n in 0..9 {
+            watch.output(false, at(100 + n * 16));
+        }
+        assert_eq!(
+            watch.overdue(at(2_000)),
+            None,
+            "too few pictures went through"
+        );
+        watch.output(false, at(2_000));
+        assert_eq!(watch.overdue(at(1_400)), None, "not yet overdue");
+        assert_eq!(watch.overdue(at(2_000)), Some(KeyframeStep::Reopen));
+        for n in 0..10 {
+            watch.output(false, at(2_100 + n * 16));
+        }
+        assert_eq!(
+            watch.overdue(at(3_600)),
+            Some(KeyframeStep::Software),
+            "ignored again soon after"
+        );
+        watch.output(true, at(3_700));
+        assert_eq!(watch.overdue(at(9_000)), None, "answered");
+        assert_eq!((watch.requested, watch.produced, watch.restarts), (1, 1, 2));
+        // Much later another ignored request reopens first again.
+        watch.asked(at(100_000));
+        for n in 0..10 {
+            watch.output(false, at(100_000 + n * 16));
+        }
+        assert_eq!(watch.overdue(at(101_500)), Some(KeyframeStep::Reopen));
+    }
 
     #[test]
     fn local_stream_keeps_full_size_planes_and_every_admitted_frame() {
@@ -819,9 +1481,10 @@ mod tests {
                     (picture.width, picture.height, picture.layout),
                     (width, height, layout)
                 );
-                assert_eq!(picture.data.len(), layout.len(width, height).unwrap());
-                assert!(picture.data[1..].iter().all(|&value| value == 128));
-                seen.lock().unwrap().push(picture.data[0]);
+                let data = picture.materialize().unwrap();
+                assert_eq!(data.len(), layout.len(width, height).unwrap());
+                assert!(data[1..].iter().all(|&value| value == 128));
+                seen.lock().unwrap().push(data[0]);
             });
             let cadence = Cadence::new(60);
             for frame in 0..60 {
@@ -965,5 +1628,79 @@ mod tests {
         assert!(cadence.admit(5_000_000));
         assert!(!cadence.admit(5_006_944));
         assert!(cadence.admit(5_016_667));
+    }
+
+    #[test]
+    fn gpu_backpressure_blocks_extra_capture_while_unread_frame_waits_without_affecting_cpu_mode() {
+        let (send, receive) = mpsc::sync_channel::<u32>(1);
+        let handoff = Handoff::default();
+        let cadence = Cadence::new(60);
+
+        assert!(!handoff.has_pending());
+        // First GPU frame is admitted at t = 1 us and queued.
+        assert!(should_admit_frame(
+            true,
+            false,
+            false,
+            true,
+            handoff.has_pending(),
+            &cadence,
+            1
+        ));
+        handoff.deliver(10, &send);
+        assert!(handoff.has_pending());
+
+        // While unread frame 10 waits in `frames`, GPU mode rejects frame admission even past the next
+        // cadence tick and does NOT advance `cadence.due`.
+        let due_before = cadence.due.load(Ordering::Acquire);
+        assert!(!should_admit_frame(
+            true,
+            false,
+            false,
+            true,
+            handoff.has_pending(),
+            &cadence,
+            20_000
+        ));
+        assert_eq!(cadence.due.load(Ordering::Acquire), due_before);
+
+        // CPU mode (`gpu_mode = false`) keeps replacing waiting frames when due.
+        let cpu_cadence = Cadence::new(60);
+        assert!(should_admit_frame(
+            true,
+            false,
+            false,
+            false,
+            handoff.has_pending(),
+            &cpu_cadence,
+            1
+        ));
+        assert!(should_admit_frame(
+            true,
+            false,
+            false,
+            false,
+            handoff.has_pending(),
+            &cpu_cadence,
+            20_000
+        ));
+
+        // Consuming frame 10 clears `pending`, so the very next GPU arrival at t = 20_000 us is admitted.
+        assert_eq!(handoff.take(&receive, Duration::ZERO).unwrap(), Some(10));
+        assert!(!handoff.has_pending());
+        assert!(should_admit_frame(
+            true,
+            false,
+            false,
+            true,
+            handoff.has_pending(),
+            &cadence,
+            20_000
+        ));
+
+        // Disconnected receiver clears `pending` cleanly.
+        drop(receive);
+        handoff.deliver(11, &send);
+        assert!(!handoff.has_pending());
     }
 }
