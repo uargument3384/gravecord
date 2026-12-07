@@ -27,8 +27,9 @@ fn feed(recorder: &'static dc_clips::Recorder, length_ms: u64, seconds: u64) -> 
     let frames = seconds * 10;
     for index in 0..frames {
         let now = 1_000 + index * 100;
+        // A screen encoder makes keyframes only when asked; the share asks every two seconds while clipping.
         let frame = generator
-            .next(false)
+            .next(index % 20 == 0)
             .unwrap()
             .expect("every picture comes out");
         tap.push_video_at(&frame, now);
