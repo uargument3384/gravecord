@@ -82,15 +82,17 @@ mod rtp;
 mod session;
 mod signal;
 pub use signal::set_h264_encode_disabled;
+#[cfg(test)]
+mod capture_lab;
+#[cfg(test)]
+mod level_lab;
+#[cfg(test)]
+mod quiet_lab;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sound;
 #[cfg(test)]
 mod speech_lab;
-#[cfg(test)]
-mod level_lab;
-#[cfg(test)]
-mod capture_lab;
 mod stream_conn;
 pub mod streams;
 mod transport_cc;
@@ -332,6 +334,16 @@ impl Controls {
             state.video_request = state.video_request.wrapping_add(1);
         });
     }
+    /// Stops decoding remote video while nothing can show it, and resumes at the next keyframe, which is asked for
+    /// at once; see `VideoHub::set_decode_paused`.
+    pub fn set_video_decode_paused(&self, paused: bool) {
+        self.shared.hub.set_decode_paused(paused);
+    }
+    /// Publishes the rendering window's packed DXGI adapter LUID so live Windows D3D11VA video decoders match the
+    /// presentation GPU without cross-adapter readback.
+    pub fn set_video_gpu_adapter_luid(&self, luid: Option<u64>) {
+        self.shared.hub.set_gpu_adapter_luid(luid);
+    }
     /// Sets how one person sounds to us: a volume factor (1.0 is 100%, up to [`MAX_USER_GAIN`]) and a local mute.
     /// Applies from the next 10 ms block, and holds for the rest of the call.
     pub fn set_user_mix(&self, user: u64, volume: f32, muted: bool) {
@@ -391,6 +403,8 @@ impl StreamControls {
                 stop: false,
                 paused: false,
                 previews: true,
+                local_preview: true,
+                reconfigure: None,
             })
             .0,
         ))
@@ -410,6 +424,22 @@ impl StreamControls {
         self.0
             .send_if_modified(|state| std::mem::replace(&mut state.previews, previews) != previews);
     }
+    /// Whether the sender reads back frames for its own local preview tile (`false` while unfocused, occluded, or hidden).
+    pub fn set_local_preview(&self, enabled: bool) {
+        self.0.send_if_modified(|state| {
+            std::mem::replace(&mut state.local_preview, enabled) != enabled
+        });
+    }
+    /// Replaces the running sender's source, resolution, frame rate, or audio in place without tearing down the stream
+    /// session or kicking viewers.
+    pub fn reconfigure(&self, source: StreamSource) {
+        self.0.send_modify(|state| {
+            let next_seq = state
+                .reconfigure
+                .map_or(1, |(seq, _)| seq.wrapping_add(1).max(1));
+            state.reconfigure = Some((next_seq, source));
+        });
+    }
     /// Ends the connection these controls drive and returns controls for its replacement, paused and previews as
     /// they were (the stream moved to another server).
     pub fn renew(&self) -> Self {
@@ -418,6 +448,7 @@ impl StreamControls {
         Self(Arc::new(
             watch::channel(stream_conn::StreamControlState {
                 stop: false,
+                reconfigure: None,
                 ..current
             })
             .0,

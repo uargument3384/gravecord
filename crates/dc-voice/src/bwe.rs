@@ -150,6 +150,9 @@ struct Sent {
     at: Instant,
     size: u16,
     acked: bool,
+    reported_missing: bool,
+    /// A feedback message described it, received or lost: it is no longer in flight.
+    settled: bool,
     probe: Option<ProbeTag>,
 }
 
@@ -181,9 +184,20 @@ pub(crate) struct SentHistory {
     pub acked: u64,
     pub lost: u64,
     pub unknown: u64,
+    /// Bytes sent that no feedback message described yet (`InFlightBytesTracker::GetOutstandingData`).
+    in_flight: usize,
+    /// The packet counter of the newest packet a feedback message described (`last_ack_seq_num_`).
+    last_ack: Option<u64>,
 }
 
 impl SentHistory {
+    /// Bytes on the wire that left and that no feedback has described yet, received or lost: the data in flight
+    /// `TransportFeedbackAdapter` hands the congestion window (`data_in_flight` of `SentPacket` and of
+    /// `TransportPacketsFeedback`).
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
     /// The number the next packet carries; it is taken only by [`Self::sent`].
     pub fn next(&self) -> u16 {
         self.next
@@ -208,11 +222,18 @@ impl SentHistory {
             at: now,
             size: size.min(usize::from(u16::MAX)) as u16,
             acked: false,
+            reported_missing: false,
+            settled: false,
             probe: self.probe,
         });
+        self.in_flight += size.min(usize::from(u16::MAX));
         self.next = self.next.wrapping_add(1);
         if self.entries.len() > SENT_PACKETS {
-            self.entries.pop_front();
+            if let Some(old) = self.entries.pop_front()
+                && !old.settled
+            {
+                self.in_flight -= usize::from(old.size);
+            }
             self.base = self.base.wrapping_add(1);
         }
     }
@@ -234,10 +255,26 @@ impl SentHistory {
         for (index, arrival) in report.arrivals.iter().enumerate() {
             let sequence = report.base.wrapping_add(index as u16);
             let offset = usize::from(sequence.wrapping_sub(self.base));
-            let Some(sent) = self.entries.get_mut(offset) else {
+            let Some(seq_id) = self.entries.get(offset).map(|sent| sent.seq_id) else {
                 self.unknown += 1;
                 continue;
             };
+            // `RetrievePacketFeedback`: every packet up to the one described leaves flight, described or not (one whose
+            // feedback message was lost included).
+            if self.last_ack.is_none_or(|last| seq_id > last) {
+                let first = self.entries.front().map_or(seq_id, |entry| entry.seq_id);
+                let from = self
+                    .last_ack
+                    .map_or(0, |last| (last + 1).saturating_sub(first) as usize);
+                for entry in self.entries.range_mut(from..=offset) {
+                    if !entry.settled {
+                        entry.settled = true;
+                        self.in_flight -= usize::from(entry.size);
+                    }
+                }
+                self.last_ack = Some(seq_id);
+            }
+            let sent = &mut self.entries[offset];
             match arrival {
                 Some(at) => {
                     if sent.acked {
@@ -255,10 +292,11 @@ impl SentHistory {
                     });
                 }
                 None => {
-                    // A packet reported lost may still be reported received by a later message.
-                    if sent.acked {
+                    // Feedback can cover the same hole again. Emit its first miss, and still accept a late ack.
+                    if sent.acked || sent.reported_missing {
                         continue;
                     }
+                    sent.reported_missing = true;
                     self.lost += 1;
                     out.push(PacketResult {
                         seq_id: sent.seq_id,
@@ -384,9 +422,8 @@ pub(crate) enum Usage {
 }
 
 /// `trendline_estimator.{h,cc}`: `kDefaultTrendlineWindowSize` (20 groups), `kDefaultTrendlineSmoothingCoeff` (0.9),
-/// `kDefaultTrendlineThresholdGain` (4.0). The pinned `discord_voice.node` carries Discord's own trendline window
-/// experiments (`trendline-window-size`, `trendline-window-duration-*`); which one a client is in is server side, so
-/// the libwebrtc default applies.
+/// `kDefaultTrendlineThresholdGain` (4.0). A 3,750 ms window (`window_size: 1000, min_window_size: 50`) delays overuse
+/// detection past 300 ms of queueing and causes multi-second freezes on congested low links without LossBasedBweV2.
 const TRENDLINE_WINDOW: usize = 20;
 const SMOOTHING: f64 = 0.9;
 const THRESHOLD_GAIN: f64 = 4.0;
@@ -683,8 +720,8 @@ impl LinkCapacity {
     }
 }
 
-/// `aimd_rate_control.cc`: `kDefaultRtt` (200 ms, the round trip it assumes without RTCP round trip times, which this
-/// client never measures since it sends no sender reports), `kDefaultBackoffFactor` (0.85), the 5 kb/s extra backoff,
+/// `aimd_rate_control.cc`: `kDefaultRtt` (200 ms until an RTCP round trip is measured), `kDefaultBackoffFactor` (0.85),
+/// the 5 kb/s extra backoff,
 /// the increase limit of 1.5 times the acknowledged rate plus 10 kb/s, the 8% a second multiplicative increase with its
 /// 1 kb/s minimum, and `GetNearMaxIncreaseRateBpsPerSecond` (`kFrameInterval` 1/30 s, `kPacketSize` 1200 bytes, a 100 ms
 /// detector delay, twice the response time, `kMinIncreaseRateBpsPerSecond` 4000).
@@ -722,10 +759,16 @@ pub(crate) struct Aimd {
     rtt: Duration,
     /// `SetInApplicationLimitedRegion`.
     in_alr: bool,
-    /// `WebRTC-DontIncreaseDelayBasedBweInAlr`: no increase while application limited (only a probe raises the estimate
-    /// then). The pinned engine names the field trial, but it is off unless a field trial string switches it on, which
-    /// is server side; its default, off, applies.
+    /// When the sender last exited ALR, so a burst right after a static screen (keyframe/scroll) does not
+    /// immediately treat the idle-screen acknowledged throughput as the link's true capacity.
+    alr_end: Option<Instant>,
+    /// `WebRTC-DontIncreaseDelayBasedBweInAlr/Enabled/`: no AIMD increase while application
+    /// limited (only probes raise the estimate while under-utilizing the target).
     no_increase_in_alr: bool,
+    /// `WebRTC-BweAimdRateControlConfig/link_capacity_fix:true/`: when overusing with
+    /// `estimated * BACKOFF - 5 kb/s > current`, skip the legacy fallback to `BACKOFF * link_capacity`
+    /// so stale link-capacity estimates do not trigger unwarranted drops.
+    link_capacity_fix: bool,
 }
 
 impl Aimd {
@@ -739,8 +782,26 @@ impl Aimd {
             last_change: None,
             rtt: DEFAULT_RTT,
             in_alr: false,
-            no_increase_in_alr: false,
+            alr_end: None,
+            no_increase_in_alr: true,
+            link_capacity_fix: true,
         }
+    }
+
+    fn set_in_alr(&mut self, in_alr: bool, now: Instant) {
+        if self.in_alr && !in_alr {
+            self.alr_end = Some(now);
+        } else if in_alr {
+            self.alr_end = None;
+        }
+        self.in_alr = in_alr;
+    }
+
+    fn in_or_recently_alr(&self, now: Instant) -> bool {
+        self.in_alr
+            || self
+                .alr_end
+                .is_some_and(|end| now.saturating_duration_since(end) < ALR_ENDED_TIMEOUT)
     }
 
     fn update(&mut self, usage: Usage, throughput: Option<f64>, now: Instant) -> f64 {
@@ -783,7 +844,17 @@ impl Aimd {
                 if decreased > BACKOFF_TERM_BPS {
                     decreased -= BACKOFF_TERM_BPS;
                 }
+                let near_alr = self.in_or_recently_alr(now);
+                if near_alr {
+                    // On a still screen share (or immediately after leaving ALR on a scroll/keyframe burst),
+                    // `estimated` reflects idle output (e.g. ~60 kb/s of repeat frames) rather than link capacity.
+                    // Step down smoothly from the current estimate instead of collapsing straight to `self.minimum`
+                    // on a transient delay spike; sustained real congestion still steps down once per RTT until
+                    // capacity is reached.
+                    decreased = decreased.max(self.current * BACKOFF);
+                }
                 if decreased > self.current
+                    && !self.link_capacity_fix
                     && let Some(capacity) = self.link.estimate_kbps
                 {
                     decreased = BACKOFF * capacity * 1000.0;
@@ -791,10 +862,12 @@ impl Aimd {
                 if decreased < self.current {
                     new = Some(decreased);
                 }
-                if estimated < self.link.lower_bound() {
-                    self.link.estimate_kbps = None;
+                if !(near_alr && estimated < 0.5 * self.current) {
+                    if estimated < self.link.lower_bound() {
+                        self.link.estimate_kbps = None;
+                    }
+                    self.link.on_overuse(estimated);
                 }
-                self.link.on_overuse(estimated);
                 self.state = RateState::Hold;
                 self.last_change = Some(now);
             }
@@ -837,7 +910,7 @@ impl Aimd {
         {
             return true;
         }
-        throughput < 0.5 * self.current
+        !self.in_alr && throughput < 0.5 * self.current
     }
 
     fn set_estimate(&mut self, bitrate: f64, now: Instant) {
@@ -880,6 +953,15 @@ pub(crate) struct DelayBased {
 }
 
 impl DelayBased {
+    pub fn set_round_trip(&mut self, rtt: Duration) {
+        self.rate.rtt = rtt;
+    }
+
+    pub fn set_minimum(&mut self, minimum: u32) {
+        self.rate.minimum = f64::from(minimum);
+        self.rate.current = self.rate.current.max(self.rate.minimum);
+    }
+
     pub fn new(start: u32, minimum: u32, now: Instant) -> Self {
         Self {
             epoch: now,
@@ -1001,7 +1083,7 @@ impl DelayBased {
         if usage == Usage::Overusing && before != Usage::Overusing {
             self.overuses += 1;
         }
-        self.rate.in_alr = in_alr;
+        self.rate.set_in_alr(in_alr, now);
         let mut update = DelayUpdate {
             usage,
             ..DelayUpdate::default()
@@ -1257,8 +1339,8 @@ pub(crate) struct ProbeCluster {
 /// (3 s), `kMinTimeBetweenAlrProbes` (5 s), `kProbeUncertainty` (0.05); `p1` (3), `p2` (6), `step_size` (2),
 /// `further_probe_threshold` (0.7), `alr_interval` (5 s), `alr_scale` (2), `alloc_p1` (1), `alloc_p2` (2),
 /// `alloc_current_bwe_limit` (2), `min_probe_packets_sent` (5), `min_probe_duration` (15 ms), `min_probe_delta`
-/// (2 ms). `initial_probe_duration` and `initial_min_probe_delta` apply only with repeated initial probing, which
-/// `allow_probe_without_media` switches on and which is off by default.
+/// (2 ms). `p1:6,p2:0`, `step_size:3`, and `min_probe_duration:40ms` regress `video::lossy` low-link drop recovery
+/// and reordered-probe measurements without LossBasedBweV2, so the libwebrtc defaults are retained here.
 const MAX_WAITING_FOR_PROBING_RESULT: Duration = Duration::from_secs(1);
 const BITRATE_DROP_THRESHOLD: f64 = 0.66;
 const BITRATE_DROP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1715,10 +1797,204 @@ impl Prober {
     }
 }
 
+/// The default-on congestion window of the pinned engine: its settings string `QueueSize:350,MinBitrate:30000,DropFrame:true`
+/// (`kCongestionWindowDefaultFieldTrialString` of `rtc_base/experiments/rate_control_settings.cc`, present in
+/// `discord_voice.node`): the window is the round trip plus `QueueSize`, pushback is on, and it drops pictures rather
+/// than lower the encoder's rate per picture.
+const CWND_QUEUE: Duration = Duration::from_millis(350);
+const CWND_MIN_PUSHBACK_BITRATE: u32 = 30_000;
+/// `kMinCwnd` and `kMaxFeedbackRttWindow` of `goog_cc_network_control.cc`.
+const CWND_MIN_BYTES: f64 = 2.0 * 1500.0;
+const FEEDBACK_RTT_WINDOW: usize = 32;
+
+/// Congestion window pushback (`CongestionWindowPushbackController`, with `GoogCcNetworkController`'s
+/// `UpdateCongestionWindowSize`): when more data is in flight than the round trip and 350 ms carry at the target, the
+/// encoder's share is pushed back step by step, and up again once the data in flight falls.
+#[derive(Debug)]
+pub(crate) struct CongestionWindow {
+    /// The longest feedback round trip of each of the last [`FEEDBACK_RTT_WINDOW`] feedback messages.
+    feedback_max_rtts: VecDeque<Duration>,
+    /// `current_data_window_`, in bytes.
+    data_window: Option<f64>,
+    /// `outstanding_bytes_`.
+    outstanding: usize,
+    /// `encoding_rate_ratio_`.
+    ratio: f64,
+}
+
+impl Default for CongestionWindow {
+    fn default() -> Self {
+        Self {
+            feedback_max_rtts: VecDeque::new(),
+            data_window: None,
+            outstanding: 0,
+            ratio: 1.0,
+        }
+    }
+}
+
+impl CongestionWindow {
+    /// `UpdateOutstandingData`.
+    pub fn set_outstanding(&mut self, bytes: usize) {
+        self.outstanding = bytes;
+    }
+
+    #[cfg(test)]
+    pub fn outstanding(&self) -> usize {
+        self.outstanding
+    }
+
+    /// One feedback message (`OnTransportPacketsFeedback`): its longest feedback round trip joins the window, and
+    /// the data window follows the loss-based target (`UpdateCongestionWindowSize`).
+    pub fn feedback(&mut self, packets: &[PacketResult], target: u32, now: Instant) {
+        let Some(rtt) = packets
+            .iter()
+            .filter(|packet| packet.received.is_some())
+            .map(|packet| now.saturating_duration_since(packet.sent))
+            .max()
+        else {
+            return;
+        };
+        self.feedback_max_rtts.push_back(rtt);
+        if self.feedback_max_rtts.len() > FEEDBACK_RTT_WINDOW {
+            self.feedback_max_rtts.pop_front();
+        }
+        let Some(min_rtt) = self.feedback_max_rtts.iter().min() else {
+            return;
+        };
+        let window = (*min_rtt + CWND_QUEUE).as_secs_f64() * f64::from(target) / 8.0;
+        self.data_window = Some(match self.data_window {
+            Some(current) => ((window + current) / 2.0).max(CWND_MIN_BYTES),
+            None => window.max(CWND_MIN_BYTES),
+        });
+    }
+
+    /// `UpdateTargetBitrate` on the loss-based target, floored at the estimate's minimum as
+    /// `MaybeTriggerOnNetworkChanged` floors it: the pushed-back rate.
+    pub fn pushback(&mut self, target: u32, minimum: u32) -> u32 {
+        let Some(window) = self.data_window.filter(|window| *window > 0.0) else {
+            return target;
+        };
+        let fill = self.outstanding as f64 / window;
+        if fill > 1.5 {
+            self.ratio *= 0.9;
+        } else if fill > 1.0 {
+            self.ratio *= 0.95;
+        } else if fill < 0.1 {
+            self.ratio = 1.0;
+        } else {
+            self.ratio = (self.ratio * 1.05).min(1.0);
+        }
+        let adjusted = (f64::from(target) * self.ratio) as u32;
+        let pushed = if adjusted < CWND_MIN_PUSHBACK_BITRATE {
+            target.min(CWND_MIN_PUSHBACK_BITRATE)
+        } else {
+            adjusted
+        };
+        pushed.max(minimum)
+    }
+}
+
+/// `VideoStreamEncoder::UpdateTargetBitrate` with the window's reduction (`cwnd_reduce_ratio`): every `interval`-th
+/// picture is dropped, at most every second one, and the encoder's rate falls by the share dropped, so each picture
+/// keeps its size. `None` when nothing is dropped.
+pub(crate) fn cwnd_drop_interval(target: u32, reduce_ratio: f64, minimum: u32) -> Option<u32> {
+    if reduce_ratio <= 0.01 || target == 0 || target <= minimum {
+        return None;
+    }
+    let reduce = (f64::from(target) * reduce_ratio).min(f64::from(target - minimum)) as u32;
+    (reduce > 0).then(|| (target / reduce).max(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport_cc::TransportFeedback;
+
+    #[test]
+    fn data_in_flight_falls_once_feedback_describes_a_packet_received_or_lost() {
+        let now = Instant::now();
+        let mut history = SentHistory::default();
+        let first = history.next();
+        for _ in 0..4 {
+            history.sent(1000, now);
+        }
+        assert_eq!(history.in_flight(), 4000);
+        // Two received, one lost, one not described yet.
+        history.feedback(&TransportCc {
+            base: first,
+            reference: 0,
+            arrivals: vec![Some(0), None, Some(1000)],
+            ..Default::default()
+        });
+        assert_eq!(history.in_flight(), 1000);
+        // The lost one turns up after all: it was out of flight already.
+        history.feedback(&TransportCc {
+            base: first.wrapping_add(1),
+            reference: 0,
+            arrivals: vec![Some(2000), None, Some(3000)],
+            ..Default::default()
+        });
+        assert_eq!(history.in_flight(), 0);
+        // A feedback message that never arrived: the next one, describing only later packets, still takes everything
+        // before them out of flight.
+        let next = history.next();
+        for _ in 0..4 {
+            history.sent(1000, now);
+        }
+        history.feedback(&TransportCc {
+            base: next.wrapping_add(3),
+            reference: 0,
+            arrivals: vec![Some(4000)],
+            ..Default::default()
+        });
+        assert_eq!(history.in_flight(), 0);
+    }
+
+    #[test]
+    fn the_congestion_window_pushes_back_while_overfilled_and_recovers() {
+        let start = Instant::now();
+        let mut window = CongestionWindow::default();
+        // No window before feedback: nothing is pushed back.
+        assert_eq!(window.pushback(2_000_000, 500_000), 2_000_000);
+        // A 50 ms round trip at 2 Mb/s: (50 + 350) ms is 100 kB.
+        let packet = PacketResult {
+            seq_id: 0,
+            ssrc: 0,
+            sent: start,
+            size: 1200,
+            received: Some(0),
+            probe: None,
+        };
+        window.feedback(&[packet], 2_000_000, start + Duration::from_millis(50));
+        assert!((window.data_window.unwrap() - 100_000.0).abs() < 1.0);
+        // Twice the window in flight: 0.9 a step, down to the minimum.
+        window.set_outstanding(200_000);
+        assert_eq!(window.pushback(2_000_000, 500_000), 1_800_000);
+        assert_eq!(window.pushback(2_000_000, 500_000), 1_620_000);
+        for _ in 0..50 {
+            window.pushback(2_000_000, 500_000);
+        }
+        assert_eq!(window.pushback(2_000_000, 500_000), 500_000);
+        // Half full: up 5% a step; almost empty: whole again.
+        window.set_outstanding(50_000);
+        let up = window.pushback(2_000_000, 500_000);
+        assert!(up >= 500_000 && window.ratio < 1.0);
+        window.set_outstanding(5_000);
+        assert_eq!(window.pushback(2_000_000, 500_000), 2_000_000);
+    }
+
+    #[test]
+    fn the_window_drops_at_most_every_second_picture_and_never_below_the_minimum() {
+        // A tenth off: one picture in ten.
+        assert_eq!(cwnd_drop_interval(2_000_000, 0.1, 500_000), Some(10));
+        // Three quarters off: every second picture at most.
+        assert_eq!(cwnd_drop_interval(2_000_000, 0.75, 500_000), Some(2));
+        // Near the minimum only the share above it can go.
+        assert_eq!(cwnd_drop_interval(600_000, 0.5, 500_000), Some(6));
+        assert_eq!(cwnd_drop_interval(500_000, 0.5, 500_000), None);
+        assert_eq!(cwnd_drop_interval(2_000_000, 0.005, 500_000), None);
+    }
 
     #[test]
     fn our_own_feedback_parses_back_with_loss_wrap_and_negative_deltas() {
@@ -1777,6 +2053,8 @@ mod tests {
         assert_eq!(results[0].size, 1001);
         assert_eq!(results[1].received, None);
         assert_eq!((history.acked, history.lost, history.unknown), (2, 1, 1));
+        assert!(history.feedback(&report).is_empty(), "repeated hole");
+        assert_eq!(history.lost, 1);
         // The next message wraps the 24-bit reference forwards by one tick (64 ms) and reports 2 after all.
         let report = TransportCc {
             base: 2,
@@ -1841,6 +2119,18 @@ mod tests {
         );
         let step = grown - after;
         assert!((10_000.0..20_000.0).contains(&step), "{step}");
+        // Right after exiting ALR (e.g. a scroll/keyframe burst after a static screen), step down smoothly by
+        // BACKOFF instead of collapsing to the idle throughput and do not poison LinkCapacity.
+        let mut bursty = Aimd::new(9_000_000, 500_000);
+        bursty.set_in_alr(true, start);
+        bursty.set_in_alr(false, start + Duration::from_millis(500));
+        let stepped = bursty.update(
+            Usage::Overusing,
+            Some(600_000.0),
+            start + Duration::from_millis(800),
+        );
+        assert_eq!(stepped, 9_000_000.0 * BACKOFF);
+        assert!(bursty.link.estimate_kbps.is_none());
         // Without a capacity estimate it grows 8% a second, up to 1.5 times the acknowledged rate plus 10 kb/s.
         let mut aimd = Aimd::new(1_000_000, 150_000);
         aimd.update(Usage::Normal, Some(1_000_000.0), start);
@@ -2068,5 +2358,157 @@ mod tests {
         // Calling `current` again right after must not re-drop the successor on cluster 8's stale deadline.
         assert_eq!(prober.current(late).map(|tag| tag.id), Some(9));
         assert_eq!(prober.dropped, 1);
+    }
+
+    #[test]
+    fn aimd_holds_estimate_while_application_limited() {
+        let start = Instant::now();
+        let mut aimd = Aimd::new(1_000_000, 150_000);
+        assert!(aimd.no_increase_in_alr);
+        aimd.in_alr = true;
+        aimd.update(Usage::Normal, Some(1_000_000.0), start);
+        for s in 1..=5 {
+            let rate = aimd.update(
+                Usage::Normal,
+                Some(1_000_000.0),
+                start + Duration::from_secs(s),
+            );
+            assert_eq!(rate, 1_000_000.0, "no increase while in ALR at s={s}");
+        }
+        // Overuse still backs off normally even while application limited.
+        let backed_off = aimd.update(
+            Usage::Overusing,
+            Some(800_000.0),
+            start + Duration::from_secs(6),
+        );
+        assert!(backed_off < 1_000_000.0, "backed off in ALR: {backed_off}");
+        // Leaving ALR allows normal recovery growth again.
+        aimd.in_alr = false;
+        aimd.update(
+            Usage::Normal,
+            Some(800_000.0),
+            start + Duration::from_secs(7),
+        );
+        let grown = aimd.update(
+            Usage::Normal,
+            Some(800_000.0),
+            start + Duration::from_secs(8),
+        );
+        assert!(grown > backed_off, "grows once ALR ends: {grown}");
+    }
+
+    #[test]
+    fn delay_based_holds_estimate_during_alr_but_accepts_probe_results() {
+        let start = Instant::now();
+        let mut estimator = DelayBased::new(1_000_000, 150_000, start);
+        // Steady 1.2 Mb/s feedback while application limited: estimate stays pinned at 1 Mb/s.
+        for batch in 0..10u64 {
+            let base_ms = batch * 100;
+            let packets: Vec<PacketResult> = (0..10u64)
+                .map(|i| {
+                    let ms = base_ms + i * 10;
+                    PacketResult {
+                        seq_id: batch * 10 + i,
+                        ssrc: 0,
+                        sent: start + Duration::from_millis(ms),
+                        size: 1500,
+                        received: Some(ms as i64 * 1000),
+                        probe: None,
+                    }
+                })
+                .collect();
+            estimator.feedback(&packets, start + Duration::from_millis(base_ms + 100), true);
+        }
+        assert_eq!(estimator.estimate(), 1_000_000);
+        // A probe cluster measured during ALR still raises the estimate.
+        let probe_start = start + Duration::from_millis(1_100);
+        let tag = ProbeTag {
+            id: 1,
+            min_probes: 5,
+            min_bytes: 6000,
+        };
+        let probe_packets: Vec<PacketResult> = (0..8u64)
+            .map(|i| PacketResult {
+                seq_id: 200 + i,
+                ssrc: 0,
+                sent: probe_start + Duration::from_millis(i * 2),
+                size: 1200,
+                received: Some((1_100 + i * 2) as i64 * 1000),
+                probe: Some(tag),
+            })
+            .collect();
+        let update = estimator.feedback(&probe_packets, start + Duration::from_millis(1_150), true);
+        assert!(update.probe);
+        assert!(estimator.estimate() > 1_000_000);
+    }
+
+    #[test]
+    fn aimd_link_capacity_fix_skips_stale_capacity_fallback_on_overuse() {
+        let start = Instant::now();
+        let mut fixed = Aimd::new(1_200_000, 150_000);
+        assert!(fixed.link_capacity_fix);
+        // Seed a lower historical link capacity at 1 Mb/s via an initial overuse near target.
+        let lowered = fixed.update(Usage::Overusing, Some(1_000_000.0), start);
+        assert_eq!(lowered, 1_000_000.0 * BACKOFF - BACKOFF_TERM_BPS);
+        // Suppose measured throughput recovers to 1.6 Mb/s (`1.6M * 0.85 - 5k = 1.355M > current`),
+        // and the detector triggers overuse while `current` is raised to 1.0 Mb/s.
+        let at_probe = start + Duration::from_secs(1);
+        fixed.set_estimate(1_000_000.0, at_probe);
+        let after_fixed = fixed.update(
+            Usage::Overusing,
+            Some(1_600_000.0),
+            at_probe + Duration::from_millis(250),
+        );
+        // With `link_capacity_fix`, we neither raise above `current` nor drop to `0.85 * stale 1 Mb/s`.
+        assert_eq!(after_fixed, 1_000_000.0);
+        assert_eq!(fixed.state, RateState::Hold);
+
+        // Contrast with legacy `link_capacity_fix = false`, which falls back to `0.85 * stale 1 Mb/s`.
+        let mut legacy = Aimd::new(1_200_000, 150_000);
+        legacy.link_capacity_fix = false;
+        legacy.update(Usage::Overusing, Some(1_000_000.0), start);
+        legacy.set_estimate(1_000_000.0, at_probe);
+        let after_legacy = legacy.update(
+            Usage::Overusing,
+            Some(1_600_000.0),
+            at_probe + Duration::from_millis(250),
+        );
+        assert_eq!(after_legacy, 1_000_000.0 * BACKOFF);
+
+        // Normal backoff still reduces when `estimated * 0.85 - 5k < current`.
+        let reduced = fixed.update(
+            Usage::Overusing,
+            Some(900_000.0),
+            at_probe + Duration::from_millis(600),
+        );
+        assert_eq!(reduced, 900_000.0 * BACKOFF - BACKOFF_TERM_BPS);
+    }
+
+    #[test]
+    fn aimd_overuse_in_alr_steps_down_smoothly_without_collapsing_to_floor() {
+        let start = Instant::now();
+        let mut aimd = Aimd::new(9_000_000, 500_000);
+        aimd.rtt = Duration::from_millis(45);
+        aimd.in_alr = true;
+        // Static screen share emitting ~60 kb/s of idle repeat frames under a 9 Mb/s target.
+        let first = aimd.update(Usage::Overusing, Some(60_000.0), start);
+        assert_eq!(first, 9_000_000.0 * BACKOFF);
+        // Idle 60 kb/s throughput must not poison the link capacity estimate or bypass the RTT reduction interval.
+        assert!(aimd.link.estimate_kbps.is_none());
+        assert!(
+            !aimd.time_to_reduce_further(start + Duration::from_millis(20), 60_000.0),
+            "sub-RTT feedback during ALR must wait for the reduction interval"
+        );
+        assert!(aimd.time_to_reduce_further(start + Duration::from_millis(200), 60_000.0));
+        // Sustained congestion still steps down cleanly on each reduction interval down to the floor.
+        let mut current = first;
+        for step in 1..=20u64 {
+            current = aimd.update(
+                Usage::Overusing,
+                Some(60_000.0),
+                start + Duration::from_millis(step * 200),
+            );
+        }
+        assert_eq!(current, 500_000.0);
     }
 }

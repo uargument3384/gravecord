@@ -402,6 +402,10 @@ impl Dave {
         }
         Ok(())
     }
+    /// Group transitions taken so far, for the log.
+    pub fn epochs(&self) -> u16 {
+        self.epochs
+    }
     /// A transition Discord has prepared but not yet executed.
     pub fn transitioning(&self) -> bool {
         self.pending.is_some() || self.pending_protocol.is_some()

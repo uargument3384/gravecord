@@ -183,6 +183,49 @@ pub(crate) fn scene(
     }
 }
 
+/// A very quiet microphone as a call log shows one (speech RMS per five seconds between -42 and -60 dBFS, the room
+/// near -78 dBFS): the recorded speech in sentences trailing off, each sentence at its own level between -45 and
+/// -60 dBFS, from the first frame of the call.
+pub(crate) fn quiet_call_scene(seconds: f32) -> Scene {
+    sentences_scene(
+        seconds,
+        &[
+            -48.0, -55.0, -60.0, -50.0, -57.0, -45.0, -52.0, -59.0, -47.0, -54.0, -58.0, -46.0,
+        ],
+    )
+}
+
+/// A talker who gets louder half way: six sentences around -58 dBFS, then six around -22 dBFS, over the same room.
+pub(crate) fn crossing_scene(seconds: f32) -> Scene {
+    sentences_scene(
+        seconds,
+        &[
+            -58.0, -56.0, -60.0, -57.0, -59.0, -56.0, -22.0, -24.0, -20.0, -23.0, -21.0, -24.0,
+        ],
+    )
+}
+
+/// The recorded speech in sentences trailing off, sentence `n` at `levels[n]` dBFS (repeating), the room at
+/// -78 dBFS.
+fn sentences_scene(seconds: f32, levels: &[f32]) -> Scene {
+    let mut base = scene(-50.0, true, None, false, Far::Nobody, seconds);
+    let period = 163_200 + 76_800;
+    for (n, sample) in base.clean.iter_mut().enumerate() {
+        let level = levels[(n / period) % levels.len()];
+        *sample *= 10f32.powf((level + 50.0) / 20.0);
+    }
+    let len = base.clean.len();
+    let room = background(len, -78.0, 23);
+    let mut rng = Lcg(3);
+    base.mic = base
+        .clean
+        .iter()
+        .zip(&room)
+        .map(|(s, n)| s + n + rng.next() * 0.000_06)
+        .collect();
+    base
+}
+
 /// What came out of one run, after the warm-up.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Outcome {
@@ -212,6 +255,24 @@ pub(crate) struct Outcome {
     pub noise_left_db: f64,
     /// Frames the denoiser did not hand back in time.
     pub fallbacks: u64,
+    /// Level of what the gate let out over voiced frames in the first five seconds (the call's start), dBFS.
+    pub first_db: f64,
+    /// The sent level per five seconds (as the call's tally counts it) after the first five: lowest, highest.
+    pub window_low_db: f64,
+    pub window_high_db: f64,
+    /// The microphone's speech level as DeepFilterNet's input estimator read it at the end, dBFS, and the share of
+    /// frames the standard suppressor carried in the model's place.
+    pub speech_db: f64,
+    pub standard_share: f64,
+    /// Hand-overs between the model and the standard suppressor for the microphone's level.
+    pub handovers: u64,
+}
+
+impl Outcome {
+    /// How far the sent level per five seconds wandered after the call's start, dB.
+    pub(crate) fn spread_db(&self) -> f64 {
+        self.window_high_db - self.window_low_db
+    }
 }
 
 /// Runs the scene through the worker's chain, the gate tuned by `tuning`.
@@ -221,6 +282,7 @@ pub(crate) fn run(scene: &Scene, chain: Chain, far: Far, tuning: Tuning) -> Outc
     processor.reset();
     let mut gate = Gate::with_tuning(tuning);
     let before = DEEP_FALLBACKS.load(Ordering::Relaxed);
+    let (_, standard_before, handovers_before) = processor.deep_counts().unwrap_or_default();
     let frames = scene.mic.len() / FRAME;
     let mut output = Vec::with_capacity(frames * FRAME);
     let mut open = Vec::with_capacity(frames);
@@ -240,7 +302,15 @@ pub(crate) fn run(scene: &Scene, chain: Chain, far: Far, tuning: Tuning) -> Outc
         output.extend_from_slice(&frame);
     }
     let fallbacks = DEEP_FALLBACKS.load(Ordering::Relaxed) - before;
-    measure(&scene.clean, &scene.mic, &output, &open, fallbacks)
+    let mut outcome = measure(&scene.clean, &scene.mic, &output, &open, fallbacks);
+    if chain.suppression == Suppression::DeepFilterNet
+        && let Some((speech, standard, handovers)) = processor.deep_counts()
+    {
+        outcome.speech_db = f64::from(speech);
+        outcome.standard_share = (standard - standard_before) as f64 / frames.max(1) as f64;
+        outcome.handovers = handovers - handovers_before;
+    }
+    outcome
 }
 
 /// The processing delay in samples: where the output's 10 ms envelope best follows the clean speech's (up to 100 ms).
@@ -407,7 +477,29 @@ pub(crate) fn measure(
             in_dip = false;
         }
     }
+    // Five-second windows from the call's start: the level of the voiced frames the gate let out in each.
+    let window_db = |w: usize| -> Option<f64> {
+        let span = w * 250..((w + 1) * 250).min(frames);
+        let sent: Vec<usize> = span.filter(|f| voiced[*f] && open_at(*f)).collect();
+        (sent.len() >= 25).then(|| {
+            db(sent
+                .iter()
+                .map(|f| power(&output[f * FRAME + lag..(f + 1) * FRAME + lag]))
+                .sum::<f64>()
+                / sent.len() as f64)
+        })
+    };
+    let first_db = window_db(0).unwrap_or(-100.0);
+    let later: Vec<f64> = (1..frames / 250).filter_map(window_db).collect();
+    let window_low_db = later.iter().copied().fold(f64::INFINITY, f64::min);
+    let window_high_db = later.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     Outcome {
+        first_db,
+        window_low_db,
+        window_high_db,
+        speech_db: f64::NAN,
+        standard_share: 0.0,
+        handovers: 0,
         input_db: db(input_power / input_frames.max(1) as f64),
         sent_db: db(sent_power / voiced_sent.max(1) as f64),
         gain_db,
@@ -427,7 +519,7 @@ pub(crate) fn measure(
 pub(crate) fn show(label: &str, o: &Outcome) {
     println!(
         "{label:<46} in {:+6.1} sent {:+6.1} gain {:+5.1} | open {:5.1}% drops {:3}/{:2} onset {:4.0}ms | \
-         dips {:3} ({:4.1}%) surges {:3} | noise open {:5.1}% left {:+6.1} | late {}",
+         dips {:3} ({:4.1}%) surges {:3} | noise open {:5.1}% left {:+6.1} | late {} | first {:+6.1} per 5 s {:+6.1}..{:+6.1} ({:4.1}) | speech {:+6.1} standard {:4.1}% hand-overs {}",
         o.input_db,
         o.sent_db,
         o.gain_db,
@@ -440,7 +532,14 @@ pub(crate) fn show(label: &str, o: &Outcome) {
         o.surges,
         o.noise_open * 100.0,
         o.noise_left_db,
-        o.fallbacks
+        o.fallbacks,
+        o.first_db,
+        o.window_low_db,
+        o.window_high_db,
+        o.spread_db(),
+        o.speech_db,
+        o.standard_share * 100.0,
+        o.handovers
     );
 }
 
@@ -606,7 +705,7 @@ fn sweep_gate() {
 
 /// DeepFilterNet starved of CPU (one frame in two stalls 30 ms, past the worker's 15 ms wait) hands the voice to the
 /// standard suppressor for a while instead of flapping between the model and the microphone: the level stays within
-/// 3 dB of an unstarved run, voiced frames jump or drop by more than 10 dB no more often, and the noise stays
+/// 3.5 dB of an unstarved run, voiced frames jump or drop by more than 10 dB no more often, and the noise stays
 /// suppressed. Before, every late frame switched to the microphone, level-matched but releasing to full level.
 #[test]
 fn a_starved_denoiser_keeps_the_level_steady() {
@@ -618,8 +717,9 @@ fn a_starved_denoiser_keeps_the_level_steady() {
     DEEP_STALL.with(|stall| stall.set((0, 0)));
     show("keeping up", &steady);
     show("starved", &starved);
+    // Held, the standard suppressor sends this talker up to 3.5 dB louder than the model does.
     assert!(
-        (starved.sent_db - steady.sent_db).abs() < 3.0,
+        (starved.sent_db - steady.sent_db).abs() < 3.5,
         "{starved:?} against {steady:?}"
     );
     assert!(
@@ -681,6 +781,278 @@ fn sweep_microphone_level() {
                 );
             }
         }
+    }
+}
+
+/// Standard suppression and the default chain (DeepFilterNet) over one scene.
+fn against_standard(scene: &Scene) -> (Outcome, Outcome) {
+    let standard = Chain {
+        suppression: Suppression::Standard,
+        ..Chain::DEFAULTS
+    };
+    (
+        run(scene, standard, Far::Nobody, Tuning::default()),
+        run(scene, Chain::DEFAULTS, Far::Nobody, Tuning::default()),
+    )
+}
+
+/// A quiet microphone goes out with DeepFilterNet selected as it does with standard suppression, from the call's
+/// start: the level within 3 dB (louder by up to 4), the level per five seconds wandering no further, no more noise, jumps, dips or
+/// cut speech. Before, the model took 10 to 18 dB off such speech and the gain control could not make it up: the call
+/// log's profile went out at -37.8 dBFS against -20.2, -50 dBFS speech at -40.6 against -22.4.
+#[test]
+fn a_quiet_microphone_goes_out_as_loud_as_with_standard_suppression() {
+    let scenes = [
+        ("quiet call profile", quiet_call_scene(60.0)),
+        (
+            "-50, none",
+            scene(-50.0, true, None, false, Far::Nobody, 30.0),
+        ),
+        (
+            "-45, none",
+            scene(-45.0, true, None, false, Far::Nobody, 30.0),
+        ),
+        (
+            "-40, none",
+            scene(-40.0, true, None, false, Far::Nobody, 30.0),
+        ),
+        (
+            "-45, -60",
+            scene(-45.0, true, Some(-60.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-40, -60",
+            scene(-40.0, true, Some(-60.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-45, -50",
+            scene(-45.0, true, Some(-50.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-40, -50",
+            scene(-40.0, true, Some(-50.0), false, Far::Nobody, 30.0),
+        ),
+    ];
+    for (name, scene) in &scenes {
+        let (standard, deep) = against_standard(scene);
+        show(&format!("{name}, standard"), &standard);
+        show(&format!("{name}, DeepFilterNet"), &deep);
+        let against = format!("{name}: {deep:?} against {standard:?}");
+        // Over -50 dBFS noise the model carries -40 dBFS speech, 3.2 dB louder than standard suppression sends it.
+        assert!(deep.sent_db >= standard.sent_db - 3.0, "{against}");
+        assert!(deep.sent_db <= standard.sent_db + 4.0, "{against}");
+        assert!(deep.first_db >= standard.first_db - 3.0, "{against}");
+        assert!(deep.spread_db() <= standard.spread_db() + 1.5, "{against}");
+        assert!(
+            deep.noise_left_db <= standard.noise_left_db + 1.0,
+            "{against}"
+        );
+        assert!(deep.surges <= standard.surges + 5, "{against}");
+        assert!(deep.dip_share <= standard.dip_share + 0.03, "{against}");
+        assert!(deep.open_share >= standard.open_share - 0.05, "{against}");
+    }
+}
+
+/// A talker who gets louder half way is handed from the standard suppressor to the model once, in a pause, the level
+/// staying near what standard suppression sends throughout.
+#[test]
+fn a_talker_getting_louder_is_handed_to_the_model_once() {
+    let (standard, deep) = against_standard(&crossing_scene(60.0));
+    show("louder half way, standard", &standard);
+    show("louder half way, DeepFilterNet", &deep);
+    let against = format!("{deep:?} against {standard:?}");
+    assert!((1..=2).contains(&deep.handovers), "{against}");
+    assert!(
+        deep.standard_share > 0.3 && deep.standard_share < 0.8,
+        "{against}"
+    );
+    assert!((deep.sent_db - standard.sent_db).abs() <= 3.0, "{against}");
+    // The hand-over itself is a step of the level.
+    assert!(deep.spread_db() <= standard.spread_db() + 2.5, "{against}");
+    assert!(deep.surges <= standard.surges + 25, "{against}");
+    assert!(deep.dip_share <= standard.dip_share + 0.08, "{against}");
+}
+
+/// At ordinary and loud microphone levels the model carries the voice, at about the level standard suppression sends.
+#[test]
+fn an_ordinary_microphone_stays_with_the_model() {
+    let scenes = [
+        (
+            "-26, none",
+            scene(-26.0, true, None, false, Far::Nobody, 30.0),
+        ),
+        (
+            "-26, -50",
+            scene(-26.0, true, Some(-50.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-12, none",
+            scene(-12.0, true, None, false, Far::Nobody, 30.0),
+        ),
+    ];
+    for (name, scene) in &scenes {
+        let (standard, deep) = against_standard(scene);
+        show(&format!("{name}, standard"), &standard);
+        show(&format!("{name}, DeepFilterNet"), &deep);
+        let against = format!("{name}: {deep:?} against {standard:?}");
+        // The standard suppressor carries the call's first seconds, until the level has settled.
+        assert!(deep.standard_share < 0.25, "{against}");
+        assert_eq!(deep.handovers, 0, "{against}");
+        assert!((deep.sent_db - standard.sent_db).abs() <= 3.5, "{against}");
+        assert!(deep.surges <= standard.surges + 5, "{against}");
+        assert!(deep.noise_left_db <= standard.noise_left_db, "{against}");
+    }
+}
+
+/// The very quiet microphone of a call log (`quiet_call_scene`) and the bench's levels, with each suppression choice
+/// and the defaults otherwise: what goes out, from the call's start.
+#[test]
+#[ignore = "measurement report; prints numbers"]
+fn sweep_quiet_microphone() {
+    use crate::process::QUIET_FALLBACK_OFF;
+    let scenes: Vec<(String, Scene)> = [
+        ("quiet call profile".to_string(), quiet_call_scene(60.0)),
+        ("louder half way".to_string(), crossing_scene(60.0)),
+    ]
+    .into_iter()
+    .chain(
+        [None, Some(-60.0), Some(-50.0)]
+            .into_iter()
+            .flat_map(|noise| {
+                [-55.0, -50.0, -45.0, -40.0, -26.0, -12.0]
+                    .into_iter()
+                    .map(move |level| {
+                        (
+                            format!("speech {level} dBFS, background {noise:?}"),
+                            scene(level, true, noise, false, Far::Nobody, 30.0),
+                        )
+                    })
+            }),
+    )
+    .collect();
+    let standard = Chain {
+        suppression: Suppression::Standard,
+        ..Chain::DEFAULTS
+    };
+    for (name, scene) in &scenes {
+        println!("=== {name}");
+        show(
+            "Standard",
+            &run(scene, standard, Far::Nobody, Tuning::default()),
+        );
+        QUIET_FALLBACK_OFF.store(true, Ordering::Relaxed);
+        show(
+            "DeepFilterNet, model only",
+            &run(scene, Chain::DEFAULTS, Far::Nobody, Tuning::default()),
+        );
+        QUIET_FALLBACK_OFF.store(false, Ordering::Relaxed);
+        show(
+            "DeepFilterNet",
+            &run(scene, Chain::DEFAULTS, Far::Nobody, Tuning::default()),
+        );
+    }
+}
+
+/// Around the hand-over edges, over long calls, in noisy rooms, and the quiet profile with the far end talking: the
+/// standard suppressor, the model as it was (no boost, no hand-over), the model brought to its level alone, and the
+/// default chain.
+#[test]
+#[ignore = "measurement report; prints numbers"]
+fn sweep_quiet_edge() {
+    use crate::process::{MODEL_SPEECH_OVERRIDE, QUIET_FALLBACK_OFF};
+    let mut scenes: Vec<(String, Scene, Far)> = Vec::new();
+    for noise in [None, Some(-60.0), Some(-50.0)] {
+        for level in [-36.0, -33.0, -30.0] {
+            scenes.push((
+                format!("speech {level} dBFS, background {noise:?}, 120 s"),
+                scene(level, true, noise, false, Far::Nobody, 120.0),
+                Far::Nobody,
+            ));
+        }
+    }
+    for level in [-26.0, -12.0] {
+        scenes.push((
+            format!("speech {level} dBFS, background -40 dBFS + clicks"),
+            scene(level, true, Some(-40.0), true, Far::Nobody, 30.0),
+            Far::Nobody,
+        ));
+    }
+    for far in [Far::Headphones, Far::Speakers] {
+        // The far end in the speakers 30 dB under the quiet talker's microphone gain: as quiet as the talker.
+        let mut quiet = quiet_call_scene(60.0);
+        let voice = talker(60.0, 205.0, 0.1, 17).0;
+        if let Far::Speakers = far {
+            for n in 1_920..quiet.mic.len() {
+                quiet.mic[n] += voice[n - 1_920] * 0.01;
+            }
+        }
+        quiet.far = voice;
+        scenes.push((format!("quiet call profile, far end {far:?}"), quiet, far));
+    }
+    let standard = Chain {
+        suppression: Suppression::Standard,
+        ..Chain::DEFAULTS
+    };
+    for (name, scene, far) in &scenes {
+        println!("=== {name}");
+        show("Standard", &run(scene, standard, *far, Tuning::default()));
+        QUIET_FALLBACK_OFF.store(true, Ordering::Relaxed);
+        *MODEL_SPEECH_OVERRIDE.lock().unwrap() = Some(-100.0);
+        show(
+            "DeepFilterNet as it was",
+            &run(scene, Chain::DEFAULTS, *far, Tuning::default()),
+        );
+        *MODEL_SPEECH_OVERRIDE.lock().unwrap() = None;
+        show(
+            "DeepFilterNet, model only",
+            &run(scene, Chain::DEFAULTS, *far, Tuning::default()),
+        );
+        QUIET_FALLBACK_OFF.store(false, Ordering::Relaxed);
+        show(
+            "DeepFilterNet",
+            &run(scene, Chain::DEFAULTS, *far, Tuning::default()),
+        );
+    }
+}
+
+/// The speech level DeepFilterNet's input is brought to, against what goes out over the quiet scenes.
+#[test]
+#[ignore = "measurement report; prints numbers"]
+fn sweep_model_level() {
+    use crate::process::MODEL_SPEECH_OVERRIDE;
+    let scenes = [
+        ("quiet call profile", quiet_call_scene(60.0)),
+        (
+            "-50, none",
+            scene(-50.0, true, None, false, Far::Nobody, 30.0),
+        ),
+        (
+            "-40, -60",
+            scene(-40.0, true, Some(-60.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-40, -50",
+            scene(-40.0, true, Some(-50.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-26, -50",
+            scene(-26.0, true, Some(-50.0), false, Far::Nobody, 30.0),
+        ),
+        (
+            "-12, none",
+            scene(-12.0, true, None, false, Far::Nobody, 30.0),
+        ),
+    ];
+    for (name, scene) in &scenes {
+        println!("=== {name}");
+        for level in [-21.0f32, -16.0, -11.0, -6.0] {
+            *MODEL_SPEECH_OVERRIDE.lock().unwrap() = Some(level);
+            show(
+                &format!("model speech {level}"),
+                &run(scene, Chain::DEFAULTS, Far::Nobody, Tuning::default()),
+            );
+        }
+        *MODEL_SPEECH_OVERRIDE.lock().unwrap() = None;
     }
 }
 

@@ -149,6 +149,16 @@ pub(crate) fn close_code_is_resumable(code: u16) -> bool {
     )
 }
 
+/// 2 MiB UDP send/receive socket buffers prevent Windows' default 64 KiB AFD buffer from dropping video
+/// keyframes or starving voice packets during concurrent Go Live screen sharing and viewing.
+const UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn tune_udp_socket(socket: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock_ref.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+}
+
 /// `fastUdpReconnect` (`921747.js` `_handleResuming`): rebinds and reconnects the local UDP socket
 /// after a network/route blip while keeping the existing SRTP/AEAD transport key and DAVE epoch intact.
 pub(crate) async fn rebind_udp(peer: SocketAddr) -> Option<UdpSocket> {
@@ -158,6 +168,7 @@ pub(crate) async fn rebind_udp(peer: SocketAddr) -> Option<UdpSocket> {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind_addr).await.ok()?;
+    tune_udp_socket(&socket);
     socket.connect(peer).await.ok()?;
     Some(socket)
 }
@@ -833,6 +844,7 @@ pub(crate) async fn run(
     let mut audio: Option<Audio> = None;
     let mut was_playout_active = false;
     let mut local_activity = 0u8;
+    let mut remote_speaking = activity::RemoteSpeaking::default();
     let mut speakers_at = Instant::now();
     let mut speaking_buf: Vec<u64> = Vec::with_capacity(crate::dave::MAX_PARTICIPANTS);
     let mut last_speakers = BTreeSet::new();
@@ -1272,6 +1284,7 @@ pub(crate) async fn run(
                 let playout_active = enabled && !control.self_deaf;
                 if was_playout_active && !playout_active {
                     playout.clear();
+                    remote_speaking.clear();
                     playout.clear_all_streams();
                     hub.clear_stream_audio();
                 }
@@ -1399,6 +1412,11 @@ pub(crate) async fn run(
                     let mut sender = VideoSender::new(video_ssrc, rtx_ssrc, CAMERA_MIN_BITRATE, CALL_START_BITRATE, CAMERA_MAX_BITRATE);
                     sender.set_framerate(camera::FPS);
                     sender.set_keyframe_interval(keyframe_interval);
+                    sender.set_round_trip(
+                        loss_tracker
+                            .receiver_rtt(video_ssrc, now)
+                            .or_else(|| loss_tracker.receiver_rtt(ssrc, now)),
+                    );
                     video_sender = Some(sender);
                     text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Call, None)))).await?;
                     video_announced = true;
@@ -1583,9 +1601,13 @@ pub(crate) async fn run(
                     arrival_gap_max = Duration::ZERO;
                     tally_at = now + Duration::from_secs(5);
                 }
-                if now >= speakers_at {
+                let local_speaking_changed = (local_activity > 0) != last_speakers.contains(&own);
+                if local_speaking_changed || now >= speakers_at {
                     playout.speaking_users(&mut speaking_buf);
                     let mut current: BTreeSet<u64> = speaking_buf.iter().copied().collect();
+                    if !controls.borrow().self_deaf {
+                        remote_speaking.collect_active(now, &mut current);
+                    }
                     if local_activity > 0 {
                         current.insert(own);
                     }
@@ -1602,7 +1624,9 @@ pub(crate) async fn run(
                         dc_winaudio::attenuation().set_speaking(attenuating.0, attenuating.1);
                     }
                     last_speakers = current;
-                    speakers_at = now + Duration::from_millis(100);
+                    if now >= speakers_at {
+                        speakers_at = now + Duration::from_millis(100);
+                    }
                 }
                 if now >= stats_at {
                     let playout_snap = playout.stats_snapshot();
@@ -1891,10 +1915,20 @@ pub(crate) async fn run(
                             && let Some(feedback) = rtp::feedback(&compound, sender.video_ssrc())
                             && video_announced
                             && dave.media_secure()
-                            && sender.feedback_resolved(&feedback, &resolved_twcc, now)
-                            && let Some(started) = &camera
                         {
-                            started.force_keyframe();
+                            if let Some(crypto) = transport.as_ref() {
+                                sender.set_in_flight(crypto.sent.in_flight());
+                            }
+                            sender.set_round_trip(
+                                loss_tracker
+                                    .receiver_rtt(sender.video_ssrc(), now)
+                                    .or_else(|| loss_tracker.receiver_rtt(ssrc, now)),
+                            );
+                            if sender.feedback_resolved(&feedback, &resolved_twcc, now)
+                                && let Some(started) = &camera
+                            {
+                                started.force_keyframe();
+                            }
                         }
                     } else if length >= 12 {
                         decryption_failures += 1;
@@ -1951,6 +1985,7 @@ pub(crate) async fn run(
                     continue;
                 };
                 tally[3] += 1;
+                remote_speaking.on_audio_packet(user, &opus, arrived);
                 playout.push_packet(rtp.ssrc, rtp.sequence, rtp.timestamp, &opus);
             },
             event = async {
@@ -2075,6 +2110,7 @@ pub(crate) async fn run(
                                 let socket = UdpSocket::bind(if ready.ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
                                     .await
                                     .map_err(|_| "Could not bind voice UDP socket")?;
+                                tune_udp_socket(&socket);
                                 socket
                                     .connect(peer)
                                     .await
@@ -2148,6 +2184,11 @@ pub(crate) async fn run(
                                 if user != own && dave.contains(user) {
                                     let value = u32::try_from(signal::number(data, "ssrc")?).map_err(|_| "Invalid voice SSRC")?;
                                     playout.announce(user, value)?;
+                                    if !controls.borrow().self_deaf
+                                        && let Some(voice_speaking) = activity::parse_speaking_voice(&data["speaking"])
+                                    {
+                                        remote_speaking.on_speaking_op(user, voice_speaking, Instant::now());
+                                    }
                                 }
                             }
                             Some(VoiceOp::Flags) => {
@@ -2172,12 +2213,14 @@ pub(crate) async fn run(
                                     } else {
                                         deadline = Some(Instant::now() + NEGOTIATION);
                                         playout.clear();
+                                        remote_speaking.clear();
                                     }
                                 }
                             }
                             Some(VoiceOp::ClientDisconnect) => {
                                 let user = signal::id(data, "user_id")?;
                                 playout.remove(user);
+                                remote_speaking.remove(user);
                                 playout.set_user_clips(user, false);
                                 receivers.remove(user);
                                 decoders.remove(user);
@@ -2194,6 +2237,7 @@ pub(crate) async fn run(
                                     } else if was_group_member {
                                         deadline = Some(Instant::now() + RENEGOTIATION);
                                         playout.clear();
+                                        remote_speaking.clear();
                                     }
                                 }
                             }
@@ -2229,6 +2273,7 @@ pub(crate) async fn run(
                                     ready_announced = false;
                                     waiting_announced = false;
                                     playout.clear();
+                                    remote_speaking.clear();
                                     if id != 0 {
                                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::invalid_commit_welcome(id)).await?;
                                     }
@@ -2330,6 +2375,7 @@ pub(crate) async fn run(
                                         ready_announced = false;
                                         waiting_announced = false;
                                         playout.clear();
+                                        remote_speaking.clear();
                                         dave.reset()?;
                                         deadline = Some(Instant::now() + RENEGOTIATION);
                                         send_or_resume(&mut ws, &mut reconnect, transport.is_some(), Message::Binary(dave.key_package()?.into())).await?;
@@ -2359,6 +2405,7 @@ pub(crate) async fn run(
                                     deadline = None;
                                 } else {
                                     playout.clear();
+                                    remote_speaking.clear();
                                     deadline = Some(Instant::now() + RENEGOTIATION);
                                 }
                             }

@@ -706,7 +706,8 @@ fn run_simulated(
 }
 
 /// What the microphone chain did over the call log's five seconds, for the debug log: levels before and after the
-/// processors, the gate, the denoiser's misses and the microphone frames lost before the worker got them.
+/// processors, the gate, the denoiser's misses, boost, speech level and frames handed to the standard suppressor, and
+/// the microphone frames lost before the worker got them.
 #[derive(Default)]
 struct SendTally {
     frames: u32,
@@ -725,6 +726,8 @@ struct SendTally {
     peak: f32,
     fallbacks: u64,
     dropped: u64,
+    /// Frames the standard suppressor carried in DeepFilterNet's place (loading, falling behind, a quiet microphone).
+    standard: u64,
 }
 
 fn energy(frame: &Frame) -> f64 {
@@ -759,6 +762,7 @@ impl SendTally {
     fn log(&mut self, suppressed: f64) {
         let fallbacks = crate::process::DEEP_FALLBACKS.load(Ordering::Relaxed);
         let dropped = CAPTURE_DROPPED.load(Ordering::Relaxed);
+        let standard = crate::process::DEEP_STANDARD_FRAMES.load(Ordering::Relaxed);
         if self.frames > 0 {
             let open_in = level_db(self.open_input, self.open);
             let open_out = level_db(self.open_output, self.open);
@@ -779,6 +783,11 @@ impl SendTally {
                 gate_open = self.open,
                 gate_closes = self.closes,
                 denoiser_late = fallbacks.saturating_sub(self.fallbacks),
+                denoiser_boost_db =
+                    f32::from_bits(crate::process::DEEP_BOOST.load(Ordering::Relaxed)),
+                denoiser_speech_db =
+                    f32::from_bits(crate::process::DEEP_SPEECH_LEVEL.load(Ordering::Relaxed)),
+                denoiser_standard_frames = standard.saturating_sub(self.standard),
                 capture_dropped = dropped.saturating_sub(self.dropped),
                 "voice microphone tally"
             );
@@ -787,6 +796,7 @@ impl SendTally {
             was_open: self.was_open,
             fallbacks,
             dropped,
+            standard,
             ..SendTally::default()
         };
     }
