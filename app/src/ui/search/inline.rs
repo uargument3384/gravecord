@@ -385,7 +385,25 @@ impl Root {
             rows.push(
                 row("search-current-query".into())
                     .child(icon("search", 18., "--text-subtle"))
-                    .child(dc_intl::t!("WoiGrV", suggestion = text.trim()))
+                    // `rCnaoo`: the typed text in bold, without quotes (`WoiGrV` is the row's aria label).
+                    .child({
+                        let mut label = String::new();
+                        let mut highlights = Vec::new();
+                        for (part, tag) in dc_intl::format_runs("rCnaoo", &[("value", text.trim().into())]) {
+                            let start = label.len();
+                            label.push_str(&part);
+                            if tag.as_deref() == Some("$b") {
+                                highlights.push((
+                                    start..label.len(),
+                                    gpui::HighlightStyle {
+                                        font_weight: Some(gpui::FontWeight::BOLD),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        }
+                        gpui::StyledText::new(label).with_highlights(highlights)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.run_search(query.clone(), cx);
                         if this.search.as_ref().is_some_and(|search| !search.focused) {
