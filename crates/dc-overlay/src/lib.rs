@@ -12,6 +12,7 @@
 //! - [`voice`]: the voice widget's ordering and visibility rules (module 502812).
 //! - [`drag`]: moving and resizing a widget while unlocked (modules 5463, 129537).
 //! - [`notify`]: the notifications widget's queue, timers and stacking (modules 348639, 415173, 57019).
+//! - [`nudge`]: the welcome nudge's parts, the activity and Now Playing toasts' rules (modules 348639, 427830).
 //! - [`zones`]: the clickable regions of a locked overlay (module 302614).
 //! - [`widgets`]: the widget registry, the Widgets panel's list and the chat experiment (modules 776162, 415173,
 //!   589051).
@@ -26,6 +27,7 @@ pub mod drag;
 pub mod layout;
 pub mod menus;
 pub mod notify;
+pub mod nudge;
 #[cfg(windows)]
 pub mod platform;
 #[cfg(target_os = "linux")]

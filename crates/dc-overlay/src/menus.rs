@@ -15,6 +15,9 @@
 //! - The Go Live widget's (module 543824, `overlay-go-live-widget-context-menu`): Horizontal Layout (ticked only when
 //!   `meta.horizontal` is `true`) and the Opacity slider.
 //!
+//! - The unlocked background's (module 171300, `navId: "overlay"`, labelled `tPfVWi`, opened by `onContextMenu` of
+//!   module 192692's `overlay-background`): the one item Reset (`hW+EMu`, id `reset`), `resetDefaultLayout(GJ, 4)`.
+//!
 //! Horizontal Layout flips `meta.horizontal` (`LAYOUT_SET_WIDGET_META`) and closes the menu (`Z_`).
 //!
 //! The menus write the same stores the Game Overlay page writes, so either shows the other's change at once.
@@ -34,6 +37,8 @@ pub enum Menu {
     Notifications,
     Video,
     GoLive,
+    /// The background's (module 171300).
+    Background,
 }
 
 /// One choice of a menu.
@@ -52,6 +57,8 @@ pub enum Action {
     Opacity(f32),
     /// Show My Own Camera (module 575079).
     ShowOwnCamera,
+    /// The background menu's Reset: the default layout, version 4.
+    ResetLayout,
 }
 
 /// The Opacity slider's `maxValue`.
@@ -147,9 +154,11 @@ pub fn checked(action: Action, settings: &OverlaySettings, notifications: &Value
         Action::AvatarSize(size) => settings.avatar_size_mode == size,
         Action::DisplayNames(mode) => settings.display_name_mode == mode,
         Action::DisplayUsers(mode) => settings.display_user_mode == mode,
-        Action::MaxUsers(_) | Action::Horizontal | Action::Opacity(_) | Action::ShowOwnCamera => {
-            false
-        }
+        Action::MaxUsers(_)
+        | Action::Horizontal
+        | Action::Opacity(_)
+        | Action::ShowOwnCamera
+        | Action::ResetLayout => false,
         Action::ToggleTextChatNotifications => {
             !store::notification_disabled(notifications, store::TEXT_CHAT)
         }
@@ -160,6 +169,14 @@ pub fn checked(action: Action, settings: &OverlaySettings, notifications: &Value
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_background_reset_writes_no_store_of_its_own() {
+        let settings = OverlaySettings::default();
+        assert!(apply_settings(&settings, Action::ResetLayout).is_none());
+        assert!(apply_notification_settings(&json!({}), Action::ResetLayout).is_none());
+        assert!(!checked(Action::ResetLayout, &settings, &json!({})));
+    }
 
     #[test]
     fn the_voice_menu_writes_the_page_stores() {
