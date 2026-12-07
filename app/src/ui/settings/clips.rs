@@ -13,16 +13,19 @@ pub(in crate::ui) mod engine;
 
 use super::model::{ButtonKind, Choice, Runs};
 use super::render::{self, PANEL};
-use super::voice::{KEYBOARD_KEY, MOUSE_BUTTON, shortcut_text, windows_code};
+use super::voice::{
+    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, push_recorded_part, release_recorded_part,
+    resolved_modifier_codes, shortcut_text, windows_code,
+};
 use super::{Page, Root, button, color, divider, mask_icon};
 use crate::parity::Parity;
 use crate::storage;
 use crate::ui::tooltip;
 use dc_state::premium::PremiumType;
 use gpui::{
-    AnyElement, Bounds, Context, FocusHandle, FontWeight, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Rgba, SharedString,
-    Window, canvas, deferred, div, point, prelude::*, px, relative, size,
+    AnyElement, Bounds, Context, FocusHandle, FontWeight, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Rgba, SharedString, Window, canvas,
+    deferred, div, point, prelude::*, px, relative, size,
 };
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -299,6 +302,19 @@ impl Default for ClipsSettings {
             show_pov_clips_in_gallery: false,
         }
     }
+}
+
+/// `MEETS_AUTO_ENABLE` of the hardware classification (`classifyAndApplyHardware`, module 516130): some GPU that is
+/// not a hybrid integrated one has at least 6e9 bytes of memory and its vendor's hardware H.264 encoder
+/// (`Nvidia/NVENC`, `AMD/AMF`, `Intel/QSV`). Only then does a fresh install turn Enable Clipping on by itself
+/// (`CLIPS_APPLY_DEFAULT_SETTINGS`, module 419490). The memory floor stands in for the hybrid test (an integrated GPU
+/// has next to no memory of its own), and the vendor list for the codec survey, which lists those encoders for every
+/// such card.
+pub(super) fn meets_auto_enable(gpus: &[dc_media::gpu::Gpu]) -> bool {
+    const VENDORS: [u32; 3] = [0x10de, 0x1002, 0x8086];
+    gpus.iter().any(|gpu| {
+        !gpu.software && gpu.dedicated_memory >= 6_000_000_000 && VENDORS.contains(&gpu.vendor_id)
+    })
 }
 
 /// `clipsDefaultSettingsState.clipsEnabledSource` (`$D` in module 696016).
@@ -605,7 +621,7 @@ pub(in crate::ui) struct ClipsState {
     /// The keybind recorder is listening, and the `[deviceType, code]` pairs held since it started.
     recording: bool,
     recording_held: Vec<[u32; 2]>,
-    modifiers: Modifiers,
+    held_modifiers: Vec<u32>,
     pub(in crate::ui) open: Option<ClipSelect>,
     drag: Option<Drag>,
     hovered: bool,
@@ -663,6 +679,7 @@ impl ClipsState {
             && !storage::is_capture_run()
             && !cfg!(test)
             && store.enabled_source == EnabledSource::Unset
+            && meets_auto_enable(&dc_media::gpu::gpus())
         {
             store.settings.clips_enabled = true;
             store.enabled_source = EnabledSource::Default;
@@ -673,7 +690,7 @@ impl ClipsState {
             keybind: keybind.unwrap_or_else(default_keybind),
             recording: false,
             recording_held: Vec::new(),
-            modifiers: Modifiers::default(),
+            held_modifiers: Vec::new(),
             open: None,
             drag: None,
             hovered: false,
@@ -696,6 +713,63 @@ impl ClipsState {
 
     fn save_keybind(&self) {
         storage::set(KEYBIND_STORED, json!(self.keybind));
+    }
+
+    fn apply_recorded_part(&mut self, kind: u32, code: u32) -> bool {
+        let Some(combo) = push_recorded_part(&mut self.recording_held, kind, code) else {
+            return false;
+        };
+        self.keybind = combo;
+        true
+    }
+
+    fn apply_recorded_release(&mut self, kind: u32, code: u32) -> bool {
+        if release_recorded_part(&mut self.recording_held, kind, code) {
+            self.recording = false;
+            return true;
+        }
+        false
+    }
+
+    fn apply_raw_modifier(&mut self, active: bool, code: u32, down: bool) -> (bool, bool) {
+        if !self.recording || (down && !active) {
+            return (false, false);
+        }
+        if down {
+            (self.apply_recorded_part(KEYBOARD_KEY, code), false)
+        } else {
+            (false, self.apply_recorded_release(KEYBOARD_KEY, code))
+        }
+    }
+
+    fn apply_modifier_codes(
+        &mut self,
+        active: bool,
+        after: &[u32],
+        raw: RawModifierTrack,
+    ) -> (bool, bool) {
+        let before = std::mem::replace(&mut self.held_modifiers, after.to_vec());
+        if !self.recording {
+            return (false, false);
+        }
+        let mut ended = false;
+        for code in &before {
+            if !after.contains(code)
+                && !raw.owns(*code)
+                && self.apply_recorded_release(KEYBOARD_KEY, *code)
+            {
+                ended = true;
+            }
+        }
+        let mut saved = false;
+        if active && self.recording && !raw.is_active() {
+            for &code in after {
+                if !before.contains(&code) && self.apply_recorded_part(KEYBOARD_KEY, code) {
+                    saved = true;
+                }
+            }
+        }
+        (saved, ended)
     }
 }
 
@@ -721,7 +795,7 @@ impl ClipsState {
             keybind: default_keybind(),
             recording: false,
             recording_held: Vec::new(),
-            modifiers: Modifiers::default(),
+            held_modifiers: Vec::new(),
             open: None,
             drag: None,
             hovered: false,
@@ -1772,13 +1846,31 @@ impl Root {
         self.clips.save();
         self.clips_sync_engine();
         self.sync_clips_hook();
+        if key == ENABLE
+            && let Some(call) = self.call.as_ref()
+        {
+            self.send_voice_state(call.guild, Some(call.channel));
+        }
         true
+    }
+
+    pub(in crate::ui) fn clips_stop_recording(&mut self) {
+        if !self.clips.recording && self.clips.recording_held.is_empty() {
+            return;
+        }
+        self.clips.recording = false;
+        self.clips.recording_held.clear();
+        self.sync_clips_hook();
+        self.sync_mouse_record_tap();
     }
 
     fn clips_toggle_recording(&mut self) {
         if !self.clips_enabled() {
             return;
         }
+        self.voice_stop_recording();
+        self.kb_stop_recording();
+        self.raw_modifiers.reset();
         self.clips.recording = !self.clips.recording;
         self.clips.recording_held.clear();
         self.sync_clips_hook();
@@ -1811,7 +1903,9 @@ impl Root {
             return false;
         }
         // The modifiers held with the key count as pressed before it.
-        self.clips_modifiers(keystroke.modifiers, cx);
+        let raw = self.active_raw_modifiers();
+        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        self.clips_modifiers_codes(&current_mods, raw, cx);
         let key = keystroke.key.as_str();
         if key == "escape" {
             self.clips.recording = false;
@@ -1819,6 +1913,11 @@ impl Root {
             self.sync_clips_hook();
             self.sync_mouse_record_tap();
         } else if let Some(code) = windows_code(key) {
+            if raw.is_active() {
+                for modifier in current_mods {
+                    self.clips_record_part(KEYBOARD_KEY, modifier);
+                }
+            }
             self.clips_record_part(KEYBOARD_KEY, code);
         }
         cx.notify();
@@ -1836,32 +1935,71 @@ impl Root {
         if let Some(code) = windows_code(&keystroke.key) {
             self.clips_release(KEYBOARD_KEY, code);
         }
-        self.clips_modifiers(keystroke.modifiers, cx);
+        let raw = self.active_raw_modifiers();
+        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        self.clips_modifiers_codes(&current_mods, raw, cx);
         cx.notify();
     }
 
-    /// gpui reports modifier keys only as a change of the set held.
-    pub(in crate::ui) fn clips_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
+    /// Updates clip modifier tracking; records diffs until the native modifier tap delivers a press,
+    /// while still releasing any window-recorded modifier the tap does not own.
+    pub(in crate::ui) fn clips_modifiers_codes(
+        &mut self,
+        after: &[u32],
+        raw: RawModifierTrack,
+        cx: &mut Context<Self>,
+    ) {
+        let was_recording = self.clips.recording;
+        let active = self.clips_recording();
+        let (saved, ended) = self.clips.apply_modifier_codes(active, after, raw);
+        if saved {
+            self.clips.save_keybind();
+            self.sync_clips_hook();
+        }
+        if ended {
+            self.sync_clips_hook();
+            self.sync_mouse_record_tap();
+        }
+        if was_recording && (!raw.is_active() || saved || ended) {
+            cx.notify();
+        }
+    }
+
+    /// Global side-specific modifier transition while recording the Clips keybind.
+    pub(in crate::ui) fn clips_raw_modifier(
+        &mut self,
+        code: u32,
+        down: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.clips.recording {
-            self.clips.modifiers = modifiers;
-            return;
+            return false;
         }
-        let before = super::voice::modifier_codes(&self.clips.modifiers);
-        let after = super::voice::modifier_codes(&modifiers);
-        self.clips.modifiers = modifiers;
-        for code in &before {
-            if !after.contains(code) {
-                self.clips_release(KEYBOARD_KEY, *code);
-            }
-        }
-        if self.clips_recording() {
-            for code in after {
-                if !before.contains(&code) {
-                    self.clips_record_part(KEYBOARD_KEY, code);
+        let active = self.clips_recording();
+        if !active {
+            if !down {
+                let (_, ended) = self.clips.apply_raw_modifier(false, code, false);
+                if ended {
+                    self.sync_clips_hook();
+                    self.sync_mouse_record_tap();
+                    cx.notify();
                 }
             }
+            return false;
         }
-        cx.notify();
+        let (saved, ended) = self.clips.apply_raw_modifier(active, code, down);
+        if saved {
+            self.clips.save_keybind();
+            self.sync_clips_hook();
+        }
+        if ended {
+            self.sync_clips_hook();
+            self.sync_mouse_record_tap();
+        }
+        if saved || ended {
+            cx.notify();
+        }
+        true
     }
 
     /// A mouse button while recording becomes part of the keybind. True when the recorder took it.
@@ -1890,28 +2028,15 @@ impl Root {
     }
 
     fn clips_record_part(&mut self, kind: u32, code: u32) {
-        if self.clips.recording_held.contains(&[kind, code]) {
-            return;
+        if self.clips.apply_recorded_part(kind, code) {
+            self.clips.save_keybind();
+            self.sync_clips_hook();
         }
-        self.clips.recording_held.push([kind, code]);
-        self.clips.keybind = self
-            .clips
-            .recording_held
-            .iter()
-            .map(|[kind, code]| [*kind, *code, super::voice::WINDOWS])
-            .collect();
-        self.clips.save_keybind();
-        self.sync_clips_hook();
     }
 
     /// The desktop recorder takes one combo and ends when the last of its keys is let go.
     fn clips_release(&mut self, kind: u32, code: u32) {
-        let before = self.clips.recording_held.len();
-        self.clips
-            .recording_held
-            .retain(|held| *held != [kind, code]);
-        if before > 0 && self.clips.recording_held.is_empty() {
-            self.clips.recording = false;
+        if self.clips.apply_recorded_release(kind, code) {
             self.sync_clips_hook();
             self.sync_mouse_record_tap();
         }
@@ -2030,6 +2155,27 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipping_turns_itself_on_only_for_a_gpu_with_six_gigabytes_and_a_hardware_encoder() {
+        use dc_media::gpu::Gpu;
+        let gpu = |vendor_id, gigabytes: u64| Gpu {
+            vendor_id,
+            dedicated_memory: gigabytes * 1_000_000_000,
+            software: false,
+        };
+        // An RTX 5070 Ti (16 GB).
+        assert!(meets_auto_enable(&[gpu(0x10de, 16)]));
+        assert!(meets_auto_enable(&[gpu(0x8086, 0), gpu(0x1002, 8)]));
+        // Integrated graphics, a 4 GB card, the software adapter, no adapter at all.
+        assert!(!meets_auto_enable(&[gpu(0x8086, 0)]));
+        assert!(!meets_auto_enable(&[gpu(0x10de, 4)]));
+        assert!(!meets_auto_enable(&[Gpu {
+            software: true,
+            ..gpu(0x1414, 8)
+        }]));
+        assert!(!meets_auto_enable(&[]));
+    }
 
     #[test]
     fn defaults_are_the_stores() {
@@ -2171,6 +2317,67 @@ mod tests {
         store.set_enabled(true);
         let state = ClipsState::detached(store.clone());
         assert_eq!(state.settings(), &store.settings);
+        assert!(!state.recording);
+    }
+
+    #[test]
+    fn clips_recorder_captures_right_modifiers_and_both_sides_and_round_trips() {
+        let mut store = ClipsStore::default();
+        store.set_enabled(true);
+        let mut state = ClipsState::detached(store);
+        state.recording = true;
+
+        // Right Alt + C via raw modifier tap; GPUI ModifiersChanged additions are suppressed once raw tap runs.
+        let mut raw = RawModifierTrack::default();
+        raw.observe(165, true);
+        assert_eq!(state.apply_raw_modifier(true, 165, true), (true, false));
+        assert_eq!(
+            state.apply_modifier_codes(true, &[162, 164], raw),
+            (false, false)
+        );
+        assert!(state.apply_recorded_part(KEYBOARD_KEY, 67));
+        assert_eq!(state.keybind, vec![[0, 165, 1], [0, 67, 1]]);
+        assert_eq!(state.keybind_label().as_deref(), Some("RIGHT ALT + C"));
+        assert_eq!(
+            keybind_from_value(&json!(state.keybind)),
+            Some(state.keybind.clone())
+        );
+        assert!(!state.apply_recorded_release(KEYBOARD_KEY, 67));
+        raw.observe(165, false);
+        assert_eq!(state.apply_raw_modifier(true, 165, false), (false, true));
+        assert!(!state.recording);
+
+        // Silent tap (zero raw presses observed yet): window ModifiersChanged records & releases right modifiers.
+        let silent = RawModifierTrack::default();
+        state.recording = true;
+        state.recording_held.clear();
+        state.held_modifiers.clear();
+        assert_eq!(
+            state.apply_modifier_codes(true, &[163], silent),
+            (true, false)
+        );
+        assert_eq!(
+            state.apply_modifier_codes(true, &[163, 161], silent),
+            (true, false)
+        );
+        assert_eq!(state.keybind, vec![[0, 163, 1], [0, 161, 1]]);
+        assert_eq!(
+            state.apply_modifier_codes(true, &[161], silent),
+            (false, false)
+        );
+        assert!(state.recording);
+        assert_eq!(state.apply_modifier_codes(true, &[], silent), (false, true));
+        assert!(!state.recording);
+
+        // Pressing Right Shift while Left Shift is already held records both sides.
+        state.recording = true;
+        state.recording_held.clear();
+        assert_eq!(state.apply_raw_modifier(true, 160, true), (true, false));
+        assert_eq!(state.apply_raw_modifier(true, 161, true), (true, false));
+        assert_eq!(state.keybind, vec![[0, 160, 1], [0, 161, 1]]);
+        assert_eq!(state.panel_keys(), vec!["SHIFT", "RIGHT SHIFT"]);
+        assert_eq!(state.apply_raw_modifier(true, 160, false), (false, false));
+        assert_eq!(state.apply_raw_modifier(true, 161, false), (false, true));
         assert!(!state.recording);
     }
 }

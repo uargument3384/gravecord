@@ -10,7 +10,8 @@ use super::client_theme::solid;
 use super::model::Choice;
 use super::render::{plain_switch, select_field_open};
 use super::voice::{
-    KEYBOARD_KEY, MOUSE_BUTTON, WINDOWS, modifier_codes, shortcut_down, shortcut_text, windows_code,
+    KEYBOARD_KEY, MOUSE_BUTTON, RawModifierTrack, WINDOWS, push_recorded_part,
+    release_recorded_part, resolved_modifier_codes, shortcut_down, shortcut_text, windows_code,
 };
 use super::{Page, Root, color, mask_icon};
 #[cfg(any(windows, target_os = "linux"))]
@@ -19,8 +20,7 @@ use crate::storage;
 use crate::ui::keyboard::help::{Section, combo, sections};
 use crate::ui::plugin_hooks::instant_screenshare_keybind_on;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, Modifiers, MouseButton, SharedString, div,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, IntoElement, MouseButton, SharedString, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -492,6 +492,7 @@ pub(in crate::ui) struct State {
     held: Vec<[u32; 2]>,
     /// The row whose action list is open.
     select_for: String,
+    select_scroll: gpui::ScrollHandle,
     /// The keybinds whose keys are down in the window right now.
     active: HashSet<String>,
     hooks: Vec<(String, dc_hotkey::Hook)>,
@@ -499,6 +500,18 @@ pub(in crate::ui) struct State {
     presses: HashMap<String, Press>,
     /// `PUSH_TO_MUTE` is held.
     pub temp_mute: bool,
+}
+
+impl State {
+    fn record_part(&mut self, kind: u32, code: u32) -> Option<(String, Vec<[u32; 3]>)> {
+        let id = self.recording.clone()?;
+        let combo = push_recorded_part(&mut self.held, kind, code)?;
+        Some((id, combo))
+    }
+
+    fn release_part(&mut self, kind: u32, code: u32) -> bool {
+        release_recorded_part(&mut self.held, kind, code) && self.recording.is_some()
+    }
 }
 
 // ----- the actions -----
@@ -891,12 +904,20 @@ impl Root {
             return false;
         }
         // The modifiers held with the key count as pressed before it.
-        if keystroke.modifiers != self.voice_modifiers_now() {
+        let current_mods = resolved_modifier_codes(&keystroke.modifiers);
+        if keystroke.modifiers != self.voice_modifiers_now()
+            || current_mods != self.voice_held_modifiers()
+        {
             self.voice_modifiers(keystroke.modifiers, cx);
         }
         if keystroke.key == "escape" {
             self.kb_stop_recording();
         } else if let Some(code) = windows_code(&keystroke.key) {
+            if self.has_modifier_record_tap() {
+                for modifier in current_mods {
+                    self.kb_record_part(KEYBOARD_KEY, modifier, cx);
+                }
+            }
             self.kb_record_part(KEYBOARD_KEY, code, cx);
         }
         cx.notify();
@@ -909,28 +930,55 @@ impl Root {
         }
     }
 
-    /// gpui reports modifiers as a change of the set held; `before` is the set until now.
-    pub(in crate::ui) fn kb_modifiers(
+    /// Modifier-diff recorder active until the native side-specific modifier tap delivers a press,
+    /// while still releasing any window-recorded modifier the tap does not own.
+    pub(in crate::ui) fn kb_modifiers_codes(
         &mut self,
-        before: &Modifiers,
-        after: &Modifiers,
+        was: &[u32],
+        now: &[u32],
+        raw: RawModifierTrack,
         cx: &mut Context<Self>,
     ) {
         if self.settings_extra.kb.recording.is_none() {
             return;
         }
-        let (was, now) = (modifier_codes(before), modifier_codes(after));
-        for code in &was {
-            if !now.contains(code) {
+        let mut changed = false;
+        for code in was {
+            if !now.contains(code) && !raw.owns(*code) {
                 self.kb_release(KEYBOARD_KEY, *code);
+                changed = true;
             }
         }
-        for code in now {
-            if !was.contains(&code) {
-                self.kb_record_part(KEYBOARD_KEY, code, cx);
+        if !raw.is_active() {
+            for &code in now {
+                if !was.contains(&code) {
+                    self.kb_record_part(KEYBOARD_KEY, code, cx);
+                    changed = true;
+                }
             }
+        }
+        if changed || !raw.is_active() {
+            cx.notify();
+        }
+    }
+
+    /// Global side-specific modifier transition while recording a custom or overlay keybind.
+    pub(in crate::ui) fn kb_raw_modifier(
+        &mut self,
+        code: u32,
+        down: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_extra.kb.recording.is_none() {
+            return false;
+        }
+        if down {
+            self.kb_record_part(KEYBOARD_KEY, code, cx);
+        } else {
+            self.kb_release(KEYBOARD_KEY, code);
         }
         cx.notify();
+        true
     }
 
     pub(in crate::ui) fn kb_mouse(
@@ -966,6 +1014,8 @@ impl Root {
     /// The recorder's button: starts recording a keybind's shortcut, or stops it.
     pub(in crate::ui) fn kb_toggle_recording(&mut self, id: &str, cx: &mut Context<Self>) {
         self.voice_stop_recording();
+        self.clips_stop_recording();
+        self.raw_modifiers.reset();
         let state = &mut self.settings_extra.kb;
         state.held.clear();
         state.recording = if state.recording.as_deref() == Some(id) {
@@ -978,7 +1028,10 @@ impl Root {
         cx.notify();
     }
 
-    fn kb_stop_recording(&mut self) {
+    pub(in crate::ui) fn kb_stop_recording(&mut self) {
+        if self.settings_extra.kb.recording.is_none() && self.settings_extra.kb.held.is_empty() {
+            return;
+        }
         self.settings_extra.kb.recording = None;
         self.settings_extra.kb.held.clear();
         self.kb_sync_hooks();
@@ -987,31 +1040,16 @@ impl Root {
 
     /// The desktop recorder takes one combo: it ends when the last of its keys is let go.
     fn kb_release(&mut self, kind: u32, code: u32) {
-        let state = &mut self.settings_extra.kb;
-        let before = state.held.len();
-        state.held.retain(|held| *held != [kind, code]);
-        if state.recording.is_some() && before > 0 && state.held.is_empty() {
+        if self.settings_extra.kb.release_part(kind, code) {
             self.kb_stop_recording();
         }
     }
 
     /// Each part that goes down grows the combo, saved at once as each `onChange` calls `setKeybind`.
     fn kb_record_part(&mut self, kind: u32, code: u32, cx: &mut Context<Self>) {
-        let Some(id) = self.settings_extra.kb.recording.clone() else {
-            return;
-        };
-        if self.settings_extra.kb.held.contains(&[kind, code]) {
-            return;
+        if let Some((id, combo)) = self.settings_extra.kb.record_part(kind, code) {
+            self.kb_update(&id, |keybind| keybind.shortcut = combo, cx);
         }
-        self.settings_extra.kb.held.push([kind, code]);
-        let combo: Vec<[u32; 3]> = self
-            .settings_extra
-            .kb
-            .held
-            .iter()
-            .map(|[kind, code]| [*kind, *code, WINDOWS])
-            .collect();
-        self.kb_update(&id, |keybind| keybind.shortcut = combo, cx);
     }
 
     // ----- drawing -----
@@ -1284,6 +1322,12 @@ impl Root {
                 this.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_extra.kb.select_for = id.clone();
+                        if !open {
+                            this.settings_extra
+                                .kb
+                                .select_scroll
+                                .set_offset(gpui::point(px(0.), px(0.)));
+                        }
                         this.setting_choices.insert(SELECT_OPEN, Choice::On(!open));
                         cx.notify();
                     }))
@@ -1329,16 +1373,31 @@ impl Root {
                             spread_radius: px(0.),
                             inset: false,
                         }])
-                        .child(
+                        // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`): 208 tall, then it scrolls.
+                        .child({
+                            let scrollable = (rows.len() as f32) * 40. > 208.;
+                            let scroll = self.settings_extra.kb.select_scroll.clone();
                             div()
-                                .id("keybind-action-rows")
-                                .flex()
-                                .flex_col()
-                                // `listBox_b5PEJH`: 208 tall, then it scrolls.
-                                .max_h(px(208.))
-                                .overflow_y_scroll()
-                                .children(rows),
-                        ),
+                                .relative()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id("keybind-action-rows")
+                                        .w_full()
+                                        .when(scrollable, |list| {
+                                            list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .max_h(px(208.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .children(rows),
+                                )
+                                .when(scrollable, |box_| {
+                                    box_.child(super::auto_scrollbar(scroll))
+                                })
+                        }),
                     )
                     .with_priority(2),
                 )
@@ -1408,19 +1467,7 @@ impl Root {
                 this.border_color(color("--input-border-default"))
                     .hover(|style| style.border_color(color("--border-strong")))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.voice_stop_recording();
-                let state = &mut this.settings_extra.kb;
-                state.held.clear();
-                state.recording = if state.recording.as_deref() == Some(id.as_str()) {
-                    None
-                } else {
-                    Some(id.clone())
-                };
-                this.kb_sync_hooks();
-                this.sync_mouse_record_tap();
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.kb_toggle_recording(&id, cx)))
             .child(
                 div()
                     .flex_1()
@@ -1824,5 +1871,100 @@ mod tests {
         assert!(overlay_lock_valid(&[[KEYBOARD_KEY, 192, WINDOWS]]));
         // Managed: kept out of the System page's list.
         assert!(visible(&[lock(OVERLAY_LOCK_DEFAULT.to_vec())]).is_empty());
+    }
+
+    #[test]
+    fn window_keeps_key_matches_right_alt_distinct_from_left_alt() {
+        const RALT: u32 = 165;
+        let right_bound = vec![vec![[0, RALT, 1], [0, M, 1]]];
+        assert!(window_keeps_key("m", true, false, &[RALT, M], &right_bound));
+        assert!(!window_keeps_key("m", true, false, &[ALT, M], &right_bound));
+
+        let left_bound = vec![vec![[0, ALT, 1], [0, M, 1]]];
+        assert!(!window_keeps_key("m", true, false, &[RALT, M], &left_bound));
+        assert!(window_keeps_key("m", true, false, &[ALT, M], &left_bound));
+
+        // AltGr text characters still pass through even for a Right Alt binding.
+        let right_q = vec![vec![[0, RALT, 1], [0, 81, 1]]];
+        assert!(!window_keeps_key("q", true, true, &[RALT, 81], &right_q));
+
+        // Legacy generic Alt (`18`) matches either side.
+        let legacy = vec![vec![[0, 18, 1], [0, M, 1]]];
+        assert!(window_keeps_key("m", true, false, &[ALT, M], &legacy));
+        assert!(window_keeps_key("m", true, false, &[RALT, M], &legacy));
+    }
+
+    #[test]
+    fn keybind_recorder_and_store_preserve_right_modifiers_and_both_sides() {
+        let mut state = State {
+            recording: Some("7".into()),
+            ..State::default()
+        };
+        assert_eq!(
+            state.record_part(KEYBOARD_KEY, 163),
+            Some(("7".into(), vec![[KEYBOARD_KEY, 163, WINDOWS]]))
+        );
+        assert_eq!(state.record_part(KEYBOARD_KEY, 163), None);
+        let (_, combo) = state
+            .record_part(KEYBOARD_KEY, 161)
+            .expect("right shift added while right ctrl held");
+        assert_eq!(
+            combo,
+            vec![[KEYBOARD_KEY, 163, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]
+        );
+        assert!(!state.release_part(KEYBOARD_KEY, 163));
+        assert!(state.release_part(KEYBOARD_KEY, 161));
+
+        // Pressing Right Shift while Left Shift is already held records both sides.
+        state.held.clear();
+        state.recording = Some("8".into());
+        assert!(state.record_part(KEYBOARD_KEY, 160).is_some());
+        let (_, both_shifts) = state
+            .record_part(KEYBOARD_KEY, 161)
+            .expect("right shift captured while left shift held");
+        assert_eq!(
+            both_shifts,
+            vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]
+        );
+        assert!(!state.release_part(KEYBOARD_KEY, 160));
+        assert!(state.release_part(KEYBOARD_KEY, 161));
+
+        // Overlay lock & custom keybind JSON persistence keeps exact side-specific codes.
+        let list = vec![
+            Keybind {
+                id: "1".into(),
+                action: OVERLAY_LOCK.into(),
+                shortcut: vec![[KEYBOARD_KEY, 165, WINDOWS], [KEYBOARD_KEY, 192, WINDOWS]],
+                enabled: true,
+                managed: true,
+            },
+            Keybind {
+                id: "2".into(),
+                action: OVERLAY_CHAT.into(),
+                shortcut: vec![[KEYBOARD_KEY, 92, WINDOWS], [KEYBOARD_KEY, 163, WINDOWS]],
+                enabled: true,
+                managed: true,
+            },
+            Keybind {
+                id: "3".into(),
+                action: "TOGGLE_MUTE".into(),
+                shortcut: combo,
+                enabled: true,
+                managed: false,
+            },
+        ];
+        let encoded = to_json(&list);
+        let mut decoded = parse(&encoded);
+        decoded.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(decoded, list);
+        assert_eq!(shortcut_text(&decoded[0].shortcut), "RIGHT ALT + `");
+        assert_eq!(
+            shortcut_text(&decoded[1].shortcut),
+            "RIGHT META + RIGHT CTRL"
+        );
+        assert_eq!(
+            shortcut_text(&decoded[2].shortcut),
+            "RIGHT CTRL + RIGHT SHIFT"
+        );
     }
 }
