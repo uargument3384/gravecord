@@ -177,10 +177,13 @@ const ESCAPE_HERE: &[Layer] = &[
 /// A `Popout` listens for presses on the whole document and closes on one that is not inside its own trigger, where
 /// "inside" follows the chain of layers (module 623646 `H`): a press inside a popout opened from a row of another
 /// popout is inside both. It never stops the press, so a press outside closes the popout and still reaches what is
-/// under it, and a press on its own trigger toggles it closed (`handleClick`). Escape closes every open popout at once
-/// (`POPOUT_CLOSE` through module 390435, and a child unmounts with the row it was opened from).
+/// under it, and a press on its own trigger toggles it closed (`handleClick`). The profile's Add Role select is
+/// its child for outside presses and closes on Escape before the profile.
 pub(in crate::ui) fn is_popout(layer: Layer) -> bool {
-    matches!(layer, Layer::RolePopout | Layer::Profile)
+    matches!(
+        layer,
+        Layer::RolePopout | Layer::Profile | Layer::RolePicker
+    )
 }
 
 /// Which popout each open popout was opened from, and where the popout cards were last drawn.
@@ -188,6 +191,7 @@ pub(in crate::ui) fn is_popout(layer: Layer) -> bool {
 pub(in crate::ui) struct Links {
     parents: std::collections::HashMap<Layer, Layer>,
     cards: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Layer, Bounds<Pixels>>>>,
+    route: Option<(super::super::history::Route, Option<dc_state::Id>)>,
 }
 
 impl Links {
@@ -199,6 +203,10 @@ impl Links {
     /// it was opened from, which is the top layer under it when that is a popout (a press anywhere else would have
     /// closed that popout first).
     fn adopt(&mut self, child: Layer, open: &[Layer]) {
+        if child == Layer::RolePicker {
+            self.parents.insert(child, Layer::Profile);
+            return;
+        }
         let under = open.iter().rev().find(|layer| **layer != child).copied();
         match under {
             Some(parent) if is_popout(parent) && is_popout(child) => {
@@ -430,11 +438,54 @@ impl Root {
             match child {
                 Layer::Profile => self.profile = None,
                 Layer::RolePopout => self.role_popout = None,
+                Layer::RolePicker => self.role_picker = None,
                 _ => {}
             }
             self.keys.links.forget(child);
         }
         self.keys.links.forget(layer);
+    }
+
+    /// A replacement profile has a different set of trigger rows, even on the same route.
+    pub(in crate::ui) fn clear_profile_popout(&mut self) {
+        self.profile = None;
+        self.drop_popout_links(Layer::Profile);
+    }
+
+    pub(in crate::ui) fn dismiss_layers_on_navigation(&mut self, cx: &mut Context<Self>) {
+        // Sidebar previews can change the displayed channel without adding a history entry.
+        let route = (self.route(), self.channel);
+        if self
+            .keys
+            .links
+            .route
+            .replace(route)
+            .is_some_and(|from| from != route)
+        {
+            self.dismiss_route_layers(cx);
+            self.trim_offscreen_on_route_change(cx);
+        }
+        if self.profile.is_none() && self.role_picker.is_some() {
+            self.close_layer(Layer::RolePicker, cx);
+        }
+    }
+
+    fn dismiss_route_layers(&mut self, cx: &mut Context<Self>) {
+        self.close_all_context_menus();
+        for layer in [
+            Layer::RolePopout,
+            Layer::Profile,
+            Layer::RolePicker,
+            Layer::ProfileMenu,
+            Layer::Picker,
+            Layer::EmojiPopout,
+            Layer::StickerPopout,
+            Layer::ComponentSelect,
+        ] {
+            if self.layer_open(layer) {
+                self.close_layer(layer, cx);
+            }
+        }
     }
 
     /// A popout just opened: it remembers the popout it was opened from, if any (call after setting its state).
@@ -588,12 +639,39 @@ impl Root {
 
     /// `ContextMenuStore` (module 712687): opening any context menu closes any other open context menu first.
     pub(in crate::ui) fn close_all_context_menus(&mut self) {
-        self.clear_transient_hovers();
+        self.close_all_context_menus_keeping_hover(None);
+    }
+
+    /// Like [`Self::close_all_context_menus`], keeping an owning interactive `hover_popout` open when the new
+    /// context menu was triggered from inside that hover card (e.g. an activity card's `...` More button).
+    pub(in crate::ui) fn close_all_context_menus_keeping_hover(&mut self, keep_hover: Option<&str>) {
+        let keep = keep_hover.filter(|owner| self.hover_popout.shown(owner));
+        if keep.is_none() {
+            self.clear_transient_hovers();
+        } else {
+            self.hovered = None;
+            self.hovered_rail_dm = None;
+            self.hovered_nameplate = None;
+            self.account_panel_hovered = false;
+            self.group_header_hover = false;
+            self.hovered_welcome = false;
+        }
+        self.distributor_menu = None;
+        if let Some(prev_owner) = self.distributor_menu_hover_owner.take()
+            && keep != Some(prev_owner.as_ref())
+        {
+            let _ = self.hover_popout.set_pinned(&prev_owner, false);
+        }
         self.tip = None;
         self.tip_pending = None;
         self.menu = None;
         self.submenu = None;
-        self.context.open = None;
+        if let Some(prev) = self.context.open.take()
+            && let Some(prev_owner) = prev.hover_owner
+            && keep != Some(prev_owner.as_ref())
+        {
+            let _ = self.hover_popout.set_pinned(&prev_owner, false);
+        }
         if matches!(
             self.vv.menu,
             Some(
@@ -667,7 +745,7 @@ impl Root {
             self.status_popout = None;
         }
         if keep != Layer::Profile {
-            self.profile = None;
+            self.clear_profile_popout();
             self.profile_menu = None;
         }
         if keep != Layer::VoicePanelPopout && keep != Layer::Soundboard {
@@ -679,8 +757,7 @@ impl Root {
 
     /// Window focus loss (`blur` / Alt-Tab): dismiss transient menus, tooltips, and dropdowns so none stay stuck open.
     pub(in crate::ui) fn dismiss_transient_on_blur(&mut self, cx: &mut Context<Self>) {
-        self.clear_transient_hovers();
-        self.close_all_context_menus();
+        self.dismiss_route_layers(cx);
         self.guild_menu = false;
         self.profile_menu = None;
         self.audio_menu = None;
@@ -757,6 +834,35 @@ mod tests {
         // `kind`'s match is exhaustive, so a variant left out of `ALL` is the only way to forget one: this is the
         // number of variants.
         assert_eq!(ALL.len(), 36);
+    }
+
+    #[test]
+    fn add_role_is_a_child_of_the_profile_and_may_close_on_its_own() {
+        let mut links = Links::default();
+        links.adopt(Layer::Profile, &[Layer::RolePopout, Layer::Profile]);
+        links.adopt(
+            Layer::RolePicker,
+            &[Layer::RolePopout, Layer::Profile, Layer::RolePicker],
+        );
+        let parent = |layer| links.parent(layer);
+        assert_eq!(
+            chain_press(
+                Layer::RolePicker,
+                parent,
+                |layer| layer == Layer::Profile,
+                false
+            ),
+            (vec![Layer::RolePicker], Outside::Delivered)
+        );
+        assert_eq!(
+            chain_press(Layer::RolePicker, parent, |_| false, false),
+            (
+                vec![Layer::RolePicker, Layer::Profile, Layer::RolePopout],
+                Outside::Delivered
+            )
+        );
+        assert!(ESCAPE_HERE.contains(&Layer::RolePicker));
+        assert_eq!(links.descendants(Layer::Profile), vec![Layer::RolePicker]);
     }
 
     #[test]
