@@ -383,6 +383,7 @@ impl Root {
             self.select(guild, Some(id));
         }
         self.forum_post_full_view = Some(true);
+        self.save_channel_full_view();
         cx.notify();
     }
 
@@ -391,6 +392,7 @@ impl Root {
             self.select(guild, Some(id));
         }
         self.forum_post_full_view = Some(false);
+        self.save_channel_full_view();
         cx.notify();
     }
 
@@ -3094,18 +3096,28 @@ impl Root {
         let all = view.match_all;
         let mut layer = div().absolute().top_0().left_0().size_full();
         if menu == "sort" {
-            let entries = [
+            // Module 745431: "View as" is left out for a media channel, and "Tag Matching" for a channel with no tags.
+            let mut entries = vec![
                 ("Sort by", None),
                 ("Recently Active", Some(("sort", 0))),
                 ("Date Posted", Some(("sort", 1))),
-                ("View as", None),
-                ("List", Some(("layout", 0))),
-                ("Gallery", Some(("layout", 1))),
-                ("Tag Matching", None),
-                ("Match Some", Some(("tags", 0))),
-                ("Match All", Some(("tags", 1))),
-                ("Reset to default", Some(("reset", 0))),
             ];
+            if !channel.is_media() {
+                entries.extend([
+                    ("View as", None),
+                    ("List", Some(("layout", 0))),
+                    ("Gallery", Some(("layout", 1))),
+                ]);
+            }
+            if !channel.available_tags.is_empty() {
+                entries.extend([
+                    ("Tag Matching", None),
+                    ("Match Some", Some(("tags", 0))),
+                    ("Match All", Some(("tags", 1))),
+                ]);
+            }
+            entries.push(("Reset to default", Some(("reset", 0))));
+            let last = entries.len() - 1;
             layer =
                 layer.child(super::keyboard::outside(
                     div()
@@ -3139,9 +3151,9 @@ impl Root {
                                 div()
                                     .id(SharedString::from(format!("forum-menu-{index}")))
                                     .relative()
-                                    .h(px(if index == 9 { 34. } else { 36. }))
+                                    .h(px(if index == last { 34. } else { 36. }))
                                     .px(px(8.))
-                                    .when(matches!(index, 3 | 6 | 9), |row| {
+                                    .when((action.is_none() && index > 0) || index == last, |row| {
                                         row.mt(px(17.)).child(
                                             div()
                                                 .absolute()
@@ -3168,7 +3180,7 @@ impl Root {
                                             .hover(|s| s.bg(color("--background-mod-subtle")))
                                     })
                                     .child(div().flex_1().child(label))
-                                    .when(action.is_some() && index != 9, |row| {
+                                    .when(action.is_some() && index != last, |row| {
                                         row.child(super::settings::radio_dot(selected))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3635,5 +3647,24 @@ mod tests {
         .unwrap();
         assert!(attachment_obscured(&explicit, false));
         assert!(!attachment_obscured(&explicit, true));
+    }
+
+    #[test]
+    fn forum_post_full_view_preference_persists_across_round_trip() {
+        let pref = super::super::voice_view::PersistedFullView {
+            forum_post_full_view: Some(true),
+            ..Default::default()
+        };
+        let encoded = pref.to_value();
+        let restored = super::super::voice_view::PersistedFullView::from_value(&encoded);
+        assert_eq!(restored.forum_post_full_view, Some(true));
+
+        let split = super::super::voice_view::PersistedFullView {
+            forum_post_full_view: Some(false),
+            ..Default::default()
+        };
+        let restored_split =
+            super::super::voice_view::PersistedFullView::from_value(&split.to_value());
+        assert_eq!(restored_split.forum_post_full_view, Some(false));
     }
 }

@@ -100,6 +100,27 @@ impl Default for State {
     }
 }
 
+impl State {
+    /// Drops parsed Discover catalog listings while closed so idle memory is returned. Callers must also clear the
+    /// matching `discover:*` keys from `Root::fetched` and `Root::requested` so reopening re-fetches cleanly.
+    pub(super) fn release_idle_catalog(&mut self) {
+        self.servers.featured = Load::Idle;
+        self.servers.by_category = std::collections::HashMap::new();
+        self.servers.categories = Vec::new();
+        self.servers.results = None;
+        self.servers.profiles = std::collections::HashMap::new();
+        self.servers.profile_times = std::collections::HashMap::new();
+        self.apps.collections = Load::Idle;
+        self.apps.categories = Vec::new();
+        self.apps.listing = std::collections::HashMap::new();
+        self.apps.search = None;
+        self.apps.details = std::collections::HashMap::new();
+        self.apps.similar = std::collections::HashMap::new();
+        self.apps.covers = std::collections::HashMap::new();
+        self.apps.banner_colors = std::collections::HashMap::new();
+    }
+}
+
 /// A text run with the page's usual metrics.
 pub(super) fn text(size: f32, line: f32, weight: f32, tint: &str) -> gpui::Div {
     div()
@@ -155,6 +176,7 @@ impl Root {
         self.clear_navigation_overlays();
         self.discover.open = true;
         self.stop_lurking_elsewhere();
+        self.trim_offscreen_on_route_change(cx);
         self.discover.place = place;
         self.discover.scroll.set_offset(point(px(0.), px(0.)));
         self.discover.notice = None;
@@ -231,9 +253,9 @@ impl Root {
             let mut style = editor_style();
             style.size = 14.;
             style.line_height = 18.;
-            style.text = super::hsla("--input-text-default");
-            style.caret = super::hsla("--input-text-default");
-            style.placeholder = super::hsla("--input-placeholder-text-default");
+            style.text = "--input-text-default".into();
+            style.caret = "--input-text-default".into();
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder("Search".into());
             editor.set_reports_all_edits(true);

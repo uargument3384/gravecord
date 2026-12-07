@@ -19,6 +19,17 @@ pub(super) fn should_animate(
     focused && (hovered || (!reduced_motion && !animate_on_hover && auto_play))
 }
 
+/// Server rail icon gate: requires window focus without `AlwaysAnimate::Icons`, or stays live while the window is
+/// visible when `AlwaysAnimate::Icons` is enabled (pausing only when hidden).
+pub(super) fn should_animate_guild_icon(
+    focused: bool,
+    visible: bool,
+    hovered: bool,
+    always_animate: bool,
+) -> bool {
+    super::motion::effective_focus(focused, visible, always_animate) && (hovered || always_animate)
+}
+
 pub(super) fn is_animated(hash: &str) -> bool {
     hash.starts_with("a_")
 }
@@ -115,10 +126,16 @@ impl super::Root {
     ) -> Option<(String, std::sync::Arc<gpui::Image>)> {
         let side = file_side(drawn, self.ui_scale.get());
         let (key, url) = self.live_avatar_source(user, side)?;
-        if !should_animate(
+        // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
+        let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
+        let focused = super::motion::effective_focus(
             super::motion::window_active(),
-            // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
-            hovered || super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons),
+            super::motion::window_visible(),
+            always && !super::voice_video::is_fake_unfocused(),
+        );
+        if !should_animate(
+            focused,
+            hovered || always,
             super::motion::reduced(),
             true,
             self.pref_on("animate_gifs", true),
@@ -146,6 +163,19 @@ impl super::Root {
     ) -> Option<AnyElement> {
         let (key, image) = self.live_image(user, size, hovered, cx)?;
         let side = (size * self.ui_scale.get()).round() as u32;
+        // The still avatar stays until the moving one's first frame is decoded: drawn in its place before that, the
+        // tile would show nothing for a moment on every hover (its frames are let go once the pointer leaves).
+        let pending = {
+            let mut tiles = self.gif_tiles.borrow_mut();
+            (!tiles.has_frame_for(&key, &image, (side, side), true))
+                .then(|| tiles.warm(&key, &image, (side, side), true))
+        };
+        if let Some(waiting) = pending {
+            if waiting {
+                cx.notify();
+            }
+            return None;
+        }
         Some(
             div()
                 .relative()
@@ -169,7 +199,9 @@ impl super::Root {
         let hash = guild.icon.as_deref().filter(|hash| is_animated(hash))?;
         // Not in the pinned client: AlwaysAnimate's `icons` plays it all the time (`plugin_hooks/always_animate.rs`).
         let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
-        if !always && (!hovered || !super::motion::window_active()) {
+        let visible =
+            super::motion::window_visible() && !super::voice_video::is_fake_unfocused();
+        if !should_animate_guild_icon(super::motion::window_active(), visible, hovered, always) {
             return None;
         }
         let scale = self.ui_scale.get();
@@ -392,5 +424,21 @@ mod tests {
             animated_url("https://cdn.discordapp.com/avatars/1/a_f", 64),
             "https://cdn.discordapp.com/avatars/1/a_f.webp?size=64&animated=true"
         );
+    }
+
+    #[test]
+    fn guild_icon_follows_focus_visibility_and_always_animate() {
+        // Hidden: never animate, even with AlwaysAnimate.
+        assert!(!should_animate_guild_icon(false, false, false, true));
+        assert!(!should_animate_guild_icon(false, false, true, true));
+        assert!(!should_animate_guild_icon(false, false, true, false));
+        // Visible & unfocused: plays only when AlwaysAnimate::Icons is enabled.
+        assert!(should_animate_guild_icon(false, true, false, true));
+        assert!(should_animate_guild_icon(false, true, true, true));
+        assert!(!should_animate_guild_icon(false, true, true, false));
+        // Focused: official hover gate plus AlwaysAnimate.
+        assert!(should_animate_guild_icon(true, true, false, true));
+        assert!(should_animate_guild_icon(true, true, true, false));
+        assert!(!should_animate_guild_icon(true, true, false, false));
     }
 }

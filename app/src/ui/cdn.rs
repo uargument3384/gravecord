@@ -230,9 +230,103 @@ pub(crate) fn message_links_expiring(message: &dc_state::Message, now_ms: u64) -
         })
 }
 
+/// `GLOBAL_ENV.IMAGE_PROXY_ENDPOINTS` of the pinned build's `index.html`: the hosts of the image proxy's `/external/`
+/// copies.
+const IMAGE_PROXY_HOSTS: [&str; 2] = ["images-ext-1.discordapp.net", "images-ext-2.discordapp.net"];
+
+/// Module 534573 `o` (`v4`): a copy the image proxy made of an outside picture.
+fn image_proxy_copy(url: &url::Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| IMAGE_PROXY_HOSTS.contains(&host))
+        && url.path().starts_with("/external/")
+}
+
+/// Module 679164 `E` (`i`): an attachment on a signed host.
+fn signed_attachment(url: &url::Url) -> bool {
+    url.host_str().is_some_and(signed_host)
+        && ATTACHMENT_PATHS
+            .iter()
+            .any(|path| url.path().starts_with(path))
+}
+
+/// Module 884037 `b`: the address a GIF picker tile asks for. A GIF or an animated picture the image proxy serves (an
+/// outside picture's copy, or an attachment) is asked for as an animated WebP: `format=webp` for a `.gif`, then
+/// `animated=true`, set as `URLSearchParams.set` does (in place when present, else at the end). Anything else is asked
+/// for as it is.
+pub(crate) fn picker_picture_url(src: &str) -> String {
+    let Ok(mut url) = url::Url::parse(src) else {
+        return src.to_owned();
+    };
+    if !(image_proxy_copy(&url) || signed_attachment(&url)) {
+        return src.to_owned();
+    }
+    let path = url.path().to_ascii_lowercase();
+    let gif = path.ends_with(".gif");
+    if !(gif || path.ends_with(".webp") || path.ends_with(".avif")) {
+        return src.to_owned();
+    }
+    let mut pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    let mut set = |name: &str, value: &str| {
+        match pairs.iter().position(|(known, _)| known == name) {
+            Some(at) => {
+                pairs[at].1 = value.to_owned();
+                // `set` keeps the first and drops the other pairs of that name.
+                let mut seen = 0;
+                pairs.retain(|(known, _)| {
+                    seen += usize::from(known == name);
+                    known != name || seen == 1
+                });
+            }
+            None => pairs.push((name.to_owned(), value.to_owned())),
+        }
+    };
+    if gif {
+        set("format", "webp");
+    }
+    set("animated", "true");
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    url.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_pictures_of_the_image_proxy_are_asked_for_as_animated_webp() {
+        // A category of `/gifs/trending`, as the official front page asks for it (gif-darker-cozy.json).
+        let category = "https://images-ext-1.discordapp.net/external/iOT6c73iXIXX2v6-BI8gZIWtsjrDP20MV98YOgV9q4Q/https/static.klipy.com/ii/d7aec6f6f171607374b2065c836f92f4/ec/f3/OXB1QWhn.gif?keep_aspect_ratio=true&height=440&width=440";
+        assert_eq!(
+            picker_picture_url(category),
+            format!("{category}&format=webp&animated=true")
+        );
+        // An animated WebP copy only gains `animated`; a value already there is replaced in place.
+        assert_eq!(
+            picker_picture_url(
+                "https://images-ext-2.discordapp.net/external/s/https/static.klipy.com/a/b.webp?animated=false&width=200"
+            ),
+            "https://images-ext-2.discordapp.net/external/s/https/static.klipy.com/a/b.webp?animated=true&width=200"
+        );
+        assert_eq!(
+            picker_picture_url("https://media.discordapp.net/attachments/1/2/cat.GIF"),
+            "https://media.discordapp.net/attachments/1/2/cat.GIF?format=webp&animated=true"
+        );
+        for unchanged in [
+            // Provider files and other hosts are asked for as they are.
+            "https://static.klipy.com/ii/e293a233a303a98e471f78d04e13a1b0/13/d1/Sz4nTvkY.webp",
+            "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif",
+            // A clip, or a proxy path that is not a copy.
+            "https://images-ext-1.discordapp.net/external/s/https/static.klipy.com/a/b.mp4",
+            "https://images-ext-1.discordapp.net/avatars/a.gif",
+            "https://media.discordapp.net/stickers/1.gif",
+            "not a url",
+        ] {
+            assert_eq!(picker_picture_url(unchanged), unchanged);
+        }
+    }
 
     #[test]
     fn signed_links_expire_an_hour_early_as_module_679164_reads_them() {

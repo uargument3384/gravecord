@@ -343,9 +343,12 @@ fn listener(state: Shared) -> impl IntoElement {
                     Some(auto) => auto.sending = true,
                     None => return,
                 }
+                // `Window::dispatch_event` divides `position` by the UI zoom: given the press point as it is, a
+                // zoomed window steps the scroller that is under the point nearer the top left (the channel list).
+                let zoom = window.ui_zoom();
                 window.dispatch_event(
                     PlatformInput::Scroll(ScrollEvent {
-                        position: origin,
+                        position: point(origin.x * zoom, origin.y * zoom),
                         delta: ScrollDelta::Pixels(delta),
                         modifiers: gpui::Modifiers::default(),
                         touch_phase: TouchPhase::Moved,
