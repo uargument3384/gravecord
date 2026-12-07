@@ -109,6 +109,8 @@ pub(in super::super) struct Detail {
     /// view opens and on each View future events, and whether another follows within four years.
     pub series: Vec<chrono::DateTime<chrono::Utc>>,
     pub series_more: bool,
+    pub panel_scroll: gpui::ScrollHandle,
+    pub interested_scroll: gpui::ScrollHandle,
 }
 
 /// Which of the two sizes of the design system button.
@@ -909,6 +911,54 @@ impl Root {
             .into_any_element()
     }
 
+    /// `I` of module 428978: Share, which invites to the event, where the event can be shared (`y` of module 625142:
+    /// an invite can be made for it, module 485394, and everyone can see its channel, module 530209); else Copy Link.
+    pub(super) fn event_share_or_copy_button(
+        &self,
+        id: &'static str,
+        event: &ScheduledEvent,
+        size: Size,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(channel) = self.event_share_channel(event) else {
+            return self.event_copy_link_button(id, event.id, size, cx);
+        };
+        let event_id = event.id;
+        action_button(id, size, Look::Secondary, "clips_share", Some("Share"), false)
+            .parity_with_border(id, 1.)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_invite_for(
+                    channel,
+                    super::super::invite::InviteTarget::Event { event_id },
+                    cx,
+                );
+            }))
+            .into_any_element()
+    }
+
+    /// The channel an event's Share invites to, when it can be shared: not over, the event's channel (the server's
+    /// default for one held elsewhere) open to everyone, and an invite to it possible (Create Invite there, or a
+    /// vanity link). A Share needs the event's own channel (`null != channel`), so one held elsewhere copies a link.
+    fn event_share_channel(&self, event: &ScheduledEvent) -> Option<Id> {
+        if event.is_over() || event.entity_type == ENTITY_EXTERNAL {
+            return None;
+        }
+        let guild = self.stores.guild(event.guild_id)?;
+        let channel = guild
+            .channels
+            .iter()
+            .find(|channel| Some(channel.id) == event.channel_id)?;
+        let public =
+            dc_state::permissions::everyone_can(guild, channel, dc_state::permissions::VIEW_CHANNEL);
+        let can_invite = self.my_permission(
+            guild.id,
+            Some(channel),
+            dc_state::permissions::CREATE_INSTANT_INVITE,
+        ) || guild.vanity_url_code.is_some();
+        (public && can_invite).then_some(channel.id)
+    }
+
     pub(super) fn event_copy_link_button(
         &self,
         id: &'static str,
@@ -1213,7 +1263,7 @@ impl Root {
                     .flex()
                     .gap(px(8.))
                     .child(self.event_more_button("event-card-more", id, Size::Sm, cx))
-                    .child(self.event_copy_link_button("event-card-copy", id, Size::Sm, cx))
+                    .child(self.event_share_or_copy_button("event-card-copy", event, Size::Sm, cx))
                     .child(self.interested_button("event-card-interested", event, Size::Sm, cx)),
             );
         card.child(
