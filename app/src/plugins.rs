@@ -224,6 +224,12 @@ fn cell() -> &'static RwLock<Arc<CachedPlugins>> {
                 state.set_enabled(def.id, !skipped);
             }
         }
+        // Capture only: `GRAVECORD_PLUGINS_ALL_OFF=1` starts with the master switch off, for `cargo xtask perf` with
+        // every plugin off.
+        #[cfg(feature = "capture")]
+        if std::env::var("GRAVECORD_PLUGINS_ALL_OFF").is_ok_and(|value| value == "1") {
+            state.master = false;
+        }
         sync_globals(&state);
         RwLock::new(CachedPlugins::from_state(0, state))
     })

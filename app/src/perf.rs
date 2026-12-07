@@ -24,8 +24,8 @@ mod linux;
 pub mod prof;
 #[cfg(not(windows))]
 pub use linux::{
-    committed, cpu_ms, heap_summary, memory, since_process_start_ms, thread_cpu_ms, thread_times,
-    threads, working_set_report,
+    committed, cpu_ms, heap_summary, memory, private_working_set, since_process_start_ms,
+    thread_cpu_ms, thread_times, threads, working_set_report,
 };
 
 /// Milliseconds since the process started when the first messages were in, and when the loading screen was gone.
@@ -887,6 +887,27 @@ pub fn memory() -> (u64, u64, u64) {
         counters.PagefileUsage as u64,
         counters.PeakPagefileUsage as u64,
     )
+}
+
+/// Bytes of the working set that are private to the process (`PrivateWorkingSetSize`).
+#[cfg(windows)]
+pub fn private_working_set() -> u64 {
+    use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let read = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if read.is_err() {
+        return 0;
+    }
+    counters.PrivateWorkingSetSize as u64
 }
 
 /// Threads in this process.
