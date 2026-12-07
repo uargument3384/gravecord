@@ -186,9 +186,24 @@ pub(super) fn established(guild: Id) -> String {
         .unwrap_or_default()
 }
 
+/// Image size ladder of module 776231 `kr`, matching `getGuildDiscoverySplashURL` at `512 * dpr`.
+pub(super) fn discovery_splash_url_at(guild: Id, hash: &str, dpr: f32) -> String {
+    const LADDER: [u32; 31] = [
+        16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320,
+        480, 512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
+    ];
+    let wanted = (512. * dpr.max(1.)) as u32;
+    let size = LADDER
+        .iter()
+        .copied()
+        .find(|step| wanted <= *step)
+        .unwrap_or(4096);
+    format!("https://cdn.discordapp.com/discovery-splashes/{guild}/{hash}.jpg?size={size}")
+}
+
 /// Module 649640 `_3`: a discoverable server's own banner (`custom_banner_hash`) as its discovery splash at 512 points
 /// (module 486020 `getGuildDiscoverySplashURL`, the size on the image ladder of module 776231 `kr`).
-fn splash_url(body: &serde_json::Value, guild: Id) -> Option<String> {
+pub(super) fn splash_url(body: &serde_json::Value, guild: Id) -> Option<String> {
     let hash = body["custom_banner_hash"]
         .as_str()
         .filter(|hash| !hash.is_empty())?;
@@ -198,18 +213,10 @@ fn splash_url(body: &serde_json::Value, guild: Id) -> Option<String> {
     if !discoverable {
         return None;
     }
-    const LADDER: [u32; 31] = [
-        16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320,
-        480, 512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
-    ];
-    let wanted = (512. * super::media_image::pixel_ratio()) as u32;
-    let size = LADDER
-        .iter()
-        .copied()
-        .find(|step| wanted <= *step)
-        .unwrap_or(4096);
-    Some(format!(
-        "https://cdn.discordapp.com/discovery-splashes/{guild}/{hash}.jpg?size={size}"
+    Some(discovery_splash_url_at(
+        guild,
+        hash,
+        super::media_image::pixel_ratio(),
     ))
 }
 
@@ -652,7 +659,7 @@ impl Root {
     ) -> Option<AnyElement> {
         let picture = guild.role_icons.get(&role)?;
         let shown = guild.features.iter().any(|feature| feature == "ROLE_ICONS")
-        || super::plugin_hooks::equi_tweaks::force_role_icon();
+            || super::plugin_hooks::equi_tweaks::force_role_icon();
         if !shown && !picture.subscription {
             return None;
         }
@@ -789,22 +796,82 @@ impl Root {
         .detach();
     }
 
-    fn request_guild_profile_images(&mut self, guild: Id) {
-        let Some(body) = self.fetched.get(&profile_key(guild)).cloned() else {
-            return;
-        };
-        if let Some(icon) = body["icon_hash"].as_str().or(body["icon"].as_str()) {
-            self.request_image(
-                format!("guild:{guild}"),
-                format!("https://cdn.discordapp.com/icons/{guild}/{icon}.webp?size=128"),
-            );
-        }
-        if let Some(badge) = body["badge_hash"].as_str() {
-            let url = format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=16");
-            self.request_image(url.clone(), url);
-        }
-        if let Some(url) = splash_url(&body, guild) {
-            self.request_image(url.clone(), url);
+    pub(super) fn request_guild_profile_images(&mut self, guild: Id) {
+        let body = self.fetched.get(&profile_key(guild)).cloned();
+        let known = self.stores.guild(guild).cloned();
+        if let Some(body) = body.as_ref() {
+            if let Some(icon) = body["icon_hash"].as_str().or(body["icon"].as_str()) {
+                self.request_image(
+                    format!("guild:{guild}"),
+                    format!("https://cdn.discordapp.com/icons/{guild}/{icon}.webp?size=128"),
+                );
+            }
+            if let Some(badge) = body["badge_hash"].as_str().filter(|hash| !hash.is_empty()) {
+                let url =
+                    format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=16");
+                self.request_image(url.clone(), url);
+            }
+            if let Some(url) = splash_url(body, guild) {
+                self.request_image(url.clone(), url);
+            } else if body["features"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|one| one == "DISCOVERABLE"))
+                && let Some(known) = known.as_ref()
+            {
+                if let Some(splash) = known
+                    .discovery_splash
+                    .as_deref()
+                    .filter(|hash| !hash.is_empty())
+                {
+                    let url =
+                        discovery_splash_url_at(guild, splash, super::media_image::pixel_ratio());
+                    self.request_image(url.clone(), url);
+                } else if let Some(banner) = known.banner.as_deref().filter(|hash| !hash.is_empty())
+                {
+                    let url = format!(
+                        "https://cdn.discordapp.com/banners/{guild}/{banner}.webp?size=512"
+                    );
+                    self.request_image(url.clone(), url);
+                }
+            }
+            let games: Vec<String> = body["game_application_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            if !games.is_empty() {
+                self.request_games(&games);
+            }
+        } else if let Some(known) = known.as_ref() {
+            if let Some(icon) = known.icon.as_deref().filter(|hash| !hash.is_empty()) {
+                self.request_image(
+                    format!("guild:{guild}"),
+                    format!("https://cdn.discordapp.com/icons/{guild}/{icon}.webp?size=128"),
+                );
+            }
+            if let Some(badge) = known.tag_badge.as_deref().filter(|hash| !hash.is_empty()) {
+                let url =
+                    format!("https://cdn.discordapp.com/clan-badges/{guild}/{badge}.png?size=16");
+                self.request_image(url.clone(), url);
+            }
+            if known.features.iter().any(|f| f == "DISCOVERABLE") {
+                if let Some(splash) = known
+                    .discovery_splash
+                    .as_deref()
+                    .filter(|hash| !hash.is_empty())
+                {
+                    let url =
+                        discovery_splash_url_at(guild, splash, super::media_image::pixel_ratio());
+                    self.request_image(url.clone(), url);
+                } else if let Some(banner) = known.banner.as_deref().filter(|hash| !hash.is_empty())
+                {
+                    let url = format!(
+                        "https://cdn.discordapp.com/banners/{guild}/{banner}.webp?size=512"
+                    );
+                    self.request_image(url.clone(), url);
+                }
+            }
         }
     }
 
@@ -1178,9 +1245,10 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(color("--background-mod-muted"))
-                                    .text_size(px(22.))
-                                    .text_color(color("--text-default"))
+                                    .bg(color("--background-base-lowest"))
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-strong"))
                                     .children(
                                         icon_image
                                             .clone()
@@ -1320,9 +1388,10 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(color("--background-mod-muted"))
-                                .text_size(px(22.))
-                                .text_color(color("--text-default"))
+                                .bg(color("--background-base-lowest"))
+                                .text_size(px(16.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
                                 .children(
                                     icon_image
                                         .clone()
@@ -1390,7 +1459,6 @@ impl Root {
                     )
                     .child(
                         div()
-                            .mt(px(4.))
                             .flex()
                             .flex_wrap()
                             .gap_x(px(8.))
@@ -1403,7 +1471,6 @@ impl Root {
                     )
                     .child(
                         text(14., 18., 400., "--text-subtle")
-                            .mt(px(4.))
                             .child(SharedString::from(established(guild))),
                     ),
             )
@@ -1421,7 +1488,9 @@ impl Root {
             .children(traits.map(|chips| div().px(px(16.)).mb(px(12.)).child(chips)))
             .children(cta.map(|action| {
                 let (btn_id, label) = match action {
-                    GuildProfileCta::GoToServer => ("guild-profile-go", dc_intl::tr("Go to Server")),
+                    GuildProfileCta::GoToServer => {
+                        ("guild-profile-go", dc_intl::tr("Go to Server"))
+                    }
                     GuildProfileCta::AdoptTag => ("guild-profile-adopt", dc_intl::t!("cQDYRu")),
                     GuildProfileCta::Join => ("guild-profile-join", dc_intl::tr("Join")),
                 };
@@ -1505,16 +1574,18 @@ fn guild_popout_anchor(
     anchor: Bounds<Pixels>,
     viewport: gpui::Size<Pixels>,
 ) -> (gpui::Point<Pixels>, gpui::Anchor) {
+    // Align the popout's top edge with the trigger pill (`position: "right", align: "top"` in
+    // Phoenix `GuildPopout`), flipping left when near the right viewport edge.
     let right_space = f32::from(viewport.width) - f32::from(anchor.right());
     if right_space < 316. && f32::from(anchor.left()) >= 316. {
         (
-            point(anchor.left() - px(8.), anchor.top() + anchor.size.height / 2.),
-            gpui::Anchor::RightCenter,
+            point(anchor.left() - px(8.), anchor.top()),
+            gpui::Anchor::TopRight,
         )
     } else {
         (
-            point(anchor.right() + px(8.), anchor.top() + anchor.size.height / 2.),
-            gpui::Anchor::LeftCenter,
+            point(anchor.right() + px(8.), anchor.top()),
+            gpui::Anchor::TopLeft,
         )
     }
 }
@@ -1751,12 +1822,12 @@ mod tests {
         let viewport = gpui::size(px(1280.), px(800.));
         assert_eq!(
             guild_popout_anchor(right_edge, viewport),
-            (point(px(1092.), px(210.)), gpui::Anchor::RightCenter)
+            (point(px(1092.), px(200.)), gpui::Anchor::TopRight)
         );
         let left_anchor = Bounds::new(point(px(200.), px(200.)), gpui::size(px(56.), px(20.)));
         assert_eq!(
             guild_popout_anchor(left_anchor, viewport),
-            (point(px(264.), px(210.)), gpui::Anchor::LeftCenter)
+            (point(px(264.), px(200.)), gpui::Anchor::TopLeft)
         );
     }
 }

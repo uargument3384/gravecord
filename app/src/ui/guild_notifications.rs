@@ -1,7 +1,7 @@
 //! The server's Notification Settings (server menu), measured in
 //! `design/dom/modals/guild-notifications-darker-cozy.json` and ported from module 131527: Mute, the server
-//! notification level, Community Activity Alerts, the suppress switches, Mute New Events and Mobile Push. Each switch
-//! patches its field through `PATCH /users/@me/guilds/settings` (`muted`, `message_notifications`,
+//! notification level, Community Activity Alerts (moderators only), the suppress switches, Mute New Events and Mobile
+//! Push. Each switch patches its field through `PATCH /users/@me/guilds/settings` (`muted`, `message_notifications`,
 //! `suppress_everyone`, `suppress_roles`, `notify_highlights` 1 disabled / 2 enabled, `mute_scheduled_events`,
 //! `mobile_push`).
 
@@ -49,6 +49,14 @@ impl Root {
             .cloned()
             .unwrap_or_else(|| dc_state::guild_settings::GuildSettings::from_value(&json!({})));
         let muted = settings.muted;
+        let moderator = [
+            dc_state::permissions::BAN_MEMBERS,
+            dc_state::permissions::KICK_MEMBERS,
+            dc_state::permissions::MODERATE_MEMBERS,
+            dc_state::permissions::MANAGE_GUILD,
+        ]
+        .into_iter()
+        .any(|bit| self.my_permission(guild, None, bit));
         // `divider_ZaYWLb` (a 2px box with a 1px rule): 20px under a section, 30px before the next.
         let divider = |above: f32, below: f32| {
             div()
@@ -170,52 +178,56 @@ impl Root {
                             ))
                             .child(level(NO_MESSAGES, div().child("Nothing").into_any_element())),
                     )
-                    .child(divider(30., 20.))
-                    .child(label("Community Activity Alerts".into()).mb(px(4.)))
-                    .child(description(
-                        "Receive notifications for DM or join activity that exceeds usual numbers for your server.",
-                    ))
-                    .child(
-                        div()
-                            .mt(px(8.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            // `disableRaidAlertNag` / `disableRaidAlertPush` live in the settings proto's guild alert
-                            // settings; this session keeps them until proto writes land.
-                            .child({
-                                let on = !self.raid_alerts_off.contains(&(guild, 0));
-                                div().pb(px(8.)).child(toggle(
-                                    "guild-raid-nag",
-                                    "In-app alerts".into(),
-                                    Some(
-                                        "A global bar that appears across the top of Discord when you are using it, regardless of what channel or server you're in at the time.",
-                                    ),
-                                    on,
-                                    false,
-                                    Box::new(move |this| {
-                                        if !this.raid_alerts_off.remove(&(guild, 0)) {
-                                            this.raid_alerts_off.insert((guild, 0));
-                                        }
-                                    }),
-                                ))
-                            })
-                            .child({
-                                let on = !self.raid_alerts_off.contains(&(guild, 1));
-                                div().pb(px(8.)).child(toggle(
-                                    "guild-raid-push",
-                                    "Push notifications".into(),
-                                    Some("Sends to mobile or desktop devices when you are not using Discord."),
-                                    on,
-                                    false,
-                                    Box::new(move |this| {
-                                        if !this.raid_alerts_off.remove(&(guild, 1)) {
-                                            this.raid_alerts_off.insert((guild, 1));
-                                        }
-                                    }),
-                                ))
-                            }),
-                    )
+                    // `eh`: only for someone who can ban, kick, time out members or manage the server (`nc` of module
+                    // 974103).
+                    .when(moderator, |body| {
+                        body.child(divider(30., 20.))
+                            .child(label("Community Activity Alerts".into()).mb(px(4.)))
+                        .child(description(
+                            "Receive notifications for DM or join activity that exceeds usual numbers for your server.",
+                        ))
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                // `disableRaidAlertNag` / `disableRaidAlertPush` live in the settings proto's guild alert
+                                // settings; this session keeps them until proto writes land.
+                                .child({
+                                    let on = !self.raid_alerts_off.contains(&(guild, 0));
+                                    div().pb(px(8.)).child(toggle(
+                                        "guild-raid-nag",
+                                        "In-app alerts".into(),
+                                        Some(
+                                            "A global bar that appears across the top of Discord when you are using it, regardless of what channel or server you're in at the time.",
+                                        ),
+                                        on,
+                                        false,
+                                        Box::new(move |this| {
+                                            if !this.raid_alerts_off.remove(&(guild, 0)) {
+                                                this.raid_alerts_off.insert((guild, 0));
+                                            }
+                                        }),
+                                    ))
+                                })
+                                .child({
+                                    let on = !self.raid_alerts_off.contains(&(guild, 1));
+                                    div().pb(px(8.)).child(toggle(
+                                        "guild-raid-push",
+                                        "Push notifications".into(),
+                                        Some("Sends to mobile or desktop devices when you are not using Discord."),
+                                        on,
+                                        false,
+                                        Box::new(move |this| {
+                                            if !this.raid_alerts_off.remove(&(guild, 1)) {
+                                                this.raid_alerts_off.insert((guild, 1));
+                                            }
+                                        }),
+                                    ))
+                                }),
+                        )
+                    })
                     .child(divider(30., 20.))
                     .child(
                         div()

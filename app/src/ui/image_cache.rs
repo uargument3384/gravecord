@@ -15,16 +15,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Most decoded bytes kept for pictures that are not on screen. The idle budget of the whole process is 150 MB
-///; a screen of avatars, emoji and attachments decodes to about 30 MB, so 32 MiB of recently
-/// seen pictures beside it keeps the last views warm without letting the total drift past the budget.
-pub(super) const BUDGET: usize = 64 * 1024 * 1024;
+/// Most decoded bytes kept for pictures that are not on screen. Off-screen decoded frames reload quickly
+/// from encoded bytes or the SSD `img-cache` when scrolled back into view.
+pub(super) const BUDGET: usize = 10 * 1024 * 1024;
 /// A picture not painted for this long is dropped even when the cache is under its budget, so a view that was closed
 /// gives its memory back.
-pub(super) const IDLE_AFTER: Duration = Duration::from_secs(300);
+pub(super) const IDLE_AFTER: Duration = Duration::from_secs(20);
 /// While no window of the client is focused, a picture off screen goes once it was not painted for this long: nothing
 /// is looked at, and what comes back on screen later is decoded again.
-pub(super) const BACKGROUND_IDLE_AFTER: Duration = Duration::from_secs(30);
+pub(super) const BACKGROUND_IDLE_AFTER: Duration = Duration::from_secs(10);
 /// How often the cache looks at what was painted.
 const PERIOD: Duration = Duration::from_secs(2);
 
@@ -73,14 +72,27 @@ impl<V> Tracker<V> {
 
     /// `window` painted these pictures (id, value, size) since the last call. They count as painted at `now` and are
     /// protected until that window paints again.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn painted(
         &mut self,
         window: u64,
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
     ) {
+        self.painted_with(window, pictures, now, |existing, incoming| {
+            *existing = incoming;
+        });
+    }
+
+    pub(super) fn painted_with(
+        &mut self,
+        window: u64,
+        pictures: impl IntoIterator<Item = (u64, V, usize)>,
+        now: Instant,
+        merge: impl Fn(&mut V, V),
+    ) {
         self.partial_merges = 0;
-        let ids = self.record_pictures(pictures, now);
+        let ids = self.record_pictures_with(pictures, now, merge);
         if !ids.is_empty() {
             self.on_screen.insert(window, ids);
         }
@@ -89,14 +101,27 @@ impl<V> Tracker<V> {
     /// Partial paint of `window` when one or more cached regions reused their previous paint output without running
     /// `Img::paint`: merges newly painted pictures into `on_screen[window]` and refreshes timestamps on already
     /// protected pictures so cached regions never lose their decoded textures while still displayed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn painted_merged(
         &mut self,
         window: u64,
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
     ) {
+        self.painted_merged_with(window, pictures, now, |existing, incoming| {
+            *existing = incoming;
+        });
+    }
+
+    pub(super) fn painted_merged_with(
+        &mut self,
+        window: u64,
+        pictures: impl IntoIterator<Item = (u64, V, usize)>,
+        now: Instant,
+        merge: impl Fn(&mut V, V),
+    ) {
         self.partial_merges = self.partial_merges.saturating_add(1);
-        let ids = self.record_pictures(pictures, now);
+        let ids = self.record_pictures_with(pictures, now, merge);
         let kept = self.on_screen.entry(window).or_default();
         for id in kept.iter() {
             if let Some(entry) = self.entries.get_mut(id) {
@@ -104,6 +129,11 @@ impl<V> Tracker<V> {
             }
         }
         kept.extend(ids);
+    }
+
+    /// Forgets what `window` last painted after it closes so its pictures stop staying pinned on screen.
+    pub(super) fn window_closed(&mut self, window: u64) -> bool {
+        self.on_screen.remove(&window).is_some()
     }
 
     /// Whether partial region merges pushed decoded usage high enough (> 1.5x budget) that a single full-region
@@ -134,10 +164,11 @@ impl<V> Tracker<V> {
         true
     }
 
-    fn record_pictures(
+    fn record_pictures_with(
         &mut self,
         pictures: impl IntoIterator<Item = (u64, V, usize)>,
         now: Instant,
+        merge: impl Fn(&mut V, V),
     ) -> HashSet<u64> {
         let mut ids = HashSet::new();
         for (id, value, bytes) in pictures {
@@ -145,11 +176,9 @@ impl<V> Tracker<V> {
             match self.entries.get_mut(&id) {
                 Some(entry) => {
                     self.used = self.used - entry.bytes + bytes;
-                    *entry = Entry {
-                        value,
-                        bytes,
-                        painted: now,
-                    };
+                    merge(&mut entry.value, value);
+                    entry.bytes = bytes;
+                    entry.painted = now;
                 }
                 None => {
                     self.used += bytes;
@@ -216,6 +245,14 @@ impl<V> Tracker<V> {
         dropped
     }
 
+    /// Removes and returns every picture, on screen or not. The windows' latest pictures stay recorded as on
+    /// screen, so their encoded bytes stay pinned until those windows paint again.
+    pub(super) fn take_all(&mut self) -> Vec<V> {
+        self.used = 0;
+        self.evicted += self.entries.len();
+        self.entries.drain().map(|(_, entry)| entry.value).collect()
+    }
+
     /// Whether a later sweep can still drop something: a picture that no window shows in its latest frames.
     /// Pictures that are on screen are only released once their window paints without them, which comes with a draw.
     pub(super) fn has_unprotected(&self) -> bool {
@@ -232,6 +269,17 @@ impl<V> Tracker<V> {
         self.entries.len()
     }
 
+    /// Every picture kept, by id, to change in place (not its size or when it was painted).
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = (u64, &mut V)> {
+        self.entries
+            .iter_mut()
+            .map(|(id, entry)| (*id, &mut entry.value))
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|entry| &entry.value)
+    }
+
     pub(super) fn used(&self) -> usize {
         self.used
     }
@@ -246,50 +294,395 @@ thread_local! {
     static CACHE: RefCell<Tracker<PaintedImage>> = RefCell::new(Tracker::new(BUDGET, IDLE_AFTER));
 }
 
+/// Merges a newly observed `(image, render)` from `PAINTED_IMAGES` into an existing entry without regressing to an
+/// older empty (thin) `Image` or an older hollow `RenderImage` for the same decoded texture after a refill.
+fn merge_painted_image(existing: &mut PaintedImage, incoming: PaintedImage) {
+    let (old_image, old_render) = existing;
+    let (new_image, new_render) = incoming;
+    if !new_image.bytes().is_empty() || old_image.bytes().is_empty() {
+        *old_image = new_image;
+    }
+    let stale_hollow =
+        old_render.id == new_render.id && old_render.has_pixels() && !new_render.has_pixels();
+    if !stale_hollow {
+        *old_render = new_render;
+    }
+}
+
+/// Drains pending `PAINTED_IMAGES` reported by GPUI since the last sync into `cache`.
+fn ingest_painted(cache: &mut Tracker<PaintedImage>, now: Instant) {
+    for (window, pictures) in gpui::take_painted_images() {
+        let items = pictures.into_iter().map(|(image, render)| {
+            let bytes = render_bytes(&render);
+            (image.id, (image, render), bytes)
+        });
+        if super::regions::take_full_paint(window) {
+            cache.painted_with(window, items, now, merge_painted_image);
+        } else {
+            cache.painted_merged_with(window, items, now, merge_painted_image);
+        }
+    }
+}
+
+/// Pulls any pictures painted since the last sweep into `CACHE` so trim/eviction checks see up-to-date frames.
+pub(super) fn sync_painted() {
+    let now = Instant::now();
+    CACHE.with(|cache| ingest_painted(&mut cache.borrow_mut(), now));
+}
+
+/// Forgets the pictures `window` last painted after it closes so closed secondary windows stop pinning images.
+pub(crate) fn window_closed(window: u64, cx: &mut App) {
+    let now = Instant::now();
+    let arm = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, now);
+        cache.window_closed(window) && cache.has_unprotected()
+    });
+    if arm {
+        start(cx);
+    }
+}
+
 /// Reads what the windows painted since the last call and drops the decoded copies that are due: gpui's cached pixels
 /// and the picture's atlas texture. Whether a later sweep may still have something to drop.
 pub(super) fn sweep(cx: &mut App) -> bool {
     let now = Instant::now();
     let background = super::voice_video::client_unfocused(cx);
-    let (dropped, more, reconcile) = CACHE.with(|cache| {
+    let (dropped, more, reconcile, released) = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        for (window, pictures) in gpui::take_painted_images() {
-            let items = pictures.into_iter().map(|(image, render)| {
-                let bytes = render_bytes(&render);
-                (image.id, (image, render), bytes)
-            });
-            if super::regions::take_full_paint(window) {
-                cache.painted(window, items, now);
-            } else {
-                cache.painted_merged(window, items, now);
-            }
-        }
+        ingest_painted(&mut cache, now);
         let dropped = if background {
             cache.evict_idle(now, BACKGROUND_IDLE_AFTER)
         } else {
             cache.evict(now)
         };
+        let released = if releases_pixels() {
+            release_pixels(&mut cache, now)
+        } else {
+            Vec::new()
+        };
         let reconcile = cache.needs_reconcile(now, background);
         // In the background, pictures counted on screen through partial merges may still go after a reconcile.
-        let more = cache.has_unprotected() || (background && cache.partial_merges > 0);
-        (dropped, more, reconcile)
+        let more = cache.has_unprotected()
+            || (background && cache.partial_merges > 0)
+            || (releases_pixels() && cache.values().any(|(_, render)| holds_pixels(render)));
+        (dropped, more, reconcile, released)
     });
-    for (image, render) in dropped {
-        cx.drop_image(render, None);
-        image.remove_asset(cx);
+    drop_pictures(dropped, cx);
+    for (image, hollow) in released {
+        gpui::replace_decoded_image(&image, hollow, cx);
     }
+    refill_wanted(cx);
     if reconcile {
         super::regions::notify_root(cx);
+    } else if has_bytes_wanted() {
+        super::regions::wake_main(cx);
     }
     more || reconcile
 }
 
+/// Drops what `img()` decoded for these pictures (by image id) when no window painted them: a picture laid out but
+/// never painted (a card scrolled out of a list's clip) is decoded into `img()`'s cache without this cache learning of
+/// it, and would keep its pixels after its encoded bytes left. Pictures this cache holds (including any painted since
+/// the last sweep) are left to it.
+pub(super) fn forget_unpainted(ids: &[u64], cx: &mut App) {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("unpainted") {
+        return;
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let untracked: Vec<u64> = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, now);
+        ids.iter()
+            .copied()
+            .filter(|id| !cache.entries.contains_key(id))
+            .collect()
+    });
+    for id in untracked {
+        // `img()`'s cache knows a picture by its id alone.
+        std::sync::Arc::new(gpui::Image {
+            format: gpui::ImageFormat::Png,
+            bytes: Vec::new(),
+            id,
+        })
+        .remove_asset(cx);
+    }
+}
+
 /// Drops the decoded copies of these pictures now, unless a window shows them: their encoded pictures left memory.
 pub(super) fn release(ids: &HashSet<u64>, cx: &mut App) {
-    let dropped = CACHE.with(|cache| cache.borrow_mut().release(ids));
+    let now = Instant::now();
+    let dropped = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, now);
+        cache.release(ids)
+    });
+    drop_pictures(dropped, cx);
+}
+
+/// Drops the decoded copies of every picture no window shows in its latest frames, now.
+pub(super) fn release_not_drawn(cx: &mut App) {
+    let now = Instant::now();
+    let dropped = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, now);
+        cache.evict_idle(now, Duration::ZERO)
+    });
+    drop_pictures(dropped, cx);
+}
+
+/// Drops the decoded copies of every picture, those on screen too: a window draws them again from their encoded
+/// bytes, which stay.
+pub(super) fn release_all(cx: &mut App) {
+    let now = Instant::now();
+    let dropped = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, now);
+        cache.take_all()
+    });
+    drop_pictures(dropped, cx);
+}
+
+thread_local! {
+    /// Coalesces trailing DXGI/frame-buffer trims when multiple `drop_pictures` batches run in one deferred flush.
+    static GPU_TRIM_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn schedule_trailing_gpu_trim(cx: &mut App) {
+    if GPU_TRIM_PENDING.replace(true) {
+        return;
+    }
+    cx.defer(|cx| {
+        GPU_TRIM_PENDING.set(false);
+        cx.trim_frame_buffers();
+    });
+}
+
+fn drop_pictures(dropped: Vec<PaintedImage>, cx: &mut App) {
+    if dropped.is_empty() {
+        return;
+    }
+    let mut renders = Vec::with_capacity(dropped.len());
     for (image, render) in dropped {
-        cx.drop_image(render, None);
+        clear_awaiting_bytes(image.id);
+        REFILLED.with(|refilled| refilled.borrow_mut().remove(&image.id));
         image.remove_asset(cx);
+        renders.push(render);
+    }
+    // Defer `cx.drop_image` so window callbacks invoked while GPUI has taken a window out of `App.windows`
+    // (such as `observe_window_visibility` on `Reason::Hidden`) still drop tiles from that window's sprite atlas.
+    cx.defer(move |cx| {
+        for render in renders {
+            cx.drop_image(render, None);
+        }
+        schedule_trailing_gpu_trim(cx);
+    });
+}
+
+/// A picture that got its pixels back keeps them this long before they go again, so one drawn at a new size on every
+/// frame (a window being resized) is not decoded on every sweep. Ours.
+const KEEP_REFILLED: Duration = Duration::from_secs(4);
+
+thread_local! {
+    /// When each picture (by image id) got its pixels back.
+    static REFILLED: RefCell<HashMap<u64, Instant>> = RefCell::new(HashMap::new());
+    /// The decoded pictures (by render id) being decoded again, with the views to notify once they are back.
+    static REFILLING: RefCell<HashMap<usize, HashSet<gpui::EntityId>>> = RefCell::new(HashMap::new());
+}
+
+/// Whether the pictures' pixels are let go once the atlas holds them (a perf run can measure without it:
+/// `GRAVECORD_PERF_LEGACY=hollow`).
+fn releases_pixels() -> bool {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("hollow") {
+        return false;
+    }
+    true
+}
+
+/// A still picture whose pixels could go: an animation keeps its frames, since each is drawn in turn.
+fn holds_pixels(render: &RenderImage) -> bool {
+    render.has_pixels() && render.frame_count() == 1 && !render.is_transient()
+}
+
+/// Lets go of the pixels of every still picture a window drew, which the sprite atlas now holds at the sizes drawn:
+/// the cache and `img()` keep the picture without them (its id, so the tiles stay its own). A size drawn later with no
+/// tile asks for them again (`refill_wanted`). Returns the pictures to put into `img()`'s cache.
+fn release_pixels(
+    cache: &mut Tracker<PaintedImage>,
+    now: Instant,
+) -> Vec<(std::sync::Arc<gpui::Image>, std::sync::Arc<RenderImage>)> {
+    let mut released = Vec::new();
+    REFILLED.with(|refilled| {
+        let mut refilled = refilled.borrow_mut();
+        refilled.retain(|_, at| now.saturating_duration_since(*at) < KEEP_REFILLED);
+        for (id, (image, render)) in cache.values_mut() {
+            if !holds_pixels(render) || refilled.contains_key(&id) {
+                continue;
+            }
+            let hollow = std::sync::Arc::new(render.without_pixels());
+            *render = hollow.clone();
+            released.push((image.clone(), hollow));
+        }
+    });
+    released
+}
+
+/// Pictures asked for again, how many of those the cache held with their pixels or not at all, and how many got their
+/// pixels back.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Refills {
+    pub asked: usize,
+    pub untracked: usize,
+    pub done: usize,
+}
+
+thread_local! {
+    static REFILLS: std::cell::Cell<Refills> = const { std::cell::Cell::new(Refills { asked: 0, untracked: 0, done: 0 }) };
+}
+
+pub(super) fn refills() -> Refills {
+    REFILLS.with(|refills| refills.get())
+}
+
+fn count_refills(change: impl FnOnce(&mut Refills)) {
+    REFILLS.with(|refills| {
+        let mut value = refills.get();
+        change(&mut value);
+        refills.set(value);
+    });
+}
+
+/// Decodes again the pictures a window drew at a size the atlas has no tile for, and puts their pixels back.
+fn refill_wanted(cx: &mut App) {
+    let wanted = gpui::take_images_wanting_pixels();
+    if wanted.is_empty() {
+        return;
+    }
+    let asked = wanted.len();
+    let views_of: HashMap<gpui::ImageId, Vec<gpui::EntityId>> = wanted.into_iter().collect();
+    let found: Vec<(
+        u64,
+        std::sync::Arc<gpui::Image>,
+        std::sync::Arc<RenderImage>,
+    )> = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .values()
+            .filter(|(_, render)| views_of.contains_key(&render.id) && !render.has_pixels())
+            .map(|(image, render)| (image.id, image.clone(), render.clone()))
+            .collect()
+    });
+    count_refills(|refills| {
+        refills.asked += asked;
+        refills.untracked += asked.saturating_sub(found.len());
+    });
+    // A picture that has its pixels again, or left the cache and loads whole when drawn next, needs only its views
+    // drawn again: a cached view would keep the stand-in.
+    let mut redraw = false;
+    for (id, views) in &views_of {
+        if found.iter().any(|(_, _, hollow)| hollow.id == *id) {
+            continue;
+        }
+        for view in views {
+            cx.notify(*view);
+        }
+        redraw = true;
+    }
+    if redraw {
+        cx.refresh_windows();
+    }
+    for (id, image, hollow) in found {
+        let views = views_of.get(&hollow.id).cloned().unwrap_or_default();
+        if image.bytes().is_empty() {
+            // Its encoded bytes went too: the main view fetches them (from the disk cache, else the network), and the
+            // stand-in tile shows until they are back (`adopt_bytes`).
+            let fresh = AWAITING_BYTES.with(|awaiting| {
+                let mut awaiting = awaiting.borrow_mut();
+                let fresh = !awaiting.contains_key(&id);
+                awaiting.entry(id).or_default().extend(views);
+                fresh
+            });
+            if fresh {
+                BYTES_WANTED.with(|wanted| wanted.borrow_mut().push(id));
+            }
+            continue;
+        }
+        refill(id, image, hollow, views, cx);
+    }
+}
+
+/// Decodes `image` again and puts the pixels back into its kept copy `hollow`, then notifies `views`.
+fn refill(
+    id: u64,
+    image: std::sync::Arc<gpui::Image>,
+    hollow: std::sync::Arc<RenderImage>,
+    views: Vec<gpui::EntityId>,
+    cx: &mut App,
+) {
+    {
+        let started = REFILLING.with(|refilling| {
+            let mut refilling = refilling.borrow_mut();
+            let fresh = !refilling.contains_key(&hollow.id.0);
+            refilling.entry(hollow.id.0).or_default().extend(views);
+            fresh
+        });
+        if !started {
+            return;
+        }
+        let renderer = cx.svg_renderer();
+        let max_decode = hollow.max_decode();
+        let decode = cx.background_executor().spawn({
+            let image = image.clone();
+            async move { image.to_image_data_max_side(renderer, max_decode) }
+        });
+        cx.spawn(async move |cx| {
+            let decoded = decode.await;
+            let views = REFILLING
+                .with(|refilling| refilling.borrow_mut().remove(&hollow.id.0))
+                .unwrap_or_default();
+            let Ok(decoded) = decoded else {
+                return;
+            };
+            let Some(decoded) = std::sync::Arc::into_inner(decoded) else {
+                return;
+            };
+            let Some(full) = hollow.with_pixels_from(decoded) else {
+                return;
+            };
+            let full = std::sync::Arc::new(full);
+            cx.update(|cx| {
+                let current = CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    let entry = cache
+                        .values_mut()
+                        .find(|(key, (_, render))| *key == id && render.id == full.id);
+                    match entry {
+                        Some((_, (_, render))) => {
+                            *render = full.clone();
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                if current {
+                    count_refills(|refills| refills.done += 1);
+                    REFILLED.with(|refilled| refilled.borrow_mut().insert(id, Instant::now()));
+                    gpui::replace_decoded_image(&image, full, cx);
+                    // A cached view keeps what it painted until it is notified.
+                    for view in views {
+                        cx.notify(view);
+                    }
+                    cx.refresh_windows();
+                    start(cx);
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -302,6 +695,8 @@ thread_local! {
 /// left is on screen (nothing can be dropped until a window paints again), so an idle window wakes nothing; the main
 /// view arms it again on each render.
 pub(crate) fn start(cx: &mut App) {
+    // A window drew a picture without its pixels at a new size during the last frame: decode it now.
+    refill_wanted(cx);
     if ARMED.replace(true) {
         return;
     }
@@ -323,9 +718,157 @@ pub(super) fn protected_ids() -> HashSet<u64> {
     CACHE.with(|cache| cache.borrow().protected_ids())
 }
 
+/// Image ids of every picture kept (on screen or not): the sprite atlas still holds their tiles.
+pub(super) fn tracked_ids() -> HashSet<u64> {
+    CACHE.with(|cache| cache.borrow().entries.keys().copied().collect())
+}
+
+/// Whether the picture with this image id is kept (its decoded copy, with or without pixels, and its atlas tiles).
+pub(super) fn tracks(id: u64) -> bool {
+    CACHE.with(|cache| cache.borrow().entries.contains_key(&id))
+}
+
+/// Image ids of the pictures kept without their pixels (only the sprite atlas holds them), whose encoded bytes are
+/// still in memory.
+pub(super) fn hollow_ids() -> HashSet<u64> {
+    CACHE.with(|cache| {
+        cache
+            .borrow()
+            .values()
+            .filter(|(image, render)| !render.has_pixels() && !image.bytes().is_empty())
+            .map(|(image, _)| image.id)
+            .collect()
+    })
+}
+
+/// A picture the atlas holds gives up its encoded bytes too: the cache keeps `thin`, the same image (its id and format)
+/// without them. A size drawn later with no tile asks for the bytes again (`take_bytes_wanted`), and once they are
+/// back (`adopt_bytes`) the picture is decoded again as any refill. Whether the picture was kept without pixels.
+pub(super) fn thin(thin: &std::sync::Arc<gpui::Image>) -> bool {
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let Some(entry) = cache.entries.get_mut(&thin.id) else {
+            return false;
+        };
+        let (image, render) = &mut entry.value;
+        if render.has_pixels() {
+            return false;
+        }
+        *image = thin.clone();
+        true
+    })
+}
+
+thread_local! {
+    /// Pictures kept without their encoded bytes that a window drew at a size with no tile: by image id, the views to
+    /// notify once the bytes are back and decoded.
+    static AWAITING_BYTES: RefCell<HashMap<u64, HashSet<gpui::EntityId>>> = RefCell::new(HashMap::new());
+    /// Image ids whose bytes the main view is to fetch again, in the order they were wanted.
+    static BYTES_WANTED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a refill waits for encoded bytes the main view has not asked for yet.
+pub(super) fn has_bytes_wanted() -> bool {
+    BYTES_WANTED.with(|wanted| !wanted.borrow().is_empty())
+}
+
+/// The image ids whose encoded bytes a refill needs, since the last call.
+pub(super) fn take_bytes_wanted() -> Vec<u64> {
+    BYTES_WANTED.with(|wanted| std::mem::take(&mut *wanted.borrow_mut()))
+}
+
+fn take_awaiting_bytes(id: u64) -> Option<Vec<gpui::EntityId>> {
+    BYTES_WANTED.with(|wanted| wanted.borrow_mut().retain(|&queued| queued != id));
+    AWAITING_BYTES.with(|awaiting| {
+        awaiting
+            .borrow_mut()
+            .remove(&id)
+            .map(|views| views.into_iter().collect())
+    })
+}
+
+fn wake_refill_views(views: Vec<gpui::EntityId>, cx: &mut App) {
+    for view in views {
+        cx.notify(view);
+    }
+    cx.refresh_windows();
+}
+
+/// Clears pending byte-refill tracking for `id` (after a download failure or backoff defer) so later draws can ask again.
+pub(super) fn clear_awaiting_bytes(id: u64) {
+    let _ = take_awaiting_bytes(id);
+}
+
+/// Clears pending byte-refill tracking for an old content-hash `id` when a refetched image arrived with a new id,
+/// waking any views that were waiting on `id` so they redraw with the replacement image.
+pub(super) fn forget_awaiting_bytes(id: u64, cx: &mut App) {
+    if let Some(views) = take_awaiting_bytes(id) {
+        wake_refill_views(views, cx);
+    }
+}
+
+/// Drops any stale (e.g. failed empty-byte decode) entry in GPUI's asset cache for `image` when this cache no longer
+/// tracks `image.id`.
+pub(super) fn clear_untracked_asset(image: &std::sync::Arc<gpui::Image>, cx: &mut App) {
+    let tracked = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, Instant::now());
+        cache.entries.contains_key(&image.id)
+    });
+    if !tracked {
+        image.clone().remove_asset(cx);
+    }
+}
+
+/// The encoded bytes of a picture kept without them arrived again: the cache keeps them from now on, and a refill that
+/// waited for them is decoded.
+pub(super) fn adopt_bytes(full: &std::sync::Arc<gpui::Image>, cx: &mut App) {
+    if full.bytes().is_empty() {
+        return;
+    }
+    gpui::clear_failed_image_asset(full, cx);
+    let adopted = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        ingest_painted(&mut cache, Instant::now());
+        let (image, render) = &mut cache.entries.get_mut(&full.id)?.value;
+        if image.bytes().is_empty() {
+            *image = full.clone();
+        }
+        Some((full.id, image.clone(), render.clone()))
+    });
+    let Some((id, image, render)) = adopted else {
+        if let Some(views) = take_awaiting_bytes(full.id) {
+            full.clone().remove_asset(cx);
+            wake_refill_views(views, cx);
+        }
+        return;
+    };
+    let Some(views) = take_awaiting_bytes(id) else {
+        return;
+    };
+    if render.has_pixels() {
+        wake_refill_views(views, cx);
+    } else {
+        refill(id, image, render, views, cx);
+    }
+}
+
 /// Decoded image bytes currently tracked across all windows.
 pub(super) fn used_bytes() -> usize {
     CACHE.with(|cache| cache.borrow().used)
+}
+
+/// The pictures that still hold their pixels and those pixels' bytes, for the memory report (the others are only in
+/// the sprite atlas).
+pub(super) fn pixels_size() -> crate::mem_size::Size {
+    CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let mut size = crate::mem_size::Size::default();
+        for (_, render) in cache.values().filter(|(_, render)| render.has_pixels()) {
+            size.add(1, render_bytes(render));
+        }
+        size
+    })
 }
 
 /// The pictures kept and their decoded bytes, for the memory report.
@@ -375,6 +918,24 @@ mod tests {
         let dropped = cache.release(&HashSet::from([1, 2]));
         assert_eq!(dropped, vec![1], "picture 2 is on screen");
         assert_eq!(cache.used(), 10);
+    }
+
+    /// A release of what is not drawn keeps the latest frame's pictures however recent the others are; a release of
+    /// everything takes those too but keeps them counted on screen.
+    #[test]
+    fn releases_take_what_is_not_drawn_or_everything() {
+        let (mut cache, base) = tracker();
+        cache.painted(1, [(1, 1, 10), (2, 2, 10)], at(base, 0));
+        cache.painted(1, [(2, 2, 10)], at(base, 1));
+        let mut dropped = cache.evict_idle(at(base, 1), Duration::ZERO);
+        dropped.sort_unstable();
+        assert_eq!(dropped, vec![1]);
+        cache.painted(1, [(2, 2, 10), (3, 3, 10)], at(base, 2));
+        let mut all = cache.take_all();
+        all.sort_unstable();
+        assert_eq!(all, vec![2, 3]);
+        assert_eq!(cache.used(), 0);
+        assert_eq!(cache.protected_ids(), HashSet::from([2, 3]));
     }
 
     /// The sweep timer stops once every picture left is on screen: nothing can go until a window paints again.
@@ -527,14 +1088,14 @@ mod tests {
         let (mut cache, base) = tracker();
         cache.painted(1, [(1, 1, 10)], at(base, 0));
         cache.painted(1, [(2, 2, 10)], at(base, 1));
-        // Under the budget and short of the idle time of 60s, but not painted for the background's 30s.
+        // Under the budget and short of the idle time of 20s, but not painted for the background's 10s.
         assert!(
             cache
-                .evict_idle(at(base, 20), BACKGROUND_IDLE_AFTER)
+                .evict_idle(at(base, 5), BACKGROUND_IDLE_AFTER)
                 .is_empty()
         );
         assert_eq!(
-            cache.evict_idle(at(base, 31), BACKGROUND_IDLE_AFTER),
+            cache.evict_idle(at(base, 11), BACKGROUND_IDLE_AFTER),
             vec![1]
         );
         // What is on screen stays, however long ago it was painted.
@@ -550,11 +1111,127 @@ mod tests {
     fn in_the_background_a_left_view_counted_on_screen_asks_for_a_reconcile() {
         let (mut cache, base) = tracker();
         // A full paint of a page, then partial paints of another page: the first page's picture still counts as on
-        // screen. Under the budget, so only the background asks to look again, once it was not painted for 30s.
+        // screen. Under the budget, so only the background asks to look again, once it was not painted for 10s.
         cache.painted(1, [(1, 1, 10)], at(base, 0));
         cache.painted_merged(1, [(2, 2, 10)], at(base, 1));
-        assert!(!cache.needs_reconcile(at(base, 40), false));
-        assert!(!cache.needs_reconcile(at(base, 20), true));
-        assert!(cache.needs_reconcile(at(base, 40), true));
+        assert!(!cache.needs_reconcile(at(base, 15), false));
+        assert!(!cache.needs_reconcile(at(base, 5), true));
+        assert!(cache.needs_reconcile(at(base, 15), true));
+    }
+
+    fn picture(frames: usize) -> PaintedImage {
+        let image =
+            std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, Vec::new()));
+        let frames: Vec<image::Frame> = (0..frames)
+            .map(|_| image::Frame::new(image::RgbaImage::new(4, 4)))
+            .collect();
+        (image, std::sync::Arc::new(RenderImage::new(frames)))
+    }
+
+    #[test]
+    fn a_still_picture_drawn_gives_its_pixels_up_once_and_keeps_its_id() {
+        let mut cache: Tracker<PaintedImage> = Tracker::new(BUDGET, IDLE_AFTER);
+        let now = Instant::now();
+        let still = picture(1);
+        let animation = picture(2);
+        let still_id = still.1.id;
+        cache.painted(
+            1,
+            [(1, still.clone(), 64), (2, animation.clone(), 128)],
+            now,
+        );
+        let released = release_pixels(&mut cache, now);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].1.id, still_id);
+        assert!(!released[0].1.has_pixels());
+        assert_eq!(released[0].1.size(0), still.1.size(0));
+        // The animation keeps its frames; nothing goes twice.
+        assert!(
+            cache
+                .values()
+                .any(|(_, render)| render.frame_count() == 2 && render.has_pixels())
+        );
+        assert!(release_pixels(&mut cache, now).is_empty());
+    }
+
+    #[test]
+    fn a_picture_that_just_got_its_pixels_back_keeps_them_for_a_while() {
+        let mut cache: Tracker<PaintedImage> = Tracker::new(BUDGET, IDLE_AFTER);
+        let now = Instant::now();
+        let still = picture(1);
+        let key = still.0.id;
+        cache.painted(1, [(key, still, 64)], now);
+        REFILLED.with(|refilled| refilled.borrow_mut().insert(key, now));
+        assert!(release_pixels(&mut cache, now + Duration::from_secs(1)).is_empty());
+        assert_eq!(release_pixels(&mut cache, now + KEEP_REFILLED).len(), 1);
+    }
+
+    #[test]
+    fn closing_a_window_unpins_its_pictures_only() {
+        let (mut cache, base) = tracker();
+        cache.painted(1, [(1, 1, 10), (2, 2, 10)], at(base, 0));
+        cache.painted(2, [(2, 2, 10), (3, 3, 10)], at(base, 1));
+        assert!(!cache.has_unprotected());
+        assert!(cache.window_closed(2));
+        assert!(!cache.window_closed(2));
+        assert_eq!(cache.protected_ids(), HashSet::from([1, 2]));
+        assert!(cache.has_unprotected());
+        assert_eq!(cache.evict_idle(at(base, 1), Duration::ZERO), vec![3]);
+    }
+
+    #[test]
+    fn stale_painted_entry_never_overwrites_full_bytes_or_refilled_pixels() {
+        let full_image =
+            std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]));
+        let thin_image = std::sync::Arc::new(gpui::Image {
+            format: gpui::ImageFormat::Png,
+            bytes: Vec::new(),
+            id: full_image.id,
+        });
+        let full_render = std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(4, 4),
+        )]));
+        let hollow_render = std::sync::Arc::new(full_render.without_pixels());
+        let mut cache: Tracker<PaintedImage> = Tracker::new(BUDGET, IDLE_AFTER);
+        let now = Instant::now();
+        cache.painted_with(
+            1,
+            [(full_image.id, (full_image.clone(), full_render.clone()), 64)],
+            now,
+            merge_painted_image,
+        );
+        // Older frame from PAINTED_IMAGES carries thin image bytes and hollow render for the same render id.
+        cache.painted_with(
+            1,
+            [(full_image.id, (thin_image, hollow_render), 64)],
+            now + Duration::from_secs(1),
+            merge_painted_image,
+        );
+        let (kept_image, kept_render) = cache.entries.get(&full_image.id).expect("kept").value.clone();
+        assert_eq!(kept_image.bytes(), &[1, 2, 3]);
+        assert!(kept_render.has_pixels());
+        assert_eq!(kept_render.id, full_render.id);
+    }
+
+    #[test]
+    fn clear_awaiting_bytes_removes_pending_and_queued_entries() {
+        let id = 0xfeed_face_u64;
+        AWAITING_BYTES.with(|awaiting| {
+            awaiting.borrow_mut().insert(id, HashSet::new());
+        });
+        BYTES_WANTED.with(|wanted| {
+            wanted.borrow_mut().push(id);
+        });
+        assert!(has_bytes_wanted());
+        clear_awaiting_bytes(id);
+        assert!(AWAITING_BYTES.with(|awaiting| !awaiting.borrow().contains_key(&id)));
+        assert!(BYTES_WANTED.with(|wanted| !wanted.borrow().contains(&id)));
+    }
+
+    #[test]
+    fn default_budget_and_idle_thresholds_match_focused_and_background_targets() {
+        assert_eq!(BUDGET, 10 * 1024 * 1024);
+        assert_eq!(IDLE_AFTER, Duration::from_secs(20));
+        assert_eq!(BACKGROUND_IDLE_AFTER, Duration::from_secs(10));
     }
 }

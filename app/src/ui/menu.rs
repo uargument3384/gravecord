@@ -632,20 +632,20 @@ fn push_menu_group(items: &mut Vec<Item>, group: Vec<Item>) {
 fn push_saved_image_rows(pictures: &mut Vec<Item>, saved: SavedState) {
     if saved.image {
         pictures.push(Item::Entry(
-            "Copy Image",
+            dc_intl::tr("Copy Image"),
             "clips_image",
             Action::CopyImage,
             false,
         ));
         pictures.push(Item::Entry(
-            "Save Image",
+            dc_intl::tr("Save Image"),
             "clips_image",
             Action::SaveImage,
             false,
         ));
     } else if saved.save_image {
         pictures.push(Item::Entry(
-            "Save Image",
+            dc_intl::tr("Save Image"),
             "clips_image",
             Action::SaveImage,
             false,
@@ -653,7 +653,7 @@ fn push_saved_image_rows(pictures: &mut Vec<Item>, saved: SavedState) {
     }
     if saved.voice_file {
         pictures.push(Item::Entry(
-            "Save File",
+            dc_intl::tr("Save File"),
             "clips_download",
             Action::SaveVoiceFile,
             false,
@@ -665,9 +665,9 @@ fn saved_link_rows(saved: SavedState) -> Vec<Item> {
     let mut media = Vec::new();
     let (copy, open) = match saved.link {
         LinkKind::None => (None, None),
-        LinkKind::ImageLink => (Some("Copy Image Link"), Some("Open Image Link")),
-        LinkKind::MediaLink => (Some("Copy Media Link"), Some("Open Media Link")),
-        _ => (Some("Copy Link"), Some("Open Link")),
+        LinkKind::ImageLink => (Some(dc_intl::tr("Copy Image Link")), Some(dc_intl::tr("Open Image Link"))),
+        LinkKind::MediaLink => (Some(dc_intl::tr("Copy Media Link")), Some(dc_intl::tr("Open Media Link"))),
+        _ => (Some(dc_intl::tr("Copy Link")), Some(dc_intl::tr("Open Link"))),
     };
     if let Some(copy) = copy {
         media.push(Item::Entry(
@@ -678,19 +678,19 @@ fn saved_link_rows(saved: SavedState) -> Vec<Item> {
         ));
         match saved.link {
             LinkKind::Mail => media.push(Item::Entry(
-                "Copy Email Address",
+                dc_intl::tr("Copy Email Address"),
                 "",
                 Action::CopyContact,
                 false,
             )),
             LinkKind::Tel => {
                 media.push(Item::Entry(
-                    "Copy Phone Number",
+                    dc_intl::tr("Copy Phone Number"),
                     "",
                     Action::CopyContact,
                     false,
                 ));
-                media.push(Item::Entry("Send Text Message", "", Action::SendSms, false));
+                media.push(Item::Entry(dc_intl::tr("Send Text Message"), "", Action::SendSms, false));
             }
             _ => {}
         }
@@ -2708,8 +2708,9 @@ impl Root {
         window: &Window,
         width: f32,
     ) -> AnyElement {
-        let height = 2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>();
         let viewport = window.viewport_size();
+        let max_h = (f32::from(viewport.height) - 16.).max(120.);
+        let height = (2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>()).min(max_h);
         let right_side = f32::from(row.right()) + 4. + width <= f32::from(viewport.width) - 8.;
         let left = if right_side {
             f32::from(row.right()) + 4.
@@ -2728,6 +2729,8 @@ impl Root {
                 .left(px(left))
                 .top(px(top))
                 .w(px(width))
+                .max_h(px(max_h))
+                .overflow_y_scroll()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color(super::settings::client_theme::menu_border()))
@@ -3166,6 +3169,8 @@ impl Root {
             .quick_reactions()
             .into_iter()
             .chain(self.hover_bar_reactions())
+            // Add Reaction's submenu lists up to twelve more: favourites, then the frecent ones.
+            .chain(self.priority_reactions().into_iter().take(12))
             .collect();
         for item in wanted {
             self.request_quick_reaction_item(&item);

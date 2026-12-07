@@ -199,6 +199,13 @@ pub(super) fn collect_unread_channels(
         }
     }
     out.retain(|(_, channel)| !inbox_read.contains(channel));
+    // `sortOrder` of module 713024, its first steps: DMs, then channels that mention you, then the rest in server order
+    // (the sort is stable).
+    out.sort_by_key(|(guild, channel)| match guild {
+        None => 1,
+        Some(_) if stores.read_states.mentions(*channel) > 0 => 2,
+        Some(_) => 4,
+    });
     out
 }
 
@@ -214,6 +221,17 @@ impl Root {
                 key: format!("{UNREAD_PREFIX}{channel}"),
                 route: format!("/channels/{channel}/messages?limit=25"),
             });
+            // A DM's card leads with the person's avatar; the inbox asks for it before its card draws.
+            if let Some(user) = self
+                .stores
+                .private_channels
+                .iter()
+                .find(|known| known.id == channel)
+                .and_then(|dm| self.stores.dm_recipient(dm))
+                && let (key, url) = avatar_source(user)
+            {
+                self.request_image(key, url);
+            }
         }
     }
 
@@ -224,6 +242,7 @@ impl Root {
             self.mark_inbox_opened();
             self.inbox_read.clear();
             self.inbox = Some(InboxTab::default());
+            self.inbox_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.request_unreads();
             self.request_image("inbox:join".to_owned(), JOIN_ARROW.to_owned());
             if !self.saved_unavailable() {
@@ -246,6 +265,7 @@ impl Root {
 
     fn set_inbox_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
         self.inbox = Some(tab);
+        self.inbox_scroll.set_offset(gpui::point(px(0.), px(0.)));
         if tab == InboxTab::Unreads {
             self.request_unreads();
         }
@@ -1812,6 +1832,7 @@ impl Root {
             .values()
             .filter(|due| due.is_some())
             .count();
+        let friend_requests = self.friend_request_count();
         let tabs: Vec<AnyElement> = [
             (InboxTab::Unreads, dc_intl::tr("Unreads").to_owned()),
             (InboxTab::Mentions, dc_intl::tr("Mentions").to_owned()),
@@ -1952,7 +1973,9 @@ impl Root {
                                 // `friendRequestsButton_QwUPp6`: Friends, where requests wait.
                                 div()
                                     .id("inbox-friend-requests")
-                                    .size(px(34.))
+                                    .h(px(32.))
+                                    .px(px(8.))
+                                    .gap(px(8.))
                                     .rounded(px(8.))
                                     .border_1()
                                     .border_color(color("--control-secondary-border-default"))
@@ -1974,7 +1997,16 @@ impl Root {
                                         "inbox_friend_requests",
                                         16.,
                                         "--control-secondary-text-default",
-                                    )),
+                                    ))
+                                    // `e7` of module 713024: the pending requests as a `numberBadge_QwUPp6` count.
+                                    .children((friend_requests > 0).then(|| {
+                                        super::unread_badges::number(
+                                            friend_requests,
+                                            "--background-mod-strong",
+                                            None,
+                                        )
+                                        .text_color(color("--text-default"))
+                                    })),
                             ),
                     )
                     .child(
@@ -1988,15 +2020,23 @@ impl Root {
             )
             .child(
                 div()
-                    .id("inbox-page")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    // `scrollbarGutterStable`: 8px kept for the thin scrollbar on the right.
-                    .pl(px(16.))
-                    .pr(px(24.))
-                    .pt(px(16.))
-                    .children(page),
+                    .child(
+                        div()
+                            .id("inbox-page")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inbox_scroll)
+                            // `scrollbarGutterStable`: 8px kept for the thin scrollbar on the right.
+                            .pl(px(16.))
+                            .pr(px(24.))
+                            .pt(px(16.))
+                            .children(page),
+                    )
+                    // `scroller_0JZW4Z` (`516521.Ch`, `thin_tqapBM`).
+                    .child(super::scrollbar::thin_vertical(self.inbox_scroll.clone())),
             );
         Some(
             deferred(div().absolute().top(px(36.)).right(px(right)).child(popout))
@@ -2233,6 +2273,7 @@ mod tests {
             }),
         );
         let found = collect_unread_channels(&stores, &Default::default(), chrono::Utc::now());
-        assert_eq!(found, vec![(Some(1), 100), (Some(1), 200), (None, 300)]);
+        // The DM first, as `sortOrder` puts private channels before the server's.
+        assert_eq!(found, vec![(None, 300), (Some(1), 100), (Some(1), 200)]);
     }
 }

@@ -41,6 +41,16 @@ fn row(name: &'static str, size: Size, accuracy: Accuracy) -> Row {
         name,
         size,
         accuracy,
+        detail: false,
+    }
+}
+
+fn detail_row(name: &'static str, size: Size, accuracy: Accuracy) -> Row {
+    Row {
+        name,
+        size,
+        accuracy,
+        detail: true,
     }
 }
 
@@ -58,11 +68,29 @@ impl Root {
     pub(crate) fn mem_report_rows(&self, cx: &App) -> Vec<Row> {
         let _ = cx;
         let mut rows = Vec::new();
+        // Decoded pictures holding their pixels; those only the sprite atlas holds count their number.
+        let decoded = super::image_cache::pixels_size();
+        rows.push(row("images.decoded", decoded, Accuracy::Exact));
         rows.push(row(
-            "images.decoded",
-            super::image_cache::size(),
-            Accuracy::Exact,
+            "images.in_atlas_only",
+            Size {
+                items: super::image_cache::size()
+                    .items
+                    .saturating_sub(decoded.items),
+                bytes: 0,
+            },
+            Accuracy::Count,
         ));
+        let refills = super::image_cache::refills();
+        for (name, items) in [
+            ("images.stand_ins", gpui::image_stand_ins() as usize),
+            ("images.refills_asked", refills.asked),
+            ("images.refills_untracked", refills.untracked),
+            ("images.refills_done", refills.done),
+            ("images.draw_misses", super::image_retry::draw_misses() as usize),
+        ] {
+            rows.push(row(name, Size { items, bytes: 0 }, Accuracy::Count));
+        }
         rows.push(row(
             "images.encoded",
             Size {
@@ -71,6 +99,33 @@ impl Root {
             },
             Accuracy::Exact,
         ));
+        // The encoded pictures split: the emoji sheet's cells, pictures the sprite atlas holds (drawn lately), the rest.
+        let tracked = super::image_cache::tracked_ids();
+        let (mut cells, mut drawn, mut other) = (Size::default(), Size::default(), Size::default());
+        let mut thin = Size::default();
+        for (key, image) in self.images.iter() {
+            let part = if image.bytes().is_empty() {
+                &mut thin
+            } else if key.starts_with("sprite:")
+                || key.starts_with("dsprite:")
+                || key.starts_with("button-sprite:")
+            {
+                &mut cells
+            } else if tracked.contains(&image.id) {
+                &mut drawn
+            } else {
+                &mut other
+            };
+            part.add(1, image.bytes().len());
+        }
+        rows.push(detail_row("images.encoded.cells", cells, Accuracy::Exact));
+        rows.push(detail_row("images.encoded.drawn", drawn, Accuracy::Exact));
+        rows.push(detail_row(
+            "images.encoded.not_drawn",
+            other,
+            Accuracy::Exact,
+        ));
+        rows.push(row("images.without_bytes", thin, Accuracy::Count));
         let mut generated = Size::default();
         for image in self.generated_images.borrow().values() {
             generated.add(1, image.bytes.len());
@@ -114,6 +169,16 @@ impl Root {
             super::name_styles::perf_size(),
             Accuracy::Exact,
         ));
+        // On Windows, DirectWrite maps cached font files via `CreateFontFileReference` instead of
+        // copying them onto the process heap; mark as a detail row so the count and byte size stay
+        // visible without subtracting file-backed mappings from `heap allocated`.
+        #[cfg(target_os = "windows")]
+        rows.push(detail_row(
+            "fonts.loaded",
+            crate::fonts::loaded_size(),
+            Accuracy::Exact,
+        ));
+        #[cfg(not(target_os = "windows"))]
         rows.push(row(
             "fonts.loaded",
             crate::fonts::loaded_size(),

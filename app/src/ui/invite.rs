@@ -75,6 +75,8 @@ pub(crate) struct Invite {
     pub roles: Vec<Id>,
     /// The settings page's open select.
     pub open_select: Option<InviteSelect>,
+    pub scroll: gpui::ScrollHandle,
+    pub select_scroll: gpui::ScrollHandle,
     /// Force the no-suggestions layout (`137811` `HFbByJ`/`ueBhA9` + `QKJru/` checkbox + `Yx4IiC` gear) when true.
     #[cfg(feature = "capture")]
     pub force_no_suggestions: bool,
@@ -311,6 +313,15 @@ impl Root {
     }
 
     /// Opens the instant invite modal for a specific channel & target (module 520006 / 137811).
+    /// An event's invite open while the events dialog is: it draws over that dialog.
+    pub(super) fn invite_over_events(&self) -> bool {
+        self.guild_events.is_some()
+            && self
+                .invite
+                .as_ref()
+                .is_some_and(|invite| matches!(invite.target, InviteTarget::Event { .. }))
+    }
+
     pub(super) fn open_invite_for(
         &mut self,
         channel: Id,
@@ -325,7 +336,10 @@ impl Root {
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
             if let Some(invite) = this.invite.as_mut() {
                 match event {
-                    EditorEvent::Edited => invite.query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        invite.query = editor.read(cx).text().to_owned();
+                        invite.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Submit(text) => {
                         editor.update(cx, |editor, _| editor.set_text(text))
                     }
@@ -342,7 +356,12 @@ impl Root {
         let role_events = cx.subscribe(&role_search, |this, editor, event: &EditorEvent, cx| {
             if let Some(invite) = this.invite.as_mut() {
                 match event {
-                    EditorEvent::Edited => invite.role_query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        invite.role_query = editor.read(cx).text().to_owned();
+                        invite
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Submit(text) => {
                         editor.update(cx, |editor, _| editor.set_text(text))
                     }
@@ -378,6 +397,8 @@ impl Root {
             flags: 0,
             roles: Vec::new(),
             open_select: None,
+            scroll: gpui::ScrollHandle::new(),
+            select_scroll: gpui::ScrollHandle::new(),
             #[cfg(feature = "capture")]
             force_no_suggestions: false,
         });
@@ -791,6 +812,9 @@ impl Root {
                     invite.open_select = if invite.open_select == Some(which) {
                         None
                     } else {
+                        invite
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
                         Some(which)
                     };
                 }
@@ -1243,6 +1267,8 @@ impl Root {
                 list
             }
         };
+        let scrollable = rows.len() > 5;
+        let select_scroll = invite.select_scroll.clone();
         let height = (rows.len().min(5) as f32) * 40. + 8.;
         let menu_h = height + 2.;
         let space_below = (self.viewport.1 - f32::from(field.bottom()) - 12.).max(0.);
@@ -1269,7 +1295,6 @@ impl Root {
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-higher"))
                     .shadow(vec![super::shadow_high()])
-                    .overflow_y_scroll()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1281,7 +1306,28 @@ impl Root {
                             cx.notify();
                         },
                     ))
-                    .child(div().flex().flex_col().children(rows)),
+                    // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`).
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(
+                                div()
+                                    .id("invite-select-list")
+                                    .size_full()
+                                    .when(scrollable, |list| {
+                                        list.pr(px(super::scrollbar::AUTO.gutter))
+                                    })
+                                    .overflow_y_scroll()
+                                    .track_scroll(&select_scroll)
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows),
+                            )
+                            .when(scrollable, |box_| {
+                                box_.child(super::scrollbar::auto_vertical(select_scroll))
+                            }),
+                    ),
             )
             .with_priority(2)
             .into_any_element(),
@@ -1308,13 +1354,27 @@ impl Root {
             .map(|channel| channel.name.clone())
             .unwrap_or_default();
         let query = invite.query.trim().to_lowercase();
-        // Friends, then the people of open DMs, as the official list offers them.
-        let mut people: Vec<User> = self.stores.friends().into_iter().cloned().collect();
+        // Friends, then the people of open DMs, as the official list offers them. Without a query, `Us` of module
+        // 735547 leaves out whoever is already in the server (`P`: the member store), bots, and DMs without a message.
+        let guild = self.invite_guild().map(|guild| guild.id);
+        let member = |user: &User| {
+            query.is_empty() && guild.is_some_and(|guild| self.stores.members.get(guild, user.id).is_some())
+        };
+        let mut people: Vec<User> = self
+            .stores
+            .friends()
+            .into_iter()
+            .filter(|user| !member(user))
+            .cloned()
+            .collect();
         for channel in &self.stores.private_channels {
             // A system DM (the official Discord account) is not someone to invite (design/golden/windows/modals/invite:
             // the list skips it).
             if let Some(user) = self.stores.dm_recipient(channel)
                 && !user.system
+                && !user.bot
+                && channel.last_message_id != 0
+                && !member(user)
                 && !people.iter().any(|known| known.id == user.id)
             {
                 people.push(user.clone());
@@ -1516,16 +1576,24 @@ impl Root {
                 )
                 .child(
                     div()
-                        .id("invite-list")
+                        .relative()
                         .h(px(325.))
                         .mx(px(-24.))
-                        .pl(px(24.))
-                        // `.bodyList_dvN-MP` pads 8px at the end and `scrollbarGutterStable` keeps a 16px gutter
-                        // (frame modals/invite: the 478px list's rows end at 855).
-                        .pr(px(24.))
-                        .py(px(12.))
-                        .overflow_y_scroll()
-                        .children(rows),
+                        .child(
+                            div()
+                                .id("invite-list")
+                                .size_full()
+                                .pl(px(24.))
+                                // `.bodyList_dvN-MP` pads 8px at the end and `scrollbarGutterStable` keeps a 16px gutter
+                                // (frame modals/invite: the 478px list's rows end at 855).
+                                .pr(px(24.))
+                                .py(px(12.))
+                                .overflow_y_scroll()
+                                .track_scroll(&invite.scroll)
+                                .children(rows),
+                        )
+                        // `bodyList_dvN-MP` (`137811` via `404938.a` `475825.Ei`, `auto_tqapBM`).
+                        .child(super::scrollbar::auto_vertical(invite.scroll.clone())),
                 )
                 .child(
                     div()

@@ -21,11 +21,12 @@ use std::{
 
 pub(super) const ANIMATION_PREFIX: &str = "nameplate-animation:";
 
-/// The decoded clips kept at once. A clip is every frame at the file's size (5 to 18 MB): past this the plates that
-/// would play next keep their still picture until one leaves the screen.
-const CLIP_BUDGET: usize = 64 * 1024 * 1024;
+/// The decoded clips kept at once. Past this the plates that would play next keep their still picture
+/// until one leaves the screen. Sized so HiDPI and multi-plate `AlwaysAnimate` views stay resident instead of
+/// self-evicting into `over_budget`.
+const CLIP_BUDGET: usize = 24 * 1024 * 1024;
 /// Maximum total bytes of composed animated `RenderImage` frames kept resident across playing plates.
-const COMPOSED_BUDGET: usize = 12 * 1024 * 1024;
+const COMPOSED_BUDGET: usize = 8 * 1024 * 1024;
 
 /// The user slot ID reserved for the bottom-left account panel nameplate so its animation and
 /// composed frame cache never collide with member-list rows for the same user.
@@ -40,15 +41,15 @@ pub(super) enum Placement {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Spec {
-    width: u32,
-    height: u32,
-    mask_start: u32,
-    scale: u32,
-    tint: Option<u32>,
-    hovered: bool,
-    selected: bool,
-    placement: Placement,
+pub(super) struct Spec {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) mask_start: u32,
+    pub(super) scale: u32,
+    pub(super) tint: Option<u32>,
+    pub(super) hovered: bool,
+    pub(super) selected: bool,
+    pub(super) placement: Placement,
 }
 
 /// Composed animated `RenderImage` frames for one playing user nameplate at a fixed `Spec`.
@@ -136,17 +137,24 @@ struct Frame {
     newly_seen: bool,
 }
 #[derive(Default)]
-struct Preparation {
-    decode: Vec<(Id, Arc<Vec<u8>>, u32)>,
-    fetch: Vec<Id>,
-    retired: Vec<Arc<RenderImage>>,
-    forgotten: Vec<Id>,
-    deadline: Option<Instant>,
+pub(super) struct Preparation {
+    pub(super) decode: Vec<(Id, Arc<Vec<u8>>, u32)>,
+    pub(super) fetch: Vec<Id>,
+    pub(super) retired: Vec<Arc<RenderImage>>,
+    pub(super) forgotten: Vec<Id>,
+    pub(super) deadline: Option<Instant>,
 }
 
 impl Cache {
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+
+    pub(super) fn active_skus(&self) -> impl Iterator<Item = Id> + '_ {
+        self.frames
+            .values()
+            .map(|frame| frame.sku)
+            .chain(self.composed.values().map(|plate| plate.sku))
     }
 
     fn composed_bytes(&self) -> usize {
@@ -161,8 +169,17 @@ impl Cache {
         members: &[(Id, Id)],
         reused: &HashSet<EntityId>,
     ) -> Preparation {
+        self.prepare_at(active, members, reused, Instant::now())
+    }
+
+    pub(super) fn prepare_at(
+        &mut self,
+        active: &[(Id, Id, bool)],
+        members: &[(Id, Id)],
+        reused: &HashSet<EntityId>,
+        now_instant: Instant,
+    ) -> Preparation {
         let mut visible = std::mem::take(&mut self.seen);
-        let now_instant = Instant::now();
         for user in &self.visible {
             if let Some(Some(view)) = self.drawn_in.get(user)
                 && reused.contains(view)
@@ -204,12 +221,13 @@ impl Cache {
                 self.over_budget.remove(sku);
             }
         }
-        // In sku order, so the budget's choice holds from frame to frame.
+        // In sku order, so the budget's choice holds from frame to frame. Always allow at least one active clip
+        // (`used > 0`) so a single high-DPI nameplate can never evict itself into `over_budget`.
         let mut used = 0;
         for sku in &active_skus {
             if let Some(Some(clip)) = self.animations.get(sku) {
                 let bytes = clip_bytes(clip);
-                if used + bytes > CLIP_BUDGET {
+                if used > 0 && used + bytes > CLIP_BUDGET {
                     self.animations.remove(sku);
                     self.over_budget.insert(*sku);
                 } else {
@@ -230,7 +248,7 @@ impl Cache {
         let active_users: HashSet<_> = active.iter().map(|(user, _, _)| *user).collect();
         let member_users: HashSet<_> = members.iter().map(|(user, _)| *user).collect();
         let member_skus: HashSet<_> = members.iter().map(|(_, sku)| *sku).collect();
-        let now = self.epoch.elapsed();
+        let now = now_instant.saturating_duration_since(self.epoch);
         for (user, (sku, clock)) in &mut self.clocks {
             if !active_users.contains(user)
                 && let Some(Some(clip)) = self.animations.get(sku)
@@ -248,7 +266,9 @@ impl Cache {
             .retain(|(sku, _, _), _| self.animations.contains_key(sku));
         self.clocks.retain(|user, _| member_users.contains(user));
         self.frozen.retain(|user, _| member_users.contains(user));
-        self.decoded.retain(|sku, _| member_skus.contains(sku));
+        self.decoded.retain(|sku, _| {
+            member_skus.contains(sku) && !self.animations.get(sku).is_some_and(Option::is_some)
+        });
         self.heights.retain(|sku, _| member_skus.contains(sku));
         let mut preparation = Preparation::default();
         self.playing.clear();
@@ -286,8 +306,8 @@ impl Cache {
         let grid = shortest.map_or(GRID, |shortest| shortest.max(GRID));
         preparation.deadline = preparation
             .deadline
-            .map(|wake| shared_tick(wake, self.epoch, grid, Instant::now()));
-        let idle: HashSet<_> = super::member_avatars::idle_keys(&self.touched, Instant::now())
+            .map(|wake| shared_tick(wake, self.epoch, grid, now_instant));
+        let idle: HashSet<_> = super::member_avatars::idle_keys(&self.touched, now_instant)
             .into_iter()
             .collect();
         self.frames.retain(|user, frame| {
@@ -355,7 +375,18 @@ impl Cache {
     }
 
     fn frame(&mut self, user: Id, sku: Id, encoded: &[u8], spec: Spec) -> Option<Frame> {
-        self.touched.insert(user, Instant::now());
+        self.frame_at(user, sku, encoded, spec, Instant::now())
+    }
+
+    fn frame_at(
+        &mut self,
+        user: Id,
+        sku: Id,
+        encoded: &[u8],
+        spec: Spec,
+        now_instant: Instant,
+    ) -> Option<Frame> {
+        self.touched.insert(user, now_instant);
         self.seen.insert(user);
         self.heights.insert(sku, spec.height);
         let newly_seen = !self.visible.contains(&user);
@@ -484,17 +515,33 @@ pub(super) fn shared_tick(
     now: Instant,
 ) -> Instant {
     let step = grid.as_nanos().max(1);
-    let tick = |nanos: u128| epoch + std::time::Duration::from_nanos(nanos as u64);
+    let nanos_to_duration = |nanos: u128| {
+        std::time::Duration::new(
+            u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX),
+            (nanos % 1_000_000_000) as u32,
+        )
+    };
+    if now < epoch {
+        // Clock rewound before `epoch`: snap relative to `now` instead of sleeping until `epoch`.
+        let ahead = wake.saturating_duration_since(now).as_nanos();
+        let slots = ahead.div_ceil(step).max(1);
+        return now + nanos_to_duration(slots.saturating_mul(step));
+    }
+    let tick = |nanos: u128| epoch + nanos_to_duration(nanos);
     let at = tick(
         wake.saturating_duration_since(epoch)
             .as_nanos()
             .div_ceil(step)
-            * step,
+            .saturating_mul(step),
     );
     if at > now {
         return at;
     }
-    tick((now.saturating_duration_since(epoch).as_nanos() / step + 1) * step)
+    tick(
+        (now.saturating_duration_since(epoch).as_nanos() / step)
+            .saturating_add(1)
+            .saturating_mul(step),
+    )
 }
 
 /// The memory a decoded clip holds: every frame's pixels.
@@ -588,13 +635,70 @@ fn compose_scaled(picture: &RgbaImage, spec: Spec) -> RgbaImage {
     })
 }
 
+/// Matches `avatar_play::should_animate_guild_icon` and `member_avatars::should_animate_decoration`:
+/// without `AlwaysAnimate::Nameplates`, focus is required alongside hover/selection and no reduced motion;
+/// with `AlwaysAnimate::Nameplates`, plates keep animating whenever the window is visible (pausing only when hidden).
+pub(super) fn should_animate_nameplate(
+    window_active: bool,
+    window_visible: bool,
+    reduced_motion: bool,
+    hovered: bool,
+    selected: bool,
+    always_animate: bool,
+) -> bool {
+    super::motion::effective_focus(window_active, window_visible, always_animate)
+        && (always_animate || (!reduced_motion && (hovered || selected)))
+}
+
+/// The download key of `sku`'s animation.
+pub(super) fn animation_key(sku: Id) -> String {
+    format!("{ANIMATION_PREFIX}{sku}")
+}
+
+/// Lets go of every clip, painted frame and downloaded animation `cache` holds. The animations it forgets are asked for
+/// again when their plates play next, so their keys leave `requested`: a key left there would make that download look
+/// already asked for, and the plate would keep its still picture for good.
+pub(super) fn release_all(
+    cache: &mut Cache,
+    requested: &mut HashSet<String>,
+) -> Vec<Arc<RenderImage>> {
+    let preparation = cache.prepare(&[], &[], &HashSet::new());
+    tracing::debug!(
+        animations = preparation.forgotten.len(),
+        frames = preparation.retired.len(),
+        "nameplates released"
+    );
+    for sku in preparation.forgotten {
+        requested.remove(&animation_key(sku));
+    }
+    preparation.retired
+}
+
+/// An animation arrived: it is kept for decoding, and its download is no longer tracked as in flight, so asking for it
+/// again after it is let go sends a new request.
+pub(super) fn animation_arrived(
+    cache: &mut Cache,
+    retries: &mut super::image_retry::Retries,
+    key: &str,
+    bytes: Vec<u8>,
+) -> bool {
+    let Some(sku) = key
+        .strip_prefix(ANIMATION_PREFIX)
+        .and_then(|id| id.parse().ok())
+    else {
+        return false;
+    };
+    // As `Root::image_arrived`: an arrival after failures says the network works again.
+    if retries.arrived(key) {
+        retries.online(super::image_retry::now_ms());
+    }
+    cache.encoded.insert(sku, Arc::new(bytes));
+    true
+}
+
 impl Root {
     pub(super) fn release_nameplates(&mut self, cx: &mut gpui::App) {
-        let images = self
-            .nameplates
-            .borrow_mut()
-            .prepare(&[], &[], &HashSet::new())
-            .retired;
+        let images = release_all(&mut self.nameplates.borrow_mut(), &mut self.requested);
         // The active window is back in App's window map when deferred effects run.
         cx.defer(move |cx| {
             for image in images {
@@ -628,22 +732,22 @@ impl Root {
         bytes: Vec<u8>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(sku) = key
-            .strip_prefix(ANIMATION_PREFIX)
-            .and_then(|id| id.parse().ok())
-        {
-            self.nameplates
-                .borrow_mut()
-                .encoded
-                .insert(sku, Arc::new(bytes));
+        let kept = animation_arrived(
+            &mut self.nameplates.borrow_mut(),
+            &mut self.images.retries,
+            key,
+            bytes,
+        );
+        if kept {
             cx.notify();
         }
     }
 
     pub(super) fn align_nameplate_deadline(&mut self, deadline: Instant, cx: &mut Context<Self>) {
+        let now = Instant::now();
         let scheduled = {
             let mut cache = self.nameplates.borrow_mut();
-            if cache.deadline.is_some_and(|old| deadline > old) {
+            if cache.deadline.is_some_and(|old| old > now && deadline > old) {
                 cache.generation += 1;
                 cache.deadline = Some(deadline);
                 Some((cache.generation, deadline))
@@ -682,7 +786,7 @@ impl Root {
             .guild
             .and_then(|guild| self.stores.member_lists.get(&guild))
             .into_iter()
-            .flat_map(|list| list.rows.iter())
+            .flat_map(|list| list.rows.populated_values())
             .filter_map(|row| match row {
                 dc_state::member_list::Row::Member { user, .. } => {
                     user.nameplate.as_ref().map(|plate| (user.id, plate.sku_id))
@@ -743,7 +847,10 @@ impl Root {
         {
             members.push((ACCOUNT_PANEL_SLOT, plate.sku_id));
         }
-        let can_animate = window.is_window_active() && !crate::ui::motion::reduced();
+        let window_active = window.is_window_active();
+        let window_visible = super::memory_release::window_effectively_visible(window)
+            && !super::voice_video::is_fake_unfocused();
+        let reduced = crate::ui::motion::reduced();
         // Not in the pinned client: AlwaysAnimate's `nameplates` (`animate:true,loop:true`, `plugin_hooks/always_animate.rs`).
         let always =
             super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Nameplates);
@@ -757,11 +864,15 @@ impl Root {
                 };
                 let selected = *user != ACCOUNT_PANEL_SLOT
                     && (selected_profile == Some(*user) || dm_selected_user == Some(*user));
-                (always || (can_animate && (hovered || selected))).then_some((
-                    *user,
-                    *sku,
-                    hovered || always,
-                ))
+                should_animate_nameplate(
+                    window_active,
+                    window_visible,
+                    reduced,
+                    hovered,
+                    selected,
+                    always,
+                )
+                .then_some((*user, *sku, hovered || always))
             })
             .collect();
         let reused = super::regions::reused();
@@ -773,11 +884,11 @@ impl Root {
             cx.drop_image(image, Some(window));
         }
         for sku in preparation.forgotten {
-            self.requested.remove(&format!("{ANIMATION_PREFIX}{sku}"));
+            self.requested.remove(&animation_key(sku));
         }
         for sku in preparation.fetch {
             self.request_image(
-                format!("{ANIMATION_PREFIX}{sku}"),
+                animation_key(sku),
                 format!("https://cdn.discordapp.com/media/v1/collectibles-shop/{sku}/animated"),
             );
         }
@@ -798,15 +909,22 @@ impl Root {
             })
             .detach();
         }
+        let now = Instant::now();
         let coalesced_deadline = super::gif_tiles::coalesce_deadline(
             preparation.deadline,
             self.gif_tiles.borrow().next_deadline(),
-            Instant::now(),
+            now,
         );
         let scheduled = {
             let mut cache = self.nameplates.borrow_mut();
             match coalesced_deadline {
-                Some(deadline) if cache.deadline.is_none_or(|old| deadline < old) => {
+                Some(deadline)
+                    if super::gif_tiles::should_reschedule_deadline(
+                        cache.deadline,
+                        deadline,
+                        now,
+                    ) =>
+                {
                     cache.generation += 1;
                     cache.deadline = Some(deadline);
                     Some((cache.generation, deadline))
@@ -1079,6 +1197,66 @@ impl Cache {
 }
 
 #[cfg(test)]
+impl Cache {
+    pub(super) fn with_epoch(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn mark_seen(&mut self, user: Id, view: Option<EntityId>) {
+        self.seen.insert(user);
+        if view.is_some() {
+            self.drawn_in.insert(user, view);
+        }
+    }
+
+    pub(super) fn paint_at(
+        &mut self,
+        user: Id,
+        sku: Id,
+        encoded: &[u8],
+        spec: Spec,
+        now: Instant,
+    ) -> Option<bool> {
+        self.frame_at(user, sku, encoded, spec, now)
+            .map(|frame| frame.newly_seen)
+    }
+
+    pub(super) fn finish_decode(&mut self, sku: Id, bytes: &[u8], height: u32) {
+        self.decoding.remove(&sku);
+        self.animations
+            .insert(sku, nameplate_animation::decode_for_height(bytes, height));
+    }
+
+    pub(super) fn playing_users(&self) -> &[Id] {
+        &self.playing
+    }
+
+    pub(super) fn frozen_index(&self, user: Id) -> Option<usize> {
+        self.frozen.get(&user).map(|(_, idx, _)| *idx)
+    }
+
+    pub(super) fn composed_count(&self) -> usize {
+        self.composed.len()
+    }
+
+    pub(super) fn static_frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(super) fn is_empty_after_release(&self) -> bool {
+        self.encoded.is_empty()
+            && self.animations.is_empty()
+            && self.frames.is_empty()
+            && self.composed.is_empty()
+            && self.playing.is_empty()
+            && self.scaled.is_empty()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1136,6 +1314,132 @@ mod tests {
         assert!(work.decode.is_empty() && work.fetch.is_empty());
     }
 
+    /// A looping GIF of three 80 ms frames.
+    fn animated_gif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            let frames = (0..3).map(|i| {
+                image::Frame::from_parts(
+                    RgbaImage::from_pixel(32, 16, Rgba([i * 40, 120, 200, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(80, 1),
+                )
+            });
+            encoder.encode_frames(frames).unwrap();
+        }
+        bytes
+    }
+
+    /// One render of a plate on screen that always plays: the downloads it asks for go through `request_image_in`, the
+    /// decodes it starts finish at once. Returns how many downloads went out.
+    fn render_playing(
+        cache: &mut Cache,
+        images: &mut super::super::image_retry::Images,
+        requested: &mut HashSet<String>,
+    ) -> usize {
+        cache.seen.insert(1);
+        let work = cache.prepare(&[(1, 10, true)], &[(1, 10)], &HashSet::new());
+        let mut sent = 0;
+        for sku in work.fetch {
+            super::super::request_image_in(
+                images,
+                requested,
+                |_| sent += 1,
+                animation_key(sku),
+                format!("https://cdn.discordapp.com/media/v1/collectibles-shop/{sku}/animated"),
+            );
+        }
+        for (sku, bytes, height) in work.decode {
+            cache.decoding.remove(&sku);
+            cache
+                .animations
+                .insert(sku, nameplate_animation::decode_for_height(&bytes, height));
+        }
+        sent
+    }
+
+    #[test]
+    fn a_plate_plays_again_after_a_critical_release_let_go_of_its_animation() {
+        let mut images = super::super::image_retry::Images::default();
+        let mut requested = HashSet::new();
+        let mut cache = Cache::default();
+        assert_eq!(render_playing(&mut cache, &mut images, &mut requested), 1);
+        assert!(animation_arrived(
+            &mut cache,
+            &mut images.retries,
+            &animation_key(10),
+            animated_gif()
+        ));
+        render_playing(&mut cache, &mut images, &mut requested);
+        render_playing(&mut cache, &mut images, &mut requested);
+        assert_eq!(cache.playing, [1]);
+        // `memory_release`'s critical release takes the clip and the downloaded file.
+        let retired = release_all(&mut cache, &mut requested);
+        assert!(cache.encoded.is_empty() && cache.animations.is_empty());
+        assert!(cache.playing.is_empty());
+        drop(retired);
+        // Drawn again, the plate asks for its animation once more, and plays when it is back.
+        assert_eq!(
+            render_playing(&mut cache, &mut images, &mut requested),
+            1,
+            "the released animation is downloaded again"
+        );
+        assert!(animation_arrived(
+            &mut cache,
+            &mut images.retries,
+            &animation_key(10),
+            animated_gif()
+        ));
+        render_playing(&mut cache, &mut images, &mut requested);
+        render_playing(&mut cache, &mut images, &mut requested);
+        assert_eq!(cache.playing, [1]);
+        let clip = cache.animations[&10].clone().unwrap();
+        assert_eq!(clip.frames.len(), 3);
+        let (_, clock) = &cache.clocks[&1];
+        assert!(clock.playing);
+        // Its clock runs from the start again and a wake is set for the next frame.
+        let ms = std::time::Duration::from_millis;
+        assert!(clock.elapsed < ms(80));
+        assert_ne!(
+            clip.frame_at(clock.elapsed),
+            clip.frame_at(clock.elapsed + ms(80))
+        );
+        cache.seen.insert(1);
+        let work = cache.prepare(&[(1, 10, true)], &[(1, 10)], &HashSet::new());
+        assert!(work.deadline.is_some());
+        // 100 ms on, the plate shows its next frame.
+        let shown = cache.frozen[&1].1;
+        cache.epoch -= ms(100);
+        render_playing(&mut cache, &mut images, &mut requested);
+        assert_ne!(cache.frozen[&1].1, shown);
+    }
+
+    #[test]
+    fn an_arrived_animation_is_no_longer_in_flight() {
+        let mut images = super::super::image_retry::Images::default();
+        let key = animation_key(10);
+        images.retries.sent(&key, "https://cdn.discordapp.com/x");
+        let mut cache = Cache::default();
+        assert!(animation_arrived(
+            &mut cache,
+            &mut images.retries,
+            &key,
+            vec![1]
+        ));
+        assert!(!images.retries.is_tracked(&key));
+        assert!(!animation_arrived(
+            &mut cache,
+            &mut images.retries,
+            "nameplate-animation:x",
+            vec![1]
+        ));
+    }
+
     #[test]
     fn a_plate_coming_into_view_asks_for_another_prepare_once() {
         let source = RgbaImage::from_pixel(4, 4, Rgba([255, 0, 0, 255]));
@@ -1171,8 +1475,9 @@ mod tests {
 
     #[test]
     fn clips_past_the_budget_stay_still_until_the_playing_set_changes() {
-        // 64 frames of 512 x 512: 64 MB, the whole budget, for each clip.
-        let big = clip(64, 512);
+        // Fill the full clip budget with one clip so the second active clip overflows into `over_budget`.
+        let frames_for_budget = CLIP_BUDGET / (512 * 512 * 4);
+        let big = clip(frames_for_budget, 512);
         assert_eq!(clip_bytes(&big), CLIP_BUDGET);
         let mut cache = Cache::default();
         cache.animations.insert(10, Some(big.clone()));
@@ -1193,6 +1498,15 @@ mod tests {
         let work = cache.prepare(&active, &members, &HashSet::new());
         assert_eq!(work.decode.len(), 1);
         assert_eq!(work.decode[0].0, 20);
+        // Even a single clip larger than `CLIP_BUDGET` stays playing instead of self-evicting.
+        let oversized = clip(frames_for_budget + 1, 512);
+        assert!(clip_bytes(&oversized) > CLIP_BUDGET);
+        let mut solo = Cache::default();
+        solo.animations.insert(30, Some(oversized));
+        solo.seen.insert(3);
+        let _ = solo.prepare(&[(3, 30, true)], &[(3, 30)], &HashSet::new());
+        assert!(solo.animations.contains_key(&30));
+        assert!(!solo.over_budget.contains(&30));
     }
 
     #[test]
@@ -1515,5 +1829,55 @@ mod tests {
         let backdrop = gradient_alpha(3.5 / 4.0, false, false, spec.placement);
         let expected_alpha = ((0.4f32 + backdrop * 0.6) * 255.).round() as u8;
         assert!((right[3] as i16 - expected_alpha as i16).abs() <= 1);
+    }
+
+    #[test]
+    fn nameplate_animation_follows_focus_visibility_and_always_animate() {
+        // Hidden / minimized: never animate, even with AlwaysAnimate and hover/selection.
+        assert!(!should_animate_nameplate(
+            false, false, false, false, false, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, false, false, true, true, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, false, true, true, false, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, false, false, true, false, false
+        ));
+
+        // Visible & unfocused: AlwaysAnimate keeps playing; official mode pauses.
+        assert!(should_animate_nameplate(
+            false, true, false, false, false, true
+        ));
+        assert!(should_animate_nameplate(
+            false, true, true, false, false, true
+        ));
+        assert!(!should_animate_nameplate(
+            false, true, false, true, true, false
+        ));
+
+        // Focused: AlwaysAnimate plays regardless of hover/selection or reduced motion.
+        assert!(should_animate_nameplate(
+            true, true, false, false, false, true
+        ));
+        assert!(should_animate_nameplate(
+            true, true, true, false, false, true
+        ));
+
+        // Focused without AlwaysAnimate: requires hover or selection and no reduced motion.
+        assert!(!should_animate_nameplate(
+            true, true, false, false, false, false
+        ));
+        assert!(should_animate_nameplate(
+            true, true, false, true, false, false
+        ));
+        assert!(should_animate_nameplate(
+            true, true, false, false, true, false
+        ));
+        assert!(!should_animate_nameplate(
+            true, true, true, true, true, false
+        ));
     }
 }

@@ -66,11 +66,108 @@ pub(in crate::ui) enum Display {
 // ---------------------------------------------------------------------------------------------------------------
 // Fonts
 
+type GlyphEntry = Option<(u16, Option<u16>)>;
+type FetchedFont = (Option<std::path::PathBuf>, Vec<u8>);
+
 struct Loaded {
     family: SharedString,
-    data: Arc<Vec<u8>>,
+    /// On-disk `.ttf` registered via `add_font_files` (zero DirectWrite / heap copy).
+    path: Option<std::path::PathBuf>,
+    /// In-memory font bytes used only when no disk cache file is available.
+    fallback_data: Option<Arc<Vec<u8>>>,
+    /// Pre-extracted `(units_per_em, ascender, descender)` so `face_metrics` needs no font bytes.
+    metrics: Option<(u16, i16, i16)>,
+    /// Cached `(glyph_id, hor_advance)` per character (pre-seeded with printable ASCII before bytes are dropped).
+    glyphs: Mutex<HashMap<char, GlyphEntry>>,
     face: FontFace,
     kerning: kerning::Kerning,
+}
+
+impl Loaded {
+    fn from_bytes(
+        family: SharedString,
+        face: FontFace,
+        path: Option<std::path::PathBuf>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        let kerning = kerning_of(&bytes);
+        let parsed = ttf_parser::Face::parse(&bytes, 0).ok();
+        let metrics = parsed
+            .as_ref()
+            .map(|f| (f.units_per_em(), f.ascender(), f.descender()));
+        let mut glyphs = HashMap::with_capacity(96);
+        if let Some(parsed) = parsed {
+            for code in 0x20u8..=0x7eu8 {
+                let c = code as char;
+                let entry = parsed
+                    .glyph_index(c)
+                    .map(|g| (g.0, parsed.glyph_hor_advance(g)));
+                glyphs.insert(c, entry);
+            }
+        }
+        let fallback_data = if path.is_some() {
+            None
+        } else {
+            Some(Arc::new(bytes))
+        };
+        Self {
+            family,
+            path,
+            fallback_data,
+            metrics,
+            glyphs: Mutex::new(glyphs),
+            face,
+            kerning,
+        }
+    }
+
+    fn load_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        if let Some(data) = &self.fallback_data {
+            return Some(data.clone());
+        }
+        let path = self.path.as_ref()?;
+        std::fs::read(path).ok().map(Arc::new)
+    }
+
+    /// Resolves `(glyph_id, hor_advance)` for every character in `chars`, reading the font file at most
+    /// once only if an uncached (typically non-ASCII) character is encountered.
+    fn glyph_entries(&self, text: &str) -> Option<Vec<(char, GlyphEntry)>> {
+        let cache = self.glyphs.lock().ok()?;
+        let mut missing = Vec::new();
+        for c in text.chars() {
+            if !cache.contains_key(&c) && !missing.contains(&c) {
+                missing.push(c);
+            }
+        }
+        if !missing.is_empty() {
+            drop(cache);
+            let bytes = self.load_bytes()?;
+            let parsed = ttf_parser::Face::parse(&bytes, 0).ok()?;
+            let resolved: Vec<(char, GlyphEntry)> = missing
+                .into_iter()
+                .map(|c| {
+                    let entry = parsed
+                        .glyph_index(c)
+                        .map(|g| (g.0, parsed.glyph_hor_advance(g)));
+                    (c, entry)
+                })
+                .collect();
+            let mut cache = self.glyphs.lock().ok()?;
+            for (c, entry) in resolved {
+                cache.insert(c, entry);
+            }
+            return Some(
+                text.chars()
+                    .map(|c| (c, cache.get(&c).copied().flatten()))
+                    .collect(),
+            );
+        }
+        Some(
+            text.chars()
+                .map(|c| (c, cache.get(&c).copied().flatten()))
+                .collect(),
+        )
+    }
 }
 
 /// The `kern` pairs of a font file's GPOS table.
@@ -88,8 +185,10 @@ fn kerning_of(data: &[u8]) -> kerning::Kerning {
 enum FontState {
     Loading,
     Ready(Arc<Loaded>),
-    Failed,
+    Failed(Instant),
 }
+
+const FONT_RETRY_AFTER: Duration = Duration::from_secs(15);
 
 fn fonts() -> &'static Mutex<HashMap<NameFont, FontState>> {
     static FONTS: OnceLock<Mutex<HashMap<NameFont, FontState>>> = OnceLock::new();
@@ -103,18 +202,36 @@ fn loaded(font: NameFont) -> Option<Arc<Loaded>> {
     }
 }
 
+fn existing_font_path(hash: &str) -> Option<std::path::PathBuf> {
+    let filename = format!("{hash}.ttf");
+    for dir in [crate::storage::cache_dir(), crate::storage::data_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let candidate = dir.join("fonts").join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn cache_path(hash: &str) -> Option<std::path::PathBuf> {
-    let dir = crate::storage::data_dir()?.join("fonts");
+    let base = crate::storage::cache_dir().or_else(crate::storage::data_dir)?;
+    let dir = base.join("fonts");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{hash}.ttf")))
 }
 
-/// The decoded font file: from the disk cache, else from the official asset host.
-fn fetch(hash: &str) -> Option<Vec<u8>> {
-    let cached = cache_path(hash);
-    if let Some(bytes) = cached.as_ref().and_then(|path| std::fs::read(path).ok()) {
-        return Some(bytes);
+/// The decoded font file and its persisted disk path (when available): from the disk cache, else
+/// downloaded from the official asset host and saved to `cache_dir()/fonts/<hash>.ttf`.
+fn fetch(hash: &str) -> Option<(Option<std::path::PathBuf>, Vec<u8>)> {
+    if let Some(path) = existing_font_path(hash)
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        return Some((Some(path), bytes));
     }
+    let cached = cache_path(hash);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -127,13 +244,16 @@ fn fetch(hash: &str) -> Option<Vec<u8>> {
     let url = format!("{}/assets/{hash}.woff2", dc_proto::pin::WEBAPP_ORIGIN);
     let compressed = runtime.block_on(client.fetch_public(&url)).ok()?;
     let bytes = wuff::decompress_woff2(&compressed).ok()?;
-    if let Some(path) = cached {
+    let persisted = cached.and_then(|path| {
         let partial = path.with_extension("part");
-        if std::fs::write(&partial, &bytes).is_ok() {
-            let _ = std::fs::rename(&partial, &path);
+        if std::fs::write(&partial, &bytes).is_ok() && std::fs::rename(&partial, &path).is_ok() {
+            Some(path)
+        } else {
+            let _ = std::fs::remove_file(&partial);
+            path.is_file().then_some(path)
         }
-    }
-    Some(bytes)
+    });
+    Some((persisted, bytes))
 }
 
 /// The family name gpui will find the face under: the typographic family of the file, else the plain one.
@@ -206,21 +326,23 @@ fn request_font(font: NameFont, cx: &mut App) {
         let Ok(mut known) = fonts().lock() else {
             return;
         };
-        if known.contains_key(&font) {
-            return;
+        match known.get(&font) {
+            Some(FontState::Loading | FontState::Ready(_)) => return,
+            Some(FontState::Failed(at)) if at.elapsed() < FONT_RETRY_AFTER => return,
+            _ => {}
         }
         known.insert(font, FontState::Loading);
     }
-    let slot: Arc<Mutex<Option<Option<Vec<u8>>>>> = Arc::default();
+    let slot: Arc<Mutex<Option<Option<FetchedFont>>>> = Arc::default();
     let worker = slot.clone();
     std::thread::spawn(move || {
-        let bytes = fetch(face.hash);
+        let fetched = fetch(face.hash);
         if let Ok(mut slot) = worker.lock() {
-            *slot = Some(bytes);
+            *slot = Some(fetched);
         }
     });
     cx.spawn(async move |cx| {
-        let bytes = loop {
+        let fetched = loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -229,9 +351,9 @@ fn request_font(font: NameFont, cx: &mut App) {
             }
         };
         cx.update(|cx| {
-            let state = bytes
-                .and_then(|bytes| register(&face, bytes, cx))
-                .map_or(FontState::Failed, FontState::Ready);
+            let state = fetched
+                .and_then(|(path, bytes)| register(&face, path, bytes, cx))
+                .map_or_else(|| FontState::Failed(Instant::now()), FontState::Ready);
             if let Ok(mut known) = fonts().lock() {
                 known.insert(font, state);
             }
@@ -241,21 +363,35 @@ fn request_font(font: NameFont, cx: &mut App) {
     .detach();
 }
 
-fn register(face: &FontFace, bytes: Vec<u8>, cx: &mut App) -> Option<Arc<Loaded>> {
+fn register(
+    face: &FontFace,
+    path: Option<std::path::PathBuf>,
+    bytes: Vec<u8>,
+    cx: &mut App,
+) -> Option<Arc<Loaded>> {
     let names = family_names(&bytes);
-    let data = Arc::new(bytes);
-    cx.text_system()
-        .add_fonts(vec![Cow::Owned(data.as_ref().clone())])
-        .ok()?;
+    let registered_from_file = path
+        .as_ref()
+        .is_some_and(|p| cx.text_system().add_font_files(vec![p.clone()]).is_ok());
+    if !registered_from_file {
+        cx.text_system()
+            .add_fonts(vec![Cow::Owned(bytes.clone())])
+            .ok()?;
+    }
     let known = cx.text_system().all_font_names();
     let family = names.into_iter().find(|name| known.contains(name))?;
-    tracing::debug!(family = face.family, registered = %family, "display name font ready");
-    Some(Arc::new(Loaded {
-        kerning: kerning_of(&data),
-        family: family.into(),
-        data,
-        face: *face,
-    }))
+    tracing::debug!(
+        family = face.family,
+        registered = %family,
+        file_backed = registered_from_file,
+        "display name font ready"
+    );
+    Some(Arc::new(Loaded::from_bytes(
+        family.into(),
+        *face,
+        path,
+        bytes,
+    )))
 }
 
 /// The normal font (gg sans) carrying an effect: the rasteriser needs its outlines, which the text system holds but does
@@ -270,8 +406,8 @@ fn default_hash(weight: f32) -> (&'static str, u16) {
     }
 }
 
-fn default_faces() -> &'static Mutex<HashMap<u16, Option<Arc<Loaded>>>> {
-    static FACES: OnceLock<Mutex<HashMap<u16, Option<Arc<Loaded>>>>> = OnceLock::new();
+fn default_faces() -> &'static Mutex<HashMap<u16, FontState>> {
+    static FACES: OnceLock<Mutex<HashMap<u16, FontState>>> = OnceLock::new();
     FACES.get_or_init(Mutex::default)
 }
 
@@ -280,21 +416,24 @@ fn default_face(weight: FontWeight, cx: &mut App) -> Option<Arc<Loaded>> {
     let (hash, weight) = default_hash(weight.0);
     {
         let mut known = default_faces().lock().ok()?;
-        if let Some(state) = known.get(&weight) {
-            return state.clone();
+        match known.get(&weight) {
+            Some(FontState::Ready(loaded)) => return Some(loaded.clone()),
+            Some(FontState::Loading) => return None,
+            Some(FontState::Failed(at)) if at.elapsed() < FONT_RETRY_AFTER => return None,
+            _ => {}
         }
-        known.insert(weight, None);
+        known.insert(weight, FontState::Loading);
     }
-    let slot: Arc<Mutex<Option<Option<Vec<u8>>>>> = Arc::default();
+    let slot: Arc<Mutex<Option<Option<FetchedFont>>>> = Arc::default();
     let worker = slot.clone();
     std::thread::spawn(move || {
-        let bytes = fetch(hash);
+        let fetched = fetch(hash);
         if let Ok(mut slot) = worker.lock() {
-            *slot = Some(bytes);
+            *slot = Some(fetched);
         }
     });
     cx.spawn(async move |cx| {
-        let bytes = loop {
+        let fetched = loop {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -303,21 +442,22 @@ fn default_face(weight: FontWeight, cx: &mut App) -> Option<Arc<Loaded>> {
             }
         };
         cx.update(|cx| {
-            if let (Some(bytes), Ok(mut known)) = (bytes, default_faces().lock()) {
-                known.insert(
-                    weight,
-                    Some(Arc::new(Loaded {
-                        family: "gg sans".into(),
-                        kerning: kerning_of(&bytes),
-                        data: Arc::new(bytes),
-                        face: FontFace {
-                            family: "gg sans",
-                            weight,
-                            letter_spacing_em: 0.,
-                            hash,
-                        },
-                    })),
-                );
+            let state = match fetched {
+                Some((path, bytes)) => FontState::Ready(Arc::new(Loaded::from_bytes(
+                    "gg sans".into(),
+                    FontFace {
+                        family: "gg sans",
+                        weight,
+                        letter_spacing_em: 0.,
+                        hash,
+                    },
+                    path,
+                    bytes,
+                ))),
+                None => FontState::Failed(Instant::now()),
+            };
+            if let Ok(mut known) = default_faces().lock() {
+                known.insert(weight, state);
             }
             cx.refresh_windows();
         });
@@ -392,11 +532,11 @@ fn shape(text: &str, font: &Font, font_size: Pixels, color: Hsla, window: &Windo
 
 /// The face's ascent and descent for a line, rounded one by one the way the browser rounds them.
 fn face_metrics(face: &Loaded, font_size: Pixels) -> Option<(Pixels, Pixels)> {
-    let parsed = ttf_parser::Face::parse(&face.data, 0).ok()?;
-    let scale = f32::from(font_size) / f32::from(parsed.units_per_em());
+    let (units_per_em, ascender, descender) = face.metrics?;
+    let scale = f32::from(font_size) / f32::from(units_per_em);
     Some((
-        px((f32::from(parsed.ascender()) * scale).round()),
-        px((-f32::from(parsed.descender()) * scale).round()),
+        px((f32::from(ascender) * scale).round()),
+        px((-f32::from(descender) * scale).round()),
     ))
 }
 
@@ -408,21 +548,20 @@ fn direct_layout(
     font_size: Pixels,
     spacing: Pixels,
 ) -> Option<Vec<Cluster>> {
-    let parsed = ttf_parser::Face::parse(&face.data, 0).ok()?;
-    let scale = f32::from(font_size) / f32::from(parsed.units_per_em());
-    let mut glyphs = Vec::new();
+    let (units_per_em, _, _) = face.metrics?;
+    let scale = f32::from(font_size) / f32::from(units_per_em);
     let mut previous = None;
     for c in text.chars() {
         if continues_cluster(c, previous) || c.is_control() {
             return None;
         }
-        let glyph = parsed.glyph_index(c)?;
-        glyphs.push((
-            c,
-            glyph.0,
-            f32::from(parsed.glyph_hor_advance(glyph)?) * scale,
-        ));
         previous = Some(c);
+    }
+    let entries = face.glyph_entries(text)?;
+    let mut glyphs = Vec::with_capacity(entries.len());
+    for (c, entry) in entries {
+        let (glyph_id, advance) = entry?;
+        glyphs.push((c, glyph_id, f32::from(advance?) * scale));
     }
     let mut x = 0.;
     let mut out = Vec::with_capacity(glyphs.len());
@@ -443,9 +582,8 @@ fn direct_layout(
 
 /// Whether every letter of `text` has a glyph in the face's file.
 fn covers(text: &str, face: &Loaded) -> bool {
-    ttf_parser::Face::parse(&face.data, 0)
-        .map(|parsed| text.chars().all(|c| parsed.glyph_index(c).is_some()))
-        .unwrap_or(false)
+    face.glyph_entries(text)
+        .is_some_and(|entries| entries.into_iter().all(|(_, entry)| entry.is_some()))
 }
 
 fn plan(
@@ -689,6 +827,7 @@ fn image(
     animated: bool,
     held: Option<f32>,
     spec: &raster::Spec,
+    face: &Arc<Loaded>,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
     // A clock held at one moment (capture) renders only that frame, under its own key.
@@ -702,8 +841,19 @@ fn image(
     entry.touched = Instant::now();
     if entry.image.is_none() && !entry.pending {
         entry.pending = true;
-        let spec = spec.clone();
+        let mut spec = spec.clone();
+        let face = Arc::clone(face);
         let task = cx.background_executor().spawn(async move {
+            let font_bytes = face.load_bytes().or_else(|| {
+                (!crate::inert::on())
+                    .then(|| fetch(face.face.hash))
+                    .flatten()
+                    .map(|(_, bytes)| Arc::new(bytes))
+            });
+            let Some(font_bytes) = font_bytes else {
+                return Vec::new();
+            };
+            spec.font = font_bytes;
             if let Some(at) = held {
                 raster::render(&spec, Some(at)).into_iter().collect()
             } else if animated {
@@ -868,11 +1018,16 @@ fn should_animate_window(
     shown: Shown,
     effect_animates: bool,
     window_active: bool,
+    window_visible: bool,
+    always_animate: bool,
     frozen: bool,
 ) -> bool {
-    matches!(shown, Shown::Animated | Shown::AnimatedOnce)
-        && effect_animates
-        && (window_active || frozen || cfg!(feature = "capture"))
+    let active = super::motion::effective_focus(
+        window_active,
+        window_visible,
+        shown == Shown::Animated && always_animate,
+    );
+    matches!(shown, Shown::Animated | Shown::AnimatedOnce) && effect_animates && (active || frozen)
 }
 
 impl IntoElement for NameText {
@@ -1122,10 +1277,17 @@ impl Element for NameText {
             let snapped_y = (want_y * scale).round() / scale;
             spec.shift_x = want_x - snapped_x;
             let key = fingerprint(&spec, &self.text, &face.family);
+            let visible = super::memory_release::window_effectively_visible(window);
+            let always = (super::plugin_hooks::always_animate(
+                super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+            ) || super::plugin_hooks::show_me_your_name::always_animate_effects())
+                && !super::voice_video::is_fake_unfocused();
             let wants_animation = should_animate_window(
                 shown,
                 raster::animates(effect),
-                window.is_window_active(),
+                window.is_window_active() && !super::voice_video::is_fake_unfocused(),
+                visible,
+                always,
                 frozen_time().is_some(),
             );
             let held = frozen_time().filter(|&seconds| {
@@ -1134,9 +1296,9 @@ impl Element for NameText {
                         || (shown == Shown::AnimatedOnce && seconds < cycle))
             });
             let once_done = active_state.is_some_and(|state| state.once_done(cycle, now));
-            let resting = image(key, false, held, &spec, cx);
+            let resting = image(key, false, held, &spec, face, cx);
             let frames = if wants_animation && !once_done && held.is_none() {
-                image(key, true, None, &spec, cx)
+                image(key, true, None, &spec, face, cx)
             } else {
                 None
             };
@@ -1228,7 +1390,7 @@ impl NameText {
     fn spec(
         &self,
         plan: &Plan,
-        face: &Loaded,
+        _face: &Loaded,
         colors: &[Rgb],
         palette: Palette,
         line_height: Pixels,
@@ -1266,7 +1428,8 @@ impl NameText {
         }
         let zero = shape("0", &plan.font, plan.font_size, Hsla::black(), window).width;
         Some(raster::Spec {
-            font: face.data.clone(),
+            // Loaded lazily off the UI thread inside `image()` only on a raster cache miss.
+            font: Arc::new(Vec::new()),
             size: f32::from(plan.font_size),
             glyphs,
             width: f32::from(plan.width),
@@ -1306,8 +1469,24 @@ impl super::Root {
         let member = guild
             .and_then(|guild| self.stores.members.get(guild, user.id))
             .and_then(|member| member.display_name_styles.as_ref());
-        dc_state::display_name_styles::effective(member, user.display_name_styles.as_deref())
-            .cloned()
+        if let Some(found) =
+            dc_state::display_name_styles::effective(member, user.display_name_styles.as_deref())
+        {
+            return Some(found.clone());
+        }
+        let body = self.fetched.get(&format!("profile:{}", user.id))?;
+        let fetched_member = guild.and_then(|guild| {
+            let matches = body["guild_member_profile"]["guild_id"].as_str()
+                == Some(guild.to_string().as_str())
+                || body["guild_member"]["guild_id"].as_str() == Some(guild.to_string().as_str());
+            matches
+                .then(|| {
+                    DisplayNameStyles::from_value(&body["guild_member"]["display_name_styles"])
+                })
+                .flatten()
+        });
+        fetched_member
+            .or_else(|| DisplayNameStyles::from_value(&body["user"]["display_name_styles"]))
     }
 }
 
@@ -1491,17 +1670,82 @@ mod tests {
     }
 
     #[test]
-    fn unfocused_window_pauses_name_style_animation() {
-        assert!(!should_animate_window(Shown::Animated, true, false, false));
+    fn unfocused_window_pauses_name_style_animation_unless_visible_with_always_animate() {
+        // AlwaysAnimate OFF: pauses whenever unfocused.
         assert!(!should_animate_window(
-            Shown::AnimatedOnce,
+            Shown::Animated,
+            true,
+            false,
             true,
             false,
             false
         ));
-        assert!(should_animate_window(Shown::Animated, true, true, false));
-        assert!(should_animate_window(Shown::Animated, true, false, true));
-        assert!(!should_animate_window(Shown::Resting, true, true, false));
-        assert!(!should_animate_window(Shown::Animated, false, true, false));
+        assert!(!should_animate_window(
+            Shown::AnimatedOnce,
+            true,
+            false,
+            true,
+            false,
+            false
+        ));
+        // AlwaysAnimate ON + visible: continuous Shown::Animated keeps playing; Shown::AnimatedOnce stays paused.
+        assert!(should_animate_window(
+            Shown::Animated,
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_animate_window(
+            Shown::AnimatedOnce,
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        // AlwaysAnimate ON + hidden: pauses cleanly.
+        assert!(!should_animate_window(
+            Shown::Animated,
+            true,
+            false,
+            false,
+            true,
+            false
+        ));
+        // Focused or frozen.
+        assert!(should_animate_window(
+            Shown::Animated,
+            true,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(should_animate_window(
+            Shown::Animated,
+            true,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_animate_window(
+            Shown::Resting,
+            true,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_animate_window(
+            Shown::Animated,
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
     }
 }
