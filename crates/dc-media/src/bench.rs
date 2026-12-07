@@ -91,12 +91,7 @@ fn bench_go_live_1440p60_picture_path() {
         "local full-size NV12 handoff: {:.2} ms per picture",
         per(started.elapsed(), PICTURES)
     );
-    let local = Picture {
-        width: WIDTH as u32,
-        height: HEIGHT as u32,
-        layout: Layout::Nv12,
-        data: nv12.clone(),
-    };
+    let local = Picture::from_bytes(WIDTH as u32, HEIGHT as u32, Layout::Nv12, nv12.clone());
     let started = Instant::now();
     for _ in 0..30 {
         std::hint::black_box(local.to_bgra().unwrap());
@@ -205,7 +200,7 @@ fn bench_go_live_1440p60_picture_path() {
             last.width,
             last.height,
             last.layout,
-            last.data.len() as f64 / 1e6
+            last.layout.len(last.width, last.height).unwrap_or(0) as f64 / 1e6
         );
         // Picture quality: luma PSNR of every decoded picture against what was encoded.
         if pictures.len() == PICTURES {
@@ -213,7 +208,8 @@ fn bench_go_live_1440p60_picture_path() {
             let mut total = 0.0;
             for (index, picture) in pictures.iter().enumerate() {
                 let source = &inputs[index % inputs.len()][..luma];
-                let error: f64 = picture.data[..luma]
+                let data = picture.materialize().expect("picture bytes");
+                let error: f64 = data[..luma]
                     .iter()
                     .zip(source)
                     .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
@@ -253,6 +249,189 @@ fn bench_go_live_1440p60_picture_path() {
     }
     if backend == Backend::Hardware {
         println!("(hardware encoder in use)");
+    }
+}
+
+/// A desktop-like BGRA picture of any size: text-like noise on a ramp, with `moving` pixels of a block that shifts by
+/// `index` (a still screen moves a small block, a scrolling one a large one).
+fn desktop_sized(width: usize, height: usize, index: usize, moving: usize) -> Vec<u8> {
+    let mut bgra = vec![0u8; width * height * 4];
+    let mut state = 0x2545_F491u32;
+    for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % width, i / width);
+        let ramp = ((x + y) % 512) as u8 / 2;
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let text = if (y / 18).is_multiple_of(3) && (x / 9).is_multiple_of(2) {
+            (state & 0x7f) as u8
+        } else {
+            0
+        };
+        // The moving block: `moving` pixels wide and tall, its contents scrolled by the picture index.
+        let block = x < moving && y < moving;
+        let shifted = if block {
+            (((x + index * 4) / 9 + y / 18) % 7) as u8 * 30
+        } else {
+            0
+        };
+        pixel.copy_from_slice(&[
+            ramp.saturating_add(text).saturating_add(shifted),
+            ramp / 2,
+            text,
+            255,
+        ]);
+    }
+    bgra
+}
+
+/// Keyframe and delta picture sizes of the encoder the share would use, at 1920x1080 60 fps screen content, for the
+/// rates a congested Go Live runs at: what the lossy simulator's keyframe model is fitted to.
+#[test]
+#[ignore = "opens the hardware encoder; run with --ignored --nocapture"]
+fn bench_screen_keyframe_sizes_by_rate() {
+    const W: usize = 1920;
+    const H: usize = 1080;
+    const PICTURES: usize = 300;
+    for (content, moving) in [("still", 64usize), ("scrolling", 900)] {
+        let inputs: Vec<Vec<u8>> = (0..8)
+            .map(|index| {
+                let bgra = desktop_sized(W, H, index, moving);
+                let mut out = vec![0u8; W * H * 3 / 2];
+                let raw = Raw {
+                    width: W,
+                    height: H,
+                    stride: W * 4,
+                    order: PixelOrder::Bgra,
+                    data: &bgra,
+                };
+                to_yuv420(raw, W, H, Chroma::Interleaved, &mut out).unwrap();
+                out
+            })
+            .collect();
+        for bitrate in [
+            500_000u32, 700_000, 1_200_000, 2_000_000, 4_000_000, 8_000_000,
+        ] {
+            let config = Config {
+                width: W as u32,
+                height: H as u32,
+                fps: FPS,
+                bitrate,
+                max_bytes: h264::MAX_ACCESS_UNIT,
+                profile: Profile::Main,
+                content: Content::Screen,
+            };
+            let mut encoder = Encoder::new(config).unwrap();
+            let chroma = encoder.chroma();
+            let (mut keys, mut deltas) = (Vec::new(), Vec::new());
+            for index in 0..PICTURES {
+                let nv12 = &inputs[index % inputs.len()];
+                let input = match chroma {
+                    Chroma::Interleaved => nv12.clone(),
+                    Chroma::Planar => crate::convert::nv12_to_i420(nv12, W, H).unwrap(),
+                };
+                let at = Duration::from_micros(index as u64 * 1_000_000 / u64::from(FPS));
+                if let Some(output) = encoder.encode_at(&input, chroma, index == 0, at).unwrap() {
+                    if output.keyframe {
+                        keys.push(output.data.len());
+                    } else {
+                        deltas.push(output.data.len());
+                    }
+                }
+            }
+            let delta = deltas.iter().sum::<usize>() as f64 / deltas.len().max(1) as f64;
+            let average = f64::from(bitrate) / 8.0 / f64::from(FPS);
+            let sent = (keys.iter().sum::<usize>() + deltas.iter().sum::<usize>()) as f64
+                * 8.0
+                * f64::from(FPS)
+                / (keys.len() + deltas.len()).max(1) as f64;
+            println!(
+                "KEYSIZE {content} {:?} {} kb/s: keyframes {:?} B, delta mean {delta:.0} B, key/average {:.1}, key/delta {:.1}, sent {:.0} kb/s",
+                encoder.backend(),
+                bitrate / 1000,
+                keys,
+                keys.first().map_or(0.0, |k| *k as f64 / average),
+                keys.first().map_or(0.0, |k| *k as f64 / delta.max(1.0)),
+                sent / 1000.0,
+            );
+        }
+    }
+}
+
+/// Whether the encoder pays a requested keyframe back with smaller pictures after it: delta sizes in the second
+/// before and the second after a keyframe asked for mid-stream, with no periodic keyframes.
+#[test]
+#[ignore = "opens the hardware encoder; run with --ignored --nocapture"]
+fn bench_screen_requested_keyframe_payback() {
+    const W: usize = 1920;
+    const H: usize = 1080;
+    for (content, moving) in [("still", 64usize), ("scrolling", 900)] {
+        let inputs: Vec<Vec<u8>> = (0..8)
+            .map(|index| {
+                let bgra = desktop_sized(W, H, index, moving);
+                let mut out = vec![0u8; W * H * 3 / 2];
+                let raw = Raw {
+                    width: W,
+                    height: H,
+                    stride: W * 4,
+                    order: PixelOrder::Bgra,
+                    data: &bgra,
+                };
+                to_yuv420(raw, W, H, Chroma::Interleaved, &mut out).unwrap();
+                out
+            })
+            .collect();
+        for bitrate in [1_200_000u32, 2_000_000, 8_000_000] {
+            let config = Config {
+                width: W as u32,
+                height: H as u32,
+                fps: FPS,
+                bitrate,
+                max_bytes: h264::MAX_ACCESS_UNIT,
+                profile: Profile::Main,
+                content: Content::Screen,
+            };
+            let mut encoder = Encoder::new_with_gop(config, Some(60_000)).unwrap();
+            let chroma = encoder.chroma();
+            let mut sizes = Vec::new();
+            for index in 0..360 {
+                let nv12 = &inputs[index % inputs.len()];
+                let input = match chroma {
+                    Chroma::Interleaved => nv12.clone(),
+                    Chroma::Planar => crate::convert::nv12_to_i420(nv12, W, H).unwrap(),
+                };
+                let at = Duration::from_micros(index as u64 * 1_000_000 / u64::from(FPS));
+                if let Some(output) = encoder
+                    .encode_at(&input, chroma, index == 0 || index == 240, at)
+                    .unwrap()
+                {
+                    sizes.push((output.keyframe, output.data.len()));
+                }
+            }
+            let keys: Vec<(usize, usize)> = sizes
+                .iter()
+                .enumerate()
+                .filter(|(_, (key, _))| *key)
+                .map(|(i, (_, size))| (i, *size))
+                .collect();
+            let Some(&(at, key)) = keys.get(1) else {
+                println!("PAYBACK {content} {bitrate}: keyframes {keys:?}");
+                continue;
+            };
+            let mean = |range: std::ops::Range<usize>| {
+                let picked: Vec<usize> = sizes[range].iter().map(|(_, size)| *size).collect();
+                picked.iter().sum::<usize>() as f64 / picked.len().max(1) as f64
+            };
+            let average = f64::from(bitrate) / 8.0 / f64::from(FPS);
+            println!(
+                "PAYBACK {content} {} kb/s: keyframe {key} B ({:.1} pictures), deltas before {:.0} B, first 15 after {:.0} B, next 45 {:.0} B, average {average:.0} B",
+                bitrate / 1000,
+                key as f64 / average,
+                mean(at.saturating_sub(60)..at),
+                mean(at + 1..(at + 16).min(sizes.len())),
+                mean((at + 16).min(sizes.len())..(at + 61).min(sizes.len())),
+            );
+        }
     }
 }
 

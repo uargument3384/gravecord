@@ -230,9 +230,10 @@ fn as_i420(picture: &Picture, width: usize, height: usize) -> Option<Vec<u8>> {
     if pw < width || ph < height {
         return None;
     }
+    let data = picture.materialize()?;
     let i420 = match picture.layout {
-        Layout::I420 => picture.data.clone(),
-        Layout::Nv12 => nv12_to_i420(&picture.data, pw, ph).ok()?,
+        Layout::I420 => data.to_vec(),
+        Layout::Nv12 => nv12_to_i420(&data, pw, ph).ok()?,
         Layout::Rgba => return None,
     };
     if (pw, ph) == (width, height) {
@@ -352,14 +353,9 @@ fn save_pair(
 }
 
 fn rgba_of_i420(i420: &[u8], width: usize, height: usize) -> Vec<u8> {
-    Picture {
-        width: width as u32,
-        height: height as u32,
-        layout: Layout::I420,
-        data: i420.to_vec(),
-    }
-    .to_rgba()
-    .expect("a valid I420 picture")
+    Picture::from_bytes(width as u32, height as u32, Layout::I420, i420.to_vec())
+        .to_rgba()
+        .expect("a valid I420 picture")
 }
 
 /// Encodes `case` from `desktop` with the hardware or software encoder, decodes every unit with the viewer's default
@@ -580,8 +576,9 @@ fn quality_of_every_preset_through_encoder_and_decoder() {
     }
 }
 
-/// The 2-second group of pictures against one keyframe for the whole run, at 1440p 60 and Source 15 (9 Mb/s): what
-/// the periodic keyframes cost the pictures around them, and what a still page gains from them.
+/// The 2-second group of pictures against the screen share's default, keyframes only on request, at 1440p 60 and
+/// Source 15 (9 Mb/s): what the periodic keyframes cost the pictures around them, and what a still page gains from
+/// them.
 #[test]
 #[ignore = "opens the hardware encoder and decoder; run with --ignored --nocapture"]
 fn quality_of_a_long_group_of_pictures() {
@@ -600,7 +597,7 @@ fn quality_of_a_long_group_of_pictures() {
     ];
     for (case, hardware) in cases.iter().flat_map(|case| [(case, true), (case, false)]) {
         for (periodic, ramp) in [(true, false), (false, false), (true, true), (false, true)] {
-            crate::encode::LONG_GOP.with(|cell| cell.set(!periodic));
+            crate::encode::TWO_SECOND_GOP.with(|cell| cell.set(periodic));
             RAMP.with(|cell| cell.set(ramp));
             let Some((tally, backend, ..)) = run(&desktop, case, hardware) else {
                 continue;
@@ -629,7 +626,7 @@ fn quality_of_a_long_group_of_pictures() {
             );
         }
     }
-    crate::encode::LONG_GOP.with(|cell| cell.set(false));
+    crate::encode::TWO_SECOND_GOP.with(|cell| cell.set(false));
     RAMP.with(|cell| cell.set(false));
 }
 
@@ -746,12 +743,7 @@ fn quality_of_a_source_stream_drawn_into_smaller_tiles() {
         let ideal = area(&original, w, h, out_w, out_h);
         let bilinear = gpu_bilinear(&shown, w, h, out_w, out_h);
         // What the tile does now: the whole picture converted, then the BGRA shrunk (`render_image_fitted`).
-        let planes = Picture {
-            width: w as u32,
-            height: h as u32,
-            layout: Layout::I420,
-            data: decoded.clone(),
-        };
+        let planes = Picture::from_bytes(w as u32, h as u32, Layout::I420, decoded.clone());
         let started = std::time::Instant::now();
         let whole = planes.to_bgra().expect("the picture converts");
         let whole_ms = started.elapsed().as_secs_f64() * 1000.0;

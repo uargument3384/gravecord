@@ -14,6 +14,7 @@
 pub mod background;
 pub mod camera;
 pub mod decode;
+pub mod gpu;
 pub mod h264;
 pub mod screen;
 #[cfg(feature = "sim")]
@@ -21,9 +22,9 @@ pub mod sim;
 pub mod synthetic;
 pub mod throttle;
 
+mod band_pool;
 #[cfg(all(test, windows))]
 mod bench;
-mod band_pool;
 mod convert;
 mod encode;
 #[cfg(windows)]
@@ -33,8 +34,10 @@ mod picture;
 mod quality;
 
 pub use convert::fit_size;
+#[cfg(windows)]
+pub use decode::SharedNv12Handle;
 pub use encode::Backend;
-pub use picture::{Colour, Layout, Picture, shrink_packed};
+pub use picture::{Colour, Layout, Picture, PictureData, shrink_packed, shrink_packed_into};
 
 /// One encoded H.264 access unit in Annex B form, as the encoders hand it over.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +91,47 @@ impl Error {
 /// 90 kHz RTP ticks for a duration, wrapping at 32 bits.
 pub fn rtp_ticks(elapsed: std::time::Duration) -> u32 {
     (elapsed.as_micros() * 90 / 1000) as u32
+}
+
+static OPENH264_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    static OPENH264_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether software OpenH264 H.264 encode/decode fallback is allowed (`voice_and_video_openh264`, default `true`).
+pub fn openh264_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = OPENH264_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    OPENH264_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables or disables software OpenH264 H.264 encode/decode fallback.
+pub fn set_openh264_enabled(enabled: bool) {
+    OPENH264_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn with_openh264_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OPENH264_TEST_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = OPENH264_TEST_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+    let _reset = Reset(previous);
+    run()
+}
+
+/// Releases pooled row-band conversion staging, worker output, scratch, and axis-cache buffers without spawning
+/// worker threads if the pool has not been used yet.
+pub fn trim_scratch() {
+    band_pool::trim();
+    convert::clear_axis_cache();
 }
 
 #[cfg(test)]
