@@ -18,11 +18,20 @@ mod unsupported;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{APP_ID, Hook, MouseTap, raw_mouse_active, start, start_named, watch_mouse};
+pub use linux::{
+    APP_ID, Hook, ModifierTap, MouseTap, active_modifier_codes, raw_mouse_active, start,
+    start_named, watch_modifiers, watch_mouse,
+};
 pub use matcher::{
-    GAMEPAD_BUTTON, KEYBOARD_KEY, KEYBOARD_MODIFIER_KEY, MOUSE_BUTTON, Matcher, Part,
+    GAMEPAD_BUTTON, KEYBOARD_KEY, KEYBOARD_MODIFIER_KEY, MOUSE_BUTTON, Matcher, Part, key_matches,
 };
 #[cfg(not(any(windows, target_os = "linux")))]
-pub use unsupported::{Hook, MouseTap, raw_mouse_active, start, start_named, watch_mouse};
+pub use unsupported::{
+    Hook, ModifierTap, MouseTap, active_modifier_codes, raw_mouse_active, start, start_named,
+    watch_modifiers, watch_mouse,
+};
 #[cfg(windows)]
-pub use windows::{Hook, MouseTap, raw_mouse_active, start, start_named, watch_mouse};
+pub use windows::{
+    Hook, ModifierTap, MouseTap, active_modifier_codes, raw_mouse_active, start, start_named,
+    watch_modifiers, watch_mouse,
+};

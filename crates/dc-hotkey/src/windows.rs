@@ -18,8 +18,11 @@
 //! keep is which keybind keys are down; no key, code or text is logged or stored.
 
 use crate::matcher::{MOUSE_BUTTON, Matcher, Part};
+use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -31,22 +34,25 @@ use windows_sys::Win32::System::Threading::{
     THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL, ThreadPowerThrottling,
     WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
-    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageTime, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
-    RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx,
-    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
 };
 
 const WM_SYNC_MOUSE_HOOK: u32 = WM_APP + 1;
@@ -109,6 +115,280 @@ impl Swallow {
 
 static SWALLOW: Swallow = Swallow::new();
 
+const VK_SHIFT: u32 = 16;
+const VK_CONTROL: u32 = 17;
+const VK_MENU: u32 = 18;
+const VK_LSHIFT: u32 = 160;
+const VK_RSHIFT: u32 = 161;
+const VK_LCONTROL: u32 = 162;
+const VK_RCONTROL: u32 = 163;
+const VK_LMENU: u32 = 164;
+const VK_RMENU: u32 = 165;
+const VK_LWIN: u32 = 91;
+const VK_RWIN: u32 = 92;
+/// Sentinel `RAWKEYBOARD.VKey` emitted by Windows for fake NumLock-shift prefixes before extended keys.
+const RAW_KEYBOARD_FAKE_VK: u16 = 0xFF;
+/// Bit 24 in Win32 `WM_KEYDOWN`/`WM_SYSKEYDOWN` `lParam`, set for extended right-side keys.
+const LPARAM_EXTENDED_KEY_BIT: isize = 1 << 24;
+/// Bit set by Windows in `KBDLLHOOKSTRUCT.scanCode` on the synthetic `VK_LCONTROL` injected for
+/// `AltGr` (`VK_RMENU`), typically `0x021D` versus physical Left Ctrl `0x001D`.
+const ALTGR_SYNTHETIC_SCANCODE_BIT: u32 = 0x0200;
+
+fn is_altgr_synthetic_lctrl(vk_code: u32, scan_code: u32) -> bool {
+    vk_code == VK_LCONTROL && (scan_code & ALTGR_SYNTHETIC_SCANCODE_BIT) != 0
+}
+
+/// Tracks physical `VK_LCONTROL` separately from Windows' synthetic `AltGr` `VK_LCONTROL` so
+/// Right Alt on international layouts never masquerades as `CTRL + RIGHT ALT`, while a real
+/// `Left Ctrl + Right Alt` press still preserves both keys.
+struct AltGrState {
+    physical_lctrl: AtomicBool,
+    synthetic_lctrl: AtomicBool,
+    last_lctrl_was_synthetic: AtomicBool,
+}
+
+impl AltGrState {
+    const fn new() -> Self {
+        Self {
+            physical_lctrl: AtomicBool::new(false),
+            synthetic_lctrl: AtomicBool::new(false),
+            last_lctrl_was_synthetic: AtomicBool::new(false),
+        }
+    }
+
+    fn reset(&self) {
+        self.physical_lctrl.store(false, Ordering::Release);
+        self.synthetic_lctrl.store(false, Ordering::Release);
+        self.last_lctrl_was_synthetic.store(false, Ordering::Release);
+    }
+
+    /// Processes a `WH_KEYBOARD_LL` transition. Returns `false` when the event is a synthetic
+    /// `AltGr` `VK_LCONTROL` press/release and should be dropped.
+    fn observe_hook_key(
+        &self,
+        vk_code: u32,
+        scan_code: u32,
+        down: bool,
+        raw_lctrl_down: bool,
+    ) -> bool {
+        if is_altgr_synthetic_lctrl(vk_code, scan_code) {
+            self.synthetic_lctrl.store(down, Ordering::Release);
+            if down && !self.physical_lctrl.load(Ordering::Acquire) {
+                self.last_lctrl_was_synthetic.store(true, Ordering::Release);
+            }
+            return false;
+        }
+        if vk_code == VK_LCONTROL {
+            self.physical_lctrl.store(down, Ordering::Release);
+            if down {
+                self.last_lctrl_was_synthetic.store(false, Ordering::Release);
+            } else if self.synthetic_lctrl.load(Ordering::Acquire) {
+                self.last_lctrl_was_synthetic.store(true, Ordering::Release);
+            }
+        } else if vk_code == VK_RMENU && !down {
+            self.synthetic_lctrl.store(false, Ordering::Release);
+        } else if vk_code != VK_RMENU && !raw_lctrl_down {
+            // Clear stale state if a key-up was missed (e.g. while an elevated window had focus).
+            self.physical_lctrl.store(false, Ordering::Release);
+            self.synthetic_lctrl.store(false, Ordering::Release);
+        }
+        true
+    }
+
+    fn physical_lctrl_down(&self) -> bool {
+        self.physical_lctrl.load(Ordering::Acquire)
+    }
+
+    fn lctrl_suppressed_async(&self) -> bool {
+        !self.physical_lctrl.load(Ordering::Acquire) && self.synthetic_lctrl.load(Ordering::Acquire)
+    }
+
+    fn lctrl_suppressed_queued(&self, ralt_down: bool) -> bool {
+        !self.physical_lctrl.load(Ordering::Acquire)
+            && (self.synthetic_lctrl.load(Ordering::Acquire)
+                || (ralt_down && self.last_lctrl_was_synthetic.load(Ordering::Acquire)))
+    }
+
+    fn effective_vk_down(&self, vk: u32, is_down: impl Fn(u32) -> bool) -> bool {
+        match vk {
+            VK_LCONTROL => is_down(VK_LCONTROL) && !self.lctrl_suppressed_async(),
+            VK_CONTROL => {
+                if self.lctrl_suppressed_async() {
+                    is_down(VK_RCONTROL)
+                } else {
+                    is_down(VK_CONTROL)
+                }
+            }
+            _ => is_down(vk),
+        }
+    }
+}
+
+static ALTGR: AltGrState = AltGrState::new();
+
+/// Per-UI-thread fallback for detecting Windows' synthetic `AltGr` `VK_LCONTROL` message when
+/// `WH_KEYBOARD_LL` is unavailable, blocked, or evicted.
+#[derive(Default)]
+struct QueuedAltGrState {
+    physical_lctrl: bool,
+    synthetic_lctrl: bool,
+}
+
+impl QueuedAltGrState {
+    fn observe(
+        &mut self,
+        control: bool,
+        lctrl_down: bool,
+        ralt_down: bool,
+        hook_physical_lctrl: bool,
+        hook_suppressed: bool,
+        peek_rmenu: impl FnOnce() -> bool,
+    ) -> bool {
+        if !control || !lctrl_down {
+            self.physical_lctrl = false;
+            self.synthetic_lctrl = false;
+            return hook_suppressed;
+        }
+        if hook_physical_lctrl {
+            self.physical_lctrl = true;
+            self.synthetic_lctrl = false;
+            return false;
+        }
+        if hook_suppressed {
+            self.physical_lctrl = false;
+            self.synthetic_lctrl = true;
+            return true;
+        }
+        if !self.physical_lctrl && !self.synthetic_lctrl {
+            if !ralt_down && peek_rmenu() {
+                self.synthetic_lctrl = true;
+            } else {
+                self.physical_lctrl = true;
+            }
+        }
+        self.synthetic_lctrl && !self.physical_lctrl
+    }
+}
+
+thread_local! {
+    static QUEUED_ALTGR: RefCell<QueuedAltGrState> = RefCell::new(QueuedAltGrState::default());
+}
+
+fn is_queued_altgr_rmenu_message(
+    message: u32,
+    wparam: u32,
+    lparam: isize,
+    next_time: u32,
+    current_time: u32,
+) -> bool {
+    matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && matches!(wparam, VK_MENU | VK_RMENU)
+        && (lparam & LPARAM_EXTENDED_KEY_BIT) != 0
+        && next_time == current_time
+}
+
+fn peek_queued_altgr_rmenu() -> bool {
+    let mut msg = MSG {
+        hwnd: ptr::null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+    };
+    // SAFETY: inspects the calling thread's next queued keyboard message without removing it.
+    let has_next =
+        unsafe { PeekMessageW(&mut msg, ptr::null_mut(), WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) }
+            != 0;
+    if !has_next {
+        return false;
+    }
+    // SAFETY: plain read of the timestamp of the last message retrieved on this thread.
+    let current_time = unsafe { GetMessageTime() } as u32;
+    is_queued_altgr_rmenu_message(
+        msg.message,
+        msg.wParam as u32,
+        msg.lParam,
+        msg.time,
+        current_time,
+    )
+}
+
+/// Maps a keyboard VK to the modifier code forwarded to keybind recording taps.
+fn record_modifier_vk(vk: u32) -> Option<u32> {
+    match vk {
+        16 => Some(VK_LSHIFT),
+        17 => Some(VK_LCONTROL),
+        18 => Some(VK_LMENU),
+        VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU => Some(vk),
+        _ => None,
+    }
+}
+
+fn resolve_side_modifiers(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+    is_down: impl Fn(u32) -> bool,
+    suppress_lctrl: bool,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(4);
+    if control {
+        let left = is_down(VK_LCONTROL) && !suppress_lctrl;
+        let right = is_down(VK_RCONTROL);
+        if left {
+            out.push(VK_LCONTROL);
+        }
+        if right {
+            out.push(VK_RCONTROL);
+        }
+        if !left && !right && !suppress_lctrl {
+            out.push(VK_LCONTROL);
+        }
+    }
+    if shift {
+        let left = is_down(VK_LSHIFT);
+        let right = is_down(VK_RSHIFT);
+        if left {
+            out.push(VK_LSHIFT);
+        }
+        if right {
+            out.push(VK_RSHIFT);
+        }
+        if !left && !right {
+            out.push(VK_LSHIFT);
+        }
+    }
+    if alt {
+        let left = is_down(VK_LMENU);
+        let right = is_down(VK_RMENU);
+        if left {
+            out.push(VK_LMENU);
+        }
+        if right {
+            out.push(VK_RMENU);
+        }
+        if !left && !right {
+            out.push(VK_LMENU);
+        }
+    }
+    if platform {
+        let left = is_down(VK_LWIN);
+        let right = is_down(VK_RWIN);
+        if left {
+            out.push(VK_LWIN);
+        }
+        if right {
+            out.push(VK_RWIN);
+        }
+        if !left && !right {
+            out.push(VK_LWIN);
+        }
+    }
+    out
+}
+
 /// The modifier virtual keys whose physical state is sampled with each key event, in bit order.
 const MODIFIER_VKS: [u32; 11] = [16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165];
 
@@ -128,6 +408,25 @@ fn modifier_mask(is_down: impl Fn(u32) -> bool) -> u16 {
         .fold(0, |mask, (at, _)| mask | 1 << at)
 }
 
+/// Whether `mask` still considers recorded modifier `vk` held, treating a generic virtual-key bit
+/// (`VK_SHIFT` / `VK_CONTROL` / `VK_MENU`) as holding the mapped left-side code when injected
+/// without side-specific bits and the right side is not the sole active side.
+fn modifier_mask_holds(mask: u16, vk: u32) -> bool {
+    if modifier_bit(vk).is_some_and(|bit| mask & bit != 0) {
+        return true;
+    }
+    let pair = match vk {
+        VK_LSHIFT => Some((VK_SHIFT, VK_RSHIFT)),
+        VK_LCONTROL => Some((VK_CONTROL, VK_RCONTROL)),
+        VK_LMENU => Some((VK_MENU, VK_RMENU)),
+        _ => None,
+    };
+    pair.is_some_and(|(generic, right)| {
+        modifier_bit(generic).is_some_and(|bit| mask & bit != 0)
+            && modifier_bit(right).is_none_or(|bit| mask & bit == 0)
+    })
+}
+
 /// What a callback hands to the thread that runs the keybinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Input {
@@ -139,10 +438,14 @@ enum Input {
     },
     /// A mouse button event, by native button number.
     Button { code: u32, down: bool },
+    /// A hardware side-specific modifier transition from Windows Raw Input, delivered only to recorder taps.
+    RawModifier { code: u32, down: bool },
 }
 
 const BIT_DOWN: u64 = 1 << 32;
 const BIT_BUTTON: u64 = 1 << 33;
+/// Above the full 16-bit modifier mask (`bits 34..50`).
+const BIT_RAW_MODIFIER: u64 = 1 << 50;
 
 impl Input {
     fn encode(self) -> u64 {
@@ -155,6 +458,9 @@ impl Input {
             Input::Button { code, down } => {
                 u64::from(code) | if down { BIT_DOWN } else { 0 } | BIT_BUTTON
             }
+            Input::RawModifier { code, down } => {
+                u64::from(code) | if down { BIT_DOWN } else { 0 } | BIT_RAW_MODIFIER
+            }
         }
     }
 
@@ -163,6 +469,8 @@ impl Input {
         let down = bits & BIT_DOWN != 0;
         if bits & BIT_BUTTON != 0 {
             Input::Button { code, down }
+        } else if bits & BIT_RAW_MODIFIER != 0 {
+            Input::RawModifier { code, down }
         } else {
             Input::Key {
                 code,
@@ -241,6 +549,8 @@ static MOUSE_INSTALLED: AtomicBool = AtomicBool::new(false);
 static RAW_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True while Windows Raw Input keyboard sink is active for hardware browser back/forward keys.
 static RAW_BROWSER_KEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while at least one shortcut-recording [`ModifierTap`] is active.
+static WANT_MODIFIER_TAP: AtomicBool = AtomicBool::new(false);
 
 pub fn raw_mouse_active() -> bool {
     RAW_MOUSE_ACTIVE.load(Ordering::Acquire)
@@ -350,9 +660,10 @@ impl Entry {
                 self.keyboard(if down { WM_KEYDOWN } else { WM_KEYUP }, code);
             }
             Input::Button { code, down } => {
-                self.prune_stale_keys_with(None, None, live_vk_down);
+                self.prune_stale_keys_with(None, None, effective_live_vk_down);
                 self.button(code, down);
             }
+            Input::RawModifier { .. } => {}
         }
     }
 
@@ -419,6 +730,52 @@ fn live_vk_down(vk: u32) -> bool {
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
+fn effective_live_vk_down(vk: u32) -> bool {
+    ALTGR.effective_vk_down(vk, live_vk_down)
+}
+
+fn live_modifier_mask() -> u16 {
+    modifier_mask(effective_live_vk_down)
+}
+
+fn queued_vk_down(vk: u32) -> bool {
+    // SAFETY: a plain query of the calling thread's synchronous message-queue key state.
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+/// Resolves generic window modifier booleans to exact Windows left/right virtual-key codes,
+/// filtering out Windows' synthetic `VK_LCONTROL` injected for `AltGr` even when `WH_KEYBOARD_LL`
+/// has not observed the event.
+pub fn active_modifier_codes(
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+) -> Option<Vec<u32>> {
+    let lctrl_down = control && queued_vk_down(VK_LCONTROL);
+    let ralt_down = alt && queued_vk_down(VK_RMENU);
+    let hook_physical_lctrl = ALTGR.physical_lctrl_down();
+    let hook_suppressed = ALTGR.lctrl_suppressed_queued(ralt_down);
+    let suppress_lctrl = QUEUED_ALTGR.with(|state| {
+        state.borrow_mut().observe(
+            control,
+            lctrl_down,
+            ralt_down,
+            hook_physical_lctrl,
+            hook_suppressed,
+            peek_queued_altgr_rmenu,
+        )
+    });
+    Some(resolve_side_modifiers(
+        control,
+        shift,
+        alt,
+        platform,
+        queued_vk_down,
+        suppress_lctrl,
+    ))
+}
+
 /// Queues `input` and wakes the worker. Nothing here waits.
 fn submit(input: Input) {
     RING.push(input);
@@ -440,19 +797,18 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     {
         // SAFETY: for HC_ACTION, lParam points at the KBDLLHOOKSTRUCT of this event.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if should_submit_browser_key_from_hook(
-            RAW_BROWSER_KEYS_ACTIVE.load(Ordering::Acquire),
-            info.vkCode,
-            info.flags,
-        ) {
-            let modifiers = modifier_mask(|vk| {
-                // SAFETY: a plain query of the key state.
-                (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
-            });
+        let raw_lctrl_down = live_vk_down(VK_LCONTROL);
+        if ALTGR.observe_hook_key(info.vkCode, info.scanCode, down, raw_lctrl_down)
+            && should_submit_browser_key_from_hook(
+                RAW_BROWSER_KEYS_ACTIVE.load(Ordering::Acquire),
+                info.vkCode,
+                info.flags,
+            )
+        {
             submit(Input::Key {
                 code: info.vkCode,
                 down,
-                modifiers,
+                modifiers: live_modifier_mask(),
             });
         }
     }
@@ -460,14 +816,56 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Only hardware VK_BROWSER_BACK / VK_BROWSER_FORWARD go through the raw keyboard path; all other keys
-/// stay purely on WH_KEYBOARD_LL.
+/// Only hardware VK_BROWSER_BACK / VK_BROWSER_FORWARD go through the raw keyboard path for global keybinds;
+/// hardware modifiers are additionally forwarded to active shortcut-recording taps via [`raw_modifier_key_event`].
 fn raw_browser_key_event(vkey: u16, flags: u16) -> Option<(u32, bool)> {
     if vkey != VK_BROWSER_BACK && vkey != VK_BROWSER_FORWARD {
         return None;
     }
     let down = (u32::from(flags) & RI_KEY_BREAK) == 0;
     Some((u32::from(vkey), down))
+}
+
+fn map_shift_scancode(make_code: u16) -> u32 {
+    // SAFETY: pure lookup translating a hardware scan code to `VK_LSHIFT` / `VK_RSHIFT`.
+    let mapped = unsafe { MapVirtualKeyW(u32::from(make_code), MAPVK_VSC_TO_VK_EX) };
+    match mapped {
+        VK_LSHIFT | VK_RSHIFT => mapped,
+        _ if make_code == 0x36 => VK_RSHIFT,
+        _ => VK_LSHIFT,
+    }
+}
+
+/// Maps a Windows Raw Input keyboard packet (`RAWKEYBOARD`) to a side-specific modifier `(vk, down)`.
+/// Ignores Windows' fake NumLock-shift overrun (`0xFF`), `Pause` (`RI_KEY_E1`), and synthetic `AltGr`
+/// `VK_CONTROL` scan codes (`0x0200` bit).
+fn raw_modifier_key_event(
+    vkey: u16,
+    make_code: u16,
+    flags: u16,
+    map_shift: impl FnOnce(u16) -> u32,
+) -> Option<(u32, bool)> {
+    let flags = u32::from(flags);
+    if vkey == RAW_KEYBOARD_FAKE_VK || (flags & RI_KEY_E1) != 0 {
+        return None;
+    }
+    let down = (flags & RI_KEY_BREAK) == 0;
+    let extended = (flags & RI_KEY_E0) != 0;
+    let vk = match u32::from(vkey) {
+        VK_SHIFT => map_shift(make_code),
+        VK_CONTROL => {
+            if (u32::from(make_code) & ALTGR_SYNTHETIC_SCANCODE_BIT) != 0 {
+                return None;
+            }
+            if extended { VK_RCONTROL } else { VK_LCONTROL }
+        }
+        VK_MENU => {
+            if extended { VK_RMENU } else { VK_LMENU }
+        }
+        code @ (VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU) => code,
+        _ => return None,
+    };
+    Some((vk, down))
 }
 
 fn should_submit_browser_key_from_hook(raw_active: bool, vkey: u32, flags: u32) -> bool {
@@ -549,15 +947,16 @@ unsafe extern "system" fn raw_mouse_wnd_proc(
             // SAFETY: `dwType == RIM_TYPEKEYBOARD` guarantees the `keyboard` union variant is active.
             let kb = unsafe { raw.data.keyboard };
             if let Some((code, down)) = raw_browser_key_event(kb.VKey, kb.Flags) {
-                let modifiers = modifier_mask(|vk| {
-                    // SAFETY: a plain query of the key state.
-                    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
-                });
                 submit(Input::Key {
                     code,
                     down,
-                    modifiers,
+                    modifiers: live_modifier_mask(),
                 });
+            } else if WANT_MODIFIER_TAP.load(Ordering::Acquire)
+                && let Some((code, down)) =
+                    raw_modifier_key_event(kb.VKey, kb.MakeCode, kb.Flags, map_shift_scancode)
+            {
+                submit(Input::RawModifier { code, down });
             }
         }
     }
@@ -590,7 +989,119 @@ struct MouseTapEntry {
     on_button: Box<dyn Fn(u32, bool) + Send + Sync>,
 }
 
-/// Everything that exists while at least one keybind or mouse recorder tap is running.
+/// A live side-specific modifier key tap while recording keybinds.
+struct ModifierTapEntry {
+    closed: AtomicBool,
+    /// Bits (by [`MODIFIER_VKS`] index) reported as down to `on_modifier`, deduplicating auto-repeat
+    /// and duplicate `WH_KEYBOARD_LL` + Raw Input notifications. Updated only on the single worker thread.
+    down_mask: AtomicU16,
+    /// Bits whose Raw Input key-down was skipped because `is_down(vk)` was false (either swallowed by
+    /// a key-remapper hook, or `WM_INPUT` raced ahead of async key state). Kept so the matching release
+    /// is still forwarded once if the focused window recorded the key via `ModifiersChanged`.
+    skipped_raw_down_mask: AtomicU16,
+    on_modifier: Box<dyn Fn(u32, bool) + Send + Sync>,
+}
+
+impl ModifierTapEntry {
+    fn new(on_modifier: Box<dyn Fn(u32, bool) + Send + Sync>) -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            down_mask: AtomicU16::new(0),
+            skipped_raw_down_mask: AtomicU16::new(0),
+            on_modifier,
+        }
+    }
+
+    fn dispatch_key(&self, code: u32, down: bool, modifiers: u16) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let mapped = record_modifier_vk(code);
+        let prev_mask = self.down_mask.load(Ordering::Relaxed);
+        if prev_mask != 0 {
+            for (at, &vk) in MODIFIER_VKS.iter().enumerate() {
+                let bit = 1u16 << at;
+                if prev_mask & bit != 0 && Some(vk) != mapped && !modifier_mask_holds(modifiers, vk)
+                {
+                    self.down_mask.fetch_and(!bit, Ordering::Relaxed);
+                    self.skipped_raw_down_mask.fetch_and(!bit, Ordering::Relaxed);
+                    if !self.closed.load(Ordering::Acquire) {
+                        (self.on_modifier)(vk, false);
+                    }
+                }
+            }
+        }
+        let Some(vk) = mapped else {
+            return;
+        };
+        let bit = modifier_bit(vk).unwrap_or(0);
+        if bit != 0 {
+            self.skipped_raw_down_mask.fetch_and(!bit, Ordering::Relaxed);
+        }
+        if down {
+            if bit != 0 && self.down_mask.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                return;
+            }
+        } else if bit != 0 {
+            self.down_mask.fetch_and(!bit, Ordering::Relaxed);
+        }
+        if !self.closed.load(Ordering::Acquire) {
+            (self.on_modifier)(vk, down);
+        }
+    }
+
+    fn dispatch_raw_modifier(&self, code: u32, down: bool, is_down: impl Fn(u32) -> bool) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(vk) = record_modifier_vk(code) else {
+            return;
+        };
+        let bit = modifier_bit(vk).unwrap_or(0);
+        if down {
+            if bit != 0 && self.down_mask.load(Ordering::Relaxed) & bit != 0 {
+                return;
+            }
+            if !is_down(vk) {
+                if bit != 0 {
+                    self.skipped_raw_down_mask.fetch_or(bit, Ordering::Relaxed);
+                }
+                return;
+            }
+            if bit != 0 {
+                self.skipped_raw_down_mask.fetch_and(!bit, Ordering::Relaxed);
+                if self.down_mask.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                    return;
+                }
+            }
+            if !self.closed.load(Ordering::Acquire) {
+                (self.on_modifier)(vk, true);
+            }
+        } else {
+            let was_down = bit != 0 && self.down_mask.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+            let was_skipped = bit != 0
+                && self.skipped_raw_down_mask.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+            if (was_down || was_skipped) && !self.closed.load(Ordering::Acquire) {
+                (self.on_modifier)(vk, false);
+            }
+        }
+    }
+
+    fn release_all(&self) {
+        self.skipped_raw_down_mask.store(0, Ordering::Relaxed);
+        let prev_mask = self.down_mask.swap(0, Ordering::Relaxed);
+        if prev_mask == 0 || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        for (at, &vk) in MODIFIER_VKS.iter().enumerate() {
+            if prev_mask & (1u16 << at) != 0 && !self.closed.load(Ordering::Acquire) {
+                (self.on_modifier)(vk, false);
+            }
+        }
+    }
+}
+
+/// Everything that exists while at least one keybind or recorder tap is running.
 struct Service {
     hook_thread_id: u32,
     hook_thread: JoinHandle<()>,
@@ -602,12 +1113,18 @@ struct Service {
 unsafe impl Send for Service {}
 
 /// The running service. Held only by code that starts, changes or stops keybinds; neither the callbacks nor the worker
-/// take it. Lock order is always `SERVICE` -> `ENTRIES` -> `MOUSE_TAPS`.
+/// take it. Lock order is always `SERVICE` -> `ENTRIES` -> `MOUSE_TAPS` -> `MODIFIER_TAPS`.
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
 /// The keybinds the worker feeds. Held briefly; `on_change` is never called under it.
 static ENTRIES: Mutex<Vec<Arc<Entry>>> = Mutex::new(Vec::new());
 /// Active mouse button observers (used by keybind recording). Held briefly; `on_button` is never called under it.
 static MOUSE_TAPS: Mutex<Vec<Arc<MouseTapEntry>>> = Mutex::new(Vec::new());
+/// Active modifier key observers (used by keybind recording). Held briefly; `on_modifier` is never called under it.
+static MODIFIER_TAPS: Mutex<Vec<Arc<ModifierTapEntry>>> = Mutex::new(Vec::new());
+
+fn service_is_empty() -> bool {
+    lock(&ENTRIES).is_empty() && lock(&MOUSE_TAPS).is_empty() && lock(&MODIFIER_TAPS).is_empty()
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -645,6 +1162,7 @@ impl Service {
             return Err("Could not start the keyboard hook thread");
         }
         STOP.store(false, Ordering::Release);
+        ALTGR.reset();
         RING.clear();
         RING.take_overflow();
         WAKE.store(wake as isize, Ordering::Release);
@@ -700,6 +1218,7 @@ impl Service {
         wake();
         let _ = self.hook_thread.join();
         let _ = self.worker.join();
+        ALTGR.reset();
         WAKE.store(0, Ordering::Release);
         // SAFETY: both threads that used the event have ended.
         unsafe { CloseHandle(self.wake) };
@@ -916,20 +1435,44 @@ fn drain() {
             for entry in entries {
                 entry.apply(|matcher| matcher.release_all());
             }
+            let taps: Vec<Arc<ModifierTapEntry>> = lock(&MODIFIER_TAPS).clone();
+            for tap in taps {
+                tap.release_all();
+            }
             continue;
         }
         let Some(input) = RING.pop() else {
             return;
         };
-        let entries: Vec<Arc<Entry>> = lock(&ENTRIES).clone();
-        for entry in entries {
-            entry.dispatch(input);
+        if !matches!(input, Input::RawModifier { .. }) {
+            let entries: Vec<Arc<Entry>> = lock(&ENTRIES).clone();
+            for entry in entries {
+                entry.dispatch(input);
+            }
         }
-        if let Input::Button { code, down } = input {
-            let taps: Vec<Arc<MouseTapEntry>> = lock(&MOUSE_TAPS).clone();
-            for tap in taps {
-                if !tap.closed.load(Ordering::Acquire) {
-                    (tap.on_button)(code, down);
+        match input {
+            Input::Button { code, down } => {
+                let taps: Vec<Arc<MouseTapEntry>> = lock(&MOUSE_TAPS).clone();
+                for tap in taps {
+                    if !tap.closed.load(Ordering::Acquire) {
+                        (tap.on_button)(code, down);
+                    }
+                }
+            }
+            Input::Key {
+                code,
+                down,
+                modifiers,
+            } => {
+                let taps: Vec<Arc<ModifierTapEntry>> = lock(&MODIFIER_TAPS).clone();
+                for tap in taps {
+                    tap.dispatch_key(code, down, modifiers);
+                }
+            }
+            Input::RawModifier { code, down } => {
+                let taps: Vec<Arc<ModifierTapEntry>> = lock(&MODIFIER_TAPS).clone();
+                for tap in taps {
+                    tap.dispatch_raw_modifier(code, down, effective_live_vk_down);
                 }
             }
         }
@@ -1031,12 +1574,8 @@ impl Hook {
         }
         {
             let mut service = lock(&SERVICE);
-            let empty = {
-                let mut entries = lock(&ENTRIES);
-                entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
-                entries.is_empty() && lock(&MOUSE_TAPS).is_empty()
-            };
-            if empty {
+            lock(&ENTRIES).retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+            if service_is_empty() {
                 if let Some(service) = service.take() {
                     service.stop();
                 }
@@ -1097,13 +1636,8 @@ impl MouseTap {
         }
         self.entry.closed.store(true, Ordering::Release);
         let mut service = lock(&SERVICE);
-        let empty = {
-            let entries_empty = lock(&ENTRIES).is_empty();
-            let mut taps = lock(&MOUSE_TAPS);
-            taps.retain(|tap| !Arc::ptr_eq(tap, &self.entry));
-            entries_empty && taps.is_empty()
-        };
-        if empty {
+        lock(&MOUSE_TAPS).retain(|tap| !Arc::ptr_eq(tap, &self.entry));
+        if service_is_empty() {
             if let Some(service) = service.take() {
                 service.stop();
             }
@@ -1115,6 +1649,63 @@ impl MouseTap {
 }
 
 impl Drop for MouseTap {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// An active listener for global side-specific modifier key transitions (`(vk_code, down)`),
+/// with synthetic `AltGr` `VK_LCONTROL` events already filtered out.
+pub struct ModifierTap {
+    entry: Arc<ModifierTapEntry>,
+    stopped: bool,
+}
+
+/// Starts listening for global side-specific modifier keys (`160..=165`, `91`, `92`) over the shared
+/// `WH_KEYBOARD_LL` hook and Raw Input keyboard sink without requesting the mouse hook.
+pub fn watch_modifiers(
+    on_modifier: impl Fn(u32, bool) + Send + Sync + 'static,
+) -> Result<ModifierTap, &'static str> {
+    let entry = Arc::new(ModifierTapEntry::new(Box::new(on_modifier)));
+    let mut service = lock(&SERVICE);
+    if service.is_none() {
+        *service = Some(Service::start()?);
+    }
+    lock(&MODIFIER_TAPS).push(entry.clone());
+    WANT_MODIFIER_TAP.store(true, Ordering::Release);
+    Ok(ModifierTap {
+        entry,
+        stopped: false,
+    })
+}
+
+impl ModifierTap {
+    pub fn stop(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
+        self.entry.closed.store(true, Ordering::Release);
+        let mut service = lock(&SERVICE);
+        {
+            let mut taps = lock(&MODIFIER_TAPS);
+            taps.retain(|tap| !Arc::ptr_eq(tap, &self.entry));
+            WANT_MODIFIER_TAP.store(!taps.is_empty(), Ordering::Release);
+        }
+        if service_is_empty() {
+            if let Some(service) = service.take() {
+                service.stop();
+            }
+            WANT_MOUSE.store(false, Ordering::Release);
+            WANT_MODIFIER_TAP.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ModifierTap {
     fn drop(&mut self) {
         self.finish();
     }
@@ -1688,5 +2279,364 @@ mod tests {
         entry.keyboard(WM_KEYDOWN, ALT);
         assert!(log.lock().unwrap().is_empty());
         assert_eq!(entry.state.lock().unwrap().matcher.held_keys(), &[ALT]);
+    }
+
+    #[test]
+    fn altgr_synthetic_lctrl_is_filtered_while_physical_lctrl_passes() {
+        assert!(is_altgr_synthetic_lctrl(VK_LCONTROL, 0x021D));
+        assert!(!is_altgr_synthetic_lctrl(VK_LCONTROL, 0x001D));
+        assert!(!is_altgr_synthetic_lctrl(VK_LCONTROL, 0x0000));
+        assert!(!is_altgr_synthetic_lctrl(VK_RCONTROL, 0x021D));
+        assert!(!is_altgr_synthetic_lctrl(VK_RMENU, 0x0238));
+
+        // AltGr pressed alone: synthetic VK_LCONTROL is dropped and masked from async/queued reads.
+        let state = AltGrState::new();
+        assert!(!state.observe_hook_key(VK_LCONTROL, 0x021D, true, true));
+        assert!(state.observe_hook_key(VK_RMENU, 0x0038, true, true));
+        let os_altgr_down = |vk| matches!(vk, VK_CONTROL | VK_LCONTROL | 18 | VK_RMENU);
+        assert!(!state.effective_vk_down(VK_LCONTROL, os_altgr_down));
+        assert!(!state.effective_vk_down(VK_CONTROL, os_altgr_down));
+        assert!(state.effective_vk_down(VK_RMENU, os_altgr_down));
+        assert!(state.lctrl_suppressed_queued(true));
+
+        // Release AltGr: queued read for the just-dispatched AltGr keystroke still suppresses LCtrl.
+        assert!(!state.observe_hook_key(VK_LCONTROL, 0x021D, false, false));
+        assert!(state.observe_hook_key(VK_RMENU, 0x0038, false, false));
+        assert!(!state.lctrl_suppressed_async());
+        assert!(state.lctrl_suppressed_queued(true));
+        assert!(!state.lctrl_suppressed_queued(false));
+
+        // Real physical Left Ctrl + AltGr: both keys pass and stay active.
+        assert!(state.observe_hook_key(VK_LCONTROL, 0x001D, true, true));
+        assert!(!state.observe_hook_key(VK_LCONTROL, 0x021D, true, true));
+        assert!(state.observe_hook_key(VK_RMENU, 0x0038, true, true));
+        assert!(state.effective_vk_down(VK_LCONTROL, os_altgr_down));
+        assert!(state.effective_vk_down(VK_CONTROL, os_altgr_down));
+        assert!(state.effective_vk_down(VK_RMENU, os_altgr_down));
+        assert!(!state.lctrl_suppressed_queued(true));
+
+        // Releasing physical Left Ctrl while still holding AltGr suppresses the remaining synthetic LCtrl.
+        assert!(state.observe_hook_key(VK_LCONTROL, 0x001D, false, true));
+        assert!(!state.effective_vk_down(VK_LCONTROL, os_altgr_down));
+        assert!(state.lctrl_suppressed_queued(true));
+        // Right Ctrl pressed alongside AltGr keeps generic VK_CONTROL active.
+        assert!(state.effective_vk_down(VK_CONTROL, |vk| vk == VK_RCONTROL || os_altgr_down(vk)));
+
+        // AltGr first, then physical Left Ctrl pressed while AltGr is held.
+        state.reset();
+        assert!(!state.observe_hook_key(VK_LCONTROL, 0x021D, true, true));
+        assert!(state.observe_hook_key(VK_RMENU, 0x0038, true, true));
+        assert!(!state.effective_vk_down(VK_LCONTROL, os_altgr_down));
+        assert!(state.observe_hook_key(VK_LCONTROL, 0x001D, true, true));
+        assert!(state.effective_vk_down(VK_LCONTROL, os_altgr_down));
+
+        // Stale physical/synthetic state clears when OS reports VK_LCONTROL is no longer down.
+        assert!(state.observe_hook_key(65, 0x001E, true, false));
+        assert!(!state.lctrl_suppressed_async());
+    }
+
+    #[test]
+    fn resolve_side_modifiers_distinguishes_sides_and_suppresses_altgr() {
+        // Right Ctrl + Right Shift.
+        assert_eq!(
+            resolve_side_modifiers(
+                true,
+                true,
+                false,
+                false,
+                |vk| matches!(vk, VK_RCONTROL | VK_RSHIFT),
+                false,
+            ),
+            vec![VK_RCONTROL, VK_RSHIFT]
+        );
+        // Both shifts held at once.
+        assert_eq!(
+            resolve_side_modifiers(
+                false,
+                true,
+                false,
+                false,
+                |vk| matches!(vk, VK_LSHIFT | VK_RSHIFT),
+                false,
+            ),
+            vec![VK_LSHIFT, VK_RSHIFT]
+        );
+        // Right Win.
+        assert_eq!(
+            resolve_side_modifiers(false, false, false, true, |vk| vk == VK_RWIN, false),
+            vec![VK_RWIN]
+        );
+        // AltGr: control=true from synthetic VK_LCONTROL is suppressed, leaving only VK_RMENU.
+        assert_eq!(
+            resolve_side_modifiers(
+                true,
+                false,
+                true,
+                false,
+                |vk| matches!(vk, VK_LCONTROL | VK_RMENU),
+                true,
+            ),
+            vec![VK_RMENU]
+        );
+        // Synthetic generic modifiers with no side key down fall back to left codes.
+        assert_eq!(
+            resolve_side_modifiers(true, true, true, true, |_| false, false),
+            vec![VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN]
+        );
+    }
+
+    #[test]
+    fn modifier_tap_dedups_repeats_tracks_both_sides_and_prunes_stale() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let tap = ModifierTapEntry::new(Box::new(move |code, down| {
+            sink.lock().unwrap().push((code, down));
+        }));
+
+        let lshift = modifier_bit(VK_LSHIFT).unwrap();
+        let rshift = modifier_bit(VK_RSHIFT).unwrap();
+        tap.dispatch_key(VK_LSHIFT, true, lshift);
+        // Auto-repeat is suppressed.
+        tap.dispatch_key(VK_LSHIFT, true, lshift);
+        // Pressing Right Shift while Left Shift stays held is forwarded.
+        tap.dispatch_key(VK_RSHIFT, true, lshift | rshift);
+        // Releasing Left Shift while Right Shift stays held.
+        tap.dispatch_key(VK_LSHIFT, false, rshift);
+        // Missed release of Right Shift is pruned on the next key event.
+        tap.dispatch_key(65, true, 0);
+        // Release without a prior down is still forwarded so pre-recorded modifiers finalize cleanly.
+        tap.dispatch_key(VK_RCONTROL, false, 0);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (VK_LSHIFT, true),
+                (VK_RSHIFT, true),
+                (VK_LSHIFT, false),
+                (VK_RSHIFT, false),
+                (VK_RCONTROL, false),
+            ]
+        );
+
+        // Overflow releases all currently held modifiers.
+        log.lock().unwrap().clear();
+        tap.dispatch_key(VK_RCONTROL, true, modifier_bit(VK_RCONTROL).unwrap());
+        tap.release_all();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(VK_RCONTROL, true), (VK_RCONTROL, false)]
+        );
+    }
+
+    #[test]
+    fn watch_modifiers_runs_without_installing_mouse_hook() {
+        let _guard = TEST_SERVICE_LOCK.lock().unwrap();
+        assert!(!WANT_MODIFIER_TAP.load(Ordering::Acquire));
+        let tap = watch_modifiers(|_, _| {}).expect("modifier tap starts");
+        assert!(WANT_MODIFIER_TAP.load(Ordering::Acquire));
+        assert!(!MOUSE_INSTALLED.load(Ordering::Acquire));
+        assert!(!RAW_MOUSE_ACTIVE.load(Ordering::Acquire));
+        tap.stop();
+        assert!(!WANT_MODIFIER_TAP.load(Ordering::Acquire));
+        assert!(lock(&SERVICE).is_none());
+    }
+
+    #[test]
+    fn raw_modifier_key_event_maps_sides_and_filters_fake_packets() {
+        let shift_map = |code| if code == 0x36 { VK_RSHIFT } else { VK_LSHIFT };
+        assert_eq!(
+            raw_modifier_key_event(16, 0x2A, 0, shift_map),
+            Some((VK_LSHIFT, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(16, 0x36, 0, shift_map),
+            Some((VK_RSHIFT, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(16, 0x36, RI_KEY_BREAK as u16, shift_map),
+            Some((VK_RSHIFT, false))
+        );
+        assert_eq!(
+            raw_modifier_key_event(17, 0x1D, 0, shift_map),
+            Some((VK_LCONTROL, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(17, 0x1D, RI_KEY_E0 as u16, shift_map),
+            Some((VK_RCONTROL, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(18, 0x38, 0, shift_map),
+            Some((VK_LMENU, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(18, 0x38, (RI_KEY_E0 | RI_KEY_BREAK) as u16, shift_map),
+            Some((VK_RMENU, false))
+        );
+        assert_eq!(
+            raw_modifier_key_event(91, 0x5B, RI_KEY_E0 as u16, shift_map),
+            Some((VK_LWIN, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(92, 0x5C, RI_KEY_E0 as u16, shift_map),
+            Some((VK_RWIN, true))
+        );
+        // Already side-specific VKs pass through.
+        assert_eq!(
+            raw_modifier_key_event(165, 0x38, RI_KEY_E0 as u16, shift_map),
+            Some((VK_RMENU, true))
+        );
+        // Fake NumLock shift prefix, Pause E1 prefix, synthetic AltGr scan code, and normal keys are ignored.
+        assert_eq!(raw_modifier_key_event(0xFF, 0x2A, 0, shift_map), None);
+        assert_eq!(
+            raw_modifier_key_event(17, 0x1D, RI_KEY_E1 as u16, shift_map),
+            None
+        );
+        assert_eq!(raw_modifier_key_event(17, 0x021D, 0, shift_map), None);
+        assert_eq!(raw_modifier_key_event(b'A' as u16, 0x1E, 0, shift_map), None);
+    }
+
+    #[test]
+    fn raw_modifier_ring_encoding_does_not_collide_with_full_modifier_mask() {
+        let ring = Ring::new();
+        let samples = [
+            Input::Key {
+                code: VK_RSHIFT,
+                down: true,
+                modifiers: u16::MAX,
+            },
+            Input::RawModifier {
+                code: VK_RSHIFT,
+                down: true,
+            },
+            Input::RawModifier {
+                code: VK_RCONTROL,
+                down: false,
+            },
+            Input::Button {
+                code: 3,
+                down: true,
+            },
+        ];
+        for item in samples {
+            assert!(ring.push(item));
+        }
+        for item in samples {
+            assert_eq!(ring.pop(), Some(item));
+        }
+        assert_eq!(ring.pop(), None);
+    }
+
+    #[test]
+    fn raw_modifier_tap_works_without_hook_dedups_with_hook_and_skips_remapped() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let tap = ModifierTapEntry::new(Box::new(move |code, down| {
+            sink.lock().unwrap().push((code, down));
+        }));
+
+        // Pure Raw Input delivery (e.g. WH_KEYBOARD_LL blocked/evicted), including simultaneous both shifts.
+        tap.dispatch_raw_modifier(VK_LSHIFT, true, |vk| vk == VK_LSHIFT);
+        tap.dispatch_raw_modifier(VK_LSHIFT, true, |vk| vk == VK_LSHIFT);
+        tap.dispatch_raw_modifier(VK_RSHIFT, true, |vk| matches!(vk, VK_LSHIFT | VK_RSHIFT));
+        // Duplicate WH_KEYBOARD_LL notification for an already-down Raw Input key is ignored.
+        let both = modifier_bit(VK_LSHIFT).unwrap() | modifier_bit(VK_RSHIFT).unwrap();
+        tap.dispatch_key(VK_RSHIFT, true, both);
+        // Hook release clears the bit so the following Raw Input release does not emit a duplicate.
+        tap.dispatch_key(VK_LSHIFT, false, modifier_bit(VK_RSHIFT).unwrap());
+        tap.dispatch_raw_modifier(VK_LSHIFT, false, |_| false);
+        tap.dispatch_raw_modifier(VK_RSHIFT, false, |_| false);
+        // Swallowed/remapped or lagging down is skipped, while its release fires once so a window-recorded
+        // modifier cannot stick.
+        tap.dispatch_raw_modifier(VK_RCONTROL, true, |_| false);
+        tap.dispatch_raw_modifier(VK_RCONTROL, false, |_| false);
+        tap.dispatch_raw_modifier(VK_RCONTROL, false, |_| false);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (VK_LSHIFT, true),
+                (VK_RSHIFT, true),
+                (VK_LSHIFT, false),
+                (VK_RSHIFT, false),
+                (VK_RCONTROL, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn generic_modifier_injection_is_not_prematurely_pruned() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let tap = ModifierTapEntry::new(Box::new(move |code, down| {
+            sink.lock().unwrap().push((code, down));
+        }));
+
+        let generic_shift = modifier_bit(VK_SHIFT).unwrap();
+        tap.dispatch_key(VK_SHIFT, true, 0);
+        // Next key sees only generic VK_SHIFT bit (no side-specific VK_LSHIFT bit): keep VK_LSHIFT held.
+        tap.dispatch_key(65, true, generic_shift);
+        // If only VK_RSHIFT is down alongside generic VK_SHIFT, stale VK_LSHIFT is pruned.
+        tap.dispatch_key(
+            65,
+            false,
+            generic_shift | modifier_bit(VK_RSHIFT).unwrap(),
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(VK_LSHIFT, true), (VK_LSHIFT, false)]
+        );
+    }
+
+    #[test]
+    fn queued_altgr_state_filters_synthetic_lctrl_when_hook_is_silent() {
+        assert!(is_queued_altgr_rmenu_message(
+            WM_SYSKEYDOWN,
+            VK_MENU,
+            LPARAM_EXTENDED_KEY_BIT,
+            1234,
+            1234,
+        ));
+        assert!(is_queued_altgr_rmenu_message(
+            WM_KEYDOWN,
+            VK_RMENU,
+            LPARAM_EXTENDED_KEY_BIT,
+            1234,
+            1234,
+        ));
+        assert!(!is_queued_altgr_rmenu_message(
+            WM_SYSKEYDOWN,
+            VK_MENU,
+            0,
+            1234,
+            1234,
+        ));
+        assert!(!is_queued_altgr_rmenu_message(
+            WM_SYSKEYDOWN,
+            VK_MENU,
+            LPARAM_EXTENDED_KEY_BIT,
+            1235,
+            1234,
+        ));
+        assert!(!is_queued_altgr_rmenu_message(
+            WM_KEYUP,
+            VK_MENU,
+            LPARAM_EXTENDED_KEY_BIT,
+            1234,
+            1234,
+        ));
+
+        let mut queued = QueuedAltGrState::default();
+        // AltGr down without WH_KEYBOARD_LL: paired extended VK_MENU queued at the same timestamp.
+        assert!(queued.observe(true, true, false, false, false, || true));
+        assert!(queued.observe(true, true, true, false, false, || false));
+        // Reverse release (VK_MENU up before VK_CONTROL up) does not flash Ctrl.
+        assert!(queued.observe(true, true, false, false, false, || false));
+        // Full release clears state.
+        assert!(!queued.observe(false, false, false, false, false, || false));
+
+        // Physical Left Ctrl first, then AltGr: Ctrl remains unsuppressed.
+        assert!(!queued.observe(true, true, false, false, false, || false));
+        assert!(!queued.observe(true, true, true, false, false, || true));
+        assert!(!queued.observe(false, false, false, false, false, || false));
     }
 }
