@@ -396,6 +396,15 @@ impl Root {
         {
             self.auto_jump_on_notification(channel, author.id, cx);
         }
+        // Module 348639 `MESSAGE_CREATE`: a Join, Ask to Join or Request to Stream message is the overlay's activity toast
+        // (`lx` whatever the status) and then no text toast.
+        let activity_toast = dc_overlay::nudge::activity_kind(message).is_some()
+            && dc_state::notifications::activity_should_notify(
+                &self.stores,
+                message,
+                chrono::Utc::now(),
+            )
+            && self.overlay_activity_notice(message, cx);
         if !decision.desktop {
             return;
         }
@@ -454,7 +463,10 @@ impl Root {
         };
         let body = self.notification_body(message);
         // The game overlay's text toast (module 348639 `MESSAGE_CREATE`), when the overlay is up.
-        self.overlay_text_notice(channel, &author, title.clone(), body.clone(), cx);
+        if !activity_toast {
+            let id = message["id"].as_str().and_then(|id| id.parse().ok());
+            self.overlay_text_notice(channel, id, &author, title.clone(), body.clone(), cx);
+        }
         // Not in the pinned client: XSOverlay VR notifications (`plugin_hooks/xs_overlay.rs`).
         self.xs_overlay_on_message(message, channel, &author, &title, &body, cx);
         if !deliver_desktop {

@@ -381,6 +381,15 @@ impl Root {
             _ => None,
         };
         match action {
+            // Module 171300's `reset`: `resetDefaultLayout(GJ, 4)`; choosing an item closes the menu (`Z_`).
+            Action::ResetLayout => {
+                self.overlay_change_layout(|layout| {
+                    layout.reset(&mut super::overlay::new_widget_id);
+                    true
+                });
+                self.overlay.menu = None;
+                return;
+            }
             Action::ShowOwnCamera => {
                 // GAP: hiding our own camera asks first in the official client (module 513963) unless that alert was
                 // turned off; the app's own "Show My Own Camera" rows do not ask either.
@@ -643,6 +652,16 @@ impl Root {
                     "Fy5kPp",
                     Action::ToggleTextChatNotifications,
                     false,
+                    cx,
+                ));
+            }
+            // Module 171300: the one item Reset, without a mark.
+            Menu::Background => {
+                items.push(self.overlay_menu_row(
+                    "reset".to_owned(),
+                    dc_intl::t("hW+EMu").to_owned(),
+                    div(),
+                    Action::ResetLayout,
                     cx,
                 ));
             }

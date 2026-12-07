@@ -26,18 +26,18 @@
 //! the window only on the harness's hidden desktop, and `overlay shot` renders it to a picture.
 
 use super::motion::{Spring, SpringConfig};
-use super::{Root, avatar_source, color, icon, kerning};
+use super::{Root, avatar_source, color, kerning};
 use dc_overlay::decision::{self, Foreground, OverlayMethod, Rect};
 use dc_overlay::layout::{self, Layout};
 use dc_overlay::notify::{self, Kind, Options, Priority, Queue};
 use dc_overlay::store::{self, AvatarSize, DisplayNameMode, OverlaySettings};
-use dc_overlay::{voice, zones};
+use dc_overlay::{nudge, voice, zones};
 use dc_state::Id;
 use dc_state::running_games::Game;
 use dc_tokens::Theme;
 use gpui::{
-    AnyElement, Bounds, Context, FontWeight, IntoElement, Pixels, Render, Rgba, SharedString,
-    WeakEntity, Window, WindowHandle, canvas, div, img, prelude::*, px, rgba, svg,
+    AnyElement, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render, Rgba, WeakEntity,
+    Window, WindowHandle, canvas, div, img, prelude::*, px, rgba, svg,
 };
 use serde_json::Value;
 use std::cell::RefCell;
@@ -126,6 +126,7 @@ impl Render for OverlayView {
         let mut failed = false;
         let id = window.window_handle().window_id();
         let body = self.root.upgrade().and_then(|root| {
+            super::image_cache::start(cx);
             root.update(cx, |root, cx| {
                 if root.overlay.failed {
                     // Module 911024 `eM`: the crash notice stays ten seconds, then the window goes.
@@ -232,25 +233,112 @@ pub(super) enum ToastAction {
 }
 
 /// The kinds of toast this client raises (module 348639).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ToastKind {
     /// `OVERLAY_MOUNTED`'s welcome nudge.
     Welcome,
     /// `MESSAGE_CREATE`.
+    #[default]
     Text,
     /// `CALL_CREATE` / `CALL_UPDATE` ringing this account.
     Call,
+    /// `MESSAGE_CREATE` with a Join, Ask to Join or Request to Stream activity (`eT`).
+    Activity,
+    /// `ev`: a friend started playing.
+    NowPlaying,
+}
+
+/// A toast's text in runs, each with the tag around it as `dc_intl::format_runs` gives them: `$b` is bold,
+/// `keybindHook` a keybind drawn as keycaps, `gameIcon` the game's icon.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Rich(pub Vec<(String, Option<Box<str>>)>);
+
+impl From<String> for Rich {
+    fn from(text: String) -> Self {
+        Self(vec![(text, None)])
+    }
+}
+
+impl From<&str> for Rich {
+    fn from(text: &str) -> Self {
+        Self(vec![(text.to_owned(), None)])
+    }
+}
+
+impl Rich {
+    /// A message whose placeholders print nothing (`username: ""`): the runs without the blank start.
+    pub fn trimmed(mut self) -> Self {
+        if let Some((first, _)) = self.0.first_mut() {
+            *first = first.trim_start().to_owned();
+        }
+        self.0.retain(|(text, _)| !text.is_empty());
+        self
+    }
+
+    /// The text as one string, the tags dropped.
+    #[cfg(test)]
+    pub fn plain(&self) -> String {
+        self.0.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    pub fn has_hook(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(_, tag)| tag.as_deref().is_some_and(|tag| !tag.starts_with('$')))
+    }
+}
+
+/// What a toast's buttons and click act on (the closures module 348639 gives each toast).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Payload {
+    #[default]
+    None,
+    /// The welcome nudge: Go Live (`tx.H`), and Invite with this account's joinable activity.
+    Welcome {
+        go_live: bool,
+        invite: Option<Value>,
+    },
+    /// Join (`F.A.join`): the sender's session and application.
+    Join {
+        user: Id,
+        session: String,
+        application: Id,
+        channel: Id,
+    },
+    /// Yeah (`sendActivityInvite` of a JOIN to the channel) and Nope (`ACK_DECLINE_REQUEST_TO_JOIN`).
+    JoinRequest {
+        channel: Id,
+        message: Id,
+        activity: Value,
+    },
+    /// Stream (the Go Live flow, source picked) and Nope (`ACK_DECLINE_REQUEST_TO_STREAM`).
+    StreamRequest { channel: Id, message: Id },
+    /// A click opens the DM with the friend, while the chat experiment is on.
+    NowPlaying { user: Id, chat: bool },
+}
+
+/// What a toast draws under its details (`renderFooter`, in `footer_yoCgi_`).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Footer {
+    /// Module 907357 `ru`: the friends playing the game, at most five (the welcome nudge's `CONTENT_INVENTORY`).
+    FriendsPlaying { gaming_id: String },
+    /// Module 847181 `t3`: a text toast's inline reply, while it is expanded and unlocked and the overlay has no
+    /// chat widget (`renderFooter(expanded, id, locked)`).
+    Reply { channel: Id, message: Id },
 }
 
 /// One toast's content (the props of module 376113's `x`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Toast {
     pub kind: ToastKind,
     /// The image key of a 40 px picture.
     pub icon: Option<String>,
-    pub title: Option<String>,
-    pub body: Option<String>,
-    pub hint: Option<String>,
+    pub title: Option<Rich>,
+    pub body: Option<Rich>,
+    pub hint: Option<Rich>,
+    /// The text toast's hint is drawn only while locked and not expanded (`hint(t, e)` of `MESSAGE_CREATE`).
+    pub hint_locked_only: bool,
+    /// `maxBodyLines`; a text toast's doubles while it is expanded.
     pub max_lines: Option<usize>,
     pub confirm: Option<String>,
     pub cancel: Option<String>,
@@ -258,6 +346,10 @@ pub(super) struct Toast {
     pub channel: Option<Id>,
     /// `disableClickableRegions` of the toast itself.
     pub no_zone: bool,
+    pub payload: Payload,
+    pub footer: Option<Footer>,
+    /// The Now Playing pill (`nowPlayingNotification*_LCQ2_0`): as wide as its line, fully rounded.
+    pub pill: bool,
 }
 
 /// What the overlay holds between frames.
@@ -297,6 +389,8 @@ pub(super) struct Overlay {
     pub(super) bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// The click zones painted in the last frame.
     zone_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Live video sources painted in the overlay window's last frame.
+    pub(super) video_keys: RefCell<Vec<super::video_tiles::Key>>,
     pub(super) notices: Queue<Toast>,
     tick_at: Option<f64>,
     /// The game the overlay was mounted for, and when (the welcome nudge's clock).
@@ -356,6 +450,15 @@ pub(super) struct Overlay {
     pub(super) crash_trace: Option<String>,
     /// Module 907357 (`ts` invite button): timestamp (ms) when a play invite was sent to a user.
     pub(super) activity_invite_sent: HashMap<Id, f64>,
+    /// `ey` of module 348639: when each friend's Now Playing toast was last sent or held back, per game.
+    pub(super) now_playing_sent: HashMap<(String, Id), f64>,
+    pub(super) now_playing_checked: f64,
+    /// The Go Live and activity invite modals opened from a toast are drawn in the overlay while it is unlocked.
+    pub(super) modals: bool,
+    /// The toast under the pointer (`onMouseOver` of module 376113): it is expanded.
+    pub(super) toast_hovered: Option<u64>,
+    /// The inline reply box of the toast it belongs to; it lives while its footer is drawn.
+    pub(super) reply: Option<(u64, Entity<crate::editor::Editor>)>,
 }
 
 impl Default for Overlay {
@@ -416,6 +519,12 @@ impl Default for Overlay {
             crash_show_trace: false,
             crash_trace: None,
             activity_invite_sent: HashMap::new(),
+            now_playing_sent: HashMap::new(),
+            now_playing_checked: f64::NEG_INFINITY,
+            modals: false,
+            toast_hovered: None,
+            reply: None,
+            video_keys: RefCell::new(Vec::new()),
         }
     }
 }
@@ -558,6 +667,25 @@ impl Root {
     /// The overlay's clock in ms.
     pub(super) fn overlay_now(&self) -> f64 {
         self.overlay.clock.elapsed().as_secs_f64() * 1000.
+    }
+
+    /// Whether the separate overlay window is open, visible over a game, and currently displaying at least one live
+    /// video tile.
+    pub(super) fn overlay_showing_video(&self) -> bool {
+        self.call.is_some()
+            && !self.overlay.failed
+            && self.overlay.window.is_some()
+            && self.overlay.shown.is_some()
+            && !self.overlay.video_keys.borrow().is_empty()
+    }
+
+    /// Snapshot of live video sources currently displayed by the separate overlay window (empty when hidden).
+    pub(super) fn overlay_video_keys(&self) -> Vec<super::video_tiles::Key> {
+        if self.overlay_showing_video() {
+            self.overlay.video_keys.borrow().clone()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -739,6 +867,7 @@ impl Root {
             self.overlay.hwnd = None;
             self.overlay.capture_excluded = None;
             self.overlay.shown = None;
+            self.overlay.video_keys.borrow_mut().clear();
             return None;
         }
         // One timer for the notice's end, armed on its first draw (not one per redraw).
@@ -756,15 +885,9 @@ impl Root {
             kind: ToastKind::Welcome,
             // `X.A` of module 144400 at 40 by 40.
             icon: Some("icon:overlay_crashed".to_owned()),
-            title: Some(dc_intl::t("U38qZj").to_owned()),
-            body: None,
-            hint: None,
-            max_lines: None,
+            title: Some(dc_intl::t("U38qZj").into()),
             confirm: Some(dc_intl::t("TzAl1a").to_owned()),
-            cancel: None,
-            click: None,
-            channel: None,
-            no_zone: false,
+            ..Toast::default()
         };
         let (width, height) = self.overlay.size;
         let anchor = layout::anchor_pixels(
@@ -1004,6 +1127,7 @@ impl Root {
             self.overlay.capture_excluded = None;
             self.overlay.shown = None;
             self.overlay.through = None;
+            self.overlay.video_keys.borrow_mut().clear();
             // Deferred: this may run while the overlay window itself is being updated.
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -1112,6 +1236,7 @@ impl Root {
                 self.overlay.wheel = None;
                 self.overlay_close_context_menu();
                 if self.overlay.shown.take().is_some() {
+                    self.overlay.video_keys.borrow_mut().clear();
                     #[cfg(any(windows, target_os = "linux"))]
                     if let Some(hwnd) = self.overlay.hwnd {
                         dc_overlay::platform::hide(hwnd);
@@ -1176,6 +1301,12 @@ impl Root {
         }
         if self.overlay.shown.is_some() {
             self.overlay_calls(cx);
+            // `syncWith([C.A], ev)`: the playing users are looked at again, at most once a second here.
+            let now = self.overlay_now();
+            if now - self.overlay.now_playing_checked >= 1000. {
+                self.overlay.now_playing_checked = now;
+                self.overlay_now_playing(cx);
+            }
         }
     }
 
@@ -1588,30 +1719,68 @@ impl Root {
         .detach();
     }
 
-    /// `OVERLAY_MOUNTED`'s welcome nudge: the game's icon, "Use Discord from the overlay while playing", "Press
-    /// {keybind} to show", eight seconds, urgent. Off with the Welcome switch. Its Invite and Go Live buttons need the game's gaming id
-    /// and Go Live, which this client does not have for a detected game: neither is drawn.
+    /// The nudges `OVERLAY_MOUNTED` carries (module 427830): Go Live while the engine can capture, this account is not
+    /// streaming and the game is known; in a server's voice channel it is the voice one.
+    fn overlay_nudges(&self) -> Vec<nudge::Nudge> {
+        let in_guild_voice = self.call.as_ref().is_some_and(|call| call.guild != 0);
+        // Module 880144: video and desktop capture in the app, which the Windows build has.
+        let capture = cfg!(windows);
+        nudge::nudges(nudge::NudgeInputs {
+            welcome_off: self.overlay_notification_disabled(store::WELCOME_GENERAL),
+            go_live_off: self.overlay_notification_disabled(store::GO_LIVE_NUDGE),
+            activity_off: self.overlay_notification_disabled(store::GAME_ACTIVITY),
+            can_go_live: capture,
+            streaming: self.own_stream_active(),
+            game: self.overlay_focused_game().is_some(),
+            in_guild_voice,
+            supports_video: capture,
+        })
+    }
+
+    /// This account's activities (`SelfPresenceStore.getActivities`).
+    fn overlay_own_activities(&self) -> Vec<Value> {
+        self.stores
+            .current_user
+            .as_ref()
+            .and_then(|me| self.stores.presence.get(me.id, None))
+            .map(|presence| presence.activities.clone())
+            .unwrap_or_default()
+    }
+
+    /// `OVERLAY_MOUNTED`'s welcome nudge (module 348639): the game's icon, "Use Discord from the overlay while
+    /// playing", "Press {keybind} to show" with the keybind as keycaps, eight seconds, urgent. Its Invite button
+    /// (`6F9ivu`) when this account has a joinable activity, Go Live (`U76Ft2`) from a Go Live nudge, and the friends
+    /// playing the game under it from `CONTENT_INVENTORY`.
     fn overlay_welcome(&mut self, cx: &mut Context<Self>) {
-        if self.overlay_notification_disabled(store::WELCOME_GENERAL) {
+        let nudges = self.overlay_nudges();
+        if nudges.is_empty() {
             return;
         }
-        let hint = self.overlay_keybind_hint_text("z8/sgJ");
-        let game = self.overlay_focused_game().and_then(|(_, game)| game.id);
-        if let Some(id) = &game {
+        let game = self.overlay_focused_game().map(|(_, game)| game);
+        let game_id = game.as_ref().and_then(|game| game.id.clone());
+        if let Some(id) = &game_id {
             self.overlay_fetch_application(id);
         }
+        let activities = self.overlay_own_activities();
+        let joinable = nudge::joinable_activity(&activities, game_id.as_deref()).cloned();
+        let parts = nudge::welcome(&nudges, joinable.is_some());
+        let gaming_id = game_id.clone();
         let toast = Toast {
             kind: ToastKind::Welcome,
-            icon: welcome_icon(game.as_deref()),
-            title: Some(dc_intl::t("KWDIrh").to_owned()),
-            body: None,
-            hint: Some(hint),
-            max_lines: None,
-            confirm: None,
-            cancel: None,
+            icon: welcome_icon(game_id.as_deref()),
+            title: Some(dc_intl::t("KWDIrh").into()),
+            hint: Some(self.overlay_keybind_hint("z8/sgJ")),
+            confirm: parts.go_live.then(|| dc_intl::t("U76Ft2").to_owned()),
+            cancel: parts.invite.then(|| dc_intl::t("6F9ivu").to_owned()),
             click: Some(ToastAction::Click),
-            channel: None,
-            no_zone: false,
+            payload: Payload::Welcome {
+                go_live: parts.go_live,
+                invite: joinable.filter(|_| parts.invite),
+            },
+            footer: gaming_id
+                .filter(|_| parts.friends_footer)
+                .map(|gaming_id| Footer::FriendsPlaying { gaming_id }),
+            ..Toast::default()
         };
         self.overlay_push(
             toast,
@@ -1625,141 +1794,399 @@ impl Root {
         );
     }
 
-    /// Module 911024 (`t9`): Activity Invite notification (`aB5xLy`, `VJlc0S` "Join", 30s).
-    #[allow(dead_code)]
-    pub(super) fn overlay_activity_invite_notice(
+    /// `MESSAGE_CREATE` with a Join, Ask to Join or Request to Stream activity (module 348639): the toast for it, urgent,
+    /// 30 seconds and then kept as timed out, one per activity, sender, channel and application. Returns whether the
+    /// message was answered this way (otherwise it goes on as a text message).
+    pub(super) fn overlay_activity_notice(
         &mut self,
+        message: &Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.overlay.shown.is_none() {
+            return false;
+        }
+        let Some(kind) = nudge::activity_kind(message) else {
+            return false;
+        };
+        let (Some(channel), Some(message_id)) = (
+            message["channel_id"]
+                .as_str()
+                .and_then(|id| id.parse::<Id>().ok()),
+            message["id"].as_str().and_then(|id| id.parse::<Id>().ok()),
+        ) else {
+            return false;
+        };
+        let Some(sender) = dc_state::User::from_value(&message["author"]) else {
+            return false;
+        };
+        if self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == sender.id)
+        {
+            return false;
+        }
+        let guild = self.stores.guild_of_channel(channel).map(|guild| guild.id);
+        let (key, url) = avatar_source(&sender);
+        if !self.images.contains_key(&key) {
+            self.request_image(key.clone(), url);
+        }
+        // A Request to Stream without an application: the generic text, behind the guild experiment.
+        if kind == nudge::STREAM_REQUEST && message["application"].is_null() {
+            let on = guild.is_some_and(|guild| {
+                self.guild_experiment_on("2026-10-request-to-stream-non-games", guild)
+            });
+            if !on {
+                return false;
+            }
+            let Some(toast) =
+                self.overlay_stream_request_toast(&sender, key, None, channel, message_id)
+            else {
+                return false;
+            };
+            self.overlay_push_activity(toast, kind, sender.id, channel, None, cx);
+            return true;
+        }
+        let Some((_, game)) = self.overlay_focused_game() else {
+            return false;
+        };
+        let Some(game_id) = game.id.clone() else {
+            return false;
+        };
+        let party = message["activity"]["party_id"].as_str();
+        let own = self.overlay_own_activities();
+        let theirs = self
+            .stores
+            .presence
+            .get(sender.id, None)
+            .map(|presence| presence.activities.clone())
+            .unwrap_or_default();
+        let candidates = nudge::candidate_applications(&game_id, None, &[]);
+        let found = candidates.iter().find_map(|application| {
+            let pool = if kind == nudge::JOIN { &theirs } else { &own };
+            pool.iter()
+                .filter(|activity| {
+                    activity["application_id"].as_str() == Some(application.as_str())
+                })
+                .find(|activity| nudge::matches_activity(kind, party, activity, application))
+                .map(|activity| (application.clone(), activity.clone()))
+        });
+        let Some((application, activity)) = found else {
+            return false;
+        };
+        let game_name = activity["name"]
+            .as_str()
+            .map(str::to_owned)
+            .or(game.name.clone())
+            .unwrap_or_default();
+        let toast = match kind {
+            nudge::JOIN => {
+                if self.overlay_notification_disabled(store::GAME_ACTIVITY) {
+                    return false;
+                }
+                let Some(session) = activity["session_id"].as_str().map(str::to_owned) else {
+                    return false;
+                };
+                // `TB` of module 411238: the same icon, title and body as the message's desktop notification.
+                let title = self.dm_display_name(&sender);
+                let body = self.notification_body(message);
+                Toast {
+                    kind: ToastKind::Activity,
+                    icon: Some(key),
+                    title: Some(title.into()),
+                    body: Some(body.into()),
+                    confirm: Some(dc_intl::t("VJlc0S").to_owned()),
+                    payload: Payload::Join {
+                        user: sender.id,
+                        session,
+                        application: application.parse().unwrap_or(0),
+                        channel,
+                    },
+                    ..Toast::default()
+                }
+            }
+            nudge::JOIN_REQUEST => {
+                if self.overlay_notification_disabled(store::GAME_ACTIVITY) {
+                    return false;
+                }
+                let body = Rich(dc_intl::format_runs(
+                    "VDODnv",
+                    &[("username", "".into()), ("game", game_name.as_str().into())],
+                ))
+                .trimmed();
+                Toast {
+                    kind: ToastKind::Activity,
+                    icon: Some(key),
+                    title: Some(sender.username.as_str().into()),
+                    body: Some(body),
+                    confirm: Some(dc_intl::t("fgP/wX").to_owned()),
+                    cancel: Some(dc_intl::t("tpXzJ+").to_owned()),
+                    payload: Payload::JoinRequest {
+                        channel,
+                        message: message_id,
+                        activity,
+                    },
+                    ..Toast::default()
+                }
+            }
+            _ => {
+                let Some(toast) = self.overlay_stream_request_toast(
+                    &sender,
+                    key,
+                    Some(game_name.as_str()),
+                    channel,
+                    message_id,
+                ) else {
+                    return false;
+                };
+                toast
+            }
+        };
+        self.overlay_push_activity(toast, kind, sender.id, channel, Some(&application), cx);
+        true
+    }
+
+    /// `tR`: "{username}" over "asked for someone to stream {game}." (or "asked you to stream" without a game), Stream
+    /// and Nope. None while the setting is off or this account already streams.
+    fn overlay_stream_request_toast(
+        &self,
+        sender: &dc_state::User,
+        icon: String,
+        game: Option<&str>,
         channel: Id,
-        title: String,
-        body: String,
+        message: Id,
+    ) -> Option<Toast> {
+        if self.overlay_notification_disabled(store::REQUEST_TO_STREAM) || self.own_stream_active()
+        {
+            return None;
+        }
+        let body = match game {
+            Some(game) => {
+                dc_intl::format_runs("jTbTAF", &[("username", "".into()), ("game", game.into())])
+            }
+            None => dc_intl::format_runs("d/qbC0", &[("username", "".into())]),
+        };
+        Some(Toast {
+            kind: ToastKind::Activity,
+            icon: Some(icon),
+            title: Some(sender.username.as_str().into()),
+            body: Some(Rich(body).trimmed()),
+            confirm: Some(dc_intl::t("UGbmBp").to_owned()),
+            cancel: Some(dc_intl::t("tpXzJ+").to_owned()),
+            payload: Payload::StreamRequest { channel, message },
+            ..Toast::default()
+        })
+    }
+
+    /// `eT`: urgent, closed by the app (30 seconds, then timed out), keyed so a newer one replaces the older.
+    fn overlay_push_activity(
+        &mut self,
+        toast: Toast,
+        kind: u64,
+        user: Id,
+        channel: Id,
+        application: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let hint = self.overlay_keybind_hint_text("aB5xLy");
-        let toast = Toast {
-            kind: ToastKind::Text,
-            icon: None,
-            title: Some(title),
-            body: Some(body),
-            hint: Some(hint),
-            max_lines: Some(2),
-            confirm: Some(dc_intl::t("VJlc0S").to_owned()),
-            cancel: None,
-            click: Some(ToastAction::Click),
-            channel: Some(channel),
-            no_zone: false,
-        };
         self.overlay_push(
             toast,
             Options {
-                priority: Priority::High,
-                kind: Kind::Generic,
-                duration: notify::ACTIVITY_DURATION,
+                priority: Priority::Urgent,
                 externally_managed: true,
                 channel: Some(channel),
-                ..Options::default()
-            },
-            cx,
-        );
-    }
-
-    /// Module 911024 (`t9`): Activity Join Request (`VDODnv`, `fgP/wX` "Yeah" / `tpXzJ+` "Nope", 30s).
-    #[allow(dead_code)]
-    pub(super) fn overlay_activity_join_request_notice(
-        &mut self,
-        username: &str,
-        game: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let body = dc_intl::format(
-            "VDODnv",
-            &[("username", username.into()), ("game", game.into())],
-        );
-        let toast = Toast {
-            kind: ToastKind::Welcome,
-            icon: None,
-            title: Some(game.to_owned()),
-            body: Some(body),
-            hint: None,
-            max_lines: Some(2),
-            confirm: Some(dc_intl::t("fgP/wX").to_owned()),
-            cancel: Some(dc_intl::t("tpXzJ+").to_owned()),
-            click: Some(ToastAction::Click),
-            channel: None,
-            no_zone: false,
-        };
-        self.overlay_push(
-            toast,
-            Options {
-                priority: Priority::High,
-                kind: Kind::Generic,
                 duration: notify::ACTIVITY_DURATION,
+                unique_key: Some(nudge::activity_key(kind, user, channel, application)),
                 ..Options::default()
             },
             cx,
         );
+        let now = self.overlay_now();
+        self.overlay.notices.dedupe(now);
     }
 
-    /// Module 911024 (`t9`): User Joining Game (`Yk+uYG` + `WRj1Wn`).
-    #[allow(dead_code)]
-    pub(super) fn overlay_activity_user_join_notice(
-        &mut self,
-        username: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let title = dc_intl::format("Yk+uYG", &[("username", username.into())]);
-        let toast = Toast {
-            kind: ToastKind::Welcome,
-            icon: None,
-            title: Some(title),
-            body: Some(dc_intl::t("WRj1Wn").to_owned()),
-            hint: None,
-            max_lines: Some(2),
-            confirm: None,
-            cancel: None,
-            click: None,
-            channel: None,
-            no_zone: false,
+    /// `ACTIVITY_USER_ACTION` (module 348639): a JOIN for the overlay's game raises the user's name, "is joining your
+    /// game via Discord." and "This may take a moment while their game launches.", urgent. Off with Game Activity.
+    pub(in crate::ui) fn overlay_user_action(&mut self, data: &Value, cx: &mut Context<Self>) {
+        if self.overlay.shown.is_none()
+            || data["action_type"].as_u64() != Some(nudge::JOIN)
+            || self.overlay_notification_disabled(store::GAME_ACTIVITY)
+        {
+            return;
+        }
+        let Some(game) = self.overlay_focused_game().and_then(|(_, game)| game.id) else {
+            return;
         };
-        self.overlay_push(toast, Options::default(), cx);
-    }
-
-    /// Module 911024 (`t9`): Go Live nudge (`z9znpa` in voice / `0SVWgF` solo, CTA `U76Ft2` "Go Live", 8s).
-    #[allow(dead_code)]
-    pub(super) fn overlay_go_live_nudge(
-        &mut self,
-        game: &str,
-        server: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let title = match server {
-            Some(guild) if !guild.is_empty() => {
-                dc_intl::format("z9znpa", &[("game", game.into()), ("server", guild.into())])
-            }
-            _ => dc_intl::format("0SVWgF", &[("game", game.into())]),
+        let own_application = self
+            .overlay_own_activities()
+            .into_iter()
+            .find_map(|activity| activity["application_id"].as_str().map(str::to_owned));
+        let application = data["application_id"].as_str();
+        if application != Some(game.as_str()) && application != own_application.as_deref() {
+            return;
+        }
+        let Some(user) = dc_state::User::from_value(&data["user"]) else {
+            return;
         };
+        let (key, url) = avatar_source(&user);
+        if !self.images.contains_key(&key) {
+            self.request_image(key.clone(), url);
+        }
         let toast = Toast {
-            kind: ToastKind::Welcome,
-            icon: None,
-            title: Some(title),
-            body: None,
-            hint: None,
-            max_lines: Some(2),
-            confirm: Some(dc_intl::t("U76Ft2").to_owned()),
-            cancel: None,
-            click: Some(ToastAction::Confirm),
-            channel: None,
-            no_zone: false,
+            kind: ToastKind::Activity,
+            icon: Some(key),
+            title: Some(user.username.as_str().into()),
+            body: Some(Rich(dc_intl::format_runs("Yk+uYG", &[("username", "".into())])).trimmed()),
+            hint: Some(dc_intl::t("WRj1Wn").into()),
+            ..Toast::default()
         };
         self.overlay_push(
             toast,
             Options {
                 priority: Priority::Urgent,
-                kind: Kind::Nudge,
-                duration: notify::NUDGE_DURATION,
                 ..Options::default()
             },
             cx,
         );
+    }
+
+    /// `ev` (module 348639, synced with the playing users): a friend who started the overlay's game in the last two
+    /// minutes and is not in this account's voice channel raises "{username} started playing {gameName}", at most
+    /// once per 30 minutes for each friend and game.
+    pub(in crate::ui) fn overlay_now_playing(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.shown.is_none() || self.overlay_notification_disabled(store::NOW_PLAYING) {
+            return;
+        }
+        let Some(current) = self.overlay_focused_game().and_then(|(_, game)| game.id) else {
+            return;
+        };
+        let config = self.overlay_chat_config();
+        let different_off = self.overlay_notification_disabled(store::NOW_PLAYING_DIFFERENT_GAMES);
+        let voice: Vec<Id> = self
+            .call
+            .as_ref()
+            .map(|call| {
+                self.stores
+                    .voice_members(call.guild, call.channel)
+                    .into_iter()
+                    .map(|state| state.user_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `isGameSeen` (module 397369); this client keeps no application statistics.
+        let seen: Vec<String> = self
+            .detect
+            .store
+            .games_seen(false)
+            .into_iter()
+            .filter_map(|game| game.id)
+            .collect();
+        let now = chrono::Utc::now().timestamp_millis() as f64;
+        let friends: Vec<Id> = self
+            .stores
+            .relationships
+            .iter()
+            .filter(|(_, kind)| **kind == super::friends::RELATIONSHIP_FRIEND)
+            .map(|(id, _)| *id)
+            .collect();
+        for user in friends {
+            let Some(activity) = self.stores.presence.get(user, None).and_then(|presence| {
+                presence
+                    .activities
+                    .iter()
+                    .find(|activity| activity["type"].as_u64() == Some(0))
+                    .cloned()
+            }) else {
+                continue;
+            };
+            let Some(game) = activity["application_id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let started = activity["timestamps"]["start"]
+                .as_f64()
+                .or_else(|| activity["created_at"].as_f64());
+            let same_voice = voice.contains(&user);
+            let known = seen.contains(&game);
+            let last_sent = self
+                .overlay
+                .now_playing_sent
+                .get(&(game.clone(), user))
+                .copied();
+            let decision = nudge::now_playing(nudge::NowPlayingInputs {
+                friend: true,
+                started,
+                same_voice,
+                current_game: Some(current.as_str()),
+                their_game: game.as_str(),
+                show_different: config.show_now_playing_for_different_games,
+                different_off,
+                known_game: known,
+                last_sent,
+                now,
+            });
+            if decision == nudge::NowPlaying::Skip {
+                continue;
+            }
+            self.overlay
+                .now_playing_sent
+                .insert((game.clone(), user), now);
+            if decision == nudge::NowPlaying::Send {
+                self.overlay_now_playing_toast(user, &game, &activity, config.has_chat, cx);
+            }
+        }
+    }
+
+    /// The Now Playing pill: the friend's 24 px avatar and "{username} started playing {gameIcon} {gameName}", one line,
+    /// normal priority. A click opens the DM with them only while the chat experiment is on.
+    fn overlay_now_playing_toast(
+        &mut self,
+        user: Id,
+        game: &str,
+        activity: &Value,
+        chat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(friend) = self.stores.users.get(&user).cloned() else {
+            return;
+        };
+        let name = self
+            .detect
+            .store
+            .running_games()
+            .iter()
+            .find(|running| running.id.as_deref() == Some(game))
+            .and_then(|running| running.name.clone())
+            .or_else(|| activity["name"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if name.trim().is_empty() {
+            return;
+        }
+        let (key, url) = avatar_source(&friend);
+        if !self.images.contains_key(&key) {
+            self.request_image(key.clone(), url);
+        }
+        self.overlay_request_game_icon(game);
+        let username = self.dm_display_name(&friend);
+        let body = dc_intl::format_runs(
+            "q7/rgv",
+            &[
+                ("username", username.as_str().into()),
+                ("gameName", name.as_str().into()),
+                ("gameIcon", format!("game:{game}").as_str().into()),
+            ],
+        );
+        let toast = Toast {
+            kind: ToastKind::NowPlaying,
+            icon: Some(key),
+            body: Some(Rich(body)),
+            max_lines: Some(1),
+            click: chat.then_some(ToastAction::Click),
+            no_zone: !chat,
+            payload: Payload::NowPlaying { user, chat },
+            pill: true,
+            ..Toast::default()
+        };
+        self.overlay_push(toast, Options::default(), cx);
     }
 
     /// `STREAM_START` (module 348639): the clips reminder, "Press {keybind} to save a clip", while the Clips
@@ -1780,294 +2207,107 @@ impl Root {
         cx.notify();
     }
 
-    /// Module 907357 (`OverlayActivityWidget` + `OverlayFriendsPlayingList`, `.container_DKsPd0` 300px Onyx):
-    /// renders current user's active game card + `"Invite Friends"` (`6Qgrev`) and friend rows
-    /// (`y9eo7a`, `"Ask to Join"` `OKsSCR`, `"Invite to Join"` `3fRySx` / `"Message this person..."` `XHxDIV`,
-    /// sending `UVBA9g` `"Want to play {gameName}?"` or `DwAcMz` `"Want to play?"`).
+    /// `tm` of module 907357 (`container_DKsPd0`): unlocked, the own activity of the focused game (`xl(altId ?? id)`)
+    /// as the profile's activity card with Invite Friends (`6Qgrev`) when it is joinable, then the friends playing it
+    /// without the header, at most 12. Without content inventory entries the widget needs the own activity.
     fn overlay_activity_content(&self, locked: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if locked {
             return None;
         }
-        let me_id = self.stores.me().map(|u| u.id);
-        let my_game = me_id
-            .and_then(|id| self.stores.presence.get(id, None))
-            .and_then(|p| {
-                p.activities
-                    .iter()
-                    .find(|a| a["type"].as_u64() == Some(0))
-                    .and_then(|a| a["name"].as_str())
-                    .map(str::to_owned)
-            })
-            .or_else(|| self.overlay.demo.as_ref().and_then(|d| d.game.name.clone()));
-
-        let now = self.overlay_now();
-        let mut friends: Vec<(Id, String, Option<String>, bool, bool)> = self
-            .stores
-            .relationships
+        let gaming_id = self.overlay_focused_game().and_then(|(_, game)| game.id)?;
+        let me = self.stores.current_user.as_ref()?.id;
+        let own = self.overlay_own_activities();
+        let index = own
             .iter()
-            .filter(|(_, kind)| **kind == super::friends::RELATIONSHIP_FRIEND)
-            .filter_map(|(&uid, _)| {
-                let user = self.stores.users.get(&uid)?;
-                let presence = self.stores.presence.get(uid, None);
-                let act = presence
-                    .and_then(|p| p.activities.iter().find(|a| a["type"].as_u64() == Some(0)));
-                let streaming = presence
-                    .is_some_and(|p| p.activities.iter().any(|a| a["type"].as_u64() == Some(1)));
-                let can_ask_join = act.is_some_and(|a| a["party"]["id"].is_string());
-                let game_match = my_game.as_deref().is_some_and(|g| {
-                    act.and_then(|a| a["name"].as_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case(g))
-                });
-                if !game_match && act.is_none() {
-                    return None;
-                }
-                let (av_key, av_url) = avatar_source(user);
-                if !self.images.contains_key(&av_key) {
-                    self.want_image(av_key.clone(), av_url, cx);
-                }
-                Some((
-                    uid,
-                    user.display_name().to_owned(),
-                    Some(av_key),
-                    streaming,
-                    can_ask_join,
-                ))
-            })
-            .take(12)
-            .collect();
-        friends.sort_by(|a, b| a.1.cmp(&b.1));
-
-        if my_game.is_none() && friends.is_empty() {
-            return None;
-        }
-        let game_name = my_game.unwrap_or_default();
-        let invite_rows: Vec<AnyElement> = friends
+            .position(|activity| activity["application_id"].as_str() == Some(gaming_id.as_str()))?;
+        let joinable = nudge::joinable_activity(&own, Some(&gaming_id)).cloned();
+        // `activityCard_DKsPd0`: transparent, no padding, filling the row.
+        let card = self
+            .live_activity_cards_picked(
+                me,
+                super::live_activity::Surface::Popout,
+                onyx("--text-strong").into(),
+                onyx("--text-muted").into(),
+                Some(&[(index, false)]),
+                cx,
+            )
             .into_iter()
-            .map(|(uid, name, av_key, streaming, can_ask_join)| {
-                let av = av_key.and_then(|k| self.images.get(&k).cloned());
-                let sent_at = self.overlay.activity_invite_sent.get(&uid).copied();
-                let redirect_ready = sent_at.is_some_and(|at| now - at >= 2000.);
-                let sent = sent_at.is_some();
-                let game_for_msg = game_name.clone();
-                div()
-                    .id(SharedString::from(format!("overlay-activity-friend-{uid}")))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(color("--background-mod-subtle"))
-                            .overflow_hidden()
-                            .children(
-                                av.map(|img_data| img(img_data).size(px(32.)).rounded_full()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .mx(px(4.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(name),
-                            )
-                            .when(streaming, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(6.))
-                                        .h(px(16.))
-                                        .rounded(px(8.))
-                                        .bg(color("--status-danger"))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight(700.))
-                                        .text_color(color("--white"))
-                                        .child("LIVE"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .when(can_ask_join, |btns| {
-                                btns.child(
-                                    div()
-                                        .id(SharedString::from(format!("overlay-ask-join-{uid}")))
-                                        .aria_label(dc_intl::t("OKsSCR"))
-                                        .size(px(28.))
-                                        .rounded(px(6.))
-                                        .bg(color("--control-secondary-background-default"))
-                                        .hover(|s| {
-                                            s.bg(color("--control-secondary-background-hover"))
-                                        })
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icon("user_play", 14., "--text-strong")),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("overlay-invite-play-{uid}")))
-                                    .aria_label(if sent {
-                                        dc_intl::t("3fRySx")
-                                    } else {
-                                        dc_intl::t("XHxDIV")
-                                    })
-                                    .size(px(28.))
-                                    .rounded(px(6.))
-                                    .bg(if sent {
-                                        color("--status-positive")
-                                    } else {
-                                        color("--control-secondary-background-default")
-                                    })
-                                    .hover(|s| {
-                                        s.bg(if sent {
-                                            color("--status-positive")
-                                        } else {
-                                            color("--control-secondary-background-hover")
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(
-                                        if redirect_ready {
-                                            "members_nav"
-                                        } else if sent {
-                                            "select_check"
-                                        } else {
-                                            "user_plus"
-                                        },
-                                        14.,
-                                        "--white",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if redirect_ready {
-                                            this.open_dm_with(uid, cx);
-                                        } else {
-                                            let ts = this.overlay_now();
-                                            this.overlay.activity_invite_sent.insert(uid, ts);
-                                            let content = if game_for_msg.is_empty() {
-                                                dc_intl::t("DwAcMz").to_owned()
-                                            } else {
-                                                dc_intl::format(
-                                                    "UVBA9g",
-                                                    &[("gameName", game_for_msg.as_str().into())],
-                                                )
-                                            };
-                                            if let Some(dm) = this
-                                                .stores
-                                                .private_channels
-                                                .iter()
-                                                .find(|c| {
-                                                    c.kind == 1
-                                                        && c.recipients.len() == 1
-                                                        && c.recipients[0] == uid
-                                                })
-                                                .map(|c| c.id)
-                                            {
-                                                let _ =
-                                                    this.requests.send(crate::net::Request::Rest {
-                                                        key: None,
-                                                        method: reqwest::Method::POST,
-                                                        route: format!("/channels/{dm}/messages"),
-                                                        body: Some(serde_json::json!({
-                                                            "content": content,
-                                                        })),
-                                                    });
-                                            }
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
+            .next();
+        // `inviteFriendsButton_DKsPd0`: 12 px above, 68 px in; a small secondary button opening the invite popout.
+        let invite = joinable.map(|activity| {
+            div()
+                .id("overlay-activity-invite")
+                .mt(px(12.))
+                .ml(px(68.))
+                .h(px(32.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .self_start()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(onyx("--control-secondary-border-default"))
+                .bg(onyx("--control-secondary-background-default"))
+                .text_color(onyx("--control-secondary-text-default"))
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.overlay_open_invite_popout(&activity, cx);
+                    cx.notify();
+                }))
+                .child(dc_intl::t("6Qgrev"))
+        });
+        let list = self.overlay_friends_playing(&gaming_id, 12, false, cx);
         Some(
             div()
                 .id("overlay-activity-widget")
-                .w(px(300.))
+                .flex_1()
+                .size_full()
+                .max_w(px(300.))
                 .p(px(12.))
                 .rounded(px(8.))
                 .bg(rgba(0x131318f2))
                 .border_1()
-                .border_color(color("--border-subtle"))
+                .border_color(onyx("--border-subtle"))
                 .flex()
                 .flex_col()
-                .gap(px(12.))
-                .when(!game_name.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(color("--text-strong"))
-                                    .child(game_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .h(px(28.))
-                                    .rounded(px(6.))
-                                    .bg(color("--control-primary-background-default"))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight(600.))
-                                    .text_color(color("--white"))
-                                    .child(dc_intl::t("6Qgrev")),
-                            ),
-                    )
-                })
-                .when(!invite_rows.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .pt(px(12.))
-                            .border_t_1()
-                            .border_color(color("--background-mod-strong"))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-default"))
-                                    .child(dc_intl::t("y9eo7a")),
-                            )
-                            .children(invite_rows),
-                    )
-                })
+                .children(card.map(|card| div().flex_1().child(card)))
+                .children(invite)
+                // `contentInventoryContainer_DKsPd0`: a line above, 12 px either side.
+                .children(list.map(|list| {
+                    div()
+                        .mt(px(12.))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(onyx("--background-mod-strong"))
+                        .child(list)
+                }))
                 .into_any_element(),
         )
+    }
+
+    /// `qf(activity, false, POPOUT)` from the overlay: unlocked, the activity invite modal drawn in the overlay.
+    pub(super) fn overlay_open_invite_popout(&mut self, activity: &Value, cx: &mut Context<Self>) {
+        if self.overlay.locked {
+            self.overlay_toggle_lock(cx);
+        }
+        self.overlay.modals = true;
+        self.open_activity_invite_modal(
+            activity["application_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            activity["name"].as_str().unwrap_or_default().to_owned(),
+            activity["party"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            false,
+            cx,
+        );
     }
 
     /// A message the desktop notification announces (`MESSAGE_CREATE` with `lx`): a text toast, its expiry externally
@@ -2075,6 +2315,7 @@ impl Root {
     pub(super) fn overlay_text_notice(
         &mut self,
         channel: Id,
+        message: Option<Id>,
         author: &dc_state::User,
         title: String,
         body: String,
@@ -2083,23 +2324,38 @@ impl Root {
         if self.overlay.shown.is_none() || self.overlay_notification_disabled(store::TEXT_CHAT) {
             return;
         }
+        // `renderFooter`: no inline reply with the chat widget or in Limited Interaction (module 366032 `$`).
+        let footer = message
+            .filter(|_| {
+                !self.overlay_chat_config().has_chat
+                    && self.overlay_current_method()
+                        != Some(OverlayMethod::OutOfProcessLimitedInteraction)
+            })
+            .map(|message| Footer::Reply { channel, message });
         let (key, url) = avatar_source(author);
         if !self.images.contains_key(&key) {
             self.request_image(key.clone(), url);
         }
-        let hint = self.overlay_keybind_hint_text("ykjOAJ");
+        // `hint(t, e)`: "Click here or {keybind} to reply" (`VMcw8s` with the chat experiment), locked and not
+        // expanded only.
+        let hint_key = if self.overlay_chat_config().has_chat {
+            "VMcw8s"
+        } else {
+            "ykjOAJ"
+        };
+        let hint = self.overlay_keybind_hint(hint_key);
         let toast = Toast {
             kind: ToastKind::Text,
             icon: Some(key),
-            title: Some(title),
-            body: Some(body),
+            title: Some(title.into()),
+            body: Some(body.into()),
             hint: Some(hint),
+            hint_locked_only: true,
             max_lines: Some(2),
-            confirm: None,
-            cancel: None,
             click: Some(ToastAction::Click),
             channel: Some(channel),
-            no_zone: false,
+            footer,
+            ..Toast::default()
         };
         self.overlay_push(
             toast,
@@ -2113,6 +2369,102 @@ impl Root {
         );
         let now = self.overlay_now();
         self.overlay.notices.tidy_text(3, now);
+    }
+
+    /// Module 847181 `t3`: the reply box is mounted with the footer of the expanded, unlocked text toast and dropped
+    /// with it. Mounting acks the channel up to the message (`ACK_INLINE_REPLY`); Enter sends to the channel (no
+    /// reference), locks the overlay and dismisses the toast; Escape sets the toast back to active.
+    pub(super) fn overlay_sync_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = reply_target(
+            self.overlay.locked,
+            self.overlay.toast_hovered,
+            self.overlay
+                .notices
+                .visible(false)
+                .into_iter()
+                .map(|(_, entry)| entry),
+        );
+        let Some((id, channel, message, status)) = wanted else {
+            self.overlay.reply = None;
+            return;
+        };
+        if self.overlay.reply.as_ref().is_some_and(|(at, _)| *at == id) {
+            return;
+        }
+        self.ack_channel(channel, message);
+        let placeholder = self.overlay_reply_placeholder(channel);
+        let editor = cx.new(|cx| {
+            let mut editor = crate::editor::Editor::new(super::editor_style(), cx);
+            editor.set_single_line(true);
+            editor.set_markdown_preview(true);
+            editor.set_placeholder(placeholder);
+            editor
+        });
+        cx.subscribe(&editor, move |this, _, event, cx| {
+            let now = this.overlay_now();
+            match event {
+                crate::editor::EditorEvent::Submit(text) => {
+                    if text.trim().is_empty() || text.chars().count() > this.max_message_length() {
+                        return;
+                    }
+                    this.start_local_send(
+                        channel,
+                        crate::plugins::outgoing(text),
+                        Vec::new(),
+                        None,
+                        Vec::new(),
+                    );
+                    if !this.overlay.locked {
+                        this.overlay_toggle_lock(cx);
+                    }
+                    this.overlay
+                        .notices
+                        .update_status(id, notify::Status::Dismissed, now);
+                    this.overlay.reply = None;
+                }
+                crate::editor::EditorEvent::Cancel => {
+                    this.overlay
+                        .notices
+                        .update_status(id, notify::Status::Active, now);
+                }
+                crate::editor::EditorEvent::Edited => {}
+            }
+            cx.notify();
+        })
+        .detach();
+        // The focused toast is the one being replied to: its box takes the keyboard.
+        if status == notify::Status::Focused {
+            window.focus(&gpui::Focusable::focus_handle(editor.read(cx), cx), cx);
+        }
+        self.overlay.reply = Some((id, editor));
+    }
+
+    /// Module 480870 with module 47167's channel name: "Message @name" for a DM (`4c+CAx`), "Message #name",
+    /// "Message \"thread\"" or a group's name for the rest (`8lzR/R`).
+    fn overlay_reply_placeholder(&self, channel: Id) -> String {
+        for guild in &self.stores.guilds {
+            if let Some(found) = guild.channels.iter().find(|known| known.id == channel) {
+                let name = format!("#{}", self.clean_channel_display_name(found));
+                return dc_intl::t!("8lzR/R", channel = name);
+            }
+            if let Some(thread) = guild.threads.iter().find(|known| known.id == channel) {
+                let name = format!("\"{}\"", thread.name);
+                return dc_intl::t!("8lzR/R", channel = name);
+            }
+        }
+        match self
+            .stores
+            .private_channels
+            .iter()
+            .find(|known| known.id == channel)
+        {
+            Some(dm) if dm.kind == 1 => {
+                let name = format!("@{}", self.private_channel_name(dm));
+                dc_intl::t!("4c+CAx", channel = name)
+            }
+            Some(group) => dc_intl::t!("8lzR/R", channel = self.private_channel_name(group)),
+            None => dc_intl::t("MKDeyL").to_owned(),
+        }
     }
 
     /// `CLIPS_SAVE_CLIP_START` and `CLIPS_SAVE_CLIP_ERROR` of a manual clip (module 348639 `ts`): "Saving clip"
@@ -2215,15 +2567,12 @@ impl Root {
         Toast {
             kind: ToastKind::Call,
             icon,
-            title: Some(title),
-            body: Some(dc_intl::t("ssrVzG").to_owned()),
-            hint: None,
-            max_lines: None,
+            title: Some(title.into()),
+            body: Some(dc_intl::t("ssrVzG").into()),
             confirm: Some(dc_intl::t("0D/6Rz").to_owned()),
             cancel: Some(dc_intl::t("BVN4pL").to_owned()),
-            click: None,
             channel: Some(channel),
-            no_zone: false,
+            ..Toast::default()
         }
     }
 
@@ -2284,11 +2633,100 @@ impl Root {
                     self.open_notification_channel(channel, cx);
                 }
             }
-            (ToastAction::Click, _) if self.overlay.locked => self.overlay_toggle_lock(cx),
-            _ => {}
+            (action, _) => self.overlay_payload_action(&toast.payload, action, cx, dismiss),
         }
         self.overlay_schedule_tick(cx);
         cx.notify();
+    }
+
+    /// The buttons and click of the welcome nudge, the activity toasts and the Now Playing pill (module 348639).
+    fn overlay_payload_action(
+        &mut self,
+        payload: &Payload,
+        action: ToastAction,
+        cx: &mut Context<Self>,
+        dismiss: impl Fn(&mut Self),
+    ) {
+        match payload_intent(payload, action, self.overlay.locked) {
+            Intent::GoLive => {
+                dismiss(self);
+                self.overlay_go_live(cx);
+            }
+            Intent::Invite(activity) => {
+                dismiss(self);
+                self.overlay_open_invite_popout(&activity, cx);
+            }
+            Intent::Join {
+                user,
+                session,
+                application,
+                channel,
+            } => {
+                self.join_user_activity(user, session, application, Some(channel), cx);
+                dismiss(self);
+            }
+            Intent::AcceptJoinRequest { channel, activity } => {
+                let application = activity["application_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<Id>().ok());
+                let party = activity["party"]["id"].as_str().map(str::to_owned);
+                self.send_activity_invite(0, Some(channel), 1, application, party, cx);
+                dismiss(self);
+            }
+            Intent::Decline { channel, message } => {
+                self.ack_channel(channel, message);
+                dismiss(self);
+            }
+            Intent::Stream { channel, message } => {
+                self.overlay_go_live(cx);
+                self.ack_channel(channel, message);
+                dismiss(self);
+            }
+            Intent::OpenDm(user) => {
+                self.open_dm_with(user, cx);
+                if self.overlay.locked {
+                    self.overlay_toggle_lock(cx);
+                }
+                dismiss(self);
+            }
+            Intent::Unlock => self.overlay_toggle_lock(cx),
+            Intent::Nothing => {}
+        }
+    }
+
+    /// `ts` of module 907357 without a joinable activity: the DM with the friend opens and "Want to play {gameName}?"
+    /// (`UVBA9g`) is sent in it.
+    pub(super) fn overlay_send_play_invite(
+        &mut self,
+        user: Id,
+        game: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let content = dc_intl::format("UVBA9g", &[("gameName", game.into())]);
+        let dm = self.dm_channel_for_user(user);
+        self.open_dm_with(user, cx);
+        if let Some(dm) = dm {
+            let _ = self.requests.send(crate::net::Request::Rest {
+                key: None,
+                method: reqwest::Method::POST,
+                route: format!("/channels/{dm}/messages"),
+                body: Some(serde_json::json!({ "content": content })),
+            });
+        }
+    }
+
+    /// `tx.H` (module 46282) from the overlay: nothing outside a voice channel (`canStream` needs one); in one, the
+    /// overlay unlocks and the Go Live modal opens over the game. The one-click start of the game's own window
+    /// (module 474834) is not ported: the modal opens instead.
+    fn overlay_go_live(&mut self, cx: &mut Context<Self>) {
+        if self.call.is_none() || self.own_stream_active() {
+            return;
+        }
+        if self.overlay.locked {
+            self.overlay_toggle_lock(cx);
+        }
+        self.overlay.modals = true;
+        self.open_go_live(cx);
     }
 
     /// The lock keybind as the overlay writes it (`dI(shortcut, true)`), `???` without one.
@@ -2311,14 +2749,20 @@ impl Root {
         )
     }
 
-    /// Formats an overlay keybind hint message (`z8/sgJ`, `ykjOAJ`, `1XA04X`) or falls back to module 119191's
-    /// elevated-game admin warning (`PIeSHF` "Keybinds disabled — requires admin privileges").
-    pub(super) fn overlay_keybind_hint_text(&self, key: &str) -> String {
+    /// An overlay keybind hint (`z8/sgJ`, `ykjOAJ`, `VMcw8s`) in runs, the keybind as keycaps (`sI` of module 119191
+    /// with `Jn()`), or module 119191's elevated-game admin warning (`PIeSHF`).
+    pub(super) fn overlay_keybind_hint(&self, key: &str) -> Rich {
         if self.overlay_keybind_admin_warning() {
-            dc_intl::t("PIeSHF").to_owned()
-        } else {
-            dc_intl::format(key, &[("keybind", self.overlay_keybind_text().into())])
+            return dc_intl::t("PIeSHF").into();
         }
+        let keybind = self.overlay_keybind_text();
+        Rich(dc_intl::format_runs(
+            key,
+            &[
+                ("keybind", keybind.as_str().into()),
+                ("keybindHook", keybind.as_str().into()),
+            ],
+        ))
     }
 
     /// Module 119191 `sI`: elevated-game admin warning line (`12/16` semibold, `--text-feedback-warning` when
@@ -2396,19 +2840,12 @@ pub(super) fn welcome_icon_url(id: &str, body: &serde_json::Value, scale: f32) -
 }
 
 /// Module 348639 `ts` and the clips reminder: a title and `ClipsIcon` at `lg` (24 px), nothing to click.
-pub(super) fn clips_toast(title: String) -> Toast {
+pub(super) fn clips_toast(title: impl Into<Rich>) -> Toast {
     Toast {
         kind: ToastKind::Text,
         icon: Some("icon:overlay_clips".to_owned()),
-        title: Some(title),
-        body: None,
-        hint: None,
-        max_lines: None,
-        confirm: None,
-        cancel: None,
-        click: None,
-        channel: None,
-        no_zone: false,
+        title: Some(title.into()),
+        ..Toast::default()
     }
 }
 
@@ -2418,12 +2855,142 @@ pub(super) fn clips_reminder_title(
     disabled: bool,
     keybind: Option<String>,
     clips_enabled: bool,
-) -> Option<String> {
+) -> Option<Rich> {
     if disabled || !clips_enabled {
         return None;
     }
     let keybind = keybind?;
-    Some(dc_intl::format("S5uhCN", &[("keybind", keybind.into())]))
+    // `keybindHook`: the keybind as keycaps (module 22802 `b`).
+    Some(Rich(dc_intl::format_runs(
+        "S5uhCN",
+        &[
+            ("keybind", keybind.as_str().into()),
+            ("keybindHook", keybind.as_str().into()),
+        ],
+    )))
+}
+
+/// What a toast's button or click asks for (module 348639's closures), before it is carried out.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Intent {
+    /// The toast goes and the Go Live flow starts (`tx.H`).
+    GoLive,
+    /// The toast goes, the overlay unlocks and the invite modal opens on this activity (`ACTIVITY_INVITE_MODAL_OPEN`).
+    Invite(Value),
+    /// `F.A.join`.
+    Join {
+        user: Id,
+        session: String,
+        application: Id,
+        channel: Id,
+    },
+    /// `sendActivityInvite` of a JOIN to the channel.
+    AcceptJoinRequest {
+        channel: Id,
+        activity: Value,
+    },
+    /// The request is acknowledged and the toast goes.
+    Decline {
+        channel: Id,
+        message: Id,
+    },
+    /// The Go Live flow with the source picked, the request acknowledged.
+    Stream {
+        channel: Id,
+        message: Id,
+    },
+    /// The DM with the friend opens; a locked overlay unlocks.
+    OpenDm(Id),
+    Unlock,
+    Nothing,
+}
+
+/// The toast whose inline reply is mounted: `renderFooter(expanded, id, locked)` draws it for the first listed text
+/// toast that is expanded (hovered or focused) while unlocked.
+pub(super) fn reply_target<'a>(
+    locked: bool,
+    hovered: Option<u64>,
+    listed: impl IntoIterator<Item = &'a notify::Entry<Toast>>,
+) -> Option<(u64, Id, Id, notify::Status)> {
+    if locked {
+        return None;
+    }
+    listed.into_iter().find_map(|entry| {
+        let Some(Footer::Reply { channel, message }) = &entry.content.footer else {
+            return None;
+        };
+        let expanded = entry.status == notify::Status::Focused || hovered == Some(entry.id);
+        expanded.then_some((entry.id, *channel, *message, entry.status))
+    })
+}
+
+pub(super) fn payload_intent(payload: &Payload, action: ToastAction, locked: bool) -> Intent {
+    match (payload, action) {
+        (Payload::Welcome { go_live: true, .. }, ToastAction::Confirm) => Intent::GoLive,
+        (
+            Payload::Welcome {
+                invite: Some(activity),
+                ..
+            },
+            ToastAction::Cancel,
+        ) => Intent::Invite(activity.clone()),
+        (
+            Payload::Join {
+                user,
+                session,
+                application,
+                channel,
+            },
+            ToastAction::Confirm,
+        ) => Intent::Join {
+            user: *user,
+            session: session.clone(),
+            application: *application,
+            channel: *channel,
+        },
+        (
+            Payload::JoinRequest {
+                channel, activity, ..
+            },
+            ToastAction::Confirm,
+        ) => Intent::AcceptJoinRequest {
+            channel: *channel,
+            activity: activity.clone(),
+        },
+        (
+            Payload::JoinRequest {
+                channel, message, ..
+            }
+            | Payload::StreamRequest { channel, message },
+            ToastAction::Cancel,
+        ) => Intent::Decline {
+            channel: *channel,
+            message: *message,
+        },
+        (Payload::StreamRequest { channel, message }, ToastAction::Confirm) => Intent::Stream {
+            channel: *channel,
+            message: *message,
+        },
+        (Payload::NowPlaying { user, chat: true }, ToastAction::Click) => Intent::OpenDm(*user),
+        (_, ToastAction::Click) if locked => Intent::Unlock,
+        _ => Intent::Nothing,
+    }
+}
+
+/// The keys of a keybind as its keycaps draw them: `Jn` splits the written keybind at " + ", the clips reminder at
+/// "+".
+pub(super) fn keycaps(keybind: &str) -> Vec<String> {
+    let parts: Vec<&str> = if keybind.contains(" + ") {
+        keybind.split(" + ").collect()
+    } else {
+        keybind.split('+').collect()
+    };
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The welcome nudge's icon key (`icon` of module 348639's `OVERLAY_MOUNTED` nudge): the game's application icon,
@@ -3050,7 +3617,7 @@ impl Root {
         &mut self,
         width: f32,
         height: f32,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // The game's client area the window was placed over is the overlay's size (`windowSize`), whatever the
@@ -3062,6 +3629,8 @@ impl Root {
         self.overlay.size = (width, height);
         self.overlay.animating = false;
         self.overlay.zone_bounds.borrow_mut().clear();
+        self.overlay.video_keys.borrow_mut().clear();
+        self.overlay_sync_reply(window, cx);
         let locked = self.overlay.locked;
         let now = self.overlay_now();
         let since = ((now - self.overlay.lock_changed) / super::overlay_widgets::SCRIM.duration_ms)
@@ -3213,6 +3782,17 @@ impl Root {
                                 }
                             }),
                         )
+                        // `onContextMenu` (`tE` of module 192692): the background menu at the pointer.
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                                this.overlay.pointer =
+                                    (f32::from(event.position.x), f32::from(event.position.y));
+                                this.overlay.menu = None;
+                                this.overlay_open_menu(dc_overlay::menus::Menu::Background);
+                                cx.notify();
+                            }),
+                        )
                     }),
             )
             .children(widgets)
@@ -3237,6 +3817,17 @@ impl Root {
             .children(
                 (!locked && self.context.in_overlay)
                     .then(|| self.context_menu_layer(window, cx))
+                    .flatten(),
+            )
+            // The Go Live and invite modals a toast opened (`hideModals` while locked).
+            .children(
+                (!locked && self.overlay.modals)
+                    .then(|| self.go_live_layer(window, cx))
+                    .flatten(),
+            )
+            .children(
+                (!locked && self.overlay.modals)
+                    .then(|| self.activity_invite_modal_layer(cx))
                     .flatten(),
             )
             // `eQ` of module 427830: the soundboard wheel over everything, locked or not.
@@ -3334,10 +3925,11 @@ impl Root {
                 let body = serde_json::json!([{ "id": "1", "icon": "demo" }]);
                 let url = welcome_icon_url("1", &body, self.overlay.scale.max(1.)).unwrap_or_default();
                 self.fetched.insert("presence-app:1".to_owned(), body);
-                self.images.insert(
-                    url,
-                    std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)),
-                );
+                let image =
+                    std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
+                // The smaller pictures (the Now Playing pill's 24 px icon) read the application's icon key.
+                self.images.insert("app-icon:1".to_owned(), image.clone());
+                self.images.insert(url, image);
                 if let Some(demo) = &mut self.overlay.demo {
                     demo.game.id = Some("1".to_owned());
                 }
@@ -3405,29 +3997,67 @@ impl Root {
                 let made_up = |title: &str, body: Option<String>| Toast {
                     kind: ToastKind::Text,
                     icon: Some(avatar_source(&me).0),
-                    title: Some(title.to_owned()),
-                    body,
-                    hint: None,
+                    title: Some(title.into()),
+                    body: body.map(Rich::from),
                     max_lines: Some(2),
-                    confirm: None,
-                    cancel: None,
                     click: Some(ToastAction::Click),
-                    channel: None,
-                    no_zone: false,
+                    ..Toast::default()
+                };
+                let me_id = me.id;
+                let activity = |toast: Toast| {
+                    (
+                        toast,
+                        Options {
+                            priority: Priority::Urgent,
+                            externally_managed: true,
+                            duration: notify::ACTIVITY_DURATION,
+                            unique_key: Some(nudge::activity_key(1, me_id, 3, Some("1"))),
+                            channel: Some(3),
+                            ..Options::default()
+                        },
+                    )
                 };
                 match *kind {
                     "welcome" => self.overlay_welcome(cx),
+                    // The welcome nudge with both buttons, as in a voice channel with a joinable game.
+                    "welcomeall" => {
+                        let game = self.overlay_focused_game().and_then(|(_, game)| game.id);
+                        let toast = Toast {
+                            kind: ToastKind::Welcome,
+                            icon: welcome_icon(game.as_deref()),
+                            title: Some(dc_intl::t("KWDIrh").into()),
+                            hint: Some(self.overlay_keybind_hint("z8/sgJ")),
+                            confirm: Some(dc_intl::t("U76Ft2").to_owned()),
+                            cancel: Some(dc_intl::t("6F9ivu").to_owned()),
+                            click: Some(ToastAction::Click),
+                            payload: Payload::Welcome {
+                                go_live: true,
+                                invite: None,
+                            },
+                            ..Toast::default()
+                        };
+                        self.overlay_push(
+                            toast,
+                            Options {
+                                priority: Priority::Urgent,
+                                kind: Kind::Nudge,
+                                duration: notify::NUDGE_DURATION,
+                                ..Options::default()
+                            },
+                            cx,
+                        );
+                    }
                     "clips" => self.overlay_clip_notice("NBMK9m", cx),
                     "cliperror" => self.overlay_clip_notice("1ZbZuh", cx),
                     "clipsreminder" => {
-                        let title = clips_reminder_title(false, Some("Alt+C".to_owned()), true)
+                        let title = clips_reminder_title(false, Some("Ctrl+Shift+C".to_owned()), true)
                             .unwrap_or_default();
                         self.overlay_push(clips_toast(title), Options::default(), cx);
                     }
                     "text" => {
-                        let hint = self.overlay_keybind_hint_text("ykjOAJ");
                         let toast = Toast {
-                            hint: Some(hint),
+                            hint: Some(self.overlay_keybind_hint("ykjOAJ")),
+                            hint_locked_only: true,
                             ..made_up(
                                 me.display_name(),
                                 Some("Ready when you are, the lobby is open.".to_owned()),
@@ -3444,10 +4074,44 @@ impl Root {
                             cx,
                         );
                     }
+                    // A text toast with its inline reply (module 847181 `t3`), drawn once unlocked.
+                    "reply" => {
+                        // A text channel of the replay, so the placeholder names it (module 480870).
+                        let channel = self
+                            .stores
+                            .guilds
+                            .iter()
+                            .flat_map(|guild| guild.channels.iter())
+                            .find(|channel| channel.kind == dc_state::ChannelKind::Text)
+                            .map_or(1, |channel| channel.id);
+                        let toast = Toast {
+                            hint: Some(self.overlay_keybind_hint("ykjOAJ")),
+                            hint_locked_only: true,
+                            channel: Some(channel),
+                            footer: Some(Footer::Reply {
+                                channel,
+                                message: 1,
+                            }),
+                            ..made_up(
+                                me.display_name(),
+                                Some("Ready when you are, the lobby is open.".to_owned()),
+                            )
+                        };
+                        self.overlay_push(
+                            toast,
+                            Options {
+                                kind: Kind::Text,
+                                externally_managed: true,
+                                channel: Some(channel),
+                                ..Options::default()
+                            },
+                            cx,
+                        );
+                    }
                     "call" => {
                         let toast = Toast {
                             kind: ToastKind::Call,
-                            body: Some(dc_intl::t("ssrVzG").to_owned()),
+                            body: Some(dc_intl::t("ssrVzG").into()),
                             confirm: Some(dc_intl::t("0D/6Rz").to_owned()),
                             cancel: Some(dc_intl::t("BVN4pL").to_owned()),
                             click: None,
@@ -3466,15 +4130,16 @@ impl Root {
                             cx,
                         );
                     }
-                    // `ACTIVITY_USER_ACTION` with JOIN: "{username} is joining your game via Discord.", the hint.
+                    // `ACTIVITY_USER_ACTION` with JOIN: the username, "is joining your game via Discord.", the hint.
                     "join" => {
                         let toast = Toast {
-                            hint: Some(dc_intl::t("WRj1Wn").to_owned()),
+                            body: Some(
+                                Rich(dc_intl::format_runs("Yk+uYG", &[("username", "".into())]))
+                                    .trimmed(),
+                            ),
+                            hint: Some(dc_intl::t("WRj1Wn").into()),
                             click: None,
-                            ..made_up(
-                                me.username.as_str(),
-                                Some(dc_intl::format("Yk+uYG", &[("username", "".into())])),
-                            )
+                            ..made_up(me.username.as_str(), None)
                         };
                         self.overlay_push(
                             toast,
@@ -3485,25 +4150,71 @@ impl Root {
                             cx,
                         );
                     }
-                    // `ev`: "{username} started playing {gameName}", one line, no click zone without chat.
-                    "playing" => {
+                    // Join (an activity invite): the message's title and body, "Join".
+                    "invite" => {
                         let toast = Toast {
-                            title: None,
-                            max_lines: Some(1),
+                            kind: ToastKind::Activity,
+                            confirm: Some(dc_intl::t("VJlc0S").to_owned()),
                             click: None,
-                            no_zone: true,
-                            ..made_up(
-                                "",
-                                Some(dc_intl::format(
-                                    "q7/rgv",
-                                    &[
-                                        ("username", me.display_name().to_owned().into()),
-                                        ("gameName", "Demo Game".into()),
-                                    ],
-                                )),
-                            )
+                            payload: Payload::Join {
+                                user: me.id,
+                                session: "replay".to_owned(),
+                                application: 1,
+                                channel: 3,
+                            },
+                            ..made_up(me.display_name(), Some(dc_intl::t("aB5xLy").to_owned()))
                         };
-                        self.overlay_push(toast, Options::default(), cx);
+                        let (toast, options) = activity(toast);
+                        self.overlay_push(toast, options, cx);
+                    }
+                    // Ask to Join: "{username} wants to join you in {game}.", Yeah and Nope.
+                    "joinrequest" => {
+                        let toast = Toast {
+                            kind: ToastKind::Activity,
+                            body: Some(
+                                Rich(dc_intl::format_runs(
+                                    "VDODnv",
+                                    &[("username", "".into()), ("game", "Demo Game".into())],
+                                ))
+                                .trimmed(),
+                            ),
+                            confirm: Some(dc_intl::t("fgP/wX").to_owned()),
+                            cancel: Some(dc_intl::t("tpXzJ+").to_owned()),
+                            click: None,
+                            payload: Payload::JoinRequest {
+                                channel: 3,
+                                message: 4,
+                                activity: serde_json::json!({"application_id": "1", "party": {"id": "replay"}}),
+                            },
+                            ..made_up(me.username.as_str(), None)
+                        };
+                        let (toast, options) = activity(toast);
+                        self.overlay_push(toast, options, cx);
+                    }
+                    // Request to Stream: "asked for someone to stream {game}.", Stream and Nope.
+                    "streamrequest" => {
+                        let mut toast = self
+                            .overlay_stream_request_toast(
+                                &me,
+                                avatar_source(&me).0,
+                                Some("Demo Game"),
+                                3,
+                                4,
+                            )
+                            .unwrap_or_default();
+                        toast.title = Some(me.username.as_str().into());
+                        let (toast, options) = activity(toast);
+                        self.overlay_push(toast, options, cx);
+                    }
+                    // `ev`: the pill, "{username} started playing {gameIcon} {gameName}".
+                    "playing" => {
+                        let game = self
+                            .overlay_focused_game()
+                            .and_then(|(_, game)| game.id)
+                            .unwrap_or_else(|| "1".to_owned());
+                        let activity = serde_json::json!({"name": "Demo Game", "type": 0});
+                        self.stores.users.insert(me.id, me.clone());
+                        self.overlay_now_playing_toast(me.id, &game, &activity, false, cx);
                     }
                     _ => {}
                 }
@@ -3607,6 +4318,46 @@ impl Root {
                     .collect();
                 format!("overlay panel: open={} rows={kinds:?}", self.overlay.widgets_panel)
             }
+            // `overlay activity`: a joinable own activity of the focused game and the same game for the first friend, as
+            // the activity widget needs them (made up locally; nothing is sent).
+            ["activity"] => {
+                let game = self
+                    .overlay_focused_game()
+                    .and_then(|(_, game)| game.id)
+                    .unwrap_or_else(|| "1".to_owned());
+                let start = chrono::Utc::now().timestamp_millis() - 600_000;
+                let activity = |party: &str| {
+                    serde_json::json!({
+                        "type": 0,
+                        "name": "Demo Game",
+                        "application_id": game,
+                        "flags": nudge::FLAG_JOIN,
+                        "party": {"id": party},
+                        "timestamps": {"start": start},
+                    })
+                };
+                self.stores
+                    .presence
+                    .set_own("online", vec![activity("replay-own")]);
+                let friend = self
+                    .stores
+                    .relationships
+                    .iter()
+                    .find(|(_, kind)| **kind == super::friends::RELATIONSHIP_FRIEND)
+                    .map(|(id, _)| *id);
+                if let Some(friend) = friend {
+                    self.stores.presence.dispatch(
+                        "PRESENCE_UPDATE",
+                        &serde_json::json!({
+                            "user": {"id": friend.to_string()},
+                            "status": "online",
+                            "activities": [activity("replay-friend")],
+                        }),
+                    );
+                }
+                cx.notify();
+                format!("overlay activity: game {game}, friend {friend:?}")
+            }
             // `overlay menu voice|notifications <x> <y>`: the widget's Settings menu at that point.
             ["menu", kind, x, y] => {
                 self.overlay.pointer = (x.parse().unwrap_or(0.), y.parse().unwrap_or(0.));
@@ -3615,7 +4366,11 @@ impl Root {
                     "video" => dc_overlay::menus::Menu::Video,
                     "golive" => dc_overlay::menus::Menu::GoLive,
                     "notifications" => dc_overlay::menus::Menu::Notifications,
-                    _ => return "overlay menu voice|notifications|video|golive <x> <y>".to_owned(),
+                    "background" => dc_overlay::menus::Menu::Background,
+                    _ => {
+                        return "overlay menu voice|notifications|video|golive|background <x> <y>"
+                            .to_owned();
+                    }
                 };
                 self.overlay.menu = None;
                 self.overlay_open_menu(menu);
@@ -3822,10 +4577,18 @@ mod tests {
 
     #[test]
     fn the_clips_reminder_needs_the_setting_a_keybind_and_clipping() {
+        // "Create clips with keybind" and the keybind as keycaps.
+        let title = clips_reminder_title(false, Some("Ctrl+Shift+C".into()), true).unwrap();
+        assert!(title.has_hook());
         assert!(
-            clips_reminder_title(false, Some("Alt+C".into()), true)
-                .is_some_and(|t| t.contains("Alt+C"))
+            title
+                .0
+                .iter()
+                .any(|(text, tag)| text == "Ctrl+Shift+C" && tag.as_deref() == Some("keybindHook"))
         );
+        assert_eq!(keycaps("Ctrl+Shift+C"), ["Ctrl", "Shift", "C"]);
+        assert_eq!(keycaps("Shift + `"), ["Shift", "`"]);
+        assert_eq!(keycaps("Ctrl + +"), ["Ctrl", "+"]);
         assert_eq!(clips_reminder_title(true, Some("Alt+C".into()), true), None);
         assert_eq!(clips_reminder_title(false, None, true), None);
         assert_eq!(
@@ -3927,31 +4690,199 @@ mod tests {
     }
 
     #[test]
-    fn overlay_activity_907357_and_notifications_911024_intl() {
+    fn the_toasts_strings_of_modules_348639_and_907357() {
         for key in [
             "3fRySx", "6Qgrev", "DwAcMz", "OKsSCR", "XHxDIV", "y9eo7a", "VJlc0S", "fgP/wX",
-            "tpXzJ+", "WRj1Wn", "U76Ft2",
+            "tpXzJ+", "WRj1Wn", "U76Ft2", "6F9ivu", "UGbmBp", "KWDIrh", "MKDeyL",
         ] {
             assert!(!dc_intl::t(key).is_empty(), "empty key {key}");
         }
         assert!(dc_intl::format("UVBA9g", &[("gameName", "Valorant".into())]).contains("Valorant"));
+        // The inline reply's placeholders (module 480870).
+        assert!(dc_intl::t!("4c+CAx", channel = "@pal").contains("@pal"));
+        assert!(dc_intl::t!("8lzR/R", channel = "#general").contains("#general"));
+        // The username is the title: the bodies are formatted without it and start at the verb.
+        let join = Rich(dc_intl::format_runs(
+            "VDODnv",
+            &[("username", "".into()), ("game", "Apex".into())],
+        ))
+        .trimmed();
+        assert_eq!(join.plain(), "wants to join you in Apex.");
         assert!(
-            dc_intl::format(
-                "VDODnv",
-                &[("username", "Ada".into()), ("game", "Apex".into())]
-            )
-            .contains("Ada")
+            join.0
+                .iter()
+                .any(|(text, tag)| text == "Apex" && tag.as_deref() == Some("$b"))
         );
-        assert!(dc_intl::format("Yk+uYG", &[("username", "Ada".into())]).contains("Ada"));
-        assert!(
-            dc_intl::format(
-                "z9znpa",
-                &[("game", "Apex".into()), ("server", "Squad".into())]
-            )
-            .contains("Squad")
+        let stream = Rich(dc_intl::format_runs(
+            "jTbTAF",
+            &[("username", "".into()), ("game", "Apex".into())],
+        ))
+        .trimmed();
+        assert_eq!(stream.plain(), "asked for someone to stream Apex.");
+        let generic = Rich(dc_intl::format_runs("d/qbC0", &[("username", "".into())])).trimmed();
+        assert_eq!(generic.plain(), "asked you to stream");
+        let joining = Rich(dc_intl::format_runs("Yk+uYG", &[("username", "".into())])).trimmed();
+        assert_eq!(joining.plain(), "is joining your game via Discord.");
+        // Now Playing: the game's icon sits between "started playing" and the game's name.
+        let playing = Rich(dc_intl::format_runs(
+            "q7/rgv",
+            &[
+                ("username", "Ada".into()),
+                ("gameName", "Apex".into()),
+                ("gameIcon", "game:1".into()),
+            ],
+        ));
+        let tags: Vec<Option<&str>> = playing.0.iter().map(|(_, tag)| tag.as_deref()).collect();
+        assert_eq!(tags, [Some("$b"), None, Some("gameIcon"), None, Some("$b")]);
+        assert!(playing.has_hook());
+        let hint = Rich(dc_intl::format_runs(
+            "z8/sgJ",
+            &[
+                ("keybind", "Shift + `".into()),
+                ("keybindHook", "Shift + `".into()),
+            ],
+        ));
+        assert_eq!(hint.plain(), "Press Shift + ` to show");
+    }
+
+    #[test]
+    fn each_toast_button_asks_for_what_its_closure_does() {
+        let welcome = Payload::Welcome {
+            go_live: true,
+            invite: Some(serde_json::json!({"application_id": "1"})),
+        };
+        assert_eq!(
+            payload_intent(&welcome, ToastAction::Confirm, true),
+            Intent::GoLive
         );
-        assert!(dc_intl::format("0SVWgF", &[("game", "Apex".into())]).contains("Apex"));
-        assert!(dc_intl::has_key("aB5xLy"));
-        assert!(dc_intl::has_key("S5uhCN"));
+        assert!(matches!(
+            payload_intent(&welcome, ToastAction::Cancel, true),
+            Intent::Invite(_)
+        ));
+        // A click on the nudge unlocks a locked overlay and does nothing unlocked.
+        assert_eq!(
+            payload_intent(&welcome, ToastAction::Click, true),
+            Intent::Unlock
+        );
+        assert_eq!(
+            payload_intent(&welcome, ToastAction::Click, false),
+            Intent::Nothing
+        );
+        // Without Go Live or a joinable activity the buttons are not there to press.
+        let bare = Payload::Welcome {
+            go_live: false,
+            invite: None,
+        };
+        assert_eq!(
+            payload_intent(&bare, ToastAction::Confirm, true),
+            Intent::Nothing
+        );
+        assert_eq!(
+            payload_intent(&bare, ToastAction::Cancel, true),
+            Intent::Nothing
+        );
+        let request = Payload::JoinRequest {
+            channel: 3,
+            message: 4,
+            activity: serde_json::json!({}),
+        };
+        assert!(matches!(
+            payload_intent(&request, ToastAction::Confirm, true),
+            Intent::AcceptJoinRequest { channel: 3, .. }
+        ));
+        assert_eq!(
+            payload_intent(&request, ToastAction::Cancel, true),
+            Intent::Decline {
+                channel: 3,
+                message: 4
+            }
+        );
+        let stream = Payload::StreamRequest {
+            channel: 3,
+            message: 4,
+        };
+        assert_eq!(
+            payload_intent(&stream, ToastAction::Confirm, false),
+            Intent::Stream {
+                channel: 3,
+                message: 4
+            }
+        );
+        let join = Payload::Join {
+            user: 7,
+            session: "s".into(),
+            application: 1,
+            channel: 3,
+        };
+        assert!(matches!(
+            payload_intent(&join, ToastAction::Confirm, true),
+            Intent::Join { user: 7, .. }
+        ));
+        // Now Playing opens the DM only with chat; without it the pill has no click zone.
+        let chat = Payload::NowPlaying {
+            user: 7,
+            chat: true,
+        };
+        assert_eq!(
+            payload_intent(&chat, ToastAction::Click, false),
+            Intent::OpenDm(7)
+        );
+        let quiet = Payload::NowPlaying {
+            user: 7,
+            chat: false,
+        };
+        assert_eq!(
+            payload_intent(&quiet, ToastAction::Click, false),
+            Intent::Nothing
+        );
+    }
+
+    #[test]
+    fn a_toast_defaults_to_a_plain_text_toast() {
+        let toast = Toast::default();
+        assert_eq!(toast.kind, ToastKind::Text);
+        assert_eq!(toast.payload, Payload::None);
+        assert!(toast.footer.is_none() && !toast.pill && !toast.hint_locked_only);
+        assert_eq!(Rich::from("a").plain(), "a");
+        assert!(!Rich::from("a").has_hook());
+    }
+
+    #[test]
+    fn the_inline_reply_is_mounted_for_the_expanded_text_toast_while_unlocked() {
+        let mut queue: Queue<Toast> = Queue::default();
+        let text = Options {
+            kind: Kind::Text,
+            externally_managed: true,
+            ..Options::default()
+        };
+        let plain = queue.push(Toast::default(), text.clone(), 0.);
+        let reply = queue.push(
+            Toast {
+                footer: Some(Footer::Reply {
+                    channel: 7,
+                    message: 9,
+                }),
+                ..Toast::default()
+            },
+            text,
+            1.,
+        );
+        let target =
+            |queue: &Queue<Toast>, locked, hovered| reply_target(locked, hovered, queue.entries());
+        // Neither hovered nor focused, or locked: no box.
+        assert_eq!(target(&queue, false, None), None);
+        assert_eq!(target(&queue, true, Some(reply)), None);
+        // A toast without the footer never gets one.
+        assert_eq!(target(&queue, false, Some(plain)), None);
+        assert_eq!(
+            target(&queue, false, Some(reply)),
+            Some((reply, 7, 9, notify::Status::Active))
+        );
+        // Unlocking focuses the newest text toast: its box is mounted without the pointer.
+        queue.set_locked(false, 2.);
+        assert_eq!(
+            target(&queue, false, None),
+            Some((reply, 7, 9, notify::Status::Focused))
+        );
     }
 }

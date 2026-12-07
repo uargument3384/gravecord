@@ -3,13 +3,14 @@
 //! give). Giving or taking a role writes the member's whole role list, `PATCH /guilds/:g/members/:u` (module 727419
 //! `updateMemberRoles`). Frames: menus2/self-popout-add-role.
 
+use super::keyboard::Layer;
 use super::{Root, color, editor_style, icon, member_actions};
 use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use dc_state::{Id, permissions};
 use gpui::{
-    Anchor, AnyElement, Context, Entity, Focusable, IntoElement, Subscription, Window, anchored,
-    deferred, div, point, prelude::*, px, rgb,
+    Anchor, AnyElement, Context, Entity, Focusable, IntoElement, ScrollHandle, Subscription,
+    Window, anchored, deferred, div, point, prelude::*, px, rgb,
 };
 use serde_json::json;
 
@@ -18,7 +19,9 @@ pub(super) struct Picker {
     guild: Id,
     user: Id,
     input: Entity<Editor>,
+    scroll: ScrollHandle,
     _events: Subscription,
+    _blur: Subscription,
 }
 
 /// A role the picker or the list shows.
@@ -65,15 +68,25 @@ fn matches_filter(name: &str, typed: &str) -> bool {
         .all(|wanted| remaining.any(|ch| ch == wanted))
 }
 
-/// The picker's window: 9px of padding (8 and its border), the 40px field and the list with 4px above and below,
-/// at most six rows before it scrolls.
-fn picker_height(rows: usize) -> f32 {
-    let list = if rows == 0 {
+/// `maxVisibleItems` of the listbox under the field (`X2` of module 873200 passes 5 to module 941030, and 465738
+/// sets none): more roles scroll inside it.
+const PICKER_VISIBLE_ROWS: usize = 5;
+/// `select.OPTION_HEIGHT` of the listbox's rows.
+const PICKER_ROW: f32 = 40.;
+
+/// The listbox: `padding: var(--space-4)` around a scroller as high as the visible rows (module 941030's
+/// `style.height`).
+fn picker_list_height(rows: usize) -> f32 {
+    if rows == 0 {
         0.
     } else {
-        8. + 40. * rows.min(6) as f32
-    };
-    9. + 40. + list + 9.
+        8. + PICKER_ROW * rows.min(PICKER_VISIBLE_ROWS) as f32
+    }
+}
+
+/// The picker's window: 9px of padding (8 and its border), the 40px field and the listbox.
+fn picker_height(rows: usize) -> f32 {
+    9. + 40. + picker_list_height(rows) + 9.
 }
 
 /// 265872 / 623646: bottom-centred with 8px spacing, invert when it has more room, ceil the horizontal alignment.
@@ -142,11 +155,11 @@ impl Root {
 
     /// The roles the picker offers (`roleFilter` `A`): not @everyone, not managed, below the account's top role, not
     /// held yet, and matching what was typed; highest first.
-    fn picker_entries(&self, guild: Id, user: Id, typed: &str) -> Vec<Entry> {
+    fn picker_entries(stores: &dc_state::Stores, guild: Id, user: Id, typed: &str) -> Vec<Entry> {
         let (Some(known), Some(member), Some(me)) = (
-            self.stores.guild(guild),
-            self.stores.members.get(guild, user),
-            self.stores.current_user.as_ref().map(|me| me.id),
+            stores.guild(guild),
+            stores.members.get(guild, user),
+            stores.current_user.as_ref().map(|me| me.id),
         ) else {
             return Vec::new();
         };
@@ -395,26 +408,39 @@ impl Root {
                 return;
             }
             match event {
-                EditorEvent::Edited => {}
+                EditorEvent::Edited => {
+                    if let Some(open) = this.role_picker.as_ref() {
+                        open.scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                }
                 // Enter takes the first role of the list.
                 EditorEvent::Submit(_) => {
                     let typed = editor.read(cx).text().to_owned();
-                    if let Some(first) = this.picker_entries(guild, user, &typed).into_iter().next()
+                    if let Some(first) = Self::picker_entries(&this.stores, guild, user, &typed)
+                        .into_iter()
+                        .next()
                     {
                         this.add_member_role(guild, user, first.id, cx);
                     }
                 }
-                EditorEvent::Cancel => this.role_picker = None,
+                EditorEvent::Cancel => this.close_layer(Layer::RolePicker, cx),
             }
             cx.notify();
         });
-        window.focus(&input.read(cx).focus_handle(cx), cx);
+        let focus = input.read(cx).focus_handle(cx);
+        let blur = cx.on_blur(&focus, window, |this, _, cx| {
+            this.close_layer(Layer::RolePicker, cx);
+        });
         self.role_picker = Some(Picker {
             guild,
             user,
             input,
+            scroll: ScrollHandle::new(),
             _events: events,
+            _blur: blur,
         });
+        self.link_popout(Layer::RolePicker);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -426,7 +452,7 @@ impl Root {
         role: Id,
         cx: &mut Context<Self>,
     ) {
-        self.role_picker = None;
+        self.close_layer(Layer::RolePicker, cx);
         // The request carries the whole list: without the member's known roles it would replace them all.
         if let Some(roles) = self.known_member_roles(guild, user) {
             self.send_member_roles(guild, user, with_role(roles, role));
@@ -473,9 +499,10 @@ impl Root {
         let open = self.role_picker.as_ref()?;
         let (guild, user) = (open.guild, open.user);
         let typed = open.input.read(cx).text().to_owned();
-        let entries = self.picker_entries(guild, user, &typed);
+        let entries = Self::picker_entries(&self.stores, guild, user, &typed);
         let bounds = self.tip_anchors.borrow().get("popout-role-add").copied()?;
         let height = picker_height(entries.len());
+        let list_height = picker_list_height(entries.len());
         let [left, top] = picker_position(
             [
                 bounds.left().into(),
@@ -489,11 +516,13 @@ impl Root {
             ],
             height,
         );
+        let scrollable = entries.len() > PICKER_VISIBLE_ROWS;
+        let scroll = open.scroll.clone();
         let rows = entries.into_iter().enumerate().map(|(index, entry)| {
             let role = entry.id;
             div()
                 .id(gpui::SharedString::from(format!("role-picker-{role}")))
-                .h(px(40.))
+                .h(px(PICKER_ROW))
                 .flex_none()
                 .rounded(px(4.))
                 .flex()
@@ -526,6 +555,8 @@ impl Root {
                 .child(
                     div()
                         .ml(px(4.))
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color("--text-default"))
@@ -543,11 +574,15 @@ impl Root {
             .border_color(color("--border-subtle"))
             .rounded(px(8.))
             .bg(color("--modal-background"))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .child(
                 // `selectField_vWC4bk` focused: a 40px box with the 2px brand border.
                 div()
                     .parity_with_border("profile-role-picker-field", 2.)
                     .h(px(40.))
+                    .flex_none()
                     .w_full()
                     .rounded(px(8.))
                     .border_2()
@@ -559,14 +594,29 @@ impl Root {
                     .child(open.input.clone()),
             )
             .child(
-                div()
-                    .id("role-picker-list")
-                    .mt(px(0.))
-                    .p(px(4.))
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .children(rows),
+                // `listBox_b5PEJH` (`941030`, `E.Ei` `auto_tqapBM`): rows past the fifth scroll inside with an 8px thumb
+                // in a 16px gutter; hidden when `entries.len() <= PICKER_VISIBLE_ROWS` (`:not(.scrollable_b5PEJH)`).
+                div().flex_none().h(px(list_height)).p(px(4.)).child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            div()
+                                .id("role-picker-list")
+                                .size_full()
+                                .when(scrollable, |list| {
+                                    list.pr(px(super::scrollbar::AUTO.gutter))
+                                })
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .children(rows),
+                        )
+                        .when(scrollable, |box_| {
+                            box_.child(super::scrollbar::auto_vertical(scroll))
+                        }),
+                ),
             );
         Some(
             deferred(
@@ -799,10 +849,48 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_reads_role_positions_after_gateway_updates() {
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch("READY", &json!({"user": {"id": "1", "username": "Owner"}}));
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({
+                "id": "100", "name": "Roles", "owner_id": "1",
+                "channels": [],
+                "roles": [
+                    {"id": "100", "name": "@everyone", "position": 0, "permissions": "0"},
+                    {"id": "10", "name": "Bots", "position": 2, "permissions": "0"},
+                    {"id": "11", "name": "Founder", "position": 1, "permissions": "8"},
+                    {"id": "12", "name": "Tester", "position": 2, "permissions": "0"}
+                ],
+                "members": [{"user": {"id": "2", "username": "Member"}, "roles": []}]
+            }),
+        );
+        let ordered = |stores: &dc_state::Stores| {
+            Root::picker_entries(stores, 100, 2, "")
+                .into_iter()
+                .map(|role| role.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ordered(&stores), [10, 12, 11]);
+        stores.dispatch(
+            "GUILD_ROLE_UPDATE",
+            &json!({
+                "guild_id": "100",
+                "role": {"id": "11", "name": "Founder", "position": 3, "permissions": "8"}
+            }),
+        );
+        assert_eq!(ordered(&stores), [11, 10, 12]);
+    }
+
+    #[test]
     fn the_picker_is_106_high_with_one_role_as_in_the_frame() {
         assert_eq!(picker_height(1), 106.);
         assert_eq!(picker_height(0), 58.);
-        assert_eq!(picker_height(20), picker_height(6));
+        // Five rows show (module 941030 `maxVisibleItems` 5); eight roles scroll inside the same height.
+        assert_eq!(picker_list_height(5), 208.);
+        assert_eq!(picker_list_height(8), picker_list_height(5));
+        assert_eq!(picker_height(8), 9. + 40. + 208. + 9.);
     }
 
     #[test]

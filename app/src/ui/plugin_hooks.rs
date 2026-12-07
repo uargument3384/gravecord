@@ -39,6 +39,7 @@ pub(in crate::ui) use custom_timestamps::{custom_header_time, custom_tooltip_tim
 pub(in crate::ui) mod banners_everywhere;
 pub(in crate::ui) mod client_theme;
 pub(in crate::ui) mod custom_user_colors;
+mod dataset_cache;
 pub(in crate::ui) mod dearrow;
 pub(in crate::ui) mod declutter;
 pub(in crate::ui) mod decode_base64;
@@ -133,7 +134,7 @@ pub(in crate::ui) mod save_favorite_gifs;
 pub(in crate::ui) mod scheduled_messages;
 pub(in crate::ui) mod sekai_stickers;
 pub(in crate::ui) mod shiki_codeblocks;
-mod show_badges_in_chat;
+pub(in crate::ui) mod show_badges_in_chat;
 pub(in crate::ui) mod show_me_your_name;
 pub(in crate::ui) mod show_message_embeds;
 pub(in crate::ui) mod show_timeout_duration;
@@ -260,15 +261,15 @@ pub(in crate::ui) mod message_colors;
 mod message_logger;
 pub(in crate::ui) use message_logger::{
     message_logger_attachment_gray, message_logger_deleted, message_logger_highlight,
-    message_logger_history, message_logger_menu, message_logger_on, message_logger_scope,
-    scoped_token,
+    message_logger_history, message_logger_logged, message_logger_menu, message_logger_on,
+    message_logger_scope, scoped_token,
 };
 mod message_logger_enhanced;
 pub(in crate::ui) use message_logger_enhanced::{
     IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
 };
 mod message_peek;
-mod message_pronouns;
+pub(in crate::ui) mod message_pronouns;
 mod message_tags;
 mod more_quick_reactions;
 pub(in crate::ui) use more_quick_reactions::{
@@ -336,6 +337,7 @@ pub(in crate::ui) mod status_while_active;
 pub(in crate::ui) use silent_typing::{silent_typing_hides_chat_bar, silent_typing_hides_dm_list};
 mod split_large_messages;
 mod spotify_crack;
+pub(in crate::ui) use spotify_crack::spotify_keep_activity_on_idle;
 pub(in crate::ui) use spotify_crack::spotify_no_auto_pause;
 pub(crate) use spotify_crack::spotify_premium_forced;
 mod steam_status_sync;
@@ -357,6 +359,23 @@ pub(in crate::ui) use user_voice_show::Place as VoicePlace;
 mod userpfp;
 pub(in crate::ui) use userpfp::{userpfp_avatar, userpfp_live_avatar, userpfp_server_avatar};
 mod usrbg;
+
+pub(crate) fn is_streaming_public_dataset(key: &str) -> bool {
+    key == usrbg::KEY || key == userpfp::KEY || key == global_badges::KEY
+}
+
+pub(crate) fn ingest_public_dataset(key: &str, url: &str, bytes: &[u8]) -> bool {
+    if key == usrbg::KEY {
+        return usrbg::ingest_bytes(bytes);
+    }
+    if key == userpfp::KEY {
+        return userpfp::ingest_bytes(url, bytes);
+    }
+    if key == global_badges::KEY {
+        return global_badges::ingest_bytes(url, bytes);
+    }
+    false
+}
 pub(in crate::ui) use usrbg::{usrbg_banner, usrbg_voice_background};
 mod unlocked_avatar_zoom;
 pub(in crate::ui) use unlocked_avatar_zoom::crop_max_zoom;
@@ -378,7 +397,9 @@ mod who_reacted;
 mod zip_preview;
 
 pub(in crate::ui) use account_panel::ANCHOR as ACCOUNT_PANEL_ANCHOR;
-pub(in crate::ui) use always_animate::{Part as AnimatePart, always_animate};
+pub(in crate::ui) use always_animate::{
+    Part as AnimatePart, always_animate, always_animate_enabled,
+};
 pub(in crate::ui) use download_all::{DOWNLOAD_ALL, download_all};
 
 pub(super) use message_clicks::follow as follow_message_clicks;

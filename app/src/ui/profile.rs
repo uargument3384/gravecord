@@ -25,6 +25,7 @@ pub(crate) struct Popout {
     pub gap: f32,
     /// The prompt of the status bubble, drawn once per open (module 645507, `useMemo`).
     pub prompt: &'static str,
+    pub scroll: gpui::ScrollHandle,
 }
 
 pub(super) fn profile_key(user: Id) -> String {
@@ -172,6 +173,7 @@ impl Root {
         }
         let me = self.stores.current_user.as_ref().map(|current| current.id);
         let other = Some(user) != me;
+        self.clear_profile_popout();
         self.close_competing_popouts(super::keyboard::Layer::Profile);
         let mut route = format!(
             "/users/{user}/profile?type=popout&with_mutual_guilds={other}&with_mutual_friends={other}&with_mutual_friends_count=false"
@@ -191,6 +193,7 @@ impl Root {
             message,
             gap: 8.,
             prompt: super::profile_editor::random_prompt(),
+            scroll: gpui::ScrollHandle::new(),
         });
         self.link_popout(super::keyboard::Layer::Profile);
         if self.popout_parent(super::keyboard::Layer::Profile)
@@ -840,10 +843,20 @@ impl Root {
                     .child(header)
                     .child(
                         div()
-                            .id("self-popout-body-scroll")
+                            .relative()
                             .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .child(body),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("self-popout-body-scroll")
+                                    .min_h(px(0.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&popout.scroll)
+                                    .child(body),
+                            )
+                            // `body_NOlkhE` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                            .child(super::scrollbar::thin_vertical_fade(popout.scroll.clone())),
                     )
                     .child(footer)
                     .children(effect)

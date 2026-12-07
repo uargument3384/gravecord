@@ -15,7 +15,7 @@
 //! - The notifications widget (`container_jlSvwJ`) and its toasts (`animationWrapper_yoCgi_`, module 376113).
 
 use super::Root;
-use super::overlay::{Toast, ToastAction, onyx};
+use super::overlay::{Footer, Rich, Toast, ToastAction, keycaps, onyx};
 use dc_overlay::drag::{self, Container, Drag, Operation};
 use dc_overlay::layout::{self, Anchor, Widget};
 use dc_overlay::notify;
@@ -774,22 +774,28 @@ pub(super) fn update_leaving(
     leaving.retain(|(toast, since)| now - since < notify::LEAVE_MS && !listed.contains(&toast.id));
 }
 
-/// What a toast's parts are drawn with.
-fn text_block(
-    text: String,
-    size: f32,
-    line: f32,
-    weight: f32,
-    tint: Rgba,
-    lines: Option<usize>,
-) -> gpui::Div {
+/// One keycap (`key_22r1VZ keySpan_22r1VZ`): `--background-base-low`, a 1 px `--border-subtle` border, `--radius-xs`,
+/// the code font at 10 px semibold in capitals, 16 px tall, 4 px inside and either side (none before the next key).
+fn keycap(key: String, first: bool) -> AnyElement {
     div()
-        .text_size(px(size))
-        .line_height(px(line))
-        .font_weight(FontWeight(weight))
-        .text_color(tint)
-        .when_some(lines, |this, lines| this.line_clamp(lines))
-        .child(text)
+        .flex_none()
+        .h(px(16.))
+        .px(px(4.))
+        .when(first, |this| this.ml(px(4.)))
+        .mr(px(4.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(onyx("--border-subtle"))
+        .bg(onyx("--background-base-low"))
+        .text_color(onyx("--text-muted"))
+        .font_family(super::MONO)
+        .text_size(px(10.))
+        .line_height(px(14.))
+        .font_weight(FontWeight(600.))
+        .child(key.to_uppercase())
+        .into_any_element()
 }
 
 impl Root {
@@ -838,6 +844,10 @@ impl Root {
                         .map(|image| img(image).size(px(40.)).rounded_full().into_any_element())
                 })
         });
+        let footer = toast
+            .footer
+            .as_ref()
+            .and_then(|footer| self.overlay_toast_footer(id, footer, cx));
         let button = |label: String, confirm: bool, action: ToastAction| {
             let (background, border, text) = if confirm {
                 (
@@ -880,15 +890,41 @@ impl Root {
                 .child(label)
         };
         let has_buttons = toast.confirm.is_some() || toast.cancel.is_some();
+        // `G` of module 376113: hovered or focused (being replied to).
+        let focused = self
+            .overlay
+            .notices
+            .entries()
+            .iter()
+            .any(|entry| entry.id == id && entry.status == notify::Status::Focused);
+        let expanded = self.overlay.toast_hovered == Some(id) || focused;
+        let locked = self.overlay.locked;
+        let hint = toast
+            .hint
+            .as_ref()
+            .filter(|_| !toast.hint_locked_only || (locked && !expanded));
         div()
             .id(group.clone())
             .group(group.clone())
             .relative()
-            .w_full()
-            .rounded(px(8.))
+            .when(!toast.pill, |this| this.w_full())
+            // `nowPlayingNotificationAnimationWrapper_LCQ2_0`: `--background-base-lowest`, fully rounded, at 90%.
+            .when(toast.pill, |this| {
+                this.rounded(px(300.))
+                    .bg(onyx("--background-base-lowest"))
+                    .opacity(0.9)
+            })
+            .when(!toast.pill, |this| this.rounded(px(8.)).bg(rgba(TOAST)))
             .border_1()
             .border_color(onyx("--border-subtle"))
-            .bg(rgba(TOAST))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.overlay.toast_hovered = Some(id);
+                } else if this.overlay.toast_hovered == Some(id) {
+                    this.overlay.toast_hovered = None;
+                }
+                cx.notify();
+            }))
             .when(clickable, |this| {
                 this.cursor_pointer()
                     .hover(|style| style.bg(rgba(TOAST_HOVER)))
@@ -900,55 +936,86 @@ impl Root {
                 )
             })
             .child(
-                div().p(px(8.)).flex().children(icon_box).child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .overflow_hidden()
-                        .when_some(toast.title.clone(), |this, title| {
-                            this.child(text_block(
-                                title,
-                                14.,
-                                18.,
-                                600.,
-                                onyx("--interactive-text-default"),
-                                Some(2),
-                            ))
-                        })
-                        .when_some(toast.body.clone(), |this, body| {
-                            this.child(text_block(
-                                body,
-                                14.,
-                                18.,
-                                400.,
-                                onyx("--interactive-text-default"),
-                                toast.max_lines,
-                            ))
-                        })
-                        .when_some(toast.hint.clone(), |this, hint| {
-                            this.child(
-                                text_block(hint, 10., 12., 500., onyx("--text-muted"), None)
-                                    .mt(px(4.)),
-                            )
-                        })
-                        .when(has_buttons, |this| {
-                            this.child(
-                                div()
-                                    .mt(px(8.))
-                                    .flex()
-                                    .gap(px(8.))
-                                    .when_some(toast.confirm.clone(), |this, label| {
-                                        this.child(button(label, true, ToastAction::Confirm))
-                                    })
-                                    .when_some(toast.cancel.clone(), |this, label| {
-                                        this.child(button(label, false, ToastAction::Cancel))
-                                    }),
-                            )
-                        }),
-                ),
+                div()
+                    .when(!toast.pill, |this| this.p(px(8.)))
+                    // `nowPlayingNotificationContainer_LCQ2_0`: 8 by 12.
+                    .when(toast.pill, |this| this.py(px(8.)).px(px(12.)))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div().flex().children(icon_box).child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .overflow_hidden()
+                                // `body-sm/semibold`, two lines.
+                                .when_some(toast.title.as_ref(), |this, title| {
+                                    this.child(self.overlay_rich(
+                                        title,
+                                        (14., 18., 600.),
+                                        onyx("--interactive-text-default"),
+                                        Some(2),
+                                    ))
+                                })
+                                // `body-sm/normal`, `maxBodyLines` doubled while expanded.
+                                .when_some(toast.body.as_ref(), |this, body| {
+                                    this.child(
+                                        self.overlay_rich(
+                                            body,
+                                            (14., 18., 400.),
+                                            onyx("--interactive-text-default"),
+                                            toast.max_lines.map(|lines| {
+                                                if expanded { lines * 2 } else { lines }
+                                            }),
+                                        ),
+                                    )
+                                })
+                                // `footnote/medium` in `hint_yoCgi_`.
+                                .when_some(hint, |this, hint| {
+                                    this.child(div().mt(px(4.)).child(self.overlay_rich(
+                                        hint,
+                                        (12., 16., 500.),
+                                        onyx("--text-muted"),
+                                        None,
+                                    )))
+                                })
+                                .when(has_buttons, |this| {
+                                    this.child(
+                                        div()
+                                            .mt(px(8.))
+                                            .flex()
+                                            .gap(px(8.))
+                                            .when_some(toast.confirm.clone(), |this, label| {
+                                                this.child(button(
+                                                    label,
+                                                    true,
+                                                    ToastAction::Confirm,
+                                                ))
+                                            })
+                                            .when_some(toast.cancel.clone(), |this, label| {
+                                                this.child(button(
+                                                    label,
+                                                    false,
+                                                    ToastAction::Cancel,
+                                                ))
+                                            }),
+                                    )
+                                }),
+                        ),
+                    )
+                    // `footer_yoCgi_`: its clicks stay in it.
+                    .children(footer.map(|footer| {
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "overlay-toast-{id}-footer"
+                            )))
+                            .flex()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(footer)
+                    })),
             )
             // `DismissButton`: 8 px past the top right corner, shown while the toast is hovered.
             .child(
@@ -983,6 +1050,393 @@ impl Root {
                     )),
             )
             .into_any_element()
+    }
+
+    /// A toast's text in its runs: one wrapping, clamped text with its bold runs when it has only words; a row of
+    /// words, keycaps (`keybindHook`, module 22802 `b`) and the game's icon (`gameIcon`) otherwise.
+    pub(super) fn overlay_rich(
+        &self,
+        rich: &Rich,
+        (size, line, weight): (f32, f32, f32),
+        tint: Rgba,
+        lines: Option<usize>,
+    ) -> AnyElement {
+        let bold = |tag: &Option<Box<str>>| tag.as_deref() == Some("$b");
+        if !rich.has_hook() {
+            let mut text = String::new();
+            let mut highlights = Vec::new();
+            for (run, tag) in &rich.0 {
+                let start = text.len();
+                text.push_str(run);
+                if bold(tag) {
+                    highlights.push((
+                        start..text.len(),
+                        gpui::HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..gpui::HighlightStyle::default()
+                        },
+                    ));
+                }
+            }
+            return div()
+                .text_size(px(size))
+                .line_height(px(line))
+                .font_weight(FontWeight(weight))
+                .text_color(tint)
+                .when_some(lines, |this, lines| this.line_clamp(lines))
+                .child(gpui::StyledText::new(text).with_highlights(highlights))
+                .into_any_element();
+        }
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .text_size(px(size))
+            .line_height(px(line))
+            .font_weight(FontWeight(weight))
+            .text_color(tint)
+            .when(lines == Some(1), |this| {
+                this.flex_nowrap().overflow_hidden()
+            });
+        for (run, tag) in &rich.0 {
+            match tag.as_deref() {
+                // Adjacent inline-block keys with no space between them: no line break inside a keybind.
+                Some("keybindHook") => {
+                    row = row.child(
+                        div().flex().flex_none().items_center().children(
+                            keycaps(run)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, key)| keycap(key, index == 0)),
+                        ),
+                    );
+                }
+                Some("gameIcon") => {
+                    let picture = run
+                        .strip_prefix("game:")
+                        .and_then(|game| self.overlay_game_icon(Some(game)));
+                    // `gameIcon_LCQ2_0`: 2 px corners, 1 px up; `XSMALL` is 24 px.
+                    row = row.children(picture.map(|picture| {
+                        img(picture)
+                            .size(px(24.))
+                            .rounded(px(2.))
+                            .mt(px(-1.))
+                            .flex_none()
+                    }));
+                }
+                other => {
+                    // Spaces at the ends of a word run stay as gaps between the pieces.
+                    let leading = run.starts_with(' ');
+                    let trailing = run.ends_with(' ');
+                    let word = run.trim();
+                    if word.is_empty() {
+                        row = row.child(div().w(px(size * 0.25)));
+                        continue;
+                    }
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .when(leading, |this| this.pl(px(size * 0.25)))
+                            .when(trailing, |this| this.pr(px(size * 0.25)))
+                            .when(other == Some("$b"), |this| {
+                                this.font_weight(FontWeight::BOLD)
+                                    .text_color(onyx("--interactive-text-active"))
+                            })
+                            .whitespace_nowrap()
+                            .child(word.to_owned()),
+                    );
+                }
+            }
+        }
+        row.into_any_element()
+    }
+
+    /// `td` with `tA` (module 907357): "Invite friends to play" and a row for each friend playing `gaming_id`, at most
+    /// `max`. None when nobody is.
+    pub(super) fn overlay_friends_playing(
+        &self,
+        gaming_id: &str,
+        max: usize,
+        header: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut friends: Vec<(dc_state::Id, serde_json::Value)> = self
+            .stores
+            .relationships
+            .iter()
+            .filter(|(_, kind)| **kind == super::friends::RELATIONSHIP_FRIEND)
+            .filter_map(|(&user, _)| {
+                let activity = self
+                    .stores
+                    .presence
+                    .get(user, None)?
+                    .activities
+                    .iter()
+                    .find(|activity| activity["application_id"].as_str() == Some(gaming_id))?
+                    .clone();
+                Some((user, activity))
+            })
+            .collect();
+        if friends.is_empty() {
+            return None;
+        }
+        // Newest first, as the entries are made from `timestamps.start`.
+        friends.sort_by(|a, b| {
+            let start = |activity: &serde_json::Value| {
+                activity["timestamps"]["start"].as_f64().unwrap_or(0.)
+            };
+            start(&b.1).total_cmp(&start(&a.1))
+        });
+        friends.truncate(max);
+        let own = self
+            .stores
+            .current_user
+            .as_ref()
+            .and_then(|me| self.stores.presence.get(me.id, None))
+            .map(|presence| presence.activities.clone())
+            .unwrap_or_default();
+        let joinable = dc_overlay::nudge::joinable_activity(&own, Some(gaming_id)).cloned();
+        let rows: Vec<AnyElement> = friends
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (user, activity))| {
+                self.overlay_friend_row(index, user, &activity, joinable.as_ref(), cx)
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                // `contentInventoryHeader_DKsPd0`: `body-xs/medium` in `--text-default`, 8 px under it (not in the
+                // activity widget, `hideHeader`).
+                .when(header, |this| {
+                    this.child(
+                        div()
+                            .pb(px(8.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(onyx("--text-default"))
+                            .child(dc_intl::t("y9eo7a")),
+                    )
+                })
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// `tu` (module 907357): the avatar, the name (`body-md/medium`, `--text-strong`) with LIVE while streaming, and
+    /// Ask to Join (their activity has the JOIN flag) and the invite button (Invite to Join with a joinable activity
+    /// of this account's, else a message inviting them).
+    fn overlay_friend_row(
+        &self,
+        index: usize,
+        user: dc_state::Id,
+        activity: &serde_json::Value,
+        joinable: Option<&serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let friend = self.stores.users.get(&user)?;
+        let (key, _) = super::avatar_source(friend);
+        let avatar = self.images.get(&key).cloned();
+        let streaming = self
+            .stores
+            .presence
+            .get(user, None)
+            .is_some_and(|presence| {
+                presence
+                    .activities
+                    .iter()
+                    .any(|a| a["type"].as_u64() == Some(1))
+            });
+        let name = friend.display_name().to_owned();
+        let ask = activity["flags"].as_u64().unwrap_or(0) & dc_overlay::nudge::FLAG_JOIN != 0;
+        let invite_label = if joinable.is_some() {
+            dc_intl::t("3fRySx")
+        } else {
+            dc_intl::t("XHxDIV")
+        };
+        let sent_at = self.overlay.activity_invite_sent.get(&user).copied();
+        let now = self.overlay_now();
+        let invite_icon = match sent_at {
+            Some(at) if now - at >= 2000. => "overlay_chat",
+            Some(_) => "select_check",
+            None if joinable.is_some() => "new_group",
+            None => "send_message",
+        };
+        let application = activity["application_id"]
+            .as_str()
+            .and_then(|id| id.parse::<dc_state::Id>().ok());
+        let party = activity["party"]["id"].as_str().map(str::to_owned);
+        let own_application = joinable
+            .and_then(|own| own["application_id"].as_str())
+            .and_then(|id| id.parse::<dc_state::Id>().ok());
+        let own_party = joinable.and_then(|own| own["party"]["id"].as_str().map(str::to_owned));
+        let game = activity["name"].as_str().unwrap_or_default().to_owned();
+        let button = |id: String, label: &'static str, name: &'static str| {
+            div()
+                .id(gpui::SharedString::from(id))
+                .flex_none()
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(onyx("--control-secondary-border-default"))
+                .bg(onyx("--control-secondary-background-default"))
+                .hover(|style| style.bg(onyx("--control-secondary-background-hover")))
+                .cursor_pointer()
+                .aria_label(label)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon(name, 16., onyx("--control-secondary-text-default")))
+        };
+        Some(
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "overlay-friend-{index}-{user}"
+                )))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(index > 0, |this| this.mt(px(12.)))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(32.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .children(avatar.map(|avatar| img(avatar).size(px(32.)).rounded_full())),
+                )
+                .child(
+                    div()
+                        .flex_grow(1.)
+                        .mx(px(12.))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(16.))
+                                .line_height(px(20.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(onyx("--text-strong"))
+                                .child(name),
+                        )
+                        .when(streaming, |this| {
+                            this.child(div().ml(px(8.)).child(super::voice_invite::live_pill()))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .when(ask, |this| {
+                            this.child(
+                                button(
+                                    format!("overlay-ask-join-{user}"),
+                                    dc_intl::t("OKsSCR"),
+                                    "stage_hand_raise",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.send_activity_invite(
+                                            user,
+                                            None,
+                                            5,
+                                            application,
+                                            party.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            button(format!("overlay-invite-{user}"), invite_label, invite_icon)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    match this.overlay.activity_invite_sent.get(&user) {
+                                        Some(at) if this.overlay_now() - at >= 2000. => {
+                                            this.open_dm_with(user, cx);
+                                        }
+                                        Some(_) => {}
+                                        None => {
+                                            let at = this.overlay_now();
+                                            this.overlay.activity_invite_sent.insert(user, at);
+                                            if own_application.is_some() {
+                                                this.send_activity_invite(
+                                                    user,
+                                                    None,
+                                                    1,
+                                                    own_application,
+                                                    own_party.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.overlay_send_play_invite(user, &game, cx);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// What a toast draws under its details.
+    fn overlay_toast_footer(
+        &self,
+        id: u64,
+        footer: &Footer,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match footer {
+            // `container_Dc13fP`: a line above, 12 px either side of it, the list's rows (module 907357 `ru`).
+            Footer::FriendsPlaying { gaming_id } => {
+                let list = self.overlay_friends_playing(gaming_id, 5, true, cx)?;
+                Some(
+                    div()
+                        .w_full()
+                        .mt(px(12.))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(onyx("--background-mod-strong"))
+                        .child(list)
+                        .into_any_element(),
+                )
+            }
+            // `container_PD9G0Y`: 12 px above, full width; `textArea_PD9G0Y`: `--background-base-low`, a 1 px
+            // hsla(0, 0%, 100%, .08) line, 6 px corners. Only while its box is mounted (expanded and unlocked).
+            Footer::Reply { .. } => {
+                let (_, editor) = self.overlay.reply.as_ref().filter(|(at, _)| *at == id)?;
+                Some(
+                    div()
+                        .w_full()
+                        .pt(px(12.))
+                        .child(
+                            div()
+                                .w_full()
+                                .bg(onyx("--background-base-low"))
+                                .border_1()
+                                .border_color(gpui::hsla(0., 0., 1., 0.08))
+                                .rounded(px(6.))
+                                // No attach button (`sansAttachButton_2x8-Qn`: 15 px before the text), the text
+                                // area's 10 px after it, its 22 px line in the 44 px text area height.
+                                .pl(px(15.))
+                                .pr(px(10.))
+                                .py(px(11.))
+                                .child(editor.clone()),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
     }
 
     /// `rS` (module 415173): the listed toasts, stacked while locked (`Ru`, module 57019), each placed by its spring.
@@ -1159,19 +1613,7 @@ mod tests {
     fn a_toast_gone_from_the_list_leaves_for_300_ms() {
         let toast = |id| DrawnToast {
             id,
-            toast: Toast {
-                kind: super::super::overlay::ToastKind::Text,
-                icon: None,
-                title: None,
-                body: None,
-                hint: None,
-                max_lines: None,
-                confirm: None,
-                cancel: None,
-                click: None,
-                channel: None,
-                no_zone: false,
-            },
+            toast: Toast::default(),
             index: 0,
             top: 0.,
             height: 60.,

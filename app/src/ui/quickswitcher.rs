@@ -1462,7 +1462,6 @@ fn mention_badge(count: u64) -> gpui::Div {
         format!("{}K+", (count / 1000).min(9))
     };
     div()
-        .ml(px(6.))
         .flex_none()
         .px(px(6.))
         .py(px(3.))
@@ -2284,6 +2283,9 @@ impl Root {
                             .when(unread, |this| this.text_color(color("--text-strong")))
                             .child(name),
                     )
+                    // `renderName` of module 320264: the mention badge comes right after the name, before the
+                    // username, voice states or category.
+                    .children((mentions > 0).then(|| mention_badge(mentions)))
                     .children(username.map(|username| {
                         div()
                             .flex_none()
@@ -2316,7 +2318,6 @@ impl Root {
                     .opacity(0.6)
                     .child(misc)
             }))
-            .children((mentions > 0).then(|| mention_badge(mentions)))
             .into_any_element()
     }
 
@@ -2478,17 +2479,24 @@ impl Root {
                 .into_any_element()
         } else {
             div()
-                .id("switcher-results")
-                .track_scroll(&switcher.scroll)
+                .relative()
                 .h(px(236.))
                 .mr(px(-17.))
-                .pr(px(16.))
                 .mt(px(16.))
                 .mb(px(10.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(row_elements)
+                .child(
+                    div()
+                        .id("switcher-results")
+                        .size_full()
+                        .track_scroll(&switcher.scroll)
+                        .pr(px(16.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(row_elements),
+                )
+                // `scroller_a1DYes` (`475825.Ei`, `auto_tqapBM`).
+                .child(super::scrollbar::auto_vertical(switcher.scroll.clone()))
                 .into_any_element()
         };
 

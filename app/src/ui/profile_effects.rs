@@ -49,14 +49,14 @@ const FADE_MS: f64 = 600.;
 /// `.hovered_ZjcCyW`.
 const HOVER_OPACITY: f32 = 0.35;
 /// Most decoded bytes of one clip. A clip that would be larger is drawn from smaller frames.
-const CLIP_BUDGET: usize = 32 * 1024 * 1024;
+const CLIP_BUDGET: usize = 8 * 1024 * 1024;
 /// Most decoded bytes of all clips together.
-const DECODED_BUDGET: usize = 64 * 1024 * 1024;
-/// Most downloaded bytes kept for reuse.
+const DECODED_BUDGET: usize = 12 * 1024 * 1024;
+/// Most downloaded bytes kept for reuse across an active multi-layer effect (dropped after [`IDLE_RELEASE`]).
 const ENCODED_BUDGET: usize = 16 * 1024 * 1024;
 /// With no effect on screen for this long, the downloaded layers are let go as well; they are fetched again when an
 /// effect is shown.
-const IDLE_RELEASE: Duration = Duration::from_secs(30);
+const IDLE_RELEASE: Duration = Duration::from_secs(10);
 /// A layer is decoded this long before it starts.
 const LOOKAHEAD_MS: f64 = 1500.;
 /// A frame that claims no time is held this long, as browsers do.
@@ -122,7 +122,7 @@ impl Surface {
 
 /// What the component draws for one render (`I`, `p` and the null cases of `M`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     /// Nothing: an intermittent effect in an unfocused window.
     Hidden,
     /// The still image.
@@ -131,7 +131,12 @@ enum Mode {
     Live,
 }
 
-fn mode(effect: &ProfileEffect, surface: &Surface, focused: bool, reduced_motion: bool) -> Mode {
+pub(super) fn mode(
+    effect: &ProfileEffect,
+    surface: &Surface,
+    focused: bool,
+    reduced_motion: bool,
+) -> Mode {
     if !focused && !surface.shop_preview && effect.animation_type == AnimationType::Intermittent {
         return Mode::Hidden;
     }
@@ -146,6 +151,18 @@ fn mode(effect: &ProfileEffect, surface: &Surface, focused: bool, reduced_motion
     } else {
         Mode::Live
     }
+}
+
+/// Whether a live profile effect should keep its clock (`live_since`), current `shown` frames, and decoded clips warm
+/// without scheduling a wake timer while `AlwaysAnimate` is paused solely because the window is hidden.
+pub(super) fn should_preserve_live_while_hidden(
+    always: bool,
+    visible: bool,
+    focused: bool,
+    current_mode: Option<Mode>,
+    visible_mode: Mode,
+) -> bool {
+    always && !visible && !focused && current_mode == Some(Mode::Live) && visible_mode == Mode::Live
 }
 
 /// `ease-in-out` is `cubic-bezier(.42, 0, .58, 1)`.
@@ -166,20 +183,23 @@ fn ease_in_out(progress: f64) -> f64 {
     at((low + high) / 2., y1, y2)
 }
 
-struct Fade {
-    from: f32,
-    to: f32,
-    since: Instant,
+pub(super) struct Fade {
+    pub(super) from: f32,
+    pub(super) to: f32,
+    pub(super) since: Instant,
 }
 
 impl Fade {
-    fn progress(&self, now: Instant) -> f64 {
+    pub(super) fn progress(&self, now: Instant) -> f64 {
         (now.saturating_duration_since(self.since).as_secs_f64() * 1000. / FADE_MS).min(1.)
     }
-    fn value(&self, now: Instant) -> f32 {
+    pub(super) fn value(&self, now: Instant) -> f32 {
         self.from + (self.to - self.from) * ease_in_out(self.progress(now)) as f32
     }
-    fn target(&mut self, to: f32, now: Instant) {
+    pub(super) fn target(&mut self, to: f32, now: Instant) {
+        if now < self.since {
+            self.since = now;
+        }
         if (self.to - to).abs() > f32::EPSILON {
             *self = Fade {
                 from: self.value(now),
@@ -297,6 +317,38 @@ fn decode_width(info: Sniff, wanted: u32, budget: usize) -> u32 {
     let aspect = f64::from(info.height) / f64::from(info.width);
     let fits = (budget as f64 / (f64::from(info.frames) * 4. * aspect)).sqrt();
     (fits.floor() as u32).min(wanted).min(info.width).max(1)
+}
+
+/// Multi-frame live layers whose full-resolution decoded loop exceeds `budget` stream frame-by-frame
+/// through `gif_tiles` instead of crushing `decode_width` down to blurry low-res thumbnails.
+fn should_stream_layer(info: Sniff, wanted: u32, budget: usize) -> bool {
+    info.frames > 1 && decode_width(info, wanted, budget.max(64 * 1024)) < wanted.min(info.width)
+}
+
+fn stream_pixels(info: Sniff, wanted: u32) -> (u32, u32) {
+    // Keep native pixels up to 2x drawn width so `gif_tiles::fit` avoids straight-alpha CPU resizing
+    // and lets GPU bilinear filtering sample translucent edges sharply; cap giant sources cleanly.
+    let target_w = if info.width <= wanted.saturating_mul(2).max(1) {
+        info.width
+    } else {
+        wanted.max(1)
+    };
+    let target_h = ((f64::from(target_w) * f64::from(info.height) / f64::from(info.width)).round()
+        as u32)
+        .max(1);
+    (target_w, target_h)
+}
+
+fn stream_format(bytes: &[u8]) -> Option<gpui::ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(gpui::ImageFormat::Png)
+    } else if bytes.starts_with(b"RIFF") {
+        Some(gpui::ImageFormat::Webp)
+    } else if bytes.starts_with(b"GIF8") {
+        Some(gpui::ImageFormat::Gif)
+    } else {
+        None
+    }
 }
 
 /// Scales straight-alpha pixels by averaging premultiplied ones, so transparent edges do not darken.
@@ -453,6 +505,8 @@ struct Instance {
     view: Option<EntityId>,
     /// Clip keys held by this instance during its last render.
     clips: Vec<ClipKey>,
+    /// URLs streamed via `gif_tiles` by this instance during its last render.
+    stream_urls: Vec<String>,
 }
 
 struct Override {
@@ -473,6 +527,8 @@ pub(super) struct Cache {
     /// Transient download failures per layer URL before giving up until the next session/idle reset.
     art_failures: HashMap<String, u32>,
     clips: HashMap<ClipKey, Slot>,
+    /// Encoded image handles for oversized live layers streamed frame-by-frame via `gif_tiles`.
+    stream_images: HashMap<String, (Sniff, Arc<gpui::Image>, u64)>,
     decoding: HashMap<ClipKey, usize>,
     pass: u64,
     scale: f32,
@@ -518,11 +574,22 @@ impl Cache {
 
     /// Lets go of the downloaded layers once no effect has been on screen for [`IDLE_RELEASE`] before `now`.
     pub(super) fn trim_idle(&mut self, now: Instant) {
+        if let Some(at) = self.last_shown
+            && now < at
+        {
+            self.last_shown = Some(now);
+            return;
+        }
         let idle = self
             .last_shown
             .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_RELEASE);
-        if idle && self.instances.is_empty() && self.clips.is_empty() {
+        if idle
+            && self.instances.is_empty()
+            && self.clips.is_empty()
+            && self.stream_images.is_empty()
+        {
             self.encoded.clear();
+            self.stream_images.clear();
             self.requested.clear();
             self.art_failures.clear();
             self.failed.clear();
@@ -540,24 +607,38 @@ impl Cache {
                 .map(|(url, _)| url.clone());
             let Some(url) = oldest else { break };
             self.encoded.remove(&url);
+            self.stream_images.remove(&url);
             self.requested.remove(&url);
         }
     }
 }
 
-fn now_ms() -> f64 {
+fn wall_now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0., |time| time.as_secs_f64() * 1000.)
+}
+
+fn monotonic_now_ms() -> f64 {
+    super::image_retry::now_ms() as f64
 }
 
 fn art_key(url: &str) -> String {
     format!("{ART_PREFIX}{url}")
 }
 
+enum PaintedLayer {
+    Frame(Arc<RenderImage>),
+    Stream {
+        tile_key: String,
+        image: Arc<gpui::Image>,
+        pixels: (u32, u32),
+    },
+}
+
 /// The pieces an element needs, copied out of the cache so painting does not hold its borrow.
 struct Painted {
-    layers: Vec<(f32, f32, f32, f32, Arc<RenderImage>)>,
+    layers: Vec<(f32, f32, f32, f32, PaintedLayer)>,
     opacity: f32,
 }
 
@@ -573,7 +654,7 @@ impl Root {
             return Some(over.sku);
         }
         let body = self.fetched.get(&format!("profile:{user}"))?;
-        Equipped::from_profile(body, guild, now_ms()).map(|effect| effect.sku_id)
+        Equipped::from_profile(body, guild, wall_now_ms()).map(|effect| effect.sku_id)
     }
 
     pub(super) fn profile_effect_hovered(&self, key: &str) -> bool {
@@ -612,16 +693,23 @@ impl Root {
         if super::plugin_hooks::declutter::hides_profile_effect() {
             return None;
         }
-        let focused = window.is_window_active() || self.profile_effects.borrow().harness.is_some();
+        let visible = super::memory_release::window_effectively_visible(window);
+        let always = super::plugin_hooks::always_animate_enabled()
+            && !super::voice_video::is_fake_unfocused();
+        let focused = super::motion::effective_focus(
+            window.is_window_active() || self.profile_effects.borrow().harness.is_some(),
+            visible,
+            always,
+        );
         let reduced = crate::ui::motion::reduced() || self.profile_effects.borrow().force_reduced;
         let now = Instant::now();
         let mut retired = Vec::new();
         let mut decode_jobs: Vec<(ClipKey, Arc<Vec<u8>>, usize)> = Vec::new();
         let mut needs_art: Vec<String> = Vec::new();
-        let painted = {
+        let painted = 'paint: {
             let mut guard = self.profile_effects.borrow_mut();
             let cache = &mut *guard;
-            if cache.store.begin_fetch(sku, now_ms()) {
+            if cache.store.begin_fetch(sku, monotonic_now_ms()) {
                 let _ = self.requests.send(Request::Fetch {
                     key: format!("{PRODUCT_PREFIX}{sku}"),
                     route: dc_state::profile_effects::product_route(sku),
@@ -646,6 +734,49 @@ impl Root {
             instance.frozen_ms = frozen;
             instance.view = super::motion::current_view();
             let wanted_mode = mode(&effect, &surface, focused, reduced);
+            let visible_mode = mode(&effect, &surface, true, reduced);
+            if should_preserve_live_while_hidden(
+                always,
+                visible,
+                focused,
+                instance.mode,
+                visible_mode,
+            ) {
+                for clip_key in &instance.clips {
+                    if let Some(slot) = cache.clips.get_mut(clip_key) {
+                        slot.pass = pass;
+                    }
+                }
+                for url in &instance.stream_urls {
+                    if let Some(entry) = cache.stream_images.get_mut(url) {
+                        entry.2 = pass;
+                    }
+                }
+                instance.wake = None;
+                let opacity = instance.fade.as_ref().map_or(1., |fade| fade.value(now));
+                let layers: Vec<_> = effect
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, layer)| {
+                        let (_, frame) = instance.shown.get(&index)?;
+                        let size = frame.size(0);
+                        let w = size.width.0.max(1) as f32;
+                        let h = size.height.0.max(1) as f32;
+                        let height = surface.width * h / w;
+                        Some((
+                            layer.position.0 as f32,
+                            layer.position.1 as f32 - surface.banner_adjustment,
+                            surface.width,
+                            height,
+                            PaintedLayer::Frame(frame.clone()),
+                        ))
+                    })
+                    .collect();
+                let painted = (!layers.is_empty()).then_some(Painted { layers, opacity });
+                cache.instances.insert(key.to_owned(), instance);
+                break 'paint painted;
+            }
             if instance.mode != Some(wanted_mode) {
                 // The component remounts when it switches between the still and the layers: its clock starts over.
                 if instance.mode == Some(Mode::Live) || wanted_mode == Mode::Live {
@@ -678,6 +809,9 @@ impl Root {
 
             // The sources this render needs: one still, or the layers that are on or about to be (a layer that has
             // run to its end, or is more than `LOOKAHEAD_MS` from its start, is not held in memory).
+            if instance.live_since.is_some_and(|start| now < start) {
+                instance.live_since = Some(now);
+            }
             let intro = if surface.delay_intro { INTRO_MS } else { 0.1 };
             let clock_ms = instance.frozen_ms.unwrap_or_else(|| {
                 instance.live_since.map_or(-intro, |start| {
@@ -712,18 +846,21 @@ impl Root {
                 .iter()
                 .map(|(_, url, width)| (url.clone(), *width))
                 .collect();
+            instance.stream_urls.clear();
             let per_clip_budget = (DECODED_BUDGET / sources.len().max(1)).min(CLIP_BUDGET);
+            let allow_stream = wanted_mode == Mode::Live && instance.frozen_ms.is_none();
+            let mut streamed: HashMap<usize, (Sniff, Arc<gpui::Image>)> = HashMap::new();
             let mut all_ready = wanted_mode != Mode::Hidden;
             let mut any_ready = false;
-            for (_, url, width) in &sources {
+            for (index, url, width) in &sources {
                 let clip_key = (url.clone(), *width);
                 if let Some(slot) = cache.clips.get_mut(&clip_key) {
                     slot.pass = pass;
                     any_ready = true;
                     continue;
                 }
-                all_ready = false;
                 if cache.failed.contains(url) {
+                    all_ready = false;
                     continue;
                 }
                 let known = cache.encoded.get_mut(url).map(|(bytes, used)| {
@@ -731,6 +868,29 @@ impl Root {
                     bytes.clone()
                 });
                 if let Some(bytes) = known {
+                    if allow_stream
+                        && let Some(info) = sniff(&bytes)
+                        && should_stream_layer(info, *width, per_clip_budget)
+                        && super::gif_tiles::animated(&bytes)
+                        && let Some(fmt) = stream_format(&bytes)
+                    {
+                        let image = if let Some(entry) = cache.stream_images.get_mut(url) {
+                            entry.2 = pass;
+                            entry.1.clone()
+                        } else {
+                            let img_handle =
+                                Arc::new(gpui::Image::from_bytes(fmt, bytes.as_ref().clone()));
+                            cache
+                                .stream_images
+                                .insert(url.clone(), (info, img_handle.clone(), pass));
+                            img_handle
+                        };
+                        instance.stream_urls.push(url.clone());
+                        streamed.insert(*index, (info, image));
+                        any_ready = true;
+                        continue;
+                    }
+                    all_ready = false;
                     if !cache.decoding.contains_key(&clip_key) {
                         let available = DECODED_BUDGET
                             .saturating_sub(cache.decoded_bytes())
@@ -751,8 +911,11 @@ impl Root {
                             decode_jobs.push((clip_key, bytes, available));
                         }
                     }
-                } else if cache.requested.insert(url.clone()) {
-                    needs_art.push(url.clone());
+                } else {
+                    all_ready = false;
+                    if cache.requested.insert(url.clone()) {
+                        needs_art.push(url.clone());
+                    }
                 }
             }
             // Layers that start later are downloaded now so their frames can be decoded in time.
@@ -770,8 +933,10 @@ impl Root {
 
             // Once playback has started (or when a lookahead/failed layer is pending alongside ready layers),
             // keep painting the decoded layers instead of blanking out the entire profile effect.
-            let pending_initial = sources.iter().any(|(_, url, width)| {
-                !cache.clips.contains_key(&(url.clone(), *width)) && !cache.failed.contains(url)
+            let pending_initial = sources.iter().any(|(index, url, width)| {
+                !streamed.contains_key(index)
+                    && !cache.clips.contains_key(&(url.clone(), *width))
+                    && !cache.failed.contains(url)
             });
             let ready = wanted_mode != Mode::Hidden
                 && (all_ready
@@ -800,7 +965,7 @@ impl Root {
                                 -surface.banner_adjustment,
                                 surface.width,
                                 height,
-                                clip.frames[0].clone(),
+                                PaintedLayer::Frame(clip.frames[0].clone()),
                             )],
                             opacity,
                         });
@@ -822,9 +987,44 @@ impl Root {
                             if time_ms < layer.start_ms - LOOKAHEAD_MS {
                                 soonest(layer.start_ms - LOOKAHEAD_MS - time_ms);
                             }
-                            let (Some(clip), Some(local)) =
-                                (clips.get(&index), layer.local_time(time_ms))
-                            else {
+                            let Some(local) = layer.local_time(time_ms) else {
+                                continue;
+                            };
+                            if let Some((info, image)) = streamed.get(&index) {
+                                let run_index = if layer.looping {
+                                    layer.loop_delay_ms.filter(|delay| *delay > 0.).map_or(
+                                        0u64,
+                                        |delay| {
+                                            let cycle = layer.duration_ms + delay;
+                                            if cycle > 0. {
+                                                ((time_ms - layer.start_ms).max(0.) / cycle).floor()
+                                                    as u64
+                                            } else {
+                                                0
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    0
+                                };
+                                let width = surface.width;
+                                let height = width * info.height as f32 / info.width as f32;
+                                layers.push((
+                                    layer.position.0 as f32,
+                                    layer.position.1 as f32 - surface.banner_adjustment,
+                                    width,
+                                    height,
+                                    PaintedLayer::Stream {
+                                        tile_key: format!(
+                                            "pe-stream:{key}:{sku}:{index}:{run_index}"
+                                        ),
+                                        image: image.clone(),
+                                        pixels: stream_pixels(*info, pixel_width),
+                                    },
+                                ));
+                                continue;
+                            }
+                            let Some(clip) = clips.get(&index) else {
                                 continue;
                             };
                             let frame_index = clip.frame_at(local);
@@ -849,7 +1049,7 @@ impl Root {
                                 layer.position.1 as f32 - surface.banner_adjustment,
                                 width,
                                 height,
-                                frame,
+                                PaintedLayer::Frame(frame),
                             ));
                         }
                         let gone: Vec<usize> = instance
@@ -879,7 +1079,7 @@ impl Root {
             cache.instances.insert(key.to_owned(), instance);
             if let Some(wake) = wake {
                 let deadline = now + wake;
-                if cache.deadline.is_none_or(|old| deadline < old) {
+                if super::gif_tiles::should_reschedule_deadline(cache.deadline, deadline, now) {
                     cache.generation += 1;
                     cache.deadline = Some(deadline);
                     let generation = cache.generation;
@@ -934,14 +1134,37 @@ impl Root {
                     painted
                         .layers
                         .into_iter()
-                        .map(|(x, y, width, height, frame)| {
-                            img(frame)
+                        .map(|(x, y, width, height, layer)| match layer {
+                            PaintedLayer::Frame(frame) => img(frame)
                                 .absolute()
                                 .left(px(x))
                                 .top(px(y))
                                 .w(px(width))
                                 .h(px(height))
                                 .object_fit(ObjectFit::Fill)
+                                .into_any_element(),
+                            PaintedLayer::Stream {
+                                tile_key,
+                                image,
+                                pixels,
+                            } => div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(width))
+                                .h(px(height))
+                                .child(self.media_tile_weak(
+                                    &tile_key,
+                                    image,
+                                    super::gif_tiles::TileLook {
+                                        pixels,
+                                        radius: 0.,
+                                        cover: false,
+                                        post: None,
+                                        wanted: true,
+                                    },
+                                ))
+                                .into_any_element(),
                         }),
                 )
                 .into_any_element(),
@@ -1021,7 +1244,7 @@ impl Root {
             .profile_effects
             .borrow_mut()
             .store
-            .fetched(sku, body, now_ms());
+            .fetched(sku, body, monotonic_now_ms());
         cx.notify();
         true
     }
@@ -1090,7 +1313,8 @@ impl Root {
                 let _ = this.update(cx, |this, cx| {
                     let should_send = {
                         let cache = this.profile_effects.borrow();
-                        !cache.encoded.contains_key(&retry_url)
+                        cache.requested.contains(&retry_url)
+                            && !cache.encoded.contains_key(&retry_url)
                             && !cache.failed.contains(&retry_url)
                     };
                     if should_send {
@@ -1113,11 +1337,16 @@ impl Root {
     pub(super) fn profile_effects_sweep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut cache = self.profile_effects.borrow_mut();
         cache.scale = window.scale_factor();
-        if !cache.instances.is_empty() || !cache.clips.is_empty() {
+        if !cache.instances.is_empty() || !cache.clips.is_empty() || !cache.stream_images.is_empty()
+        {
             cache.last_shown = Some(Instant::now());
         }
-        if cache.instances.is_empty() && cache.clips.is_empty() {
+        if cache.instances.is_empty() && cache.clips.is_empty() && cache.stream_images.is_empty() {
             cache.hovered.clear();
+            if cache.deadline.is_some() {
+                cache.generation += 1;
+                cache.deadline = None;
+            }
             cache.pass += 1;
             return;
         }
@@ -1125,15 +1354,22 @@ impl Root {
         let reused = super::regions::reused();
         if !reused.is_empty() {
             let mut kept_clips = Vec::new();
+            let mut kept_streams = Vec::new();
             for instance in cache.instances.values_mut() {
                 if instance.view.is_some_and(|view| reused.contains(&view)) {
                     instance.pass = current;
                     kept_clips.extend(instance.clips.iter().cloned());
+                    kept_streams.extend(instance.stream_urls.iter().cloned());
                 }
             }
             for clip_key in kept_clips {
                 if let Some(slot) = cache.clips.get_mut(&clip_key) {
                     slot.pass = current;
+                }
+            }
+            for url in kept_streams {
+                if let Some(entry) = cache.stream_images.get_mut(&url) {
+                    entry.2 = current;
                 }
             }
         }
@@ -1154,6 +1390,10 @@ impl Root {
         // their hover state.
         let live: HashSet<String> = cache.instances.keys().cloned().collect();
         cache.hovered.retain(|key| live.contains(key));
+        if cache.instances.is_empty() && cache.deadline.is_some() {
+            cache.generation += 1;
+            cache.deadline = None;
+        }
         let unused: Vec<ClipKey> = cache
             .clips
             .iter()
@@ -1165,6 +1405,7 @@ impl Root {
                 images.extend(slot.clip.frames.iter().cloned());
             }
         }
+        cache.stream_images.retain(|_, entry| entry.2 == current);
         cache.retired_textures += images.len() as u64;
         cache.pass += 1;
         drop(cache);
@@ -1243,6 +1484,68 @@ impl Cache {
             self.decoded_bytes() + self.encoded_bytes(),
         );
         size
+    }
+}
+
+#[cfg(test)]
+pub(super) const TEST_IDLE_RELEASE: Duration = IDLE_RELEASE;
+
+#[cfg(test)]
+pub(super) const TEST_ENCODED_BUDGET: usize = ENCODED_BUDGET;
+
+#[cfg(test)]
+pub(super) fn layer_needed_for_test(layer: &EffectLayer, time_ms: f64) -> bool {
+    layer_needed(layer, time_ms)
+}
+
+#[cfg(test)]
+pub(super) fn layer_toggle_for_test(layer: &EffectLayer, time_ms: f64) -> Option<f64> {
+    layer_toggle(layer, time_ms)
+}
+
+#[cfg(test)]
+impl Cache {
+    pub(super) fn record_art_for_test(&mut self, url: &str, bytes: Vec<u8>, now: Instant) {
+        self.pass += 1;
+        let pass = self.pass;
+        self.last_shown = Some(now);
+        self.art_failures.remove(url);
+        self.failed.remove(url);
+        self.requested.insert(url.to_owned());
+        self.encoded.insert(url.to_owned(), (Arc::new(bytes), pass));
+        let keep = HashSet::from([url.to_owned()]);
+        self.evict_encoded(&keep);
+    }
+
+    pub(super) fn request_art_for_test(&mut self, url: &str) -> bool {
+        if self.encoded.contains_key(url) || self.failed.contains(url) {
+            return false;
+        }
+        self.requested.insert(url.to_owned())
+    }
+
+    pub(super) fn has_art_for_test(&self, url: &str) -> bool {
+        self.encoded.contains_key(url)
+    }
+
+    pub(super) fn is_requested_for_test(&self, url: &str) -> bool {
+        self.requested.contains(url)
+    }
+
+    pub(super) fn mark_failed_for_test(&mut self, url: &str) {
+        self.failed.insert(url.to_owned());
+    }
+
+    pub(super) fn is_failed_for_test(&self, url: &str) -> bool {
+        self.failed.contains(url)
+    }
+
+    pub(super) fn set_last_shown_for_test(&mut self, at: Instant) {
+        self.last_shown = Some(at);
+    }
+
+    pub(super) fn encoded_count_for_test(&self) -> usize {
+        self.encoded.len()
     }
 }
 
@@ -1415,6 +1718,38 @@ mod tests {
     }
 
     #[test]
+    fn oversized_multi_frame_layers_stream_at_native_resolution() {
+        let large = Sniff {
+            width: 450,
+            height: 880,
+            frames: 60,
+            plays: 0,
+        };
+        assert!(should_stream_layer(large, 400, CLIP_BUDGET));
+        assert_eq!(stream_pixels(large, 400), (450, 880));
+        assert_eq!(stream_pixels(large, 600), (450, 880));
+
+        let still = Sniff { frames: 1, ..large };
+        assert!(!should_stream_layer(still, 400, CLIP_BUDGET));
+
+        let tiny = Sniff {
+            width: 8,
+            height: 16,
+            frames: 3,
+            plays: 0,
+        };
+        assert!(!should_stream_layer(tiny, 400, CLIP_BUDGET));
+
+        let huge = Sniff {
+            width: 1800,
+            height: 3600,
+            frames: 60,
+            plays: 0,
+        };
+        assert_eq!(stream_pixels(huge, 400), (400, 800));
+    }
+
+    #[test]
     fn scaling_keeps_transparent_edges_from_darkening() {
         let mut image = RgbaImage::new(2, 1);
         image.put_pixel(0, 0, Rgba([255, 255, 255, 255]));
@@ -1434,5 +1769,62 @@ mod tests {
         assert!(s.delay_intro);
         let immediate = s.without_intro_delay();
         assert!(!immediate.delay_intro);
+    }
+
+    #[test]
+    fn always_animate_preserves_live_state_only_when_hidden() {
+        // AlwaysAnimate ON + minimized/hidden + previously Live + still Live once visible -> preserve.
+        assert!(should_preserve_live_while_hidden(
+            true,
+            false,
+            false,
+            Some(Mode::Live),
+            Mode::Live
+        ));
+        // AlwaysAnimate OFF: never preserve (official Mode::Hidden / Mode::Still applies).
+        assert!(!should_preserve_live_while_hidden(
+            false,
+            false,
+            false,
+            Some(Mode::Live),
+            Mode::Live
+        ));
+        // Visible or focused: runs normal live path.
+        assert!(!should_preserve_live_while_hidden(
+            true,
+            true,
+            false,
+            Some(Mode::Live),
+            Mode::Live
+        ));
+        assert!(!should_preserve_live_while_hidden(
+            true,
+            false,
+            true,
+            Some(Mode::Live),
+            Mode::Live
+        ));
+        // Not previously Live, or reduced motion / non-hovered preview changed visible_mode -> normal path.
+        assert!(!should_preserve_live_while_hidden(
+            true,
+            false,
+            false,
+            None,
+            Mode::Live
+        ));
+        assert!(!should_preserve_live_while_hidden(
+            true,
+            false,
+            false,
+            Some(Mode::Still { thumbnail: false }),
+            Mode::Live
+        ));
+        assert!(!should_preserve_live_while_hidden(
+            true,
+            false,
+            false,
+            Some(Mode::Live),
+            Mode::Still { thumbnail: false }
+        ));
     }
 }
