@@ -7,25 +7,16 @@
 //! `P010` surfaces; CPU-memory outputs (`IMF2DBuffer` or contiguous `NV12`/`P010`/`I420`) are handled as fallback.
 #![allow(unsafe_code)]
 
+use super::d3d11::{D3d11Readback, MAX_OUTPUT_BYTES};
 use super::{MAX_PICTURE_PIXELS, VideoCodec, VodConfig};
 use crate::mfrt::Runtime;
 use crate::picture::pack_plane;
 use crate::{Backend, Error, Layout, Picture, Result};
 use windows::{
-    Win32::{
-        Foundation::HMODULE,
-        Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
-            Direct3D11::*,
-            Dxgi::Common::DXGI_FORMAT,
-        },
-        Media::MediaFoundation::*,
-        System::Com::CoTaskMemFree,
-    },
+    Win32::{Media::MediaFoundation::*, System::Com::CoTaskMemFree},
     core::{GUID, Interface},
 };
 
-const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const TICKS_PER_PICTURE: i64 = 333_333;
 
 fn codec_subtype(codec: VideoCodec) -> Option<GUID> {
@@ -45,6 +36,20 @@ enum PixelKind {
     I420,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrTransfer {
+    Pq,
+    Hlg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HdrSpec {
+    transfer: HdrTransfer,
+    bt2020_matrix: bool,
+    bt2020_primaries: bool,
+    full_range: bool,
+}
+
 #[derive(Clone, Copy)]
 struct OutputFormat {
     width: u32,
@@ -52,6 +57,40 @@ struct OutputFormat {
     stride: u32,
     crop: (u32, u32, u32, u32),
     kind: PixelKind,
+    hdr: Option<HdrSpec>,
+}
+
+fn read_hdr_spec(media_type: &IMFMediaType) -> Option<HdrSpec> {
+    // SAFETY: `media_type` is a valid initialized `IMFMediaType` COM object on this MF thread.
+    unsafe {
+        let tf = media_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).ok()?;
+        let transfer = if tf == MFVideoTransFunc_2084.0 as u32 {
+            HdrTransfer::Pq
+        } else if tf == MFVideoTransFunc_HLG.0 as u32 {
+            HdrTransfer::Hlg
+        } else {
+            return None;
+        };
+        let primaries = media_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES).ok();
+        let matrix = media_type.GetUINT32(&MF_MT_YUV_MATRIX).ok();
+        let range = media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok();
+        // Default PQ/HLG streams without explicit matrix/primaries tags to ITU-R BT.2020 per BT.2100.
+        let bt2020_primaries = primaries.is_none_or(|p| {
+            p == MFVideoPrimaries_Unknown.0 as u32 || p == MFVideoPrimaries_BT2020.0 as u32
+        });
+        let bt2020_matrix = matrix.is_none_or(|m| {
+            m == MFVideoTransferMatrix_Unknown.0 as u32
+                || m == MFVideoTransferMatrix_BT2020_10.0 as u32
+                || m == MFVideoTransferMatrix_BT2020_12.0 as u32
+        });
+        let full_range = range == Some(MFNominalRange_0_255.0 as u32);
+        Some(HdrSpec {
+            transfer,
+            bt2020_matrix,
+            bt2020_primaries,
+            full_range,
+        })
+    }
 }
 
 struct Activated(IMFActivate);
@@ -65,155 +104,7 @@ impl Drop for Activated {
     }
 }
 
-struct D3d11Readback {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    _manager: IMFDXGIDeviceManager,
-    staging: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D)>,
-}
-
-impl D3d11Readback {
-    unsafe fn open() -> Result<Self> {
-        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        // SAFETY: out-pointers point to stack locals; flags request standard video-capable hardware device.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(|e| Error::unavailable(format!("D3D11 video device: {e}")))?;
-        }
-        let device = device.ok_or_else(|| Error::unavailable("D3D11 device was null"))?;
-        let context = context.ok_or_else(|| Error::unavailable("D3D11 context was null"))?;
-        // SAFETY: `ID3D11Multithread` is supported on D3D11 devices and required by MF DXVA.
-        unsafe {
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-            let mut reset_token = 0u32;
-            let mut manager: Option<IMFDXGIDeviceManager> = None;
-            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)
-                .map_err(|e| Error::unavailable(format!("DXGI device manager: {e}")))?;
-            let manager =
-                manager.ok_or_else(|| Error::unavailable("DXGI device manager was null"))?;
-            manager
-                .ResetDevice(&device, reset_token)
-                .map_err(|e| Error::unavailable(format!("DXGI ResetDevice: {e}")))?;
-            Ok(Self {
-                device,
-                context,
-                _manager: manager,
-                staging: None,
-            })
-        }
-    }
-
-    unsafe fn read_texture(
-        &mut self,
-        texture: &ID3D11Texture2D,
-        subresource: u32,
-        format: OutputFormat,
-    ) -> Result<Picture> {
-        // SAFETY: `texture` is a valid D3D11 surface from `IMFDXGIBuffer`; staging texture is mapped only for the
-        // duration of the copy and always unmapped before returning.
-        unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
-            let need_new = match &self.staging {
-                Some((w, h, fmt, _)) => {
-                    *w != desc.Width || *h != desc.Height || *fmt != desc.Format
-                }
-                None => true,
-            };
-            if need_new {
-                let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: desc.Width,
-                    Height: desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: desc.Format,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                self.device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut tex))
-                    .map_err(|e| Error::failed(format!("D3D11 staging texture: {e}")))?;
-                let tex = tex.ok_or_else(|| Error::failed("D3D11 staging texture was null"))?;
-                self.staging = Some((desc.Width, desc.Height, desc.Format, tex));
-            }
-            let (_, _, _, staging) = self
-                .staging
-                .as_ref()
-                .ok_or_else(|| Error::failed("missing staging texture"))?;
-            self.context
-                .CopySubresourceRegion(staging, 0, 0, 0, 0, texture, subresource, None);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| Error::failed(format!("D3D11 map staging: {e}")))?;
-            struct UnmapGuard<'a> {
-                ctx: &'a ID3D11DeviceContext,
-                tex: &'a ID3D11Texture2D,
-            }
-            impl Drop for UnmapGuard<'_> {
-                fn drop(&mut self) {
-                    // SAFETY: balances `Map` above.
-                    unsafe {
-                        self.ctx.Unmap(self.tex, 0);
-                    }
-                }
-            }
-            let _guard = UnmapGuard {
-                ctx: &self.context,
-                tex: staging,
-            };
-            if mapped.pData.is_null() {
-                return Err(Error::failed("D3D11 mapped pointer was null"));
-            }
-            let row_pitch = mapped.RowPitch as usize;
-            let tex_height = desc.Height as usize;
-            let total_rows = tex_height.saturating_add(tex_height.div_ceil(2));
-            let total_bytes = row_pitch
-                .checked_mul(total_rows)
-                .ok_or_else(|| Error::failed("D3D11 surface size overflow"))?;
-            if total_bytes > MAX_OUTPUT_BYTES {
-                return Err(Error::failed("D3D11 output surface too large"));
-            }
-            let bytes = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
-            let surface_fmt = OutputFormat {
-                width: desc.Width,
-                height: desc.Height,
-                stride: mapped.RowPitch,
-                crop: (
-                    format.crop.0,
-                    format.crop.1,
-                    format.crop.2.min(desc.Width.saturating_sub(format.crop.0)),
-                    format.crop.3.min(desc.Height.saturating_sub(format.crop.1)),
-                ),
-                kind: format.kind,
-            };
-            decode_surface(bytes, surface_fmt)
-        }
-    }
-}
-
-// Field order: COM objects release before `_activate` and `_runtime`.
+// Field order: COM objects release before `d3d11`, `_activate` and `_runtime`.
 pub(super) struct MfCodecDecoder {
     transform: IMFTransform,
     d3d11: Option<D3d11Readback>,
@@ -224,11 +115,31 @@ pub(super) struct MfCodecDecoder {
     backend_name: &'static str,
     output: Option<OutputFormat>,
     provides_samples: bool,
+    gpu_output: bool,
     last_pts: i64,
 }
 
 impl MfCodecDecoder {
     pub(super) fn open(config: &VodConfig) -> Result<Self> {
+        Self::open_with_hardware(config, true)
+    }
+
+    pub(super) fn open_with_hardware(config: &VodConfig, prefer_d3d11: bool) -> Result<Self> {
+        Self::open_with_options(config, prefer_d3d11, false, None, true)
+    }
+
+    /// Probes CPU-only Media Foundation candidates without touching the shared D3D11 device.
+    pub(super) fn open_cpu_only(config: &VodConfig) -> Result<Self> {
+        Self::open_with_options(config, false, false, None, false)
+    }
+
+    pub(super) fn open_with_options(
+        config: &VodConfig,
+        prefer_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
+        allow_d3d11_fallback: bool,
+    ) -> Result<Self> {
         let subtype = codec_subtype(config.codec)
             .ok_or(Error::Unsupported("unsupported Media Foundation codec"))?;
         let runtime = Runtime::open()?;
@@ -241,30 +152,94 @@ impl MfCodecDecoder {
             )));
         }
         let mut last_err = Error::unavailable("no Media Foundation decoder accepted the stream");
-        for activate in candidates {
-            let friendly = unsafe { friendly_name(&activate) };
-            // Try D3D11 hardware decode first; if DXVA rejects this codec/profile (e.g. VP8 on GPUs without
-            // hardware VP8 decode), retry the same MFT in CPU mode.
-            let attempt = Self::open_candidate(config, subtype, activate.clone(), true)
-                .or_else(|_| Self::open_candidate(config, subtype, activate, false));
-            match attempt {
-                Ok(decoder) => {
-                    tracing::debug!(
-                        codec = config.codec.label(),
-                        mft = friendly.as_deref().unwrap_or("unknown"),
-                        backend = decoder.backend_name,
-                        "Media Foundation VOD decoder opened"
-                    );
-                    drop(runtime);
-                    return Ok(decoder);
+        if prefer_d3d11 {
+            for activate in candidates {
+                let friendly = unsafe { friendly_name(&activate) };
+                // Try D3D11 hardware decode first; if DXVA rejects this codec/profile (e.g. VP8 on GPUs without
+                // hardware VP8 decode), retry the same MFT in CPU mode.
+                let attempt = Self::open_candidate(
+                    config,
+                    subtype,
+                    activate.clone(),
+                    true,
+                    gpu_output,
+                    adapter_luid,
+                )
+                .or_else(|_| Self::open_candidate(config, subtype, activate, false, false, None));
+                match attempt {
+                    Ok(decoder) => {
+                        tracing::debug!(
+                            codec = config.codec.label(),
+                            mft = friendly.as_deref().unwrap_or("unknown"),
+                            backend = decoder.backend_name,
+                            adapter_luid = ?decoder.d3d11.as_ref().map(D3d11Readback::adapter_luid),
+                            gpu_output = decoder.gpu_output,
+                            "Media Foundation VOD decoder opened"
+                        );
+                        drop(runtime);
+                        return Ok(decoder);
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            codec = config.codec.label(),
+                            mft = friendly.as_deref().unwrap_or("unknown"),
+                            "Media Foundation VOD decoder candidate failed: {error}"
+                        );
+                        last_err = error;
+                    }
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        codec = config.codec.label(),
-                        mft = friendly.as_deref().unwrap_or("unknown"),
-                        "Media Foundation VOD decoder candidate failed: {error}"
-                    );
-                    last_err = error;
+            }
+            return Err(last_err);
+        }
+
+        // CPU-preferred path (thumbnails or slot-capped streams): try every candidate without touching the shared
+        // D3D11 device first, then optionally fall back to D3D11 only if no candidate accepts CPU mode.
+        let passes: &[bool] = if allow_d3d11_fallback {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        let mut first_pass = Some(candidates);
+        for &use_d3d11 in passes {
+            let pass_candidates = match first_pass.take() {
+                Some(initial) => initial,
+                // Re-enumerate fresh `IMFActivate` objects after `ShutdownObject()` ran on pass 1 drops.
+                // SAFETY: enumeration on this thread; every returned `IMFActivate` is owned by the Vec.
+                None => unsafe { enum_decoders(subtype)? },
+            };
+            for activate in pass_candidates {
+                let friendly = unsafe { friendly_name(&activate) };
+                let candidate_gpu = use_d3d11 && gpu_output;
+                let candidate_luid = use_d3d11.then_some(adapter_luid).flatten();
+                match Self::open_candidate(
+                    config,
+                    subtype,
+                    activate,
+                    use_d3d11,
+                    candidate_gpu,
+                    candidate_luid,
+                ) {
+                    Ok(decoder) => {
+                        tracing::debug!(
+                            codec = config.codec.label(),
+                            mft = friendly.as_deref().unwrap_or("unknown"),
+                            backend = decoder.backend_name,
+                            adapter_luid = ?decoder.d3d11.as_ref().map(D3d11Readback::adapter_luid),
+                            gpu_output = decoder.gpu_output,
+                            "Media Foundation VOD decoder opened"
+                        );
+                        drop(runtime);
+                        return Ok(decoder);
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            codec = config.codec.label(),
+                            mft = friendly.as_deref().unwrap_or("unknown"),
+                            use_d3d11,
+                            "Media Foundation VOD decoder candidate failed: {error}"
+                        );
+                        last_err = error;
+                    }
                 }
             }
         }
@@ -276,11 +251,15 @@ impl MfCodecDecoder {
         subtype: GUID,
         activate: IMFActivate,
         use_d3d11: bool,
+        gpu_output: bool,
+        adapter_luid: Option<u64>,
     ) -> Result<Self> {
         let runtime = Runtime::open()?;
         // SAFETY: standard COM/MF calls on this thread; objects are dropped in declaration order.
         unsafe {
             let activate = Activated(activate);
+            // Declared before `transform` so early `?` returns drop `transform` before the shared D3D11 handle.
+            let mut d3d11 = None;
             let transform: IMFTransform = activate
                 .0
                 .ActivateObject()
@@ -294,22 +273,21 @@ impl MfCodecDecoder {
             }
 
             // Enable hardware D3D11 DXVA decoding whenever requested and the MFT supports `MF_SA_D3D11_AWARE`.
-            let mut d3d11 = None;
             let mut backend = Backend::Software;
             let mut backend_name = "MF (CPU)";
             if use_d3d11
                 && let Ok(attrs) = transform.GetAttributes()
                 && attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0
-                && let Ok(readback) = D3d11Readback::open()
+                && let Ok(mut readback) = D3d11Readback::open_for_adapter(adapter_luid)
             {
-                let raw_mgr = readback._manager.as_raw() as usize;
-                if transform
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
-                    .is_ok()
+                match transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, readback.manager_raw())
                 {
-                    d3d11 = Some(readback);
-                    backend = Backend::Hardware;
-                    backend_name = "MF/D3D11";
+                    Ok(()) => {
+                        d3d11 = Some(readback);
+                        backend = Backend::Hardware;
+                        backend_name = "MF/D3D11";
+                    }
+                    Err(error) => readback.check_error(error.code()),
                 }
             }
 
@@ -342,6 +320,7 @@ impl MfCodecDecoder {
                 set_input(false)?;
             }
 
+            let gpu_output = d3d11.is_some() && gpu_output;
             let mut decoder = Self {
                 transform,
                 d3d11,
@@ -352,6 +331,7 @@ impl MfCodecDecoder {
                 backend_name,
                 output: None,
                 provides_samples: false,
+                gpu_output,
                 last_pts: 0,
             };
             decoder.negotiate_output()?;
@@ -375,6 +355,14 @@ impl MfCodecDecoder {
         self.backend_name
     }
 
+    pub(super) fn uses_d3d11(&self) -> bool {
+        self.d3d11.is_some()
+    }
+
+    pub(super) fn output_dimensions(&self) -> Option<(u32, u32)> {
+        self.output.map(|o| (o.crop.2, o.crop.3))
+    }
+
     pub(super) fn decode_vod(
         &mut self,
         packet: &[u8],
@@ -390,11 +378,20 @@ impl MfCodecDecoder {
                 Ok(()) => {}
                 Err(error) if error.code() == MF_E_NOTACCEPTING => {
                     out.extend(self.drain_all()?);
-                    self.transform.ProcessInput(0, &sample, 0).map_err(|e| {
-                        Error::failed(format!("MF {} ProcessInput: {e}", self.codec.label()))
-                    })?;
+                    if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
+                        if let Some(d3d11) = self.d3d11.as_mut() {
+                            d3d11.check_error(e.code());
+                        }
+                        return Err(Error::failed(format!(
+                            "MF {} ProcessInput: {e}",
+                            self.codec.label()
+                        )));
+                    }
                 }
                 Err(error) => {
+                    if let Some(d3d11) = self.d3d11.as_mut() {
+                        d3d11.check_error(error.code());
+                    }
                     return Err(Error::failed(format!(
                         "MF {} ProcessInput: {error}",
                         self.codec.label()
@@ -479,25 +476,34 @@ impl MfCodecDecoder {
     fn negotiate_output(&mut self) -> Result<()> {
         // SAFETY: enumerating output media types on a live transform.
         unsafe {
-            let mut chosen: Option<(IMFMediaType, PixelKind)> = None;
+            let mut nv12: Option<IMFMediaType> = None;
+            let mut p010: Option<(IMFMediaType, bool)> = None;
+            let mut i420: Option<IMFMediaType> = None;
             let mut index = 0u32;
             while let Ok(candidate) = self.transform.GetOutputAvailableType(0, index) {
                 index += 1;
                 let Ok(sub) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
                     continue;
                 };
-                if sub == MFVideoFormat_NV12 {
-                    chosen = Some((candidate, PixelKind::Nv12));
-                    break;
-                }
-                if sub == MFVideoFormat_P010 && chosen.is_none() {
-                    chosen = Some((candidate, PixelKind::P010));
-                } else if (sub == MFVideoFormat_I420 || sub == MFVideoFormat_IYUV)
-                    && chosen.is_none()
+                if sub == MFVideoFormat_NV12 && nv12.is_none() {
+                    nv12 = Some(candidate);
+                } else if sub == MFVideoFormat_P010 && p010.is_none() {
+                    let is_hdr = read_hdr_spec(&candidate).is_some();
+                    p010 = Some((candidate, is_hdr));
+                } else if (sub == MFVideoFormat_I420 || sub == MFVideoFormat_IYUV) && i420.is_none()
                 {
-                    chosen = Some((candidate, PixelKind::I420));
+                    i420 = Some(candidate);
                 }
             }
+            // Prefer 10-bit P010 when Media Foundation advertises PQ/HLG HDR transfer so we preserve full shadow
+            // precision for BT.2100 -> BT.709 tone-mapping; keep zero-copy NV12 first for all SDR video.
+            let chosen = match (p010, nv12, i420) {
+                (Some((cand, true)), _, _) => Some((cand, PixelKind::P010)),
+                (_, Some(cand), _) => Some((cand, PixelKind::Nv12)),
+                (Some((cand, false)), None, _) => Some((cand, PixelKind::P010)),
+                (None, None, Some(cand)) => Some((cand, PixelKind::I420)),
+                (None, None, None) => None,
+            };
             let (selected, kind) = chosen.ok_or_else(|| {
                 Error::unavailable(format!(
                     "MF {} decoder has no NV12/P010/I420 output",
@@ -561,12 +567,23 @@ impl MfCodecDecoder {
             if crop.2 as usize * crop.3 as usize > MAX_PICTURE_PIXELS {
                 return Err(Error::failed("MF output picture exceeds pixel limit"));
             }
+            let hdr = read_hdr_spec(&current);
+            if let Some(spec) = hdr {
+                tracing::debug!(
+                    codec = self.codec.label(),
+                    ?spec,
+                    width = crop.2,
+                    height = crop.3,
+                    "MF HDR video output detected; tone-mapping P010 to BT.709 NV12"
+                );
+            }
             self.output = Some(OutputFormat {
                 width,
                 height,
                 stride,
                 crop,
                 kind,
+                hdr,
             });
             Ok(())
         }
@@ -618,6 +635,9 @@ impl MfCodecDecoder {
                         continue;
                     }
                     Err(error) => {
+                        if let Some(d3d11) = self.d3d11.as_mut() {
+                            d3d11.check_error(error.code());
+                        }
                         return Err(Error::failed(format!(
                             "MF {} ProcessOutput: {error}",
                             self.codec.label()
@@ -639,23 +659,41 @@ impl MfCodecDecoder {
     }
 
     fn read_sample(&mut self, sample: &IMFSample, format: OutputFormat) -> Result<Picture> {
-        // SAFETY: reads either a D3D11 DXGI surface or a CPU MF buffer, balancing every lock/map.
-        unsafe {
-            if let Some(readback) = self.d3d11.as_mut()
-                && let Ok(buf) = sample.GetBufferByIndex(0)
-                && let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>()
-                && let Ok(subresource) = dxgi_buf.GetSubresourceIndex()
-            {
-                let mut raw_tex = std::ptr::null_mut();
-                if dxgi_buf
-                    .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
-                    .is_ok()
-                    && !raw_tex.is_null()
-                {
-                    let texture = ID3D11Texture2D::from_raw(raw_tex);
-                    return readback.read_texture(&texture, subresource, format);
-                }
+        if let Some(readback) = self.d3d11.as_mut() {
+            let read_cpu = |bytes: &[u8], tex_width, tex_height, row_pitch| {
+                let surface_fmt = OutputFormat {
+                    width: tex_width,
+                    height: tex_height,
+                    stride: row_pitch,
+                    crop: (
+                        format.crop.0,
+                        format.crop.1,
+                        format.crop.2.min(tex_width.saturating_sub(format.crop.0)),
+                        format.crop.3.min(tex_height.saturating_sub(format.crop.1)),
+                    ),
+                    kind: format.kind,
+                    hdr: format.hdr,
+                };
+                decode_surface(bytes, surface_fmt)
+            };
+            // Only 8-bit NV12 exports zero-copy shared textures; P010 (10-bit) and I420 go through
+            // `read_sample_texture` -> `decode_surface` (e.g. `crop_p010_to_nv12` -> CPU `Layout::Nv12`).
+            let maybe = if self.gpu_output && format.kind == PixelKind::Nv12 {
+                readback.export_or_read_sample_nv12(
+                    sample,
+                    format.crop,
+                    MAX_OUTPUT_BYTES,
+                    read_cpu,
+                )?
+            } else {
+                readback.read_sample_texture(sample, MAX_OUTPUT_BYTES, read_cpu)?
+            };
+            if let Some(picture) = maybe {
+                return Ok(picture);
             }
+        }
+        // SAFETY: reads a CPU MF buffer (`IMF2DBuffer` or contiguous `IMFMediaBuffer`), balancing every lock.
+        unsafe {
             if let Ok(buf) = sample.GetBufferByIndex(0)
                 && let Ok(buf2d) = buf.cast::<IMF2DBuffer>()
             {
@@ -718,12 +756,24 @@ impl MfCodecDecoder {
 
 impl Drop for MfCodecDecoder {
     fn drop(&mut self) {
-        // SAFETY: stop streaming before releasing COM transform.
+        // SAFETY: stop streaming, detach any DXVA device manager so internal D3D11 surfaces release immediately,
+        // and shut down the transform before releasing COM references.
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self
                 .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self
+                .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if self.d3d11.is_some() {
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
         }
     }
 }
@@ -829,16 +879,12 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
         )
     })
     .ok_or_else(invalid)?;
-    let picture = Picture {
-        width: format.crop.2,
-        height: format.crop.3,
-        layout: Layout::Nv12,
-        data,
-    };
-    picture.is_valid().then_some(picture).ok_or_else(invalid)
+    Picture::nv12(format.crop.2, format.crop.3, data).ok_or_else(invalid)
 }
 
 /// Converts a 10-bit `P010` surface (little-endian `u16` samples left-aligned in the top 10 bits) into 8-bit `NV12`.
+/// When `format.hdr` indicates PQ (HDR10 / ST 2084) or HLG (BT.2100), applies EOTF, BT.2020 -> BT.709 gamut
+/// conversion, and soft highlight roll-off (matching `screen::capture::HdrTonemapper`) so HDR videos do not wash out.
 fn crop_p010_to_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     let invalid = || Error::failed("MF P010 output does not match its format");
     let (stride, height) = (format.stride as usize, format.height as usize);
@@ -862,11 +908,15 @@ fn crop_p010_to_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     let len = Layout::Nv12
         .len(format.crop.2, format.crop.3)
         .ok_or_else(invalid)?;
+    if let Some(hdr) = format.hdr {
+        let data = tonemap_p010_to_nv12(luma, chroma, stride, x0, y0, width, out_height, len, hdr);
+        return Picture::nv12(format.crop.2, format.crop.3, data).ok_or_else(invalid);
+    }
     let mut data = Vec::with_capacity(len);
     for row in 0..out_height {
         let line = &luma[(y0 + row) * stride + x0 * 2..][..width * 2];
-        for pair in line.chunks_exact(2) {
-            let v = u16::from_le_bytes([pair[0], pair[1]]);
+        for pair in line.as_chunks::<2>().0 {
+            let v = u16::from_le_bytes(*pair);
             data.push(((v.saturating_add(128)) >> 8).min(255) as u8);
         }
     }
@@ -874,18 +924,232 @@ fn crop_p010_to_nv12(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
     let chroma_rows = out_height.div_ceil(2);
     for row in 0..chroma_rows {
         let line = &chroma[(y0 / 2 + row) * stride + x0 * 2..][..chroma_row_bytes];
-        for pair in line.chunks_exact(2) {
-            let v = u16::from_le_bytes([pair[0], pair[1]]);
+        for pair in line.as_chunks::<2>().0 {
+            let v = u16::from_le_bytes(*pair);
             data.push(((v.saturating_add(128)) >> 8).min(255) as u8);
         }
     }
-    let picture = Picture {
-        width: format.crop.2,
-        height: format.crop.3,
-        layout: Layout::Nv12,
-        data,
+    Picture::nv12(format.crop.2, format.crop.3, data).ok_or_else(invalid)
+}
+
+const LUT_SIZE: usize = 4096;
+/// ITU-R BT.2408 diffuse SDR white reference in nits.
+const SDR_WHITE_NITS: f32 = 203.0;
+
+fn pq_eotf_lut() -> &'static [f32; LUT_SIZE] {
+    static LUT: std::sync::OnceLock<Box<[f32; LUT_SIZE]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        const M1: f64 = 2610.0 / 16384.0;
+        const M2: f64 = 2523.0 / 32.0;
+        const C1: f64 = 3424.0 / 4096.0;
+        const C2: f64 = 2413.0 / 128.0;
+        const C3: f64 = 2392.0 / 128.0;
+        let scale = 10_000.0 / f64::from(SDR_WHITE_NITS);
+        let mut table = Box::new([0.0f32; LUT_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let e = i as f64 / (LUT_SIZE - 1) as f64;
+            let ep = e.powf(1.0 / M2);
+            let num = (ep - C1).max(0.0);
+            let den = (C2 - C3 * ep).max(1e-12);
+            *slot = ((num / den).powf(1.0 / M1) * scale) as f32;
+        }
+        table
+    })
+}
+
+fn hlg_inv_oetf_lut() -> &'static [f32; LUT_SIZE] {
+    static LUT: std::sync::OnceLock<Box<[f32; LUT_SIZE]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        const A: f64 = 0.17883277;
+        const B: f64 = 0.28466892;
+        const C: f64 = 0.55991073;
+        let mut table = Box::new([0.0f32; LUT_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let e = i as f64 / (LUT_SIZE - 1) as f64;
+            let s = if e <= 0.5 {
+                (e * e) / 3.0
+            } else {
+                (((e - C) / A).exp() + B) / 12.0
+            };
+            *slot = s as f32;
+        }
+        table
+    })
+}
+
+fn bt709_oetf_lut() -> &'static [f32; LUT_SIZE] {
+    static LUT: std::sync::OnceLock<Box<[f32; LUT_SIZE]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0.0f32; LUT_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f64 / (LUT_SIZE - 1) as f64;
+            let g = if v <= 0.018053968510807 {
+                v * 4.5
+            } else {
+                1.09929682680944 * v.powf(0.45) - 0.09929682680944
+            };
+            *slot = g.clamp(0.0, 1.0) as f32;
+        }
+        table
+    })
+}
+
+#[inline]
+fn lookup(lut: &[f32; LUT_SIZE], x: f32) -> f32 {
+    let idx = (x.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32 + 0.5) as usize;
+    lut[idx.min(LUT_SIZE - 1)]
+}
+
+#[inline]
+fn tonemap_hdr_pixel(
+    y10: u16,
+    cb: f32,
+    cr: f32,
+    hdr: HdrSpec,
+    eotf: &[f32; LUT_SIZE],
+    oetf: &[f32; LUT_SIZE],
+) -> (f32, f32, f32) {
+    let y = if hdr.full_range {
+        f32::from(y10) / 1023.0
+    } else {
+        ((f32::from(y10) - 64.0) / 876.0).clamp(0.0, 1.0)
     };
-    picture.is_valid().then_some(picture).ok_or_else(invalid)
+    let (rp, gp, bp) = if hdr.bt2020_matrix {
+        (
+            y + 1.4746 * cr,
+            y - 0.164_553_13 * cb - 0.571_353_13 * cr,
+            y + 1.8814 * cb,
+        )
+    } else {
+        (
+            y + 1.5748 * cr,
+            y - 0.187_324_27 * cb - 0.468_124_27 * cr,
+            y + 1.8556 * cb,
+        )
+    };
+    let (mut r, mut g, mut b) = (lookup(eotf, rp), lookup(eotf, gp), lookup(eotf, bp));
+    if hdr.transfer == HdrTransfer::Hlg {
+        // Nominal 1000-nit BT.2100 HLG OOTF (gamma = 1.2) scaled to 203-nit BT.2408 diffuse white.
+        let ys = (0.2627 * r + 0.6780 * g + 0.0593 * b).max(0.0);
+        let gain = if ys > 0.0 {
+            ys.powf(0.2) * (1000.0 / SDR_WHITE_NITS)
+        } else {
+            0.0
+        };
+        r *= gain;
+        g *= gain;
+        b *= gain;
+    }
+    if hdr.bt2020_primaries {
+        // ITU-R BT.2087 D65 linear BT.2020 -> BT.709 matrix.
+        let r709 = (1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b).max(0.0);
+        let g709 = (-0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b).max(0.0);
+        let b709 = (-0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b).max(0.0);
+        r = r709;
+        g = g709;
+        b = b709;
+    }
+    // Soft highlight roll-off matching `screen::capture::HdrTonemapper` (`KNEE = 0.85`).
+    const KNEE: f32 = 0.85;
+    let peak = r.max(g).max(b);
+    if peak > KNEE {
+        let excess = peak - KNEE;
+        let head = 1.0 - KNEE;
+        let scale = (KNEE + head * (excess / (head + excess))) / peak;
+        r *= scale;
+        g *= scale;
+        b *= scale;
+    }
+    (lookup(oetf, r), lookup(oetf, g), lookup(oetf, b))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal P010 plane slice geometry stays explicit without a single-use wrapper"
+)]
+fn tonemap_p010_to_nv12(
+    luma: &[u8],
+    chroma: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    out_height: usize,
+    out_len: usize,
+    hdr: HdrSpec,
+) -> Vec<u8> {
+    let eotf = match hdr.transfer {
+        HdrTransfer::Pq => pq_eotf_lut(),
+        HdrTransfer::Hlg => hlg_inv_oetf_lut(),
+    };
+    let oetf = bt709_oetf_lut();
+    let y_plane_len = width * out_height;
+    let uv_stride = width.div_ceil(2) * 2;
+    let mut data = vec![0u8; out_len];
+    let (y_out, uv_out) = data.split_at_mut(y_plane_len);
+    let chroma_rows = out_height.div_ceil(2);
+    let chroma_cols = width.div_ceil(2);
+    for cr_row in 0..chroma_rows {
+        let src_y0 = y0 + cr_row * 2;
+        let src_y1 = src_y0 + 1;
+        let has_second_row = cr_row * 2 + 1 < out_height;
+        let uv_src = &chroma[(y0 / 2 + cr_row) * stride + x0 * 2..];
+        let y_src0 = &luma[src_y0 * stride + x0 * 2..];
+        let y_src1 = if has_second_row {
+            &luma[src_y1 * stride + x0 * 2..]
+        } else {
+            y_src0
+        };
+        let dst_y_row0 = cr_row * 2 * width;
+        let dst_y_row1 = dst_y_row0 + width;
+        let dst_uv_row = cr_row * uv_stride;
+        for cr_col in 0..chroma_cols {
+            let u10 = u16::from_le_bytes([uv_src[cr_col * 4], uv_src[cr_col * 4 + 1]]) >> 6;
+            let v10 = u16::from_le_bytes([uv_src[cr_col * 4 + 2], uv_src[cr_col * 4 + 3]]) >> 6;
+            let (cb, cr) = if hdr.full_range {
+                (
+                    (f32::from(u10) - 512.0) / 1023.0,
+                    (f32::from(v10) - 512.0) / 1023.0,
+                )
+            } else {
+                (
+                    ((f32::from(u10) - 512.0) / 896.0).clamp(-0.5, 0.5),
+                    ((f32::from(v10) - 512.0) / 896.0).clamp(-0.5, 0.5),
+                )
+            };
+            let px0 = cr_col * 2;
+            let has_second_col = px0 + 1 < width;
+            let mut sum_u = 0.0f32;
+            let mut sum_v = 0.0f32;
+            let mut count = 0.0f32;
+            let mut eval = |src: &[u8], col: usize, dst_idx: usize| {
+                let y10 = u16::from_le_bytes([src[col * 2], src[col * 2 + 1]]) >> 6;
+                let (r, g, b) = tonemap_hdr_pixel(y10, cb, cr, hdr, eotf, oetf);
+                // Pack using BT.601 limited-range coefficients to match `dc_media::Colour::default()`
+                // (used by `Picture::to_rgba` and non-H.264 VOD NV12 rendering).
+                let l = 16.0 + 219.0 * (0.299 * r + 0.587 * g + 0.114 * b);
+                y_out[dst_idx] = l.round().clamp(16.0, 235.0) as u8;
+                sum_u += -0.168_735_9 * r - 0.331_264_1 * g + 0.5 * b;
+                sum_v += 0.5 * r - 0.418_687_6 * g - 0.081_312_4 * b;
+                count += 1.0;
+            };
+            eval(y_src0, px0, dst_y_row0 + px0);
+            if has_second_col {
+                eval(y_src0, px0 + 1, dst_y_row0 + px0 + 1);
+            }
+            if has_second_row {
+                eval(y_src1, px0, dst_y_row1 + px0);
+                if has_second_col {
+                    eval(y_src1, px0 + 1, dst_y_row1 + px0 + 1);
+                }
+            }
+            let u8_val = (128.0 + 224.0 * (sum_u / count)).round().clamp(16.0, 240.0) as u8;
+            let v8_val = (128.0 + 224.0 * (sum_v / count)).round().clamp(16.0, 240.0) as u8;
+            uv_out[dst_uv_row + cr_col * 2] = u8_val;
+            uv_out[dst_uv_row + cr_col * 2 + 1] = v8_val;
+        }
+    }
+    data
 }
 
 fn crop_i420(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
@@ -943,11 +1207,101 @@ fn crop_i420(bytes: &[u8], format: OutputFormat) -> Result<Picture> {
         )
     })
     .ok_or_else(invalid)?;
-    let picture = Picture {
-        width: format.crop.2,
-        height: format.crop.3,
-        layout: Layout::I420,
-        data,
-    };
-    picture.is_valid().then_some(picture).ok_or_else(invalid)
+    Picture::i420(format.crop.2, format.crop.3, data).ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p010_solid(width: u32, height: u32, y10: u16, u10: u16, v10: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let y_le = (y10 << 6).to_le_bytes();
+        let u_le = (u10 << 6).to_le_bytes();
+        let v_le = (v10 << 6).to_le_bytes();
+        for _ in 0..(width * height) {
+            buf.extend_from_slice(&y_le);
+        }
+        for _ in 0..(width.div_ceil(2) * height.div_ceil(2)) {
+            buf.extend_from_slice(&u_le);
+            buf.extend_from_slice(&v_le);
+        }
+        buf
+    }
+
+    #[test]
+    fn pq_p010_tonemaps_diffuse_white_and_compresses_highlights_monotonically() {
+        let hdr = HdrSpec {
+            transfer: HdrTransfer::Pq,
+            bt2020_matrix: true,
+            bt2020_primaries: true,
+            full_range: false,
+        };
+        let eval_y = |y10: u16| -> u8 {
+            let buf = p010_solid(2, 2, y10, 512, 512);
+            let fmt = OutputFormat {
+                width: 2,
+                height: 2,
+                stride: 4,
+                crop: (0, 0, 2, 2),
+                kind: PixelKind::P010,
+                hdr: Some(hdr),
+            };
+            crop_p010_to_nv12(&buf, fmt)
+                .unwrap()
+                .cpu_bytes()
+                .unwrap()[0]
+        };
+        // PQ 203 nits (SDR diffuse white) is E' ~= 0.5807 -> 10-bit studio Y ~= 573.
+        // Naive truncation produced murky grey (~143); tone-mapping maps it bright near white.
+        let black = eval_y(64);
+        let mid = eval_y(445); // ~50 nits
+        let white_203 = eval_y(573); // ~203 nits
+        let peak_1000 = eval_y(722); // ~1000 nits
+        let peak_4000 = eval_y(855); // ~4000 nits
+        assert_eq!(black, 16);
+        assert!(mid > 100 && mid < white_203, "mid={mid} white={white_203}");
+        assert!(white_203 >= 215, "203-nit white washed out: {white_203}");
+        assert!(
+            peak_1000 >= white_203 && peak_4000 >= peak_1000 && peak_4000 <= 235,
+            "non-monotonic highlights: {white_203} -> {peak_1000} -> {peak_4000}"
+        );
+    }
+
+    #[test]
+    fn hlg_p010_tonemaps_75_percent_reference_white_and_keeps_sdr_shift_unchanged() {
+        // HLG 75% signal: 64 + 0.75 * 876 = 721.
+        let buf = p010_solid(2, 2, 721, 512, 512);
+        let hlg_fmt = OutputFormat {
+            width: 2,
+            height: 2,
+            stride: 4,
+            crop: (0, 0, 2, 2),
+            kind: PixelKind::P010,
+            hdr: Some(HdrSpec {
+                transfer: HdrTransfer::Hlg,
+                bt2020_matrix: true,
+                bt2020_primaries: true,
+                full_range: false,
+            }),
+        };
+        let y_hlg = crop_p010_to_nv12(&buf, hlg_fmt)
+            .unwrap()
+            .cpu_bytes()
+            .unwrap()[0];
+        assert!(
+            (210..=235).contains(&y_hlg),
+            "HLG reference white y={y_hlg}"
+        );
+
+        let sdr_fmt = OutputFormat {
+            hdr: None,
+            ..hlg_fmt
+        };
+        let y_sdr = crop_p010_to_nv12(&buf, sdr_fmt)
+            .unwrap()
+            .cpu_bytes()
+            .unwrap()[0];
+        assert_eq!(y_sdr, 180);
+    }
 }
