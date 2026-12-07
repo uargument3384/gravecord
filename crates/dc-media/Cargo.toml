@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 # Camera and screen capture, H.264 encoding and decoding, and system-audio capture. No network and no Discord code.
 # Adapted from Serein's discord-voice and platform crates (MIT OR Apache-2.0). The OS calls live
-# in the `#![allow(unsafe_code)]` modules under camera/, screen/, encode/ and decode/, so everything else stays safe.
+# in the `#![allow(unsafe_code)]` modules under camera/, screen/, encode/, decode/ and gpu.rs, so everything else stays safe.
 
 [features]
 # Simulated devices for the call simulator (crates/dc-callsim): test pictures instead of cameras and screens.
