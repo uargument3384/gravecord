@@ -97,6 +97,18 @@ pub fn memory() -> (u64, u64, u64) {
     )
 }
 
+/// Private resident bytes: the anonymous resident pages (`RssAnon`).
+pub fn private_working_set() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("RssAnon:"))
+                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        })
+        .map_or(0, |kib| kib * 1024)
+}
+
 /// Threads in this process.
 pub fn threads() -> usize {
     std::fs::read_dir("/proc/self/task").map_or(0, |tasks| tasks.count())
