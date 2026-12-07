@@ -62,6 +62,14 @@ pub(in crate::ui) fn editors() -> Vec<Entity<Editor>> {
     COMPOSER_EDITOR.with(|cell| cell.borrow().iter().cloned().collect())
 }
 
+/// The channels the sidebar and its popped-out windows show (`memory_trim.rs` keeps their messages).
+pub(in crate::ui) fn shown_channels() -> Vec<Id> {
+    let mut channels: Vec<Id> =
+        POPOUT_WINDOWS.with(|windows| windows.borrow().keys().copied().collect());
+    channels.extend(active_sidebar_channel().map(|(_, channel)| channel));
+    channels
+}
+
 pub(in crate::ui) fn active_sidebar_channel() -> Option<(Option<Id>, Id)> {
     if !on() {
         return None;
@@ -96,8 +104,11 @@ impl Render for SidebarPopout {
             return div().into_any_element();
         };
         let channel_id = self.channel_id;
+        super::super::image_cache::start(cx);
         let body = entity.update(cx, |root, cx| {
-            root.sidebar_chat_view_body(channel_id, true, cx)
+            let body = root.sidebar_chat_view_body(channel_id, true, cx);
+            root.flush_image_demands(cx);
+            body
         });
         div()
             .id(SharedString::from(format!(

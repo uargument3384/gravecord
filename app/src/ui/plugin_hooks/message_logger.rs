@@ -106,6 +106,26 @@ thread_local! {
     static LOGGED: RefCell<Logged> = RefCell::new(Logged::default());
 }
 
+/// The messages whose kept state the server cannot give back (deleted, edited with a history, with an attachment
+/// an edit took away), so their channels' messages are never forgotten to be fetched again (`memory_trim.rs`).
+pub(in crate::ui) fn message_logger_logged() -> HashSet<Id> {
+    LOGGED.with(|logged| {
+        let logged = logged.borrow();
+        logged
+            .deleted
+            .keys()
+            .chain(logged.history.keys())
+            .copied()
+            .chain(
+                logged
+                    .deleted_attachments
+                    .values()
+                    .map(|(message, _)| *message),
+            )
+            .collect()
+    })
+}
+
 thread_local! {
     /// A deleted message's colours are being drawn (`.messagelogger-deleted` with the text style).
     static SCOPED: Cell<bool> = const { Cell::new(false) };
