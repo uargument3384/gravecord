@@ -1247,7 +1247,10 @@ fn files_in(dir: &Path) -> Vec<String> {
 }
 
 /// Serves `setup` as the feed's release `version`.
-#[cfg(not(target_os = "linux"))]
+///
+/// Not gated off Linux: the launch-check tests below fake the Windows
+/// gate (`open_gate()` sets `windows: true`) and run on every platform,
+/// and this helper is just bytes over HTTP.
 fn serve_release(version: &str, setup: Vec<u8>) -> Server {
     let json = feed_json(version, "gravecord-setup.exe", &setup);
     Server::start(HashMap::from([
