@@ -1216,7 +1216,9 @@ async fn a_setup_with_the_right_digest_but_a_bad_signature_is_deleted_and_never_
 // ---- a staged update ----
 
 /// A verified setup for `version` already in `dir`, as a finished download leaves it.
-#[cfg(not(target_os = "linux"))]
+///
+/// Not gated off Linux: the staged-install tests below run on every
+/// platform, and this helper only writes a file and builds a `Ready`.
 fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Ready {
     let setup = signed_setup(format!("setup {version}").as_bytes(), version, key);
     let version = self::version(version);
