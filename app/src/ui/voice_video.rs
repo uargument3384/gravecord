@@ -1120,10 +1120,23 @@ impl Root {
                 // The last drawn frame shows this source: the new picture goes in its place and that frame is
                 // presented again, with no redraw of the view around it. Target the call popout when popped out so
                 // the main window never starves it.
+                // `present_nv12` exists only on Windows (gpui patch gates it
+                // `#[cfg(target_os = "windows")]`, and `gpu_video()` is false
+                // off Windows): off Windows the picture is never presented in
+                // place, so a redraw shows it.
                 let presented = held.is_some()
                     && target_window.is_some_and(|handle| {
                         gpui::AppContext::update_window(cx, handle, |_, window, _| {
-                            window.present_nv12(frame.clone())
+                            #[cfg(windows)]
+                            {
+                                window.present_nv12(frame.clone())
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = window;
+                                let _ = &frame;
+                                false
+                            }
                         })
                         .unwrap_or(false)
                     });
@@ -1568,14 +1581,24 @@ impl Root {
         gpui::canvas(
             |_, _, _| {},
             move |bounds, (), window, _| {
-                let fitted = gpui::ObjectFit::Contain.get_bounds(
-                    bounds,
-                    gpui::size(
-                        gpui::DevicePixels(frame.width as i32),
-                        gpui::DevicePixels(frame.height as i32),
-                    ),
-                );
-                window.paint_nv12_rounded(fitted, corner_radius, frame);
+                // `paint_nv12_rounded` exists only on Windows (gpui patch gates
+                // it `#[cfg(target_os = "windows")]`): off Windows the GPU NV12
+                // path never produces a frame, so there is nothing to draw.
+                #[cfg(windows)]
+                {
+                    let fitted = gpui::ObjectFit::Contain.get_bounds(
+                        bounds,
+                        gpui::size(
+                            gpui::DevicePixels(frame.width as i32),
+                            gpui::DevicePixels(frame.height as i32),
+                        ),
+                    );
+                    window.paint_nv12_rounded(fitted, corner_radius, frame);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (bounds, window, corner_radius, frame);
+                }
             },
         )
     }
