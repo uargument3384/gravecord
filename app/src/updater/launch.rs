@@ -34,14 +34,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long the start may wait for the feed, from the start of the process. Chosen here: the official host has no
-/// short deadline (see the module's notes). A check that has not offered an update by then is dropped.
-pub const CHECK_DEADLINE: Duration = Duration::from_millis(1500);
-/// How long startup waits silently before surfacing the update splash (`Checking for updates…`) so fast answers
-/// open the main window with no flash while slow/offline checks still show immediate visual feedback.
-pub const FAST_CHECK_WAIT: Duration = Duration::from_millis(200);
-/// Beyond the deadline, how long the start waits for the check's thread to notice it.
-const WAIT_GRACE: Duration = Duration::from_millis(250);
+/// How long the background launch check may wait for the feed, from the start of the process. Because startup no
+/// longer blocks the main window or shows a "Checking for updates" splash during `Phase::Checking`, this costs
+/// zero boot time when no update is available while giving slower connections enough time to discover one.
+pub const CHECK_DEADLINE: Duration = Duration::from_millis(4000);
 
 /// The note a staged setup leaves beside it in the `update` folder.
 pub(super) const STAGED_RECORD: &str = "staged.json";
@@ -533,7 +529,7 @@ impl Progress {
     }
 
     /// Waits briefly until a decision arrives or `until` elapses WITHOUT aborting an in-flight check.
-    /// Returns `Phase::Checking` when the check is still running so the caller can show the splash.
+    #[cfg(test)]
     pub fn wait_brief(&self, until: Instant) -> Phase {
         let Ok(mut phase) = self.phase.lock() else {
             return Phase::Start;
@@ -586,10 +582,9 @@ pub enum Start {
     /// The staged setup was started: the splash shows it until the setup closes the app (or at once without a
     /// window).
     Installed,
-    /// The feed is being asked: wait for [`Progress::wait_decided`] until the deadline.
+    /// The feed is being asked silently in the background: surface the splash only if an update is offered.
     Checking {
         progress: Arc<Progress>,
-        until: Instant,
     },
 }
 
@@ -716,10 +711,7 @@ pub fn begin(started: Instant, primary: bool, carried: Carried) -> Start {
             ));
         });
     match spawned {
-        Ok(_) => Start::Checking {
-            progress,
-            until: until + WAIT_GRACE,
-        },
+        Ok(_) => Start::Checking { progress },
         Err(error) => {
             tracing::info!(%error, "launch update: skipped, the check's thread did not start");
             Start::Normal
@@ -755,10 +747,7 @@ pub fn scripted() -> Option<Start> {
         thread_progress.set(Phase::Start);
     });
     tracing::info!("launch update: scripted for a capture run; nothing is checked or installed");
-    Some(Start::Checking {
-        progress,
-        until: Instant::now() + CHECK_DEADLINE,
-    })
+    Some(Start::Checking { progress })
 }
 
 /// Puts a verified setup behind the title bar's button, as a finished download does.
