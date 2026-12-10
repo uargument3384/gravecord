@@ -2565,6 +2565,25 @@ impl Root {
     }
 
     pub(super) fn call_column_width(&self, extra_right: f32) -> f32 {
+        if self.voice_view_open() || self.stage_view_open() {
+            // Voice and Stage views take the full main column beside the left sidebar (and optional
+            // SidebarChat): they never mount a guild member list, search panel, thread panel, or Mod View.
+            let left_w = (if plugin_hooks::collapsible_ui::guild_bar_collapsed() {
+                0.
+            } else {
+                72. + Self::better_folders_width()
+            }) + (if plugin_hooks::collapsible_ui::channel_list_collapsed() {
+                0.
+            } else {
+                self.sidebar_width()
+            });
+            let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
+                crate::plugins::sidebar_chat::current_width()
+            } else {
+                0.
+            };
+            return (self.viewport.0 - left_w - sidebar_chat_w - extra_right).max(1.);
+        }
         self.chat_column_width(false, extra_right).max(1.)
     }
 
@@ -15399,7 +15418,7 @@ impl Root {
     /// it. Mirrors the layout widths in `render` without the 200px floor used for `content_width`.
     fn message_row_width(&self) -> f32 {
         if self.voice_chat_docked() {
-            return 450. - 2. - 16.;
+            return (self.active_voice_chat_width() - 2. - 16.).max(0.);
         }
         if self.channel_browser_open && self.channel.is_some() {
             return (self.browser_preview_width() - 2. - 16.).max(0.);
@@ -17946,11 +17965,22 @@ impl Render for Root {
         self.prepare_inventory_popout();
         self.search_field(window, cx);
         // The chat column less the message's 72px gutter and its 24 + 16px right padding.
-        // The member list in a guild, the profile beside a DM.
+        // The member list in a guild or group DM, the profile beside a 1:1 DM.
+        let members_collapsed = plugin_hooks::collapsible_ui::members_list_collapsed();
+        let search_open = self.search.as_ref().is_some_and(|s| s.shown.is_some());
+        let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
+            crate::plugins::sidebar_chat::current_width()
+        } else {
+            0.
+        };
         let members = if self.mod_view.is_some() {
             // The Mod View panel (480) opens beside the member list on wide windows; hide members below 1200px so
             // chat never collapses to zero.
-            480. + if self.show_members && self.guild.is_some() && self.viewport.0 >= 1200. {
+            480. + if !members_collapsed
+                && self.show_members
+                && self.guild.is_some()
+                && self.viewport.0 >= 1200.
+            {
                 self.member_list_width() + 1.
             } else {
                 0.
@@ -17964,17 +17994,28 @@ impl Render for Root {
                 self.thread_side_width()
             }) + 8.
                 + 1.
-        } else if self.current_dm().is_some() {
+        } else if search_open {
+            419.
+        } else if !members_collapsed && self.group_members_shown() {
+            // Must be checked before `current_dm()`, which also matches group DMs (`kind == 3`).
+            self.member_list_width() + 1.
+        } else if !members_collapsed && self.current_dm().is_some() {
             self.dm_profile_width(self.viewport.0)
-        } else if self.show_members && self.guild.is_some() {
-            self.member_list_width()
-        } else if self.group_members_shown() {
+        } else if !members_collapsed && self.show_members && self.guild.is_some() {
             self.member_list_width() + 1.
         } else {
             0.
         };
-        self.content_width =
-            (self.viewport.0 - self.combined_sidebar_width() - members - 112.).max(200.);
+        let left_w = (if plugin_hooks::collapsible_ui::guild_bar_collapsed() {
+            0.
+        } else {
+            72. + Self::better_folders_width()
+        }) + (if plugin_hooks::collapsible_ui::channel_list_collapsed() {
+            0.
+        } else {
+            self.sidebar_width()
+        });
+        self.content_width = (self.viewport.0 - left_w - members - sidebar_chat_w - 112.).max(200.);
         crate::net::SHOP_SCALE.store(
             (window.scale_factor().max(1.) * 100.).round() as u32,
             std::sync::atomic::Ordering::Relaxed,
@@ -17984,8 +18025,8 @@ impl Render for Root {
             std::sync::atomic::Ordering::Relaxed,
         );
         if self.voice_chat_docked() {
-            // The docked voice chat is 450 wide with its 1px border.
-            self.content_width = 450. - 2. - 112.;
+            // The docked voice chat is up to 450px wide with its 1px border.
+            self.content_width = (self.active_voice_chat_width() - 2. - 112.).max(160.);
         }
         if self.channel_browser_open && self.channel.is_some() {
             self.content_width = self.browser_preview_width() - 2. - 112.;

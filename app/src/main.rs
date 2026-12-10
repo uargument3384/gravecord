@@ -803,21 +803,27 @@ fn run() -> Result<()> {
                 perf::checkpoint("fonts_added");
                 Ok(())
             });
-            // The launch check ran beside the work above. Wait only briefly without a window so fast LAN
-            // answers / immediate offline errors skip any flash, while anything longer surfaces the
-            // "Checking for updates..." / "Installing updates..." splash right away.
-            let updating = match launch {
-                updater::launch::Start::Checking { progress, until } => {
-                    let brief_until = (process_started + updater::launch::FAST_CHECK_WAIT).min(until);
-                    let current = progress.wait_brief(brief_until);
+            // Never show a "Checking for updates..." / "Starting..." splash on normal startup:
+            // open the main window immediately and only surface the update splash if an update is
+            // already installing/staged or the silent background check actually offers one.
+            enum LaunchUpdate {
+                None,
+                Splash(std::sync::Arc<updater::launch::Progress>),
+                Watch(std::sync::Arc<updater::launch::Progress>),
+            }
+            let launch_update = match launch {
+                updater::launch::Start::Checking { progress } => {
                     start_trace::mark("launch_check_decided");
-                    match current {
-                        updater::launch::Phase::Start => None,
-                        _ => Some(progress),
+                    match progress.phase() {
+                        updater::launch::Phase::Start => LaunchUpdate::None,
+                        updater::launch::Phase::Checking => LaunchUpdate::Watch(progress),
+                        _ => LaunchUpdate::Splash(progress),
                     }
                 }
-                updater::launch::Start::Installed => Some(updater::launch::Progress::handed_over()),
-                updater::launch::Start::Normal => None,
+                updater::launch::Start::Installed => {
+                    LaunchUpdate::Splash(updater::launch::Progress::handed_over())
+                }
+                updater::launch::Start::Normal => LaunchUpdate::None,
             };
             // The session started beside the check stays connected behind the splash and goes to the main window when
             // it opens: one gateway session either way. Quitting for the setup stops it first.
@@ -1078,9 +1084,80 @@ fn run() -> Result<()> {
                     .detach();
                 }
             };
-            match updating {
-                None => open_main(cx),
-                Some(progress) => {
+            match launch_update {
+                LaunchUpdate::None => open_main(cx),
+                LaunchUpdate::Watch(progress) => {
+                    open_main(cx);
+                    let main_entry = restore_target.borrow().clone();
+                    let watch_fonts = fonts_added.clone();
+                    let watch_target = restore_target.clone();
+                    let watch_session = kept_session.clone();
+                    cx.spawn(async move |cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(50))
+                                .await;
+                            match progress.phase() {
+                                updater::launch::Phase::Checking => {}
+                                updater::launch::Phase::Start => break,
+                                updater::launch::Phase::Downloading { .. }
+                                | updater::launch::Phase::Installing
+                                | updater::launch::Phase::Quit
+                                | updater::launch::Phase::Handover => {
+                                    cx.update(|cx| {
+                                        if !hidden
+                                            && let Some((main_window, _)) = &main_entry
+                                        {
+                                            let _ = main_window.update(cx, |_, window, _| {
+                                                notifications::hide_window(window);
+                                            });
+                                        }
+                                        let restore_main = main_entry.clone();
+                                        let restore_slot = watch_target.clone();
+                                        let reopen_main: Box<dyn FnOnce(&mut App)> =
+                                            Box::new(move |cx: &mut App| {
+                                                *restore_slot.borrow_mut() = restore_main.clone();
+                                                if !hidden
+                                                    && let Some((main_window, _)) = &restore_main
+                                                {
+                                                    let _ =
+                                                        main_window.update(cx, |_, window, _| {
+                                                            restore_target_window(window, true);
+                                                        });
+                                                    cx.activate(true);
+                                                }
+                                            });
+                                        let quit: ui::update_splash::Quit =
+                                            Rc::new(move |cx: &mut App| {
+                                                tracing::info!(
+                                                    "launch update: exiting process for setup"
+                                                );
+                                                if let Some(session) =
+                                                    watch_session.borrow_mut().take()
+                                                {
+                                                    session.task.abort();
+                                                }
+                                                cx.quit();
+                                            });
+                                        ui::update_splash::run_with_focus(
+                                            cx,
+                                            progress,
+                                            !hidden,
+                                            !hidden && !flags.inactive,
+                                            &watch_fonts,
+                                            watch_target,
+                                            reopen_main,
+                                            quit,
+                                        );
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                LaunchUpdate::Splash(progress) => {
                     let quit: ui::update_splash::Quit = Rc::new(move |cx: &mut App| {
                         tracing::info!("launch update: exiting process for setup");
                         if let Some(session) = kept_session.borrow_mut().take() {
