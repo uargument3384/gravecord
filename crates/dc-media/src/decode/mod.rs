@@ -2123,6 +2123,10 @@ mod tests {
                 extra_data: Vec::new(),
             };
             let mut vod = VodDecoder::new(cfg.clone()).unwrap();
+            eprintln!(
+                "[vod-test] {width}x{height}: backend={}",
+                vod.backend_name()
+            );
             let mut frames = Vec::new();
             for (pts, au) in &encoded {
                 frames.extend(vod.decode(&au.data, *pts, au.keyframe).unwrap());
@@ -2142,10 +2146,20 @@ mod tests {
             );
 
             // Seek flush resets cleanly and decodes the keyframe again.
-            vod.flush().unwrap();
+            vod.flush().unwrap_or_else(|e| {
+                panic!(
+                    "flush failed ({width}x{height}, backend={}): {e:?}",
+                    vod.backend_name()
+                )
+            });
             let mut after = vod
                 .decode(&encoded[0].1.data, 5_000_000, encoded[0].1.keyframe)
-                .unwrap();
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "post-flush decode failed ({width}x{height}, backend={}): {e:?}",
+                        vod.backend_name()
+                    )
+                });
             after.extend(vod.finish().unwrap());
             assert_eq!(after.len(), 1);
             assert_eq!(after[0].0, 5_000_000);

@@ -165,20 +165,49 @@ impl GstDecoder {
         }
     }
 
-    fn check_bus(&self) -> Result<()> {
-        let Some(bus) = self.pipeline.bus() else {
-            return Ok(());
-        };
+    /// Pops every pending bus message, prints errors/warnings to stderr (a CI failure shows what
+    /// GStreamer itself reported instead of collapsing it into a bare `DecodeError::Failed`),
+    /// and returns the first bus error, if any.
+    fn dump_bus(&self, context: &str) -> Option<Error> {
+        let bus = self.pipeline.bus()?;
+        let mut first_error = None;
         while let Some(message) = bus.pop() {
-            if let gst::MessageView::Error(error) = message.view() {
-                return Err(Error::failed(format!(
-                    "{}: {}",
-                    self.codec.label(),
-                    error.error()
-                )));
+            match message.view() {
+                gst::MessageView::Error(error) => {
+                    eprintln!(
+                        "[gst-diag {context}] bus ERROR: {} | debug: {:?}",
+                        error.error(),
+                        error.debug()
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(Error::failed(format!(
+                            "{}: {}",
+                            self.codec.label(),
+                            error.error()
+                        )));
+                    }
+                }
+                gst::MessageView::Warning(warning) => {
+                    eprintln!(
+                        "[gst-diag {context}] bus WARNING: {} | debug: {:?}",
+                        warning.error(),
+                        warning.debug()
+                    );
+                }
+                gst::MessageView::Eos(_) => {
+                    eprintln!("[gst-diag {context}] bus EOS");
+                }
+                _ => {}
             }
         }
-        Ok(())
+        first_error
+    }
+
+    fn check_bus(&self) -> Result<()> {
+        match self.dump_bus("check") {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn decode_vod(
@@ -200,9 +229,16 @@ impl GstDecoder {
                 buffer.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
         }
-        self.source
-            .push_buffer(buffer)
-            .map_err(|_| Error::failed(format!("{}: refused a picture", self.codec.label())))?;
+        self.source.push_buffer(buffer).map_err(|flow| {
+            eprintln!(
+                "[gst-diag decode] push_buffer failed: {flow:?} (codec={}, packet_len={}, pts_100ns={pts_100ns}, keyframe={is_keyframe}, pipeline_state={:?})",
+                self.codec.label(),
+                packet.len(),
+                self.pipeline.current_state()
+            );
+            let _ = self.dump_bus("decode-after-push-failure");
+            Error::failed(format!("{}: refused a picture", self.codec.label()))
+        })?;
         // The pictures decoded so far, without waiting for this one: a decoder on several threads gives a picture a few
         // inputs after it went in, so waiting on each would hold the caller to one thread's pace. Those held back come
         // out on later inputs, or when the stream is drained.
@@ -224,9 +260,14 @@ impl GstDecoder {
 
     /// A seek: pictures in flight are dropped and the decoder waits for the next keyframe.
     pub(super) fn flush(&mut self) -> Result<()> {
-        let flushed = self.pipeline.send_event(gst::event::FlushStart::new())
-            && self.pipeline.send_event(gst::event::FlushStop::new(true));
-        if !flushed {
+        let start = self.pipeline.send_event(gst::event::FlushStart::new());
+        let stop = self.pipeline.send_event(gst::event::FlushStop::new(true));
+        eprintln!(
+            "[gst-diag flush] FlushStart sent: {start}, FlushStop sent: {stop}, pipeline_state={:?}",
+            self.pipeline.current_state()
+        );
+        if !start || !stop {
+            let _ = self.dump_bus("flush-failed");
             return Err(Error::failed("the decoder did not flush"));
         }
         Ok(())
