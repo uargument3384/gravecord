@@ -24,6 +24,10 @@ pub(super) struct GstDecoder {
     source: app::AppSrc,
     sink: app::AppSink,
     codec: VideoCodec,
+    /// Set once the stream was drained to EOS (`drain_eos`). A bare flush does
+    /// not make the appsrc accept buffers again on GStreamer <= 1.22 (see
+    /// `flush`); the flag tells `flush` to cycle the pipeline through READY.
+    at_eos: bool,
 }
 
 impl Drop for GstDecoder {
@@ -130,6 +134,7 @@ impl GstDecoder {
             source,
             sink,
             codec: config.codec,
+            at_eos: false,
         };
         decoder.check_bus()?;
         Ok(decoder)
@@ -239,6 +244,7 @@ impl GstDecoder {
             let _ = self.dump_bus("decode-after-push-failure");
             Error::failed(format!("{}: refused a picture", self.codec.label()))
         })?;
+        self.at_eos = false;
         // The pictures decoded so far, without waiting for this one: a decoder on several threads gives a picture a few
         // inputs after it went in, so waiting on each would hold the caller to one thread's pace. Those held back come
         // out on later inputs, or when the stream is drained.
@@ -251,6 +257,8 @@ impl GstDecoder {
 
     pub(super) fn drain_eos(&mut self) -> Result<Vec<(i64, Picture)>> {
         let _ = self.source.end_of_stream();
+        // From here on the appsrc refuses buffers until its EOS flag is reset.
+        self.at_eos = true;
         let mut out = Vec::new();
         while let Some(picture) = self.pull(DRAIN_WAIT)? {
             out.push(picture);
@@ -269,6 +277,29 @@ impl GstDecoder {
         if !start || !stop {
             let _ = self.dump_bus("flush-failed");
             return Err(Error::failed("the decoder did not flush"));
+        }
+        if self.at_eos {
+            // A bare FLUSH_STOP is not enough after end-of-stream on the
+            // GStreamer shipped by Ubuntu 22.04 (1.20, also 1.22): there,
+            // gst_app_src_send_event() only flushes the appsrc queue and
+            // leaves its EOS flag set, so the next push_buffer still returns
+            // EOS (the flag reset in send_event only landed in 1.24). The
+            // documented way out is taking the element through READY, whose
+            // stop handler clears the flag on every version, so cycle the
+            // pipeline READY -> PLAYING before accepting new buffers.
+            eprintln!("[gst-diag flush] post-EOS: cycling pipeline through READY");
+            self.pipeline
+                .set_state(gst::State::Ready)
+                .map_err(|_| Error::failed("the decoder did not go READY"))?;
+            let (result, current, _) = self.pipeline.state(gst::ClockTime::from_seconds(5));
+            if result.is_err() || current != gst::State::Ready {
+                let _ = self.dump_bus("flush-ready-timeout");
+                return Err(Error::failed("the decoder did not reach READY"));
+            }
+            self.pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|_| Error::failed("the decoder did not restart"))?;
+            self.at_eos = false;
         }
         Ok(())
     }
