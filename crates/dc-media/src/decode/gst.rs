@@ -26,7 +26,8 @@ pub(super) struct GstDecoder {
     codec: VideoCodec,
     /// Set once the stream was drained to EOS (`drain_eos`). A bare flush does
     /// not make the appsrc accept buffers again on GStreamer <= 1.22 (see
-    /// `flush`); the flag tells `flush` to cycle the pipeline through READY.
+    /// `flush`); the flag tells `flush` the pipeline was drained, so the
+    /// caller must reopen the decoder instead of reusing it.
     at_eos: bool,
 }
 
@@ -279,27 +280,22 @@ impl GstDecoder {
             return Err(Error::failed("the decoder did not flush"));
         }
         if self.at_eos {
-            // A bare FLUSH_STOP is not enough after end-of-stream on the
-            // GStreamer shipped by Ubuntu 22.04 (1.20, also 1.22): there,
-            // gst_app_src_send_event() only flushes the appsrc queue and
-            // leaves its EOS flag set, so the next push_buffer still returns
-            // EOS (the flag reset in send_event only landed in 1.24). The
-            // documented way out is taking the element through READY, whose
-            // stop handler clears the flag on every version, so cycle the
-            // pipeline READY -> PLAYING before accepting new buffers.
-            eprintln!("[gst-diag flush] post-EOS: cycling pipeline through READY");
-            self.pipeline
-                .set_state(gst::State::Ready)
-                .map_err(|_| Error::failed("the decoder did not go READY"))?;
-            let (result, current, _) = self.pipeline.state(gst::ClockTime::from_seconds(5));
-            if result.is_err() || current != gst::State::Ready {
-                let _ = self.dump_bus("flush-ready-timeout");
-                return Err(Error::failed("the decoder did not reach READY"));
-            }
-            self.pipeline
-                .set_state(gst::State::Playing)
-                .map_err(|_| Error::failed("the decoder did not restart"))?;
-            self.at_eos = false;
+            // Do not try to salvage a pipeline that was drained to EOS:
+            // reopen the decoder instead. The READY cycle (9ca3bc1) ran on
+            // build-linux #27/#28 — the flush events were accepted, the
+            // pipeline reached READY, and the appsrc then took the next
+            // buffer, so its EOS flag was cleared — yet no frame came out
+            // even after a 2 s drain, and the pipeline was Paused at flush
+            // time instead of Playing. The salvaged pipeline does not
+            // resume on the GStreamer shipped by Ubuntu 22.04 (1.20.3).
+            // A fresh pipeline decodes the same keyframe (the first round
+            // trip in the same test proves it), so fail here and let
+            // `VodDecoder::flush` reopen the decoder — the fallback
+            // already used for MF flush failures.
+            eprintln!("[gst-diag flush] post-EOS: reopening the decoder instead of salvaging");
+            return Err(Error::failed(
+                "the decoder was drained to EOS and cannot resume",
+            ));
         }
         Ok(())
     }
