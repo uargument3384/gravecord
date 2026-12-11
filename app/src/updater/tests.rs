@@ -1163,6 +1163,10 @@ async fn parallel_range_download_assembles_resumes_and_falls_back_on_200() {
 }
 
 #[tokio::test]
+// Windows-only: the fake .exe stubs are not tarballs, so Linux's
+// verify_linux_package (tar unpack) refuses even the good signature.
+// Was gated until the 0.5.0 sync lost the gate; keep it gated.
+#[cfg(not(target_os = "linux"))]
 async fn a_setup_with_the_right_digest_but_a_bad_signature_is_deleted_and_never_ready() {
     let key = test_key();
     let public = key.verifying_key().to_bytes();
@@ -2270,6 +2274,10 @@ mod at_launch {
     }
 
     #[tokio::test]
+    // Windows-only: asserts the setup.exe launch-install flow (setup_args
+    // run, gravecord-setup-*.exe on disk). Linux installs a tarball via
+    // the apply helper instead, so this cannot pass here.
+    #[cfg(not(target_os = "linux"))]
     async fn an_offered_update_is_downloaded_verified_and_installed_at_launch() {
         let launch = Launch::new("check-install");
         let setup = signed_setup(b"setup 0.5.0", "0.5.0", &test_key());
@@ -2374,6 +2382,10 @@ mod at_launch {
     }
 
     #[tokio::test]
+    // Windows-only: same as above, the verified setup handed back for the
+    // button is a Windows setup; on Linux the .exe stub fails tarball
+    // verification and nothing is kept.
+    #[cfg(not(target_os = "linux"))]
     async fn a_download_the_start_stopped_waiting_for_is_kept_for_the_button() {
         let launch = Launch::new("check-abandoned");
         // The start gave up waiting before the check offered anything.
