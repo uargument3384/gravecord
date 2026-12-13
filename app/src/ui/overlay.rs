@@ -1194,7 +1194,7 @@ impl Root {
     /// window laid out, and drawn, at the size it had before. A spawned task runs from the event loop, outside any
     /// update (`cx.defer` would not: it runs while the effects of the same update are flushed), and tasks run in the
     /// order they were spawned, so a show followed by a hide still ends hidden.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn overlay_window_op(cx: &mut Context<Self>, op: impl FnOnce() + 'static) {
         cx.spawn(async move |_, _| op()).detach();
     }
