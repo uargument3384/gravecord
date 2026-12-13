@@ -348,9 +348,8 @@ mod tests {
         }
         let icon = shrink_icon(&rgba, 128, 128).unwrap();
         assert_eq!((icon.width, icon.height), (64, 64));
-        // `Picture` keeps its pixels behind `cpu_bytes()` (no public `data` field).
-        let data = icon.cpu_bytes().unwrap();
-        assert_eq!(&data[..4], &[255, 0, 0, 255]);
-        assert_eq!(&data[63 * 4..64 * 4], &[0, 0, 0, 0]);
+        let pixels = icon.cpu_bytes().expect("CPU-backed icon");
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[63 * 4..64 * 4], &[0, 0, 0, 0]);
     }
 }
