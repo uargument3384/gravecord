@@ -56,6 +56,8 @@
 mod activity;
 mod audio;
 mod bwe;
+mod cameras;
+pub use cameras::{camera_devices, camera_devices_now};
 mod capture;
 mod clock;
 mod dave;
@@ -73,6 +75,7 @@ mod mixer;
 mod neteq;
 pub mod ogg_opus;
 mod outbound_loss;
+mod outbound_watch;
 mod playout;
 mod process;
 pub mod reconnect;
@@ -81,7 +84,10 @@ pub mod rtc_stats;
 mod rtp;
 mod session;
 mod signal;
-pub use signal::set_h264_encode_disabled;
+pub use signal::{
+    DisabledCodecs, VideoCodec, disabled_encode_codecs, set_disabled_encode_codecs,
+    set_h264_encode_disabled,
+};
 #[cfg(test)]
 mod capture_lab;
 #[cfg(test)]
@@ -91,15 +97,19 @@ mod quiet_lab;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sound;
+pub mod sound_clip;
 #[cfg(test)]
 mod speech_lab;
 mod stream_conn;
 pub mod streams;
 mod transport_cc;
+#[cfg(test)]
+mod vad_lab;
 mod video;
 pub mod voice_player;
 pub mod voice_recorder;
 pub mod voice_wave;
+mod webrtc_vad;
 pub use stream_conn::{StreamEvent, StreamSource, ended_locally};
 pub use video::{RemoteFrame, VideoHub, VideoSink, VideoSource};
 
@@ -334,6 +344,16 @@ impl Controls {
             state.video_request = state.video_request.wrapping_add(1);
         });
     }
+    /// Stop requesting these participants' cameras without changing their voice or Go Live.
+    pub fn set_disabled_cameras(&self, users: impl IntoIterator<Item = u64>) {
+        self.shared.hub.set_disabled_cameras(users);
+    }
+
+    /// Give the selected camera the full quality level, or return to the grid.
+    pub fn set_focused_camera(&self, user: Option<u64>) {
+        self.shared.hub.set_focused_camera(user);
+    }
+
     /// Stops decoding remote video while nothing can show it, and resumes at the next keyframe, which is asked for
     /// at once; see `VideoHub::set_decode_paused`.
     pub fn set_video_decode_paused(&self, paused: bool) {
@@ -380,11 +400,6 @@ impl Controls {
             .rtc_stats
             .snapshot(self.shared.hub.stream_stats().all())
     }
-}
-
-/// The cameras this machine offers, for [`Controls::set_camera`]. Enumeration opens no device.
-pub fn camera_devices() -> Vec<dc_media::camera::CameraDevice> {
-    dc_media::camera::devices().unwrap_or_default()
 }
 
 /// Handle of one stream connection (see [`connect_stream`]).

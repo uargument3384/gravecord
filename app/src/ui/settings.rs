@@ -22,6 +22,7 @@ mod connections;
 mod content_filters;
 mod controls;
 mod custom_theme;
+pub(in crate::ui) mod footer;
 pub(in crate::ui) mod gift_inventory_page;
 pub(in crate::ui) mod gift_redeem;
 mod keybinds;
@@ -54,7 +55,10 @@ mod swatches;
 mod system;
 pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
+mod themes;
 mod voice;
+#[cfg(feature = "capture")]
+pub(in crate::ui) use voice::{Talk, set_push_to_talk_held};
 pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
@@ -111,6 +115,7 @@ pub(super) enum Page {
     /// The Gravecord group (`mods.rs`): built-in plugins, not in the pinned client.
     Mods,
     Plugins,
+    Themes,
     Backup,
     /// The Gravecord group (`tester.rs`): the updater and bug reports, not in the pinned client.
     Updates,
@@ -145,6 +150,16 @@ struct Entry {
     icon: &'static str,
     /// Subnav entries: label and whether a NEW badge follows it.
     anchors: &'static [(&'static str, bool)],
+}
+
+impl Entry {
+    /// Unique sidebar identifier (distinct from `icon` when two pages share an icon asset, e.g. `Page::Themes`).
+    const fn nav_id(&self) -> &'static str {
+        match self.page {
+            Page::Themes => "themes",
+            _ => self.icon,
+        }
+    }
 }
 
 const fn entry(page: Page, label: &'static str, icon: &'static str) -> Entry {
@@ -242,6 +257,7 @@ const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
     &[
         entry(Page::Mods, "Gravecord", "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
+        entry(Page::Themes, "Themes", "appearance"),
         entry(Page::Backup, "Backup & Restore", "backup"),
         entry(Page::Updates, "Updates", "updates"),
         entry(Page::ReportBug, "Report a Bug", "report_bug"),
@@ -1440,20 +1456,24 @@ impl Root {
         // closes.
         let anchors = anchors_of(entry);
         let page = entry.page;
-        let icon = entry.icon;
+        let nav_id = entry.nav_id();
+        let slide =
+            super::theme_interactions::slide(super::theme_interactions::Row::Setting, nav_id);
         // The sidebar is a list: one tab stop on the open page, the arrows, Home and End move between items.
-        let handle = self.stop(&format!("settings-nav-{}", entry.icon), cx);
+        let handle = self.stop(&format!("settings-nav-{nav_id}"), cx);
         self.join("settings-nav", super::keyboard::Nav::List, &handle);
         // Only the page's own layer is open: a dialog above it takes the tab order.
         let item = super::keyboard::focusable(
-            div().id(SharedString::from(format!("settings-nav-{}", entry.icon))),
+            div().id(SharedString::from(format!("settings-nav-{nav_id}"))),
             &handle,
             active && self.modal_open() <= 1,
             false,
         )
         .relative()
+        .children(slide.probe())
         .h(px(36.))
         .p(px(8.))
+        .pl(px(8. + slide.offset))
         .rounded(px(8.))
         .flex()
         .items_center()
@@ -1471,7 +1491,7 @@ impl Root {
         // `.item_xyJHva.active_xyJHva`: `transition: background-color .3s ease`. A row that is not the open one has
         // no transition (`:hover:not(.active) { transition: none }`), so the fill only fades in.
         .map(|this| {
-            let key = motion::key(&("settings-nav-fill", entry.icon));
+            let key = motion::key(&("settings-nav-fill", nav_id));
             let fill = color("--background-mod-normal");
             if active {
                 this.bg(motion::color(
@@ -1514,7 +1534,7 @@ impl Root {
             if page == Page::LogOut {
                 this.logout_confirm = true;
             } else {
-                this.settings_nav_clicked(page, icon);
+                this.settings_nav_clicked(page, nav_id);
             }
             cx.notify();
         }))
@@ -1550,7 +1570,7 @@ impl Root {
             |this| this.child(super::keyboard::hollow_ring(8.)),
         );
         let anchors_map = self.tip_anchors.clone();
-        let probe_key = SharedString::from(format!("nav-item-{}", entry.icon));
+        let probe_key = SharedString::from(format!("nav-item-{nav_id}"));
         let item = item.child(
             gpui::canvas(
                 move |bounds, _, _| {
@@ -1571,7 +1591,7 @@ impl Root {
         let subnav = (!anchors.is_empty()).then(|| {
             let full = self.settings_subnav_height(&anchors, window);
             let height = motion::value(
-                motion::key(&("settings-subnav-height", entry.icon)),
+                motion::key(&("settings-subnav-height", nav_id)),
                 if active { full } else { 0. },
                 if instant {
                     motion::css(0., motion::Ease::Linear)
@@ -1580,7 +1600,7 @@ impl Root {
                 },
             );
             let opacity = motion::value(
-                motion::key(&("settings-subnav-opacity", entry.icon)),
+                motion::key(&("settings-subnav-opacity", nav_id)),
                 if active { 1. } else { 0. },
                 if instant {
                     motion::css(0., motion::Ease::Linear)
@@ -1602,9 +1622,11 @@ impl Root {
                             .h(px(height))
                             .overflow_hidden()
                             .opacity(opacity)
-                            .child(self.settings_subnav(
-                                &anchors, entry.icon, active, expanded, window, cx,
-                            )),
+                            .child(
+                                self.settings_subnav(
+                                    &anchors, nav_id, active, expanded, window, cx,
+                                ),
+                            ),
                     )
                 },
             )
@@ -1990,19 +2012,87 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(footnote(
-                        dc_intl::tr("Privacy Policy").to_owned(),
-                        "--text-link",
+                    .child(self.settings_footer_link(
+                        "settings-footer-privacy",
+                        dc_intl::t("Knf/f/"),
+                        footer::PRIVACY_URL,
+                        cx,
                     ))
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
-                    .child(footnote(
-                        dc_intl::tr("Terms of Service").to_owned(),
-                        "--text-link",
+                    .child(self.settings_footer_link(
+                        "settings-footer-terms",
+                        dc_intl::t("uFSTGq"),
+                        footer::TERMS_URL,
+                        cx,
                     ))
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
-                    .child(footnote(dc_intl::tr("More").to_owned(), "--text-muted")),
+                    .child(self.settings_footer_more(cx)),
             )
             .into_any_element()
+    }
+
+    /// Privacy Policy or Terms of Service: an `Anchor` (module 28863) with `anchorUnderlineOnHover`, `--text-link`,
+    /// underlined at rest only with Always Underline Links (`--link-decoration`), opening the page in the browser
+    /// (`target="_blank"`). The press area is the anchor's full 21px line box, as in the official layout.
+    fn settings_footer_link(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        url: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id(id)
+            .h_full()
+            .flex()
+            .items_center()
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .text_color(color("--text-link"))
+            .cursor_pointer()
+            .when(self.underline_links(), |link| link.underline())
+            .hover(|style| style.underline())
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open_url(url, cx)))
+            .child(label)
+    }
+
+    /// More (`moreButton_-PxvD_`): `--text-muted`, `--text-default` while hovered or while its menu is open, never
+    /// underlined (`useDefaultUnderlineStyles: false`). The menu opens above it, centred, touching it.
+    fn settings_footer_more(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const ANCHOR: &str = "settings-footer-more";
+        let open = self
+            .context
+            .open
+            .as_ref()
+            .is_some_and(|open| open.target == super::context_menu::Target::SettingsFooterMore);
+        div()
+            .id(ANCHOR)
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(self.anchor_probe(ANCHOR))
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .text_color(color(if open {
+                "--text-default"
+            } else {
+                "--text-muted"
+            }))
+            .hover(|style| style.text_color(color("--text-default")))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tip = None;
+                let anchor = this.tip_anchors.borrow().get(ANCHOR).copied();
+                if let Some(anchor) = anchor {
+                    this.open_context_menu(
+                        super::context_menu::Target::SettingsFooterMore,
+                        point(anchor.center().x, anchor.top()),
+                        cx,
+                    );
+                }
+            }))
+            .child(dc_intl::t("UKOtz+"))
     }
 
     /// A key moved focus onto a sidebar item: the list scrolls just far enough to show it.
@@ -2764,6 +2854,7 @@ impl Root {
                 Page::Experiments => self.experiments_page(cx),
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
+                Page::Themes => self.themes_page(cx),
                 Page::Backup => self.backup_page(cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),
@@ -3626,5 +3717,24 @@ mod scroll_tests {
         assert_eq!(panel_nudge(1280.), 1.);
         assert_eq!(panel_nudge(1281.), 0.);
         assert_eq!(panel_nudge(600.), 0.);
+    }
+
+    #[test]
+    fn sidebar_nav_ids_are_unique_across_all_sections() {
+        let mut seen = std::collections::HashSet::new();
+        for (_, entries) in SECTIONS
+            .iter()
+            .chain(std::iter::once(&GRAVECORD_SECTION))
+            .chain(std::iter::once(&STAFF_SECTION))
+        {
+            for entry in *entries {
+                assert!(
+                    seen.insert(entry.nav_id()),
+                    "duplicate settings sidebar nav_id {:?} on {:?}",
+                    entry.nav_id(),
+                    entry.page
+                );
+            }
+        }
     }
 }

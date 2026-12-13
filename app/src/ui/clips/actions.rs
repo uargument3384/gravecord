@@ -1,6 +1,6 @@
 //! What the editor's header and menu do to a clip: delete (module 590146 `Delete` item and the confirm modal),
-//! export the trimmed video to a file (`Export` > `Video File`) and show the file in its folder. Strings are the
-//! official ones: `Lzhuiz` "Delete this clip?", `yxCBqo` the warning, `oMoKCq` "Exporting your Clip".
+//! export the trimmed video to a file the save dialog picks (`Export` > `Video File`) and show the file in its folder.
+//! Strings are the official ones: `Lzhuiz` "Delete this clip?", `yxCBqo` the warning.
 use super::super::keyboard::{Layer, outside};
 use super::super::modal::{self, Tone};
 use super::super::{Root, color, icon};
@@ -43,7 +43,10 @@ pub(crate) fn clips_mode_subtexts(keybind: Option<&str>) -> (String, String) {
 
 /// How far the exported video's front can be before the handle: the copy starts at the keyframe at or before the
 /// start, so it runs from there (`ClipFile::trimmed`).
-pub(super) fn keyframe_lead_ms(file: &mp4::ClipFile, start_ms: u64) -> u64 {
+pub(super) fn keyframe_lead_ms(
+    file: &mp4::ClipFile<impl mp4::SampleBytes + Clone>,
+    start_ms: u64,
+) -> u64 {
     let (starts, _) = file.video_starts_ms();
     starts
         .iter()
@@ -101,12 +104,11 @@ pub(super) fn export_trimmed(
     source: &Path,
     start_ms: u64,
     end_ms: u64,
-    keep: &[&str],
+    edit: &super::model::Edit,
     folder: &Path,
     stem: &str,
 ) -> std::io::Result<Exported> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(source)?);
-    let file = mp4::read_clip(&mut reader)?;
+    let file = mp4::read_for_export(std::fs::File::open(source)?)?;
     let lead_ms = keyframe_lead_ms(&file, start_ms);
     let mut part = file.trimmed(start_ms, end_ms).ok_or_else(|| {
         std::io::Error::new(
@@ -114,7 +116,13 @@ pub(super) fn export_trimmed(
             "the range holds no picture",
         )
     })?;
-    part.keep_audio(keep);
+    let keep: Vec<String> = part
+        .audio
+        .iter()
+        .map(|track| track.name.clone())
+        .filter(|name| edit.keeps_track(name))
+        .collect();
+    part.keep_audio(&keep);
     part.fold_audio_to_single_stereo();
     let (_, length_ms) = part.video_starts_ms();
     std::fs::create_dir_all(folder)?;
@@ -137,13 +145,88 @@ pub(super) fn export_trimmed(
     })
 }
 
-/// Where exports go: the Downloads folder (a capture run may point `GRAVECORD_EXPORT_DIR` elsewhere).
-fn export_folder() -> Option<PathBuf> {
-    #[cfg(feature = "capture")]
-    if let Some(dir) = std::env::var_os("GRAVECORD_EXPORT_DIR") {
-        return Some(PathBuf::from(dir));
-    }
+/// Where the save dialog opens: the Downloads folder (desktop core `saveWithDialog2`, `getPath("downloads")`).
+fn downloads_folder() -> Option<PathBuf> {
     crate::storage::home_dir().map(|home| home.join("Downloads"))
+}
+
+/// Module 439818: trims, turns spaces into `_` and drops every character but `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`.
+fn sanitize_file_name(text: &str) -> String {
+    text.trim()
+        .replace(' ', "_")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+/// Module 696016 `cM`: `Clip - ${new Date(createdAt).toLocaleString()}`, in the `en-US` form Chromium writes
+/// (`12/11/2026, 5:34:05 PM`, a narrow no-break space before the day period).
+fn clip_date_label(created_at_ms: u64) -> String {
+    use chrono::TimeZone;
+    let when = chrono::Local
+        .timestamp_millis_opt(created_at_ms as i64)
+        .single()
+        .or_else(|| chrono::Local.timestamp_millis_opt(0).single());
+    match when {
+        Some(when) => format!("Clip - {}", when.format("%-m/%-d/%Y, %-I:%M:%S\u{202f}%p")),
+        None => "Clip".to_owned(),
+    }
+}
+
+/// The save dialog's file name (module 589553): the clip's name when it has one, else its date label, through the
+/// sanitizer; the date label when the name sanitizes to nothing.
+pub(super) fn export_file_name(name: Option<&str>, created_at_ms: u64, extension: &str) -> String {
+    let date = sanitize_file_name(&clip_date_label(created_at_ms));
+    let named = sanitize_file_name(name.filter(|name| !name.is_empty()).unwrap_or(&date));
+    let stem = if named.is_empty() { date } else { named };
+    format!("{stem}.{extension}")
+}
+
+/// A new, empty folder for one export's rendered file, which moves to the chosen path once the dialog answers.
+fn export_scratch_folder() -> PathBuf {
+    std::env::temp_dir()
+        .join("gravecord-clip-export")
+        .join(uuid::Uuid::new_v4().simple().to_string())
+}
+
+/// How an export ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    To(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::To(path) => write!(f, "saved {}", path.display()),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Failed(error) => write!(f, "failed {error}"),
+        }
+    }
+}
+
+/// Moves the rendered file to the path the dialog chose (copying when the move crosses volumes), or removes it when
+/// the dialog was cancelled or failed. The scratch folder goes too once it is empty.
+pub(super) fn finish_export(rendered: &Path, chosen: anyhow::Result<Option<PathBuf>>) -> Saved {
+    let saved = match chosen {
+        Ok(Some(target)) => {
+            match std::fs::rename(rendered, &target)
+                .or_else(|_| std::fs::copy(rendered, &target).map(|_| ()))
+            {
+                Ok(()) => Saved::To(target),
+                Err(error) => Saved::Failed(error.to_string()),
+            }
+        }
+        Ok(None) => Saved::Cancelled,
+        Err(error) => Saved::Failed(error.to_string()),
+    };
+    let _ = std::fs::remove_file(rendered);
+    if let Some(folder) = rendered.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
+    saved
 }
 
 impl Root {
@@ -261,7 +344,7 @@ impl Root {
         self.clips_close_card_menu();
     }
 
-    /// Exports the trimmed video to the export folder and says so with the official toast.
+    /// Export > Video File on the clip as the editor has it: its handles, audio switches and name.
     pub(super) fn clips_export(&mut self, cx: &mut Context<Self>) {
         self.clips.engine.ui.menu.open = false;
         let Some(editor) = self.clips_open_editor_ref() else {
@@ -270,49 +353,96 @@ impl Root {
         let mut meta = editor.clip.meta.clone();
         meta.name = editor.edit.name.clone();
         let title = super::model::title(&meta);
+        let file_name = export_file_name(meta.name.as_deref(), meta.created_at, "mp4");
+        let start_ms = (editor.edit.crop.start * 1000.).round() as u64;
+        let end_ms = (editor.edit.crop.end * 1000.).round() as u64;
         let job = ShareClip {
             source: editor.clip.filepath.clone(),
-            start_ms: (editor.edit.crop.start * 1000.).round() as u64,
-            end_ms: (editor.edit.crop.end * 1000.).round() as u64,
-            keep: editor.edit.kept_tracks(),
+            start_ms,
+            end_ms,
+            edit: editor.edit.clone(),
             stem: file_stem(&title),
             title,
             thumbnail: None,
+            clip_meta: None,
         };
-        self.clips_export_job(job, cx);
+        self.clips_export_job(job, file_name, cx);
     }
 
-    /// Writes a clip's trimmed video to the export folder.
-    pub(super) fn clips_export_job(&mut self, job: ShareClip, cx: &mut Context<Self>) {
+    /// Export > Video File (module 590146 `clips-export-file`): renders the trimmed video first, then asks where to
+    /// save it with the save dialog (opening in Downloads on `file_name`) and writes it there. A failed render, a
+    /// cancelled dialog and a failed write are logged only, as the official client does with its export
+    /// watermark off.
+    pub(super) fn clips_export_job(
+        &mut self,
+        job: ShareClip,
+        file_name: String,
+        cx: &mut Context<Self>,
+    ) {
         let ShareClip {
             source,
             start_ms,
             end_ms,
-            keep,
-            stem,
+            edit,
             ..
         } = job;
-        let Some(folder) = export_folder() else {
+        let Some(downloads) = downloads_folder() else {
+            tracing::warn!("clips: export has no Downloads folder to open the save dialog in");
             return;
         };
-        self.show_app_toast("Exporting your Clip", cx);
+        let default_path = downloads.join(&file_name);
+        let scratch = export_scratch_folder();
+        let stem = Path::new(&file_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Clip")
+            .to_owned();
+        self.clips.engine.ui.last_export = "rendering".to_owned();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let rendered = cx
                 .background_executor()
-                .spawn(
-                    async move { export_trimmed(&source, start_ms, end_ms, &keep, &folder, &stem) },
-                )
+                .spawn(async move {
+                    let rendered =
+                        export_trimmed(&source, start_ms, end_ms, &edit, &scratch, &stem);
+                    if rendered.is_err() {
+                        let _ = std::fs::remove_dir(&scratch);
+                    }
+                    rendered
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.clips.engine.ui.last_export = match result {
-                    Ok(done) => format!(
-                        "{} lead {} ms length {} ms",
-                        done.path.display(),
-                        done.lead_ms,
-                        done.length_ms
+            let (rendered, span) = match rendered {
+                Ok(rendered) => (
+                    rendered.path,
+                    format!(
+                        "lead {} ms length {} ms",
+                        rendered.lead_ms, rendered.length_ms
                     ),
-                    Err(error) => format!("failed {error}"),
-                };
+                ),
+                Err(error) => {
+                    tracing::warn!("clips: exporting the clip to a file failed: {error}");
+                    let _ = this.update(cx, |this, cx| {
+                        this.clips.engine.ui.last_export = format!("failed {error}");
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Ok(answer) = this.update(cx, |this, cx| {
+                this.clips.engine.ui.shell.save_dialog(&default_path, cx)
+            }) else {
+                let _ = finish_export(&rendered, Ok(None));
+                return;
+            };
+            let chosen = answer.await.unwrap_or(Ok(None));
+            let saved = cx
+                .background_executor()
+                .spawn(async move { finish_export(&rendered, chosen) })
+                .await;
+            if let Saved::Failed(error) = &saved {
+                tracing::warn!("clips: saving the exported clip failed: {error}");
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.clips.engine.ui.last_export = format!("{saved} ({span})");
                 cx.notify();
             });
         })
@@ -320,7 +450,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Show in Folder: opens the file's folder with the file selected. A capture run only notes it.
+    /// Show in Folder on the clip the editor has open.
     pub(super) fn clips_show_in_folder(&mut self, cx: &mut Context<Self>) {
         self.clips.engine.ui.menu.open = false;
         let Some(path) = self
@@ -332,14 +462,11 @@ impl Root {
         self.clips_show_path(path, cx);
     }
 
+    /// Show in Folder (module 590146 `show-in-folder`, `fileManager.showItemInFolder(filepath)`): Explorer opens the
+    /// clip's folder with the file selected.
     pub(super) fn clips_show_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.clips.engine.ui.last_export = format!("show {}", path.display());
-        #[cfg(all(windows, not(feature = "capture")))]
-        {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
-        }
+        self.clips.engine.ui.shell.reveal(&path, cx);
         cx.notify();
     }
 
@@ -463,11 +590,12 @@ pub(in crate::ui) struct ShareClip {
     pub source: PathBuf,
     pub start_ms: u64,
     pub end_ms: u64,
-    pub keep: Vec<&'static str>,
+    pub edit: super::model::Edit,
     /// The file name without its extension, and the title shown in the preview.
     pub stem: String,
     pub title: String,
     pub thumbnail: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub clip_meta: Option<crate::net::ClipUploadMeta>,
 }
 
 /// Where a shared clip is written before it is uploaded.
@@ -484,11 +612,20 @@ impl Root {
         let mut meta = editor.clip.meta.clone();
         meta.name = editor.edit.name.clone();
         let title = super::model::title(&meta);
+        let start_ms = (editor.edit.crop.start * 1000.).round() as u64;
+        let end_ms = (editor.edit.crop.end * 1000.).round() as u64;
+        let clip_meta = super::model::build_clip_upload_meta(
+            &meta,
+            start_ms,
+            end_ms,
+            editor.edit.voice_audio,
+            &editor.edit.muted_users,
+        );
         let share = ShareClip {
             source: editor.clip.filepath.clone(),
-            start_ms: (editor.edit.crop.start * 1000.).round() as u64,
-            end_ms: (editor.edit.crop.end * 1000.).round() as u64,
-            keep: editor.edit.kept_tracks(),
+            start_ms,
+            end_ms,
+            edit: editor.edit.clone(),
             stem: file_stem(&title),
             title,
             thumbnail: self
@@ -500,6 +637,7 @@ impl Root {
                 .get(&editor.clip.meta.id)
                 .cloned()
                 .flatten(),
+            clip_meta: Some(clip_meta),
         };
         self.share_clips_dispatch(vec![share], None, None, window, cx);
     }
@@ -533,8 +671,9 @@ impl Root {
         }
     }
 
-    /// Exports one or more clips (module 829903 `shareClips`) to temporary files, then sends them
-    /// with the optional note & reply reference to each destination channel.
+    /// Exports one or more clips (module 829903 `shareClips`) to temporary files, then uploads them
+    /// through the optimistic `LocalSend` / `upload_flow` pipeline so the channel immediately shows
+    /// the official `"Processing..."` + progress bar card while exporting and uploading.
     pub(in crate::ui) fn clips_send_share_batch(
         &mut self,
         shares: Vec<ShareClip>,
@@ -543,9 +682,28 @@ impl Root {
         reply: Option<(Option<dc_state::Id>, dc_state::Id, bool)>,
         cx: &mut Context<Self>,
     ) {
+        // Detach any open editor BEFORE closing the modal so its metadata save runs sequentially AFTER
+        // `export_trimmed` finishes reading the source file (prevents Windows rename-over-open-file failures).
+        let pending_meta = self.clips_detach_editor_for_share(cx);
+        let placeholders: Vec<crate::net::Upload> = shares
+            .iter()
+            .map(|share| crate::net::Upload {
+                path: PathBuf::new(),
+                name: format!("{}.mp4", share.stem),
+                description: None,
+                is_clip: true,
+                clip: share.clip_meta.clone(),
+            })
+            .collect();
+        let pending_ids: Vec<dc_state::Id> = channels
+            .iter()
+            .filter_map(|&channel| {
+                self.start_prepared_send(channel, note.clone(), placeholders.clone(), reply)
+            })
+            .collect();
         let folder = share_folder();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, updated_meta) = cx
                 .background_executor()
                 .spawn(async move {
                     // Earlier shares leave their files behind once uploaded; a day is long enough.
@@ -563,55 +721,81 @@ impl Root {
                         }
                     }
                     let mut exported = Vec::with_capacity(shares.len());
-                    for ShareClip {
-                        source,
-                        start_ms,
-                        end_ms,
-                        keep,
-                        stem,
-                        ..
-                    } in shares
-                    {
-                        exported.push(export_trimmed(
-                            &source, start_ms, end_ms, &keep, &folder, &stem,
-                        )?);
-                    }
-                    Ok::<Vec<Exported>, std::io::Error>(exported)
+                    let export_res: Result<(), std::io::Error> = (|| {
+                        for ShareClip {
+                            source,
+                            start_ms,
+                            end_ms,
+                            edit,
+                            stem,
+                            clip_meta,
+                            ..
+                        } in shares
+                        {
+                            let done = export_trimmed(
+                                &source, start_ms, end_ms, &edit, &folder, &stem,
+                            )?;
+                            exported.push((done, stem, clip_meta));
+                        }
+                        Ok(())
+                    })();
+                    let updated_meta = pending_meta.and_then(|(path, build)| {
+                        let meta = build();
+                        dc_clips::mp4::replace_metadata(&path, meta.to_json().as_bytes())
+                            .ok()
+                            .map(|()| meta)
+                    });
+                    (export_res.map(|()| exported), updated_meta)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let Some(meta) = updated_meta {
+                    let id = meta.id.clone();
+                    if let Some(clip) = this.clips.engine.clips.get_mut(&id) {
+                        clip.meta = meta;
+                    }
+                    if let Some(Some(old)) = this.clips.engine.ui.pictures.borrow_mut().remove(&id)
+                    {
+                        cx.drop_image(old, None);
+                    }
+                    this.clips.engine.ui.thumb_fallback.borrow_mut().forget(&id);
+                }
                 match result {
                     Ok(done_list) => {
-                        if let Some(first) = done_list.first() {
+                        if let Some((first, _, _)) = done_list.first() {
                             this.clips.engine.ui.last_export =
                                 format!("shared {}", first.path.display());
                         }
                         let uploads: Vec<crate::net::Upload> = done_list
                             .into_iter()
-                            .map(|done| {
-                                let name = done
-                                    .path
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                crate::net::Upload {
-                                    path: done.path,
-                                    name,
-                                    description: None,
-                                }
+                            .map(|(done, stem, clip)| crate::net::Upload {
+                                path: done.path,
+                                name: format!("{stem}.mp4"),
+                                description: None,
+                                is_clip: true,
+                                clip,
                             })
                             .collect();
-                        for channel in channels {
-                            let _ = this.requests.send(crate::net::Request::Send {
-                                channel,
-                                content: note.clone(),
-                                files: uploads.clone(),
-                                reply,
-                                context: None,
-                            });
+                        if pending_ids.is_empty() {
+                            for channel in channels {
+                                this.start_local_send(
+                                    channel,
+                                    note.clone(),
+                                    uploads.clone(),
+                                    reply,
+                                    Vec::new(),
+                                );
+                            }
+                        } else {
+                            for id in pending_ids {
+                                this.finish_prepared_send(id, uploads.clone(), cx);
+                            }
                         }
                     }
                     Err(error) => {
+                        for id in pending_ids {
+                            this.abort_prepared_send(id, cx);
+                        }
                         this.clips.engine.ui.last_export = format!("share failed {error}");
                         // `iufib1` (module 829903).
                         this.show_app_toast(dc_intl::t("iufib1"), cx);
@@ -706,10 +890,11 @@ impl Root {
     /// 2. Voice checkbox (`IxZyA+` "Use my voice in others' Clips", subtext `t23RLK`).
     /// 3. `"Clips Settings"` (`J1hsY2`) with gear icon opening User Settings > Clips.
     fn render_clips_capture_mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let has_nitro = self.stores.account.premium_type == Some(2);
         let (enabled, auto) = self.clips.clips_capture_mode();
         let mode: u8 = if !enabled {
             0
-        } else if !auto {
+        } else if !(auto && has_nitro) {
             1
         } else {
             2
@@ -722,14 +907,17 @@ impl Root {
                          title: &'static str,
                          sub: Option<String>,
                          selected: bool,
+                         nitro_gated: bool,
                          next_enabled: bool,
                          next_auto: bool| {
+            let locked = nitro_gated && !has_nitro;
             div()
                 .id(id)
                 .px(px(8.))
                 .py(px(8.))
                 .rounded(px(4.))
                 .cursor_pointer()
+                .when(locked, |d| d.opacity(0.72))
                 .hover(|s| s.bg(color("--interactive-background-hover")))
                 .flex()
                 .items_start()
@@ -744,11 +932,39 @@ impl Root {
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(title),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--text-strong"))
+                                        .child(title),
+                                )
+                                .when(nitro_gated, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(100.))
+                                            .bg(color("--background-mod-subtle"))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .child(icon("clips_nitro", 12., "--text-brand"))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .line_height(px(12.))
+                                                    .font_weight(FontWeight(600.))
+                                                    .text_color(color("--text-brand"))
+                                                    .child("Nitro"),
+                                            ),
+                                    )
+                                }),
                         )
                         .when_some(sub, |col, text| {
                             col.child(
@@ -785,6 +1001,11 @@ impl Root {
                         }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if nitro_gated && this.stores.account.premium_type != Some(2) {
+                        this.show_app_toast("Auto Clips requires Discord Nitro", cx);
+                        cx.notify();
+                        return;
+                    }
                     this.clips.set_clips_capture_mode(next_enabled, next_auto);
                     this.clips_sync_engine();
                     this.sync_clips_hook();
@@ -825,12 +1046,14 @@ impl Root {
                 mode == 0,
                 false,
                 false,
+                false,
             ))
             .child(radio_row(
                 "clips-capture-mode-manual",
                 dc_intl::t("bBlUzK"),
                 Some(manual_sub),
                 mode == 1,
+                false,
                 true,
                 false,
             ))
@@ -839,6 +1062,7 @@ impl Root {
                 dc_intl::t("4gzBi+"),
                 Some(auto_sub),
                 mode == 2,
+                true,
                 true,
                 true,
             ))
@@ -1012,6 +1236,87 @@ mod tests {
         ] {
             assert!(dc_intl::has_key(k), "missing 707116 key {k}");
         }
+    }
+
+    #[test]
+    fn the_save_dialog_name_follows_589553() {
+        use chrono::TimeZone;
+        let at = chrono::Local
+            .with_ymd_and_hms(2026, 12, 11, 17, 34, 5)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        // No name: `Clip - 12/11/2026, 5:34:05 PM`, sanitized (the narrow space before PM goes).
+        assert_eq!(
+            export_file_name(None, at, "mp4"),
+            "Clip_-_12112026_53405PM.mp4"
+        );
+        assert_eq!(
+            export_file_name(Some(""), at, "mp4"),
+            "Clip_-_12112026_53405PM.mp4"
+        );
+        assert_eq!(
+            export_file_name(Some("  Ace round: 1v5!  "), at, "mp4"),
+            "Ace_round_1v5.mp4"
+        );
+        // A name with nothing the sanitizer keeps falls back to the date.
+        assert_eq!(
+            export_file_name(Some("çğü"), at, "mp4"),
+            "Clip_-_12112026_53405PM.mp4"
+        );
+        assert_eq!(
+            export_file_name(Some("a.b-c_d"), at, "jpeg"),
+            "a.b-c_d.jpeg"
+        );
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("gv-clip-export-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("render")).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_chosen_path_gets_the_rendered_file_and_the_scratch_goes() {
+        let folder = scratch("chosen");
+        let rendered = folder.join("render").join("Clip.mp4");
+        std::fs::write(&rendered, b"video").unwrap();
+        let target = folder.join("picked name.mp4");
+        assert_eq!(
+            finish_export(&rendered, Ok(Some(target.clone()))),
+            Saved::To(target.clone())
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"video");
+        assert!(!rendered.exists());
+        assert!(!folder.join("render").exists());
+        // The dialog asked before replacing: an existing file is overwritten.
+        let rendered = folder.join("Clip2.mp4");
+        std::fs::write(&rendered, b"again").unwrap();
+        assert_eq!(
+            finish_export(&rendered, Ok(Some(target.clone()))),
+            Saved::To(target.clone())
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_dialog_leaves_nothing_behind() {
+        let folder = scratch("cancel");
+        let rendered = folder.join("render").join("Clip.mp4");
+        std::fs::write(&rendered, b"video").unwrap();
+        assert_eq!(finish_export(&rendered, Ok(None)), Saved::Cancelled);
+        assert!(!folder.join("render").exists());
+        std::fs::create_dir_all(folder.join("render")).unwrap();
+        std::fs::write(&rendered, b"video").unwrap();
+        assert_eq!(
+            finish_export(&rendered, Err(anyhow::anyhow!("no dialog"))),
+            Saved::Failed("no dialog".to_owned())
+        );
+        assert!(!rendered.exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Compact activity rows from modules 342312/566903 and the captured member DOM.
 
-use super::{Root, color, icon};
+use super::{Root, color, icon, regions};
 use dc_state::{Id, User, presence::activity_text};
 use gpui::{AnyElement, FontWeight, IntoElement, div, img, prelude::*, px};
 use serde_json::Value;
@@ -91,6 +91,15 @@ pub(super) fn sub_text() -> gpui::Div {
         .whitespace_nowrap()
 }
 
+/// The regions of the reader bits `asked` (`PresenceStore::asked_by`), when regions were the only readers.
+fn region_readers(asked: u32) -> Option<Vec<regions::Kind>> {
+    if asked == 0 || asked & dc_state::presence::ANY_READER != 0 {
+        return None;
+    }
+    let kinds = regions::kinds_of(asked);
+    (!kinds.is_empty()).then_some(kinds)
+}
+
 impl Root {
     /// A gateway event whose change nothing on screen has read (`Stores::unseen_by_views`): it needs no redraw.
     pub(super) fn dispatch_unseen(&self, name: &str, data: &Value) -> bool {
@@ -99,6 +108,41 @@ impl Root {
             return false;
         }
         self.stores.unseen_by_views(name, data)
+    }
+
+    /// The regions a `PRESENCE_UPDATE` leaves to draw again, when only regions ever asked for that person's presence
+    /// (each region reads under its own bit, `regions::reader_bit`): the rest of the window does not show it.
+    /// `None` when anything else asked, or the update carries more of the user than the id.
+    pub(super) fn presence_readers(&self, name: &str, data: &Value) -> Option<Vec<regions::Kind>> {
+        if name != "PRESENCE_UPDATE" {
+            return None;
+        }
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("presence_regions") {
+            return None;
+        }
+        let user = &data["user"];
+        if user
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| key != "id"))
+        {
+            return None;
+        }
+        let id = user["id"]
+            .as_str()
+            .or_else(|| data["user_id"].as_str())
+            .and_then(|id| id.parse::<Id>().ok())?;
+        if self.stores.current_user.as_ref().map(|me| me.id) == Some(id) {
+            return None;
+        }
+        let asked = self.stores.presence.asked_by(id);
+        let readers = region_readers(asked);
+        super::elsewhere::why(match (&readers, asked) {
+            (Some(_), _) => "presence_regions",
+            (None, 0) => "presence_unseen",
+            (None, _) => "presence_anywhere",
+        });
+        readers
     }
 
     /// Whether a typing notice running out in `channel` changes the screen: only where its typing was ever shown.
@@ -145,6 +189,10 @@ impl Root {
         if self.is_blocked(user.id) || self.stores.is_ignored(user.id) {
             return false;
         }
+        let voice = self.voice_activity(user.id, guild);
+        if voice == Some(VoiceStatus::Call) {
+            return true;
+        }
         let Some(presence) = self.stores.presence.get(user.id, guild) else {
             return false;
         };
@@ -153,14 +201,15 @@ impl Root {
         }
         presence.custom().is_some()
             || !presence.visible_activities().is_empty()
-            || self.voice_activity(user.id, guild).is_some()
+            || voice.is_some()
     }
 
-    /// Whether this person goes live in a voice channel of this server (`applicationStream` of module 342312, which
+    /// Whether this person goes live in a voice channel or DM call (`applicationStream` of module 342312, which
     /// the streaming store keeps from the voice states' `self_stream`).
     fn streams_in(&self, user: Id, guild: Option<Id>) -> bool {
-        guild
-            .and_then(|guild| self.stores.voice_states.get(&guild))
+        self.stores
+            .voice_states
+            .get(&guild.unwrap_or(0))
             .is_some_and(|states| {
                 states
                     .iter()
@@ -168,10 +217,21 @@ impl Root {
             })
     }
 
-    /// Module 342312 `F`: the line a person in a voice channel of this server gets after their activities, "In voice"
-    /// (`msxteM`) or "In a stage" (`QygGCN`) for a Stage channel; `Some(true)` for the Stage.
-    fn voice_activity(&self, user: Id, guild: Option<Id>) -> Option<bool> {
-        let guild = guild?;
+    /// Module 342312 `F`: the line a person in voice gets after their activities:
+    /// - in a guild (`Some(guild)`): "In voice" (`msxteM`) or "In a stage" (`QygGCN`);
+    /// - outside a guild (`None`, DM list and Friends list): "In a call" (`9FaEzi`) when in an active DM/group call.
+    pub(super) fn voice_activity(&self, user: Id, guild: Option<Id>) -> Option<VoiceStatus> {
+        let Some(guild) = guild else {
+            let state = self
+                .stores
+                .voice_states
+                .get(&0)?
+                .iter()
+                .find(|state| {
+                    state.user_id == user && !self.stores.calls.is_call_unavailable(state.channel_id)
+                })?;
+            return (state.channel_id != 0).then_some(VoiceStatus::Call);
+        };
         let state = self
             .stores
             .voice_states
@@ -184,7 +244,11 @@ impl Root {
             .channels
             .iter()
             .find(|channel| channel.id == state.channel_id)?;
-        Some(channel.kind == dc_state::ChannelKind::Other(13))
+        Some(if channel.kind == dc_state::ChannelKind::Other(13) {
+            VoiceStatus::Stage
+        } else {
+            VoiceStatus::Voice
+        })
     }
 
     /// The same line at another line height and colour: the user panel draws it 13px high in its own text colour
@@ -264,19 +328,15 @@ impl Root {
             .presence
             .get(user.id, guild)
             .filter(|presence| !matches!(presence.status.as_str(), "offline" | "invisible"));
-        if presence.is_none() && voice_override.is_none() && !sharing_override {
+        let voice = voice_override.or_else(|| self.voice_activity(user.id, guild));
+        if presence.is_none()
+            && voice != Some(VoiceStatus::Call)
+            && voice_override.is_none()
+            && !sharing_override
+        {
             return None;
         }
         let custom = presence.and_then(|p| p.custom());
-        let voice = voice_override.or_else(|| {
-            self.voice_activity(user.id, guild).map(|stage| {
-                if stage {
-                    VoiceStatus::Stage
-                } else {
-                    VoiceStatus::Voice
-                }
-            })
-        });
         let stream = sharing_override || (voice.is_some() && self.streams_in(user.id, guild));
         let empty_activities: &[Value] = &[];
         let raw_activities = presence.map_or(empty_activities, |p| p.activities.as_slice());
@@ -402,6 +462,29 @@ impl Root {
         }
         // Not in the pinned client: BetterActivities' icons close the line.
         Some(row.children(icons).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn a_presence_only_regions_asked_for_redraws_those_regions() {
+        let friends = regions::reader_bit(regions::Kind::Friends);
+        let sidebar = regions::reader_bit(regions::Kind::Sidebar);
+        assert_eq!(
+            region_readers(friends | sidebar),
+            Some(vec![regions::Kind::Sidebar, regions::Kind::Friends])
+        );
+        // Asked outside a region (a popout, a dialog), or everyone at once: the whole window.
+        assert_eq!(
+            region_readers(friends | dc_state::presence::ANY_READER),
+            None
+        );
+        assert_eq!(region_readers(u32::MAX), None);
+        // Nobody asked: nothing to redraw, which `dispatch_unseen` answers.
+        assert_eq!(region_readers(0), None);
     }
 }
 

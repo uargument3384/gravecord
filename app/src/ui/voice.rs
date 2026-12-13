@@ -620,6 +620,12 @@ impl Root {
         }
     }
 
+    /// The account session ends while in a call: `CONNECTION_CLOSED` after `LOGOUT` destroys the RTC connection
+    /// (module 495867 `w()`). No voice state is sent from here; the gateway sends its leave as it shuts down.
+    pub(super) fn end_voice_for_session_end(&mut self, cx: &mut Context<Self>) {
+        self.end_voice(false, cx);
+    }
+
     /// Ends the call here; `tell` sends the voice state that leaves the channel.
     #[track_caller]
     fn end_voice(&mut self, tell: bool, cx: &mut Context<Self>) {
@@ -692,6 +698,7 @@ impl Root {
     /// `before`/after: (effectively muted, deafened). Deafen and undeafen always sound; mute and unmute only inside a
     /// call (`inVoiceChannel` in `Sa`).
     fn after_voice_toggle(&mut self, before: (bool, bool), cx: &mut Context<Self>) {
+        super::local_audio::save_self_voice(self.self_mute, self.self_deaf);
         // Deafened, nothing the soundboard plays is heard.
         if self.self_deaf {
             self.soundboard_stop();
@@ -1444,29 +1451,37 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx))),
             cx,
         );
-        let screen = self.with_tip(
-            "voice-screen-tip",
-            Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
-            if own_stream.is_some() {
-                wide_active(
-                    "voice-screen",
-                    &screen_id,
-                    Anim::ScreenShare,
-                    Some("disable"),
-                )
-            } else {
-                wide(
-                    "voice-screen",
-                    &screen_id,
-                    Anim::ScreenShare,
-                    Some("enable"),
-                )
-            }
-            .on_hover(lottie_hover(screen_id.clone(), cx))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
-            cx,
-        );
+        let screen_menu_open = self.panel.popout == Some(Popout::ManageStreams);
+        let screen_button = if own_stream.is_some() {
+            wide_active(
+                "voice-screen",
+                &screen_id,
+                Anim::ScreenShare,
+                Some("disable"),
+            )
+        } else {
+            wide(
+                "voice-screen",
+                &screen_id,
+                Anim::ScreenShare,
+                Some("enable"),
+            )
+        }
+        .child(self.anchor_probe("voice-screen"))
+        .on_hover(lottie_hover(screen_id.clone(), cx))
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.voice_panel_screen_clicked(cx)));
+        let screen: AnyElement = if screen_menu_open {
+            screen_button.into_any_element()
+        } else {
+            self.with_tip(
+                "voice-screen-tip",
+                Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
+                screen_button,
+                cx,
+            )
+            .into_any_element()
+        };
         let activity = self.with_tip(
             "voice-activity-tip",
             Tip::text(dc_intl::tr("Start An Activity"), Side::Top),
@@ -2002,6 +2017,28 @@ impl Root {
         (out, height)
     }
 
+    /// Whether a voice member should display the green speaking ring: suppresses the ring when their
+    /// mic is muted/suppressed, or when this client muted them locally or set their volume to 0%.
+    pub(super) fn voice_member_speaking(&self, state: &dc_state::VoiceState) -> bool {
+        let is_me = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == state.user_id);
+        should_show_speaking_ring(
+            self.speaking.contains(&state.user_id),
+            state,
+            is_me,
+            self.engine_mute(),
+            self.context.mix.get(&state.user_id).copied(),
+        )
+    }
+
+    /// Whether a voice member should display the soundboard activity ring (suppressed if their soundboard is muted).
+    pub(super) fn voice_member_soundboard_playing(&self, user: Id) -> bool {
+        self.soundboard.user_playing(user) && !self.context.soundboard_muted.contains(&user)
+    }
+
     /// Compact overlapping avatar strip shown when `Hide Names` is enabled (`CollapsedVoiceChannelStore`,
     /// module 588224 `collapsed: true`, `collapsedMax: 6`, Phoenix `vu-collapsed`).
     pub(super) fn voice_members_collapsed(
@@ -2040,7 +2077,8 @@ impl Root {
             if avatar.is_none() {
                 self.want_image(key, url, cx);
             }
-            let speaking = self.speaking.contains(&member) || self.soundboard.user_playing(member);
+            let speaking = self.voice_member_speaking(state)
+                || self.voice_member_soundboard_playing(member);
             let anchor_key = gpui::SharedString::from(format!("vu-collapsed-{channel}-{member}"));
             let ring_color = if speaking {
                 "--status-speaking"
@@ -2205,8 +2243,8 @@ impl Root {
                 // `deaf: isVoiceDeafened()`, `serverDeaf: deaf`.
                 let local_mute = self.context.mix.get(&member).is_some_and(|mix| mix.1);
                 let raw_marks = super::voice_marks::Marks::of(state, local_mute);
-                let speaking =
-                    self.speaking.contains(&member) || self.soundboard.user_playing(member);
+                let speaking = self.voice_member_speaking(state)
+                    || self.voice_member_soundboard_playing(member);
                 let self_other_client = me == Some(member)
                     && !state.session_id.is_empty()
                     && self
@@ -2873,4 +2911,68 @@ mod stream_row_tests {
         let label = super::stage_listening_label(12);
         assert!(label.contains("12") && label != "+v2pN2", "{label}");
     }
+
+    #[test]
+    fn speaking_ring_is_suppressed_when_muted_or_zero_volume() {
+        use dc_state::VoiceState;
+        let base = VoiceState::default();
+        // Normal unmuted remote speaker lights the ring.
+        assert!(super::should_show_speaking_ring(true, &base, false, false, None));
+        assert!(super::should_show_speaking_ring(true, &base, false, false, Some((0.5, false))));
+        // Not speaking -> off.
+        assert!(!super::should_show_speaking_ring(false, &base, false, false, None));
+        // Self-muted, server-muted, or stage-suppressed -> off.
+        assert!(!super::should_show_speaking_ring(
+            true,
+            &VoiceState { self_mute: true, ..base.clone() },
+            false,
+            false,
+            None,
+        ));
+        assert!(!super::should_show_speaking_ring(
+            true,
+            &VoiceState { mute: true, ..base.clone() },
+            false,
+            false,
+            None,
+        ));
+        assert!(!super::should_show_speaking_ring(
+            true,
+            &VoiceState { suppress: true, ..base.clone() },
+            false,
+            false,
+            None,
+        ));
+        // Locally muted or 0% local volume -> off.
+        assert!(!super::should_show_speaking_ring(true, &base, false, false, Some((1.0, true))));
+        assert!(!super::should_show_speaking_ring(true, &base, false, false, Some((0.0, false))));
+        // Music bot that is only self_deaf (not muted) with non-zero volume still lights ring,
+        // but goes dark when lowered to 0%.
+        let bot = VoiceState { self_deaf: true, ..base.clone() };
+        assert!(super::should_show_speaking_ring(true, &bot, false, false, Some((0.5, false))));
+        assert!(!super::should_show_speaking_ring(true, &bot, false, false, Some((0.0, false))));
+        // Self muted via engine -> off.
+        assert!(!super::should_show_speaking_ring(true, &base, true, true, None));
+    }
+}
+
+fn should_show_speaking_ring(
+    speaking: bool,
+    state: &dc_state::VoiceState,
+    is_me: bool,
+    self_engine_mute: bool,
+    local_mix: Option<(f32, bool)>,
+) -> bool {
+    if !speaking || state.mute || state.self_mute || state.suppress {
+        return false;
+    }
+    if is_me {
+        return !self_engine_mute;
+    }
+    if let Some((volume, local_mute)) = local_mix
+        && (local_mute || volume <= 0.0)
+    {
+        return false;
+    }
+    true
 }

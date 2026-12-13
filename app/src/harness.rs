@@ -27,6 +27,7 @@ mod hitch;
 pub(crate) mod native;
 mod pace;
 mod settle;
+mod stream;
 mod ticks;
 
 const STEP_GAP: Duration = Duration::from_millis(60);
@@ -140,6 +141,7 @@ pub async fn run(
         .filter(|step| !step.is_empty())
     {
         let words: Vec<&str> = step.split_whitespace().collect();
+        let step_started = std::time::Instant::now();
         match words.as_slice() {
             ["crawl", rest @ ..] => {
                 let report = crawl::run(rest, window, &root, cx).await;
@@ -201,6 +203,55 @@ pub async fn run(
                     let result = native::move_pointer(window, position, cx).await;
                     let _ = writeln!(output, "native move: {result}");
                 }
+            }
+            // `native flood <x> <y> <dy> <ms>`: posts pointer moves once a millisecond for `ms` milliseconds, going
+            // down from the point `dy` pixels and back a pixel at a time (a high-rate mouse moving along a column).
+            ["native", "flood", x, y, dy, ms] => {
+                if let Some(position) = at(x, y)
+                    && let (Ok(dy), Ok(ms)) = (dy.parse::<u32>(), ms.parse::<u64>())
+                {
+                    let result =
+                        native::flood_pointer(window, position, dy, ms.min(30_000), cx).await;
+                    let _ = writeln!(output, "native flood: {result}");
+                }
+            }
+            // `pulse <hz> <ms>`: for `ms` milliseconds a background thread finishes a piece of work `hz` times a second
+            // and each result redraws the main view, as a stream's decoded frames do; each is timed as `wait.pulse`.
+            ["pulse", hz, ms] => {
+                if let (Ok(hz), Ok(ms)) = (hz.parse::<u32>(), ms.parse::<u64>()) {
+                    let period = Duration::from_secs_f64(1. / f64::from(hz.clamp(1, 240)));
+                    let started = std::time::Instant::now();
+                    let end = started + Duration::from_millis(ms.min(30_000));
+                    let mut due = started + period;
+                    let mut pulses = 0u32;
+                    while due < end {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let now = std::time::Instant::now();
+                                if due > now {
+                                    std::thread::sleep(due - now);
+                                }
+                            })
+                            .await;
+                        due += period;
+                        cx.update(|cx| {
+                            crate::latency::pulse();
+                            crate::ui::regions::wake_main(cx);
+                        });
+                        pulses += 1;
+                    }
+                    let _ = writeln!(output, "pulse: {pulses}");
+                }
+            }
+            // Native channel navigation in a headless replay. Wait for the
+            // new frame/focus before sending `native route release`.
+            #[cfg(windows)]
+            ["native", "route", key] => {
+                let result = window
+                    .update(cx, |_, window, _| native::route_shortcut(window, key))
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
+                let _ = writeln!(output, "native route {key}: {result:?}");
             }
             ["native", "leave"] => {
                 let result = native::leave(window, cx).await;
@@ -575,6 +626,42 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_view_as_role(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // Capture only: `friend-request <answer json>` presses Add Friend's Send and answers it locally;
+            // `friend-add <user id> <answer json>` does the same for a context menu's Add Friend. Nothing is sent.
+            ["friend-request", json @ ..] => {
+                let text = json.join(" ");
+                let line = root.update(cx, |root, cx| root.script_friend_request(&text, cx));
+                let _ = writeln!(output, "friend-request: {line}");
+            }
+            ["friend-add", user, json @ ..] => {
+                let text = json.join(" ");
+                let line = root.update(cx, |root, cx| root.script_friend_add(user, &text, cx));
+                let _ = writeln!(output, "friend-add: {line}");
+            }
+            // Capture only: `group-dm-picker <ids,>` opens New Message with those people picked.
+            ["group-dm-picker", picked] => {
+                let result = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| {
+                            root.script_group_dm_picker(picked, window, cx)
+                        })
+                    })
+                });
+                let _ = writeln!(output, "group-dm-picker: {result:?}");
+            }
+            // Capture only: `group-dm-create <picked ids,> <channel id|-> <answer json>...` runs the group DM picker's
+            // Create with those people and answers each request it makes with the next answer. Nothing is sent.
+            ["group-dm-create", picked, channel, json @ ..] => {
+                let text = json.join(" ");
+                let answers: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
+                    .into_iter::<serde_json::Value>()
+                    .filter_map(Result::ok)
+                    .collect();
+                let line = root.update(cx, |root, cx| {
+                    root.script_group_dm_create(picked, channel, &answers, cx)
+                });
+                let _ = writeln!(output, "group-dm-create: {line}");
+            }
             // `limited-access`: a request refused for limited access, as `net` reports it (module 218642).
             ["limited-access"] => {
                 cx.update(|cx| {
@@ -664,6 +751,12 @@ pub async fn run(
                 root.update(cx, |root, cx| root.script_frames_announcement(cx));
                 let _ = writeln!(output, "frames-announcement: shown");
             }
+            // Capture only: `invite-join <card|dialog|join-guild|lurker|lurk> <code|guild id> <answer json>`: that place's
+            // join answered locally with the answer (a captcha opens the captcha modal). The join is never sent.
+            ["invite-join", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_invite_join(rest, cx));
+                let _ = writeln!(output, "invite-join: {line}");
+            }
             ["invite-error", code] => {
                 let line = root.update(cx, |root, cx| root.script_invite_error(code, cx));
                 let _ = writeln!(output, "invite-error: {line}");
@@ -675,6 +768,11 @@ pub async fn run(
                     })
                 });
                 let _ = writeln!(output, "{note:?}");
+            }
+            // `inbox state`: the open tab, the account's `inbox.current_tab`, the Mentions list and the page's scroll.
+            ["inbox", "state"] => {
+                let note = cx.update(|cx| root.read(cx).script_inbox_state());
+                let _ = writeln!(output, "{note}");
             }
             // Positive `dy` scrolls the content up, as a wheel turned toward the user does.
             ["scroll", x, y, dy] => {
@@ -1235,6 +1333,11 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_overlay(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // The Voice & Video camera preview: `camera-test synthetic|stop|state`.
+            ["camera-test", arg] => {
+                let line = root.update(cx, |root, cx| root.script_camera_test(arg, cx));
+                let _ = writeln!(output, "camera-test: {line}");
+            }
             // Opens a settings page by its label in lower case with dashes, as the captures are named.
             ["settings", page] => {
                 let page = (*page).to_owned();
@@ -1343,6 +1446,14 @@ pub async fn run(
                     line
                 });
                 let _ = writeln!(output, "ch: {line}");
+            }
+            // Capture only: `fakenitro probe` logs what FakeNitro would send for another server's emoji and sticker in
+            // the open channel, and `fakenitro composer` what the composer's text would go out as; nothing is sent
+            // (`ui/plugin_hooks/fake_nitro.rs`).
+            #[cfg(feature = "capture")]
+            ["fakenitro", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_fake_nitro(rest, cx));
+                let _ = writeln!(output, "{line}");
             }
             // Capture only: the call, stream and report surveys (`ui::feedback`).
             #[cfg(feature = "capture")]
@@ -2363,7 +2474,7 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| {
                     let line = match rest {
                         ["page", page] => root.script_search_page(page.parse().unwrap_or(1), cx),
-                        _ => root.script_search(rest),
+                        _ => root.script_search(rest, cx),
                     };
                     cx.notify();
                     line
@@ -2703,6 +2814,15 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_content(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // Capture only: `members sim <guild id> <member count>` (see `ui/member_subscriptions.rs`).
+            ["members", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_members(rest);
+                    cx.notify();
+                    line
+                });
+                let _ = writeln!(output, "{line}");
+            }
             // Capture only: `jump <message id>`, `jump reply` (the first reply whose original is not loaded),
             // `jump present`, `jump state` (see `ui/jump.rs`).
             ["jump", rest @ ..] => {
@@ -2790,6 +2910,23 @@ pub async fn run(
             }
             // Measurements, see `perf.rs`: `perf sample <label>` (process counters), `perf caches` (sizes of the app's
             // own caches), `perf start` (when the content and the loading screen's end showed).
+            // The latency spans (`latency.rs`, on with `GRAVECORD_LATENCY=1`): `latency report <label>` prints a line
+            // per measure, `latency dump` one per finished span, `latency reset` forgets the finished spans.
+            ["latency", "report", label @ ..] => {
+                let prefix = match label.join("_") {
+                    label if label.is_empty() => "latency ".to_owned(),
+                    label => format!("latency {label}."),
+                };
+                for line in crate::latency::report() {
+                    let _ = writeln!(output, "{}", line.replacen("latency ", &prefix, 1));
+                }
+            }
+            ["latency", "dump"] => {
+                for line in crate::latency::dump() {
+                    let _ = writeln!(output, "{line}");
+                }
+            }
+            ["latency", "reset"] => crate::latency::reset(),
             ["perf", "watch", "begin"] => crate::perf::watch_begin(),
             ["perf", "watch", "end", label @ ..] => {
                 let _ = writeln!(
@@ -2861,6 +2998,17 @@ pub async fn run(
                     view,
                     &label.join(" "),
                     window,
+                    cx,
+                )
+                .await;
+                let _ = writeln!(output, "{line}");
+            }
+            // `perf stream <ms> <fps> <label>`: a watched stream's pictures from decoder to screen (see `stream.rs`).
+            ["perf", "stream", ms, fps, label @ ..] => {
+                let line = stream::run(
+                    ms.parse().unwrap_or(5000),
+                    fps.parse().unwrap_or(30.),
+                    &label.join(" "),
                     cx,
                 )
                 .await;
@@ -3713,9 +3861,28 @@ pub async fn run(
         }
         let _ = std::fs::write(&log, &output);
         cx.background_executor().timer(STEP_GAP).await;
+        // A step that came back far later than it asked for: a timer answered late, or the script's task waited.
+        let asked = Duration::from_millis(match words.as_slice() {
+            ["wait", ms] | ["pulse", _, ms] | ["native", "flood", _, _, _, ms] => {
+                ms.parse().unwrap_or(0)
+            }
+            _ => 0,
+        }) + STEP_GAP;
+        let overran = step_started.elapsed().saturating_sub(asked);
+        if overran >= SLOW_STEP {
+            let _ = writeln!(
+                output,
+                "slow step: {} came back {} ms late",
+                words.first().unwrap_or(&""),
+                overran.as_millis()
+            );
+        }
     }
     let _ = std::fs::write(log, output);
 }
+
+/// How much later than asked a step may come back before the log says so.
+const SLOW_STEP: Duration = Duration::from_millis(500);
 
 /// Runs the steps of `script` that need only the window: `wait`, `window size`, `window iconic`, `window restore`,
 /// `window minimized-size` and `render`. A capture of the login screen has no main view for the other steps.

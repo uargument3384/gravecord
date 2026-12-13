@@ -14,7 +14,7 @@
 //! `2026-05-frontier-tuning` experiment (module 474626) and AV1 through another; those are server-side experiments and
 //! stay out of this table.
 
-use crate::{Error, Result};
+use crate::{Error, Result, VideoCodec};
 
 /// The largest picture a share can send.
 pub const MAX_WIDTH: u32 = 3840;
@@ -250,7 +250,19 @@ pub struct Settings {
     /// What the stream says it sends at most (`maxResolution` of the stream parameters): the preset's
     /// [`preset_box`], or `None` for the source's own size (`type: "source"`, 0 x 0).
     pub max_resolution: Option<(u32, u32)>,
+    /// Initial video codec for encoding (`VideoCodec::H264` by default; switched live when the SFU selects H.265/AV1).
+    pub codec: VideoCodec,
     pub overrides: Overrides,
+}
+
+/// The Linux picker card has an estimated size. Once the portal has shown a
+/// preview, use the negotiated pixels, including for later quality changes.
+fn size_for_source(resolution: Resolution, source: &super::Source) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    if let Some((width, height)) = super::capture::dimensions(source.id) {
+        return output_size(resolution, width, height);
+    }
+    output_size(resolution, source.width, source.height)
 }
 
 impl Settings {
@@ -263,7 +275,7 @@ impl Settings {
         audio: bool,
     ) -> Option<Self> {
         required_quality(resolution, fps)?;
-        let (width, height) = output_size(resolution, source.width, source.height)?;
+        let (width, height) = size_for_source(resolution, source)?;
         Some(Self {
             source: source.id,
             width,
@@ -273,6 +285,7 @@ impl Settings {
             cursor,
             audio,
             max_resolution: preset_box(resolution),
+            codec: VideoCodec::H264,
             overrides: Overrides::default(),
         })
     }
@@ -289,7 +302,7 @@ impl Settings {
         if !(1..=MAX_FPS).contains(&fps) {
             return None;
         }
-        let (width, height) = output_size(resolution, source.width, source.height)?;
+        let (width, height) = size_for_source(resolution, source)?;
         Some(Self {
             source: source.id,
             width,
@@ -299,6 +312,7 @@ impl Settings {
             cursor,
             audio,
             max_resolution: preset_box(resolution),
+            codec: VideoCodec::H264,
             overrides: Overrides::default(),
         })
     }
@@ -537,6 +551,7 @@ mod tests {
             cursor: true,
             audio: true,
             max_resolution: Some((1280, 720)),
+            codec: VideoCodec::H264,
             overrides: Overrides::default(),
         };
         good.validate().unwrap();

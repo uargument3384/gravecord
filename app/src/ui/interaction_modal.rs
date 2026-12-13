@@ -59,7 +59,64 @@ pub(super) struct Form {
     pub nonce: Option<String>,
     /// The first text field takes the keyboard when the dialog is first drawn.
     pub focus_first: bool,
+    /// Enter in a short field submits the form (`enter_submits`).
+    pub enter_submits: bool,
     pub _events: Vec<Subscription>,
+}
+
+/// Whether Enter in a short field submits the form. The dialog (module 121338) is a `<form onSubmit>` whose Cancel and
+/// Submit are `type="button"` (module 657718), and no field handles Enter itself, so Enter is the browser's implicit
+/// submission: with no submit button it submits only when the form has exactly one field that blocks implicit
+/// submission (HTML, "Implicit submission"). Those are the short inputs (module 95477, an `<input type="text">`) and the
+/// search input of a user, role, mentionable or channel select (module 444550). A paragraph is a `<textarea>`
+/// (module 103557), where Enter starts a new line; a string select (module 843282) has no input.
+pub(super) fn enter_submits(components: &[Component]) -> bool {
+    fn count(component: &Component) -> usize {
+        match component {
+            Component::TextInput(input) => usize::from(!input.paragraph),
+            Component::Select(select) => usize::from(select.kind != model::STRING_SELECT),
+            Component::ActionRow { components, .. } => components.iter().map(count).sum(),
+            Component::Label { component, .. } => count(component),
+            _ => 0,
+        }
+    }
+    components.iter().map(count).sum::<usize>() == 1
+}
+
+/// Each field's value by field id, and why a field does not validate (module 911408).
+pub(super) fn form_values(
+    fields: &[Field],
+    cx: &gpui::App,
+) -> (HashMap<String, Value>, HashMap<String, String>) {
+    let mut values = HashMap::new();
+    let mut errors = HashMap::new();
+    for field in fields {
+        match &field.input {
+            Input::Text {
+                editor, min, max, ..
+            } => {
+                let text = editor.read(cx).text().to_owned();
+                if let Some(error) = text_error(&text, field.required, *min, *max) {
+                    errors.insert(field.id.clone(), error);
+                }
+                values.insert(field.id.clone(), json!(text));
+            }
+            Input::Choose { select, chosen, .. } => {
+                if let Some(error) = picks_error(
+                    chosen.len() as u64,
+                    field.required,
+                    select.min_values,
+                    select.max_values,
+                ) {
+                    errors.insert(field.id.clone(), error);
+                }
+                let picked: Vec<&String> = chosen.iter().map(|(value, _)| value).collect();
+                values.insert(field.id.clone(), json!(picked));
+            }
+            Input::Display(_) => {}
+        }
+    }
+    (values, errors)
 }
 
 fn field_of(
@@ -129,9 +186,77 @@ fn field_of(
     }
 }
 
-/// Why a text of this length does not fit (`ONSqYd`), or why it is missing (`eJEUvD`).
+/// A text field's line: `line-height: normal` of gg sans at 16px.
+const FIELD_LINE_HEIGHT: f32 = 21.;
+
+/// How a text field's box (`wrapper_UcGqzv`) is outlined.
+#[derive(Debug, PartialEq)]
+struct FieldBorder {
+    /// The 1px border's colour token.
+    border: &'static str,
+    /// Under the pointer the border takes `--input-border-hover`.
+    hover: bool,
+    /// A 2px `--input-border-active` outline over it.
+    ring: bool,
+}
+
+/// `wrapper_UcGqzv`: `--input-border-default`, `--input-border-hover` under the pointer, and, with the field focused,
+/// `--input-border-active` with a 2px outline inside. A field with an error keeps its red border.
+fn field_border(error: bool, focused: bool) -> FieldBorder {
+    if error {
+        FieldBorder {
+            border: "--text-feedback-critical",
+            hover: false,
+            ring: false,
+        }
+    } else if focused {
+        FieldBorder {
+            border: "--input-border-active",
+            hover: false,
+            ring: true,
+        }
+    } else {
+        FieldBorder {
+            border: "--input-border-default",
+            hover: true,
+            ring: false,
+        }
+    }
+}
+
+/// The editor of a text input (module 232430), in `style`.
+fn field_editor(
+    input: &model::TextInput,
+    mut style: crate::editor::EditorStyle,
+    cx: &mut gpui::Context<Editor>,
+) -> Editor {
+    // Both styles keep `line-height: normal`, 21px for gg sans at 16px: the PARAGRAPH style of module 232430 is
+    // module 103557 (`.textArea_uI0xjn`), the SMALL one a text input, whose line is centred in its box.
+    style.line_height = FIELD_LINE_HEIGHT;
+    let mut editor = Editor::new(style, cx);
+    editor.set_single_line(!input.paragraph);
+    editor.set_enter_inserts_newline(input.paragraph);
+    // Enter submits the form, not the field: what was typed stays in the field and is read from it by the submit.
+    editor.set_keeps_text(true);
+    editor.set_reports_all_edits(true);
+    if let Some(placeholder) = &input.placeholder {
+        editor.set_placeholder(placeholder.clone());
+    }
+    if let Some(value) = &input.value {
+        editor.set_text(value);
+    }
+    if let Some(max) = input.max_length {
+        editor.set_max_utf16(max as usize * 2);
+    }
+    // Each field is a tab stop, as a form's `<input>` and `<textarea>` are: Tab moves to the next.
+    editor.set_tab_stop(true, cx);
+    editor
+}
+
+/// Why a text of this length does not fit (`ONSqYd`), or why it is missing (`eJEUvD`). The length is the field's
+/// `value.length`, in UTF-16 code units.
 pub(super) fn text_error(text: &str, required: bool, min: u64, max: u64) -> Option<String> {
-    let length = text.chars().count() as u64;
+    let length = text.encode_utf16().count() as u64;
     if length == 0 && required {
         return Some(REQUIRED.to_owned());
     }
@@ -160,28 +285,7 @@ impl Root {
         };
         let mut events = Vec::new();
         let mut make = |input: &model::TextInput| -> Entity<Editor> {
-            let editor = cx.new(|cx| {
-                let mut style = super::editor_style();
-                if input.paragraph {
-                    // The PARAGRAPH style of module 232430 is module 103557: `.textArea_uI0xjn` keeps
-                    // `line-height: normal`, 21px for gg sans at 16px.
-                    style.line_height = 21.;
-                }
-                let mut editor = Editor::new(style, cx);
-                editor.set_single_line(!input.paragraph);
-                editor.set_enter_inserts_newline(input.paragraph);
-                editor.set_reports_all_edits(true);
-                if let Some(placeholder) = &input.placeholder {
-                    editor.set_placeholder(placeholder.clone());
-                }
-                if let Some(value) = &input.value {
-                    editor.set_text(value);
-                }
-                if let Some(max) = input.max_length {
-                    editor.set_max_utf16(max as usize * 2);
-                }
-                editor
-            });
+            let editor = cx.new(|cx| field_editor(input, super::editor_style(), cx));
             let id = input.id.clone();
             events.push(
                 cx.subscribe(&editor, move |this, _, event: &EditorEvent, cx| {
@@ -191,7 +295,16 @@ impl Root {
                                 form.errors.remove(&id);
                             }
                         }
-                        EditorEvent::Submit(_) => this.submit_interaction_modal(cx),
+                        EditorEvent::Submit(_) => {
+                            if this
+                                .interaction_ui
+                                .form
+                                .as_ref()
+                                .is_some_and(|form| form.enter_submits)
+                            {
+                                this.submit_interaction_modal(cx);
+                            }
+                        }
                         EditorEvent::Cancel => this.close_interaction_modal(),
                     }
                     cx.notify();
@@ -208,6 +321,7 @@ impl Root {
             errors: HashMap::new(),
             nonce: None,
             focus_first: true,
+            enter_submits: enter_submits(&modal.components),
             _events: events,
         });
         cx.notify();
@@ -523,34 +637,11 @@ impl Root {
         let Some(form) = self.interaction_ui.form.as_mut() else {
             return;
         };
-        form.errors.clear();
-        let mut values: HashMap<String, Value> = HashMap::new();
-        for field in &form.fields {
-            match &field.input {
-                Input::Text {
-                    editor, min, max, ..
-                } => {
-                    let text = editor.read(cx).text().to_owned();
-                    if let Some(error) = text_error(&text, field.required, *min, *max) {
-                        form.errors.insert(field.id.clone(), error);
-                    }
-                    values.insert(field.id.clone(), json!(text));
-                }
-                Input::Choose { select, chosen, .. } => {
-                    if let Some(error) = picks_error(
-                        chosen.len() as u64,
-                        field.required,
-                        select.min_values,
-                        select.max_values,
-                    ) {
-                        form.errors.insert(field.id.clone(), error);
-                    }
-                    let picked: Vec<&String> = chosen.iter().map(|(value, _)| value).collect();
-                    values.insert(field.id.clone(), json!(picked));
-                }
-                Input::Display(_) => {}
-            }
-        }
+        // Each attempt starts without the last one's error callout (`f(null)`, `N(null)` in module 969508). The
+        // fields keep their text either way.
+        form.nonce = None;
+        let (values, errors) = form_values(&form.fields, cx);
+        form.errors = errors;
         if !form.errors.is_empty() {
             cx.notify();
             return;
@@ -628,7 +719,7 @@ impl Root {
         cx.notify();
     }
 
-    fn modal_field(&self, field: &Field, cx: &mut Context<Self>) -> AnyElement {
+    fn modal_field(&self, field: &Field, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let error = self
             .interaction_ui
             .form
@@ -681,23 +772,43 @@ impl Root {
                 editor, paragraph, ..
             } => {
                 let paragraph = *paragraph;
+                use gpui::Focusable as _;
+                let focused = editor.read(cx).focus_handle(cx).is_focused(window);
+                let FieldBorder {
+                    border,
+                    hover,
+                    ring,
+                } = field_border(error.is_some(), focused);
                 // PARAGRAPH is module 103557 (`autosize`, `rows` 3, no counter): `.textArea_uI0xjn`
                 // (`padding: var(--space-12) 10px`) in `.wrapper_UcGqzv`'s 1px border; autosize adds one pixel
                 // (module 643135): 3 * 21 + 1 + 24 + 2. The SMALL style is a text input and keeps its 40px box.
                 div()
                     .w_full()
                     .when(paragraph, |this| this.min_h(px(3. * 21. + 1. + 24. + 2.)))
-                    .when(!paragraph, |this| this.h(px(40.)))
+                    .when(!paragraph, |this| this.h(px(40.)).flex().items_center())
                     .px(px(if paragraph { 10. } else { 12. }))
-                    .py(px(if paragraph { 12. } else { 10. }))
+                    .when(paragraph, |this| this.py(px(12.)))
                     .rounded(px(8.))
+                    .relative()
                     .border_1()
-                    .border_color(color(if error.is_some() {
-                        "--text-feedback-critical"
-                    } else {
-                        "--input-border-default"
-                    }))
+                    .border_color(color(border))
                     .bg(color("--input-background-default"))
+                    .when(hover, |this| {
+                        this.hover(|style| style.border_color(color("--input-border-hover")))
+                    })
+                    .when(ring, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .left(px(-1.))
+                                .right(px(-1.))
+                                .bottom(px(-1.))
+                                .rounded(px(8.))
+                                .border_2()
+                                .border_color(color("--input-border-active")),
+                        )
+                    })
                     .child(editor.clone())
                     .into_any_element()
             }
@@ -970,7 +1081,11 @@ impl Root {
     }
 
     /// The dialog, or nothing when no form is open.
-    pub(super) fn interaction_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn interaction_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let form = self.interaction_ui.form.as_ref()?;
         let modal = self.stores.interactions.modal.as_ref()?;
         let state = form
@@ -991,7 +1106,7 @@ impl Root {
         let fields: Vec<AnyElement> = form
             .fields
             .iter()
-            .map(|field| self.modal_field(field, cx))
+            .map(|field| self.modal_field(field, window, cx))
             .collect();
         body = body.child(
             div()
@@ -1149,6 +1264,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_short_fields_line_sits_where_the_official_caret_does() {
+        // Measured on the official client: a 40px box, the caret 21px tall and 9px (9.5 laid out) from its top.
+        // The line is centred in the box inside its 1px border.
+        assert_eq!(FIELD_LINE_HEIGHT, 21.);
+        assert_eq!(1. + (40. - 2. - FIELD_LINE_HEIGHT) / 2., 9.5);
+    }
+
+    #[test]
+    fn a_focused_field_is_outlined_and_an_error_stays_red() {
+        assert_eq!(
+            field_border(false, false),
+            FieldBorder {
+                border: "--input-border-default",
+                hover: true,
+                ring: false,
+            }
+        );
+        assert_eq!(
+            field_border(false, true),
+            FieldBorder {
+                border: "--input-border-active",
+                hover: false,
+                ring: true,
+            }
+        );
+        for focused in [false, true] {
+            assert_eq!(
+                field_border(true, focused),
+                FieldBorder {
+                    border: "--text-feedback-critical",
+                    hover: false,
+                    ring: false,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_missing_required_text_and_one_of_the_wrong_length_are_told_apart() {
         assert_eq!(text_error("", true, 0, 10).as_deref(), Some(REQUIRED));
         assert_eq!(text_error("", false, 0, 10), None);
@@ -1288,10 +1441,300 @@ mod tests {
     }
 
     #[test]
+    fn enter_submits_a_form_with_one_short_field_only() {
+        let rule = |components: Value| enter_submits(&dc_state::components::parse(&components));
+        let short = |id: &str| json!({"type": 18, "label": id, "component": {"type": 4, "custom_id": id, "style": 1}});
+        let paragraph = |id: &str| json!({"type": 18, "label": id, "component": {"type": 4, "custom_id": id, "style": 2}});
+        let strings = json!({"type": 18, "label": "s", "component": {"type": 3, "custom_id": "s", "options": [{"label": "A", "value": "a"}]}});
+        let users = json!({"type": 18, "label": "u", "component": {"type": 5, "custom_id": "u"}});
+        // One short field, alone or with paragraphs and a string select (no input of its own).
+        assert!(rule(json!([short("a")])));
+        assert!(rule(json!([short("a"), paragraph("b"), strings])));
+        assert!(rule(
+            json!([{"type": 1, "components": [{"type": 4, "custom_id": "a", "style": 1}]}])
+        ));
+        // Two fields that block implicit submission: Enter does nothing.
+        assert!(!rule(json!([short("a"), short("b")])));
+        assert!(!rule(json!([short("a"), users])));
+        // Only paragraphs: Enter starts new lines.
+        assert!(!rule(json!([paragraph("a"), paragraph("b")])));
+    }
+
+    #[test]
+    fn a_texts_length_is_counted_in_utf16_units() {
+        // One emoji is two UTF-16 code units, as `value.length` counts it.
+        assert_eq!(text_error("😀", true, 2, 4), None);
+        assert!(text_error("😀😀😀", true, 0, 4).is_some());
+    }
+
+    #[test]
     fn optional_text_input_with_min_length_accepts_empty() {
         assert_eq!(text_error("", false, 5, 50), None);
         assert!(text_error("abc", false, 5, 50).is_some());
         assert_eq!(text_error("abcde", false, 5, 50), None);
         assert!(text_error("", true, 5, 50).is_some());
+    }
+}
+
+// gpui's test context comes with the capture feature's `test-support`.
+#[cfg(all(test, feature = "capture"))]
+mod focus_tests {
+    use super::*;
+    use gpui::{Focusable as _, Render, size};
+
+    fn input(id: &str, paragraph: bool) -> model::TextInput {
+        model::TextInput {
+            id: id.to_owned(),
+            custom_id: None,
+            paragraph,
+            label: None,
+            value: None,
+            placeholder: None,
+            disabled: false,
+            required: true,
+            min_length: None,
+            max_length: None,
+        }
+    }
+
+    /// A form in a window, wired as `open_interaction_modal` wires it: Enter in a field submits through
+    /// `enter_submits`, `form_values` and `modal_body`.
+    struct Harness {
+        modal: dc_state::interactions::Modal,
+        fields: Vec<Field>,
+        posted: Vec<Value>,
+        errors: HashMap<String, String>,
+        _events: Vec<Subscription>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(300.))
+                .children(self.fields.iter().filter_map(|field| match &field.input {
+                    Input::Text { editor, .. } => Some(div().w_full().child(editor.clone())),
+                    _ => None,
+                }))
+        }
+    }
+
+    fn style() -> crate::editor::EditorStyle {
+        crate::editor::EditorStyle {
+            font: gpui::font("Arial"),
+            size: 16.,
+            line_height: 22.,
+            text: gpui::white().into(),
+            placeholder: gpui::white().into(),
+            placeholder_italic: false,
+            selection: gpui::black().into(),
+            caret: gpui::white().into(),
+        }
+    }
+
+    fn open(
+        cx: &mut gpui::TestAppContext,
+        components: Value,
+    ) -> (Entity<Harness>, &mut gpui::VisualTestContext) {
+        let (harness, cx) = cx.add_window_view(|_, cx| {
+            let modal = dc_state::interactions::Modal {
+                interaction_id: 7,
+                nonce: None,
+                channel_id: 3,
+                custom_id: "feedback_form".to_owned(),
+                application: dc_state::interactions::Application {
+                    id: 9,
+                    name: "Helper".to_owned(),
+                    icon: None,
+                    bot_name: None,
+                    bot_id: None,
+                },
+                title: "Send feedback".to_owned(),
+                components: dc_state::components::parse(&components),
+            };
+            let submits = enter_submits(&modal.components);
+            let mut events = Vec::new();
+            let mut make = |input: &model::TextInput| -> Entity<Editor> {
+                let editor = cx.new(|cx| field_editor(input, style(), cx));
+                events.push(cx.subscribe(
+                    &editor,
+                    move |this: &mut Harness, _, event: &EditorEvent, cx| {
+                        if matches!(event, EditorEvent::Submit(_)) && submits {
+                            let (values, errors) = form_values(&this.fields, cx);
+                            if errors.is_empty() {
+                                this.posted
+                                    .push(modal_body("n1", None, &this.modal, "s", &values));
+                            }
+                            this.errors = errors;
+                        }
+                    },
+                ));
+                editor
+            };
+            let mut fields = Vec::new();
+            for component in &modal.components {
+                field_of(component, None, None, &mut fields, &mut make);
+            }
+            Harness {
+                modal,
+                fields,
+                posted: Vec::new(),
+                errors: HashMap::new(),
+                _events: events,
+            }
+        });
+        cx.run_until_parked();
+        (harness, cx)
+    }
+
+    fn editor(
+        harness: &Entity<Harness>,
+        index: usize,
+        cx: &gpui::VisualTestContext,
+    ) -> Entity<Editor> {
+        harness.read_with(cx, |harness, _| {
+            let texts: Vec<Entity<Editor>> = harness
+                .fields
+                .iter()
+                .filter_map(|field| match &field.input {
+                    Input::Text { editor, .. } => Some(editor.clone()),
+                    _ => None,
+                })
+                .collect();
+            texts[index].clone()
+        })
+    }
+
+    fn focus(editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext) {
+        let editor = editor.clone();
+        cx.update(|window, cx| window.focus(&editor.read(cx).focus_handle(cx), cx));
+        cx.run_until_parked();
+    }
+
+    fn text(editor: &Entity<Editor>, cx: &gpui::VisualTestContext) -> String {
+        editor.read_with(cx, |editor, _| editor.text().to_owned())
+    }
+
+    /// The form of issue #224: one short field and a paragraph. Typing and Enter submit the typed value under the
+    /// form's and the field's custom ids, and the field keeps its text.
+    #[gpui::test]
+    fn enter_in_the_only_short_field_submits_what_was_typed(cx: &mut gpui::TestAppContext) {
+        let (harness, cx) = open(
+            cx,
+            json!([
+                {"type": 18, "label": "Your name", "component": {"type": 4, "custom_id": "name", "style": 1, "required": true, "min_length": 2, "max_length": 40}},
+                {"type": 18, "label": "What happened", "component": {"type": 4, "custom_id": "what", "style": 2, "required": false}}
+            ]),
+        );
+        let name = editor(&harness, 0, cx);
+        focus(&name, cx);
+        cx.simulate_input("Ada");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&name, cx), "Ada");
+        harness.read_with(cx, |harness, _| {
+            assert!(harness.errors.is_empty(), "{:?}", harness.errors);
+            assert_eq!(harness.posted.len(), 1);
+            let body = &harness.posted[0];
+            assert_eq!(body["type"], 5);
+            assert_eq!(body["data"]["custom_id"], "feedback_form");
+            let name = &body["data"]["components"][0]["component"];
+            assert_eq!(name["custom_id"], "name");
+            assert_eq!(name["value"], "Ada");
+            assert_eq!(
+                body["data"]["components"][1]["component"]["custom_id"],
+                "what"
+            );
+        });
+        // A second Enter (after a failed submit, say) sends the same text again.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&name, cx), "Ada");
+        harness.read_with(cx, |harness, _| {
+            assert_eq!(harness.posted.len(), 2);
+            assert_eq!(
+                harness.posted[1]["data"]["components"][0]["component"]["value"],
+                "Ada"
+            );
+        });
+    }
+
+    /// With two short fields Enter does nothing: no submit, and both keep their text.
+    #[gpui::test]
+    fn enter_with_two_short_fields_keeps_the_text_and_does_not_submit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (harness, cx) = open(
+            cx,
+            json!([
+                {"type": 18, "label": "First", "component": {"type": 4, "custom_id": "first", "style": 1}},
+                {"type": 18, "label": "Last", "component": {"type": 4, "custom_id": "last", "style": 1}}
+            ]),
+        );
+        let first = editor(&harness, 0, cx);
+        focus(&first, cx);
+        cx.simulate_input("Ada");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&first, cx), "Ada");
+        harness.read_with(cx, |harness, _| assert!(harness.posted.is_empty()));
+    }
+
+    /// A paragraph is a text area: Enter and Shift+Enter start a new line and never submit.
+    #[gpui::test]
+    fn enter_and_shift_enter_in_a_paragraph_start_a_new_line(cx: &mut gpui::TestAppContext) {
+        let (harness, cx) = open(
+            cx,
+            json!([
+                {"type": 18, "label": "Your name", "component": {"type": 4, "custom_id": "name", "style": 1}},
+                {"type": 18, "label": "What happened", "component": {"type": 4, "custom_id": "what", "style": 2}}
+            ]),
+        );
+        let what = editor(&harness, 1, cx);
+        focus(&what, cx);
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("c");
+        assert_eq!(text(&what, cx), "a\nb\nc");
+        harness.read_with(cx, |harness, _| assert!(harness.posted.is_empty()));
+    }
+
+    /// Tab and Shift+Tab move between a bot form's fields, short and paragraph alike.
+    #[gpui::test]
+    fn tab_moves_between_the_fields_of_a_form(cx: &mut gpui::TestAppContext) {
+        struct Form([Entity<Editor>; 2]);
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().children(self.0.iter().cloned())
+            }
+        }
+        let style = || crate::editor::EditorStyle {
+            font: gpui::font("Arial"),
+            size: 16.,
+            line_height: 22.,
+            text: gpui::white().into(),
+            placeholder: gpui::white().into(),
+            placeholder_italic: false,
+            selection: gpui::black().into(),
+            caret: gpui::white().into(),
+        };
+        let window = cx.open_window(size(px(240.), px(200.)), |_, cx| {
+            Form([
+                cx.new(|cx| field_editor(&input("name", false), style(), cx)),
+                cx.new(|cx| field_editor(&input("about", true), style(), cx)),
+            ])
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |form, window, cx| {
+                let first = form.0[0].read(cx).focus_handle(cx);
+                let second = form.0[1].read(cx).focus_handle(cx);
+                window.focus(&first, cx);
+                window.focus_next(cx);
+                assert!(second.is_focused(window));
+                window.focus_prev(cx);
+                assert!(first.is_focused(window));
+            })
+            .unwrap();
     }
 }

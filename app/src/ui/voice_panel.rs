@@ -359,6 +359,7 @@ pub(crate) enum Popout {
     Connection(Tab),
     Noise,
     Soundboard,
+    ManageStreams,
 }
 
 #[derive(Default)]
@@ -382,6 +383,7 @@ fn same_kind(a: Popout, b: Popout) -> bool {
         (Popout::Connection(_), Popout::Connection(_))
             | (Popout::Noise, Popout::Noise)
             | (Popout::Soundboard, Popout::Soundboard)
+            | (Popout::ManageStreams, Popout::ManageStreams)
     )
 }
 
@@ -404,6 +406,9 @@ impl Root {
         if let Some(open) = self.panel.popout.take() {
             self.panel.closed_at = Some((open, Instant::now()));
             self.panel.ping_hover_x = None;
+            if open == Popout::ManageStreams {
+                self.vv.quality_open = false;
+            }
             cx.notify();
         }
     }
@@ -434,19 +439,32 @@ impl Root {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Vec<AnyElement> {
         if self.call.is_none() {
             self.panel.popout = None;
+            self.vv.quality_open = false;
         }
         if self.panel.popout == Some(Popout::Soundboard) && self.soundboard_disabled().is_some() {
             self.close_panel_popout(cx);
         }
-        let body = match self.panel.popout? {
+        if self.panel.popout == Some(Popout::ManageStreams)
+            && self.own_stream().is_none()
+            && self.watched_streams().is_empty()
+        {
+            self.close_panel_popout(cx);
+        }
+        let Some(popout) = self.panel.popout else {
+            return Vec::new();
+        };
+        let body = match popout {
             Popout::Connection(tab) => self.connection_popout(tab, window, cx),
             Popout::Noise => self.noise_popout(window, cx),
-            Popout::Soundboard => return self.soundboard_picker(window, cx),
+            Popout::Soundboard => {
+                return self.soundboard_picker(window, cx).into_iter().collect();
+            }
+            Popout::ManageStreams => return self.manage_streams_panel_menu(cx),
         };
-        Some(deferred(body).with_priority(3).into_any_element())
+        vec![deferred(body).with_priority(3).into_any_element()]
     }
 
     /// `popover_81IzEA` at the ping, 300 wide.
@@ -1378,7 +1396,7 @@ impl Root {
             .into_any_element()
     }
 
-    /// The panel's channel name goes to the call's channel.
+    /// The panel's channel name goes to the call's channel and scrolls the left channel list to it.
     pub(in crate::ui) fn panel_channel_clicked(
         &mut self,
         guild: Id,
@@ -1390,11 +1408,24 @@ impl Root {
             self.select_home(Some(channel));
         } else {
             self.open_voice_view(guild, channel, cx);
+            self.pending_sidebar_scroll_channel.set(Some(channel));
         }
     }
 
-    /// Share Your Screen, panel and bar: the Go Live picker; while our stream runs the click stops it (`Tv` of module
-    /// 596339).
+    /// Share Your Screen button in the bottom-left voice panel (`web.72656029554c0370.js @ 3318945`):
+    /// when streaming or watching streams, opens the `ManageStreamsMenu` popout anchored above the button instead of
+    /// stopping the stream immediately; otherwise opens the Go Live picker.
+    pub(super) fn voice_panel_screen_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.own_stream().is_some() || !self.watched_streams().is_empty() {
+            self.vv.quality_open = false;
+            self.toggle_panel_popout(Popout::ManageStreams, cx);
+        } else {
+            self.open_go_live(cx);
+        }
+    }
+
+    /// Share Your Screen, call bar split button and overlay quick action: the Go Live picker; while our stream runs
+    /// the click stops it.
     pub(super) fn voice_screen_clicked(&mut self, cx: &mut Context<Self>) {
         if self.own_stream().is_some() {
             self.stream_stop(cx);
@@ -1411,6 +1442,27 @@ impl Root {
     ) {
         self.open_activity_shelf(window, cx);
     }
+}
+
+/// Computes the target vertical scroll offset for bringing a channel row `[row_top, row_bottom]` into view in the
+/// left channel sidebar. Returns `None` if the row is already comfortably visible (above the floating user panel).
+pub(super) fn sidebar_channel_scroll_target(
+    row_top: f32,
+    row_bottom: f32,
+    scroll_y: f32,
+    view_h: f32,
+) -> Option<f32> {
+    if view_h <= 1. {
+        return None;
+    }
+    const TOP_PAD: f32 = 8.;
+    // The floating user panel overlaps the bottom 16px of the sidebar scroller.
+    const BOTTOM_PAD: f32 = 16.;
+    if row_top >= scroll_y + TOP_PAD && row_bottom <= scroll_y + view_h - BOTTOM_PAD {
+        return None;
+    }
+    let row_h = (row_bottom - row_top).max(0.);
+    Some((row_top - (view_h - row_h) * 0.5).max(0.))
 }
 
 /// Module 773262 (`StreamPrivacyCodeModal`): displays a Go Live stream's 30-digit DAVE MLS epoch
@@ -1875,5 +1927,29 @@ mod tests {
         for key in ["tjbJbf", "QogHld", "qODBkW", "cgBTyO", "OpuAlK", "t5VZ88"] {
             assert!(!dc_intl::t(key).is_empty(), "missing 773262 key {key}");
         }
+    }
+
+    #[test]
+    fn sidebar_scroll_target_centers_offscreen_voice_channel_and_skips_visible_one() {
+        // Off-screen below: scrolled to top, channel at y=1200..1234 in a 600px viewport -> centers around 917.
+        assert_eq!(
+            sidebar_channel_scroll_target(1200., 1234., 0., 600.),
+            Some(917.)
+        );
+        // Off-screen above: scrolled to 1000, channel near top at y=100..134 -> clamps to 0.
+        assert_eq!(
+            sidebar_channel_scroll_target(100., 134., 1000., 600.),
+            Some(0.)
+        );
+        // Already comfortably visible inside [scroll_y + 8, scroll_y + view_h - 16]: no scroll jump.
+        assert_eq!(
+            sidebar_channel_scroll_target(700., 734., 500., 600.),
+            None
+        );
+        // Partially covered by the bottom floating user panel (last 16px): scrolls to center it.
+        assert_eq!(
+            sidebar_channel_scroll_target(1060., 1094., 500., 600.),
+            Some(777.)
+        );
     }
 }

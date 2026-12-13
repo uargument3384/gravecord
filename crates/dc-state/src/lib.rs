@@ -20,6 +20,7 @@ pub mod emoji_packs;
 pub mod entitlements;
 pub mod experiments;
 pub mod folders;
+pub mod forum_counts;
 pub mod frecency;
 pub mod game_relationships;
 mod gateway_extra;
@@ -35,7 +36,9 @@ pub mod interactions;
 pub mod local_activity;
 pub mod location_metadata;
 pub mod member_list;
+pub mod member_list_sim;
 pub mod members;
+pub mod users;
 pub mod message_kinds;
 pub mod message_requests;
 pub mod message_window;
@@ -80,13 +83,6 @@ pub type Id = u64;
 pub(crate) fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
     if map.capacity() > map.len().saturating_mul(4) && map.capacity() > 256 {
         map.shrink_to_fit();
-    }
-}
-
-/// Shrinks `set` only when its capacity is both > 4x its length and > 256 slots, avoiding resize thrash.
-pub(crate) fn shrink_set_if_sparse<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
-    if set.capacity() > set.len().saturating_mul(4) && set.capacity() > 256 {
-        set.shrink_to_fit();
     }
 }
 
@@ -465,6 +461,11 @@ impl ChannelKind {
         self == Self::Other(GUILD_APP_CHANNEL_TYPE)
     }
 
+    /// `isForumLikeChannel` (module 95701): `GUILD_FORUM` (15) or `GUILD_MEDIA` (16).
+    pub fn is_forum_like(self) -> bool {
+        matches!(self, Self::Other(15 | 16))
+    }
+
     /// The channel's `type`.
     pub fn as_u64(self) -> u64 {
         match self {
@@ -756,6 +757,9 @@ pub struct Guild {
     pub alerts_channel: Option<Id>,
     pub premium_tier: u64,
     pub premium_subscription_count: u64,
+    /// `premium_features.additional_sound_slots` (`premiumFeatures.additionalSoundSlots`, module 537975): soundboard
+    /// slots on top of the base eight (`fA` of module 473145).
+    pub additional_sound_slots: u64,
     /// Stage video is available only when the guild's advertised capacity is positive (module 279250).
     pub max_stage_video_channel_users: u64,
     /// `max_video_channel_users`: the video seats of a voice channel (`maxVideoChannelUsers`, `Pd` of module 147036).
@@ -1195,6 +1199,9 @@ impl Guild {
             alerts_channel: id(&properties["safety_alerts_channel_id"])
                 .or_else(|| id(&properties["public_updates_channel_id"])),
             premium_tier: properties["premium_tier"].as_u64().unwrap_or(0),
+            additional_sound_slots: properties["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0),
             premium_subscription_count: value["premium_subscription_count"]
                 .as_u64()
                 .or(properties["premium_subscription_count"].as_u64())
@@ -1274,6 +1281,11 @@ impl Guild {
                 .or_else(|| id(&value["public_updates_channel_id"]));
         }
         self.premium_tier = value["premium_tier"].as_u64().unwrap_or(self.premium_tier);
+        if value.get("premium_features").is_some() {
+            self.additional_sound_slots = value["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0);
+        }
         self.premium_subscription_count = value["premium_subscription_count"]
             .as_u64()
             .unwrap_or(self.premium_subscription_count);
@@ -2764,7 +2776,9 @@ pub struct Stores {
     /// `appearance.theme` from the settings proto: 0 unset, 1 dark, 2 light, 3 darker, 4 midnight.
     pub theme: u64,
     pub account: Account,
-    pub users: HashMap<Id, User>,
+    pub users: users::Users,
+    /// Counts the users an event's own user objects changed, or added where something looked (`users_revision`).
+    users_revision: u64,
     /// Channel to who is typing and when that notice ends.
     pub typing: HashMap<Id, Vec<(Id, Instant)>>,
     /// Channels whose typing was ever asked for (`typing_users`); a notice anywhere else changes nothing on screen.
@@ -2868,6 +2882,8 @@ pub struct Stores {
     /// Bookmarks and reminders (`SavedMessagesStore`): (channel, message) to the reminder's `due_at`, `None` for a
     /// plain bookmark.
     pub saved: HashMap<(Id, Id), Option<String>>,
+    /// Bookmark IDs arrive without a channel in the saved message index.
+    pub bookmark_ids: HashSet<Id>,
     /// Interactions in flight, the modal asked for and what was chosen on components (`InteractionStore`).
     pub interactions: interactions::InteractionStore,
     pub guild_settings: guild_settings::GuildSettingsStore,
@@ -2909,6 +2925,8 @@ pub struct Stores {
     channel_access_seq: u64,
     /// Last access sequence recorded per channel id.
     channel_access: HashMap<Id, u64>,
+    /// Deleted message ids already accounted for in thread `message_count` (`f` in module 456874).
+    deleted_thread_messages: HashSet<Id>,
 }
 
 impl Stores {
@@ -2950,6 +2968,7 @@ impl Stores {
             self.content_inventory.connection_open();
             // `CONNECTION_OPEN` empties the scheduled-message list.
             self.scheduled_messages.reset();
+            self.deleted_thread_messages.clear();
         }
         self.members.dispatch(name, data);
         self.stickers.dispatch(name, data);
@@ -2960,6 +2979,14 @@ impl Stores {
         self.thread_messages.dispatch(name, data);
         self.pin_states.dispatch(name, data);
         match name {
+            "STATE_UPDATE" => {
+                if data["apex_experiments"].is_object()
+                    && let Some(uid) = self.current_user.as_ref().map(|u| u.id.to_string())
+                {
+                    self.experiments
+                        .update_apex_from_state(&data["apex_experiments"], &uid);
+                }
+            }
             "READY" => {
                 // 963307 `CONNECTION_OPEN`: a new session starts with no member list.
                 self.member_lists.reset();
@@ -3321,13 +3348,16 @@ impl Stores {
                 if let (Some(channel), Some(message)) =
                     (id(&data["channel_id"]), id(&data["message_id"]))
                 {
+                    self.bookmark_ids.remove(&message);
                     self.saved.remove(&(channel, message));
                 }
             }
             "MESSAGE_CREATE" => {
+                self.merge_message_users(data);
                 if let Some(message) = Message::from_value(data) {
                     let me = self.current_user.as_ref().map(|user| user.id);
-                    let mention = unread::message_mention(self, data, chrono::Utc::now());
+                    let now = chrono::Utc::now();
+                    let mention = unread::message_mention(self, data, now);
                     if let Some(me) = me
                         && message.mention_user_ids.contains(&me)
                     {
@@ -3344,15 +3374,38 @@ impl Stores {
                     if let Some(list) = self.typing.get_mut(&message.channel_id) {
                         list.retain(|(user, _)| *user != message.author.id);
                     }
-                    self.receive_message(message);
+                    self.bump_thread_message_count(&message);
+                    self.receive_message_at(message, Some(now.timestamp_millis().max(0) as u64));
                 }
             }
             "THREAD_CREATE" | "THREAD_UPDATE" => {
-                if let (Some(guild), Some(thread)) =
+                if let (Some(guild), Some(mut thread)) =
                     (id(&data["guild_id"]), Thread::from_value(data))
                 {
                     self.note_thread_latest(&thread);
+                    if name == "THREAD_CREATE" {
+                        let me = self.current_user.as_ref().map(|user| user.id);
+                        self.read_states.thread_created(
+                            thread.parent_id,
+                            thread.id,
+                            me.is_some() && thread.owner_id == me,
+                        );
+                    }
                     if let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild) {
+                        if let Some(prev) =
+                            guild.threads.iter().find(|known| known.id == thread.id)
+                        {
+                            if data.get("message_count").and_then(Value::as_u64).is_none() {
+                                thread.message_count = prev.message_count;
+                            }
+                            if data
+                                .get("total_message_sent")
+                                .and_then(Value::as_u64)
+                                .is_none()
+                            {
+                                thread.total_message_sent = prev.total_message_sent;
+                            }
+                        }
                         guild.threads.retain(|known| known.id != thread.id);
                         if !thread.archived {
                             guild.threads.push(thread);
@@ -3377,6 +3430,18 @@ impl Stores {
                         .collect();
                     for thread in &synced {
                         self.note_thread_latest(thread);
+                    }
+                    // A forum post is its forum's newest entry when nothing newer is known.
+                    if let Some(known) = self.guilds.iter().find(|known| known.id == guild) {
+                        for thread in &synced {
+                            if known.channels.iter().any(|channel| {
+                                channel.id == thread.parent_id && channel.kind.is_forum_like()
+                            }) {
+                                let latest =
+                                    self.read_states.latest.entry(thread.parent_id).or_insert(0);
+                                *latest = (*latest).max(thread.id);
+                            }
+                        }
                     }
                     if let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild) {
                         for thread in synced {
@@ -3904,6 +3969,33 @@ impl Stores {
         patch
     }
 
+    pub fn collapsed_sections(
+        &self,
+        picker: settings::PickerSections,
+    ) -> std::collections::HashSet<String> {
+        settings::collapsed_sections(&self.settings_raw, picker)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A PATCH replaces the text and images settings together. Until READY
+    /// supplies them a header toggle only affects the open picker.
+    pub fn set_section_collapsed(
+        &mut self,
+        picker: settings::PickerSections,
+        section: &str,
+        collapsed: bool,
+    ) -> String {
+        if self.settings_loaded
+            && let Some((patch, updated)) =
+                settings::set_section_collapsed(&self.settings_raw, picker, section, collapsed)
+        {
+            self.settings_raw = updated;
+            return patch;
+        }
+        String::new()
+    }
+
     /// `voiceAndVideo.videoBackgroundFilterDesktop` as the account holds it, `None` when no member is set.
     pub fn video_background(&self) -> Option<settings::VideoBackgroundFilter> {
         settings::video_background_in(&self.settings_raw)
@@ -4176,6 +4268,31 @@ impl Stores {
         settings::notification_quiet_mode(&self.settings_raw)
     }
 
+    pub fn focus_mode_until(&self) -> Option<u64> {
+        settings::focus_mode_until(&self.settings_raw)
+    }
+
+    pub fn set_focus_mode(&mut self, until: Option<u64>) -> String {
+        if !self.settings_loaded {
+            return String::new();
+        }
+        let (patch, updated) = settings::set_focus_mode(&self.settings_raw, until);
+        self.settings_raw = updated;
+        patch
+    }
+
+    /// `getNewForumThreadsCreated(channel)` (module 543465), with the server's `default_message_notifications` as the
+    /// level when nothing is saved for the server.
+    pub fn new_forum_threads_created(&self, guild: Id, channel: Id, category: Option<Id>) -> bool {
+        let default = self
+            .guild(guild)
+            .map_or(guild_settings::ALL_MESSAGES, |known| {
+                known.default_message_notifications
+            });
+        self.guild_settings
+            .new_forum_threads_created_or(guild, channel, category, default)
+    }
+
     /// Takes the client preferences out of a settings payload. A full one without a preference clears it (the account
     /// reset it); a partial one carries only what changed.
     fn read_prefs(&mut self, proto: &str, partial: bool) {
@@ -4234,7 +4351,9 @@ impl Stores {
         self.set_consents(&data["consents"]);
         if let Some(proto) = data["user_settings_proto"].as_str() {
             self.settings_raw = settings::decode(proto);
-            self.settings_loaded = true;
+            // Empty is a valid default account. A failed base64 decode must
+            // not authorize a replacement of the original settings.
+            self.settings_loaded = proto.is_empty() || !self.settings_raw.is_empty();
             self.read_prefs(proto, false);
         }
         self.session_id = text(&data["session_id"]);
@@ -4466,16 +4585,34 @@ impl Stores {
         if let (Some(channel), Some(message)) =
             (id(&save_data["channel_id"]), id(&save_data["message_id"]))
         {
+            self.bookmark_ids.remove(&message);
             self.saved
                 .insert((channel, message), text(&save_data["due_at"]));
         }
     }
 
-    /// `GET /users/@me/saved-messages?bookmark_ids=true`: `{results: [{message, save_data}], bookmark_ids}`.
+    /// The saved index carries full reminders and only the IDs of bookmarks.
     pub fn load_saved(&mut self, body: &Value) {
+        if body["fetch_failed"] == true {
+            return;
+        }
         self.saved.clear();
-        for entry in body["results"].as_array().into_iter().flatten() {
+        self.bookmark_ids = body["bookmark_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(id)
+            .collect();
+        for entry in body["reminders"]
+            .as_array()
+            .or_else(|| body["results"].as_array())
+            .into_iter()
+            .flatten()
+        {
             self.save(&entry["save_data"]);
+            if entry["message"].is_object() {
+                self.merge_message_users(&entry["message"]);
+            }
         }
         for entry in body["bookmark_ids"].as_array().into_iter().flatten() {
             let pair = id(&entry["channel_id"])
@@ -4812,6 +4949,7 @@ impl Stores {
 
     /// MESSAGE_UPDATE may be partial, so only what it carries changes.
     fn update_message(&mut self, data: &Value) {
+        self.merge_message_users(data);
         let (Some(channel), Some(message)) = (id(&data["channel_id"]), id(&data["id"])) else {
             return;
         };
@@ -4910,10 +5048,15 @@ impl Stores {
     pub fn merge_user(&mut self, value: &Value) -> Option<&User> {
         let user_id = id(&value["id"])?;
         if let Some(existing) = self.users.get_mut(&user_id) {
+            let before = existing.clone();
             existing.merge_value(value);
+            if *existing != before {
+                self.users_revision += 1;
+            }
             return self.users.get(&user_id);
         }
         let user = User::from_value(value)?;
+        self.users_revision += u64::from(self.users.arrival_shows(user_id));
         self.users.insert(user_id, user);
         self.users.get(&user_id)
     }
@@ -4923,9 +5066,72 @@ impl Stores {
             return;
         };
         if let Some(existing) = self.users.get_mut(&user_id) {
+            let before = existing.clone();
             existing.enrich_from_value(value);
+            if *existing != before {
+                self.users_revision += 1;
+            }
         } else if let Some(user) = User::from_value(value) {
+            self.users_revision += u64::from(self.users.arrival_shows(user_id));
             self.users.insert(user_id, user);
+        }
+    }
+
+    /// Goes up each time the user object of an event (a message's author and mentions, a member list row, a
+    /// relationship) adds a user or changes one: the same number before and after an event means the event left
+    /// every user it carries as they were.
+    pub fn users_revision(&self) -> u64 {
+        self.users_revision
+    }
+
+    /// Caches users referenced by a message payload into `UserStore` (module `287809` `P`),
+    /// skipping the current user (`L`) and optimistic `SENDING` messages.
+    pub fn merge_message_users(&mut self, value: &Value) {
+        if !value.is_object() || value["state"].as_str() == Some("SENDING") {
+            return;
+        }
+        let me = self.current_user.as_ref().map(|user| user.id);
+        let mut merge_other = |u: &Value| {
+            if u.is_object() && id(&u["id"]).is_some_and(|uid| Some(uid) != me) {
+                self.merge_embedded_user(u);
+            }
+        };
+        merge_other(&value["author"]);
+        for mention in value["mentions"].as_array().into_iter().flatten() {
+            merge_other(mention);
+        }
+        merge_other(&value["interaction"]["user"]);
+        merge_other(&value["interaction_metadata"]["user"]);
+        merge_other(&value["actor"]);
+        if let Some(users) = value["resolved"]["users"].as_object() {
+            for u in users.values() {
+                merge_other(u);
+            }
+        }
+        for attachment in value["attachments"].as_array().into_iter().flatten() {
+            for participant in attachment["clip_participants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                merge_other(participant);
+            }
+        }
+        for snapshot in value["message_snapshots"].as_array().into_iter().flatten() {
+            merge_other(&snapshot["moderator_report"]["reported_member"]["user"]);
+            merge_other(&snapshot["moderator_report"]["reporting_member"]["user"]);
+            if let Some(users) = snapshot["message"]["resolved"]["users"].as_object() {
+                for u in users.values() {
+                    merge_other(u);
+                }
+            }
+        }
+        if value["referenced_message"].is_object() {
+            let ref_msg = &value["referenced_message"];
+            merge_other(&ref_msg["author"]);
+            for mention in ref_msg["mentions"].as_array().into_iter().flatten() {
+                merge_other(mention);
+            }
         }
     }
 
@@ -4979,8 +5185,11 @@ impl Stores {
                     .or_else(|| id(&data["user_id"]))
                     .is_some_and(|user| Some(user) != me && !self.presence.was_asked(user))
             }
+            // The notice brings its member's user along: one that something showed as unknown draws again.
             "TYPING_START" => {
                 id(&data["channel_id"]).is_some_and(|channel| !self.typing_was_asked(channel))
+                    && !id(&data["member"]["user"]["id"])
+                        .is_some_and(|user| self.users.awaits(user))
             }
             _ => false,
         }
@@ -5075,14 +5284,81 @@ impl Stores {
             });
     }
 
+    /// `ThreadMessageStore` (module 456874) on `MESSAGE_CREATE`: bump an active thread's
+    /// `message_count` (capped at 100,000), `total_message_sent`, and `last_message_id`,
+    /// ignoring thread starter messages (type 21) and forum post starter messages (`id == thread.id`).
+    fn bump_thread_message_count(&mut self, message: &Message) {
+        // `A.lAJ.THREAD_STARTER_MESSAGE` = 21.
+        if message.kind == 21 {
+            return;
+        }
+        let Some(guild) = self
+            .guilds
+            .iter_mut()
+            .find(|guild| guild.threads.iter().any(|t| t.id == message.channel_id))
+        else {
+            return;
+        };
+        let Some(thread) = guild
+            .threads
+            .iter_mut()
+            .find(|t| t.id == message.channel_id)
+        else {
+            return;
+        };
+        let is_forum_post = guild
+            .channels
+            .iter()
+            .find(|c| c.id == thread.parent_id)
+            .is_some_and(|c| c.kind.is_forum_like());
+        if is_forum_post && message.id == thread.id {
+            return;
+        }
+        thread.message_count = (thread.message_count + 1).min(100_000);
+        thread.total_message_sent = thread.total_message_sent.saturating_add(1);
+        thread.last_message_id = Some(
+            thread
+                .last_message_id
+                .map_or(message.id, |prev| prev.max(message.id)),
+        );
+    }
+
+    /// `ThreadMessageStore` (module 456874) on `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK`:
+    /// decrement an active thread's `message_count` for each non-starter deleted message once.
+    fn decrement_thread_message_count(&mut self, channel: Id, ids: &[Id]) {
+        let Some(thread) = self
+            .guilds
+            .iter_mut()
+            .find_map(|guild| guild.threads.iter_mut().find(|t| t.id == channel))
+        else {
+            return;
+        };
+        let mut removed = 0u64;
+        for &message_id in ids {
+            if message_id != channel && self.deleted_thread_messages.insert(message_id) {
+                removed += 1;
+            }
+        }
+        thread.message_count = thread.message_count.saturating_sub(removed);
+    }
+
     /// `MESSAGE_CREATE` (module 596344): a message goes through `receiveMessage`, so a window that is detached from
     /// the newest message does not take it.
     pub fn receive_message(&mut self, message: Message) {
+        self.receive_message_at(message, None);
+    }
+
+    fn receive_message_at(&mut self, message: Message, received_ms: Option<u64>) {
         let channel = message.channel_id;
+        let id = message.id;
         self.touch_channel(channel);
         let list = self.messages.entry(channel).or_default();
         let window = self.windows.entry(channel).or_default();
-        window.receive_message(list, message);
+        if window.receive_message(list, message)
+            && let Some(at) = received_ms
+        {
+            window.note_arrival(id, at);
+        }
     }
 
     /// The window state of `channel` (`ChannelMessages`), as it is now.
@@ -5159,6 +5435,7 @@ impl Stores {
             .map(|guild| guild.id);
         let mut fetched = Vec::new();
         for value in page.as_array().into_iter().flatten() {
+            self.merge_message_users(value);
             let Some(mut message) = Message::from_value(value) else {
                 continue;
             };
@@ -5455,7 +5732,7 @@ impl Stores {
         shrink_map_if_sparse(&mut self.windows);
         shrink_map_if_sparse(&mut self.channel_access);
         shrink_map_if_sparse(&mut self.presences);
-        shrink_map_if_sparse(&mut self.users);
+        self.users.shrink_if_sparse();
 
         report
     }
@@ -5482,6 +5759,7 @@ impl Stores {
         if ids.is_empty() {
             return;
         }
+        self.decrement_thread_message_count(channel, ids);
         let joined = self
             .guild_of_channel(channel)
             .map_or(0, Guild::joined_snowflake);
@@ -5983,6 +6261,24 @@ mod tests {
     }
 
     #[test]
+    fn premium_features_carry_the_extra_sound_slots() {
+        let mut stores = super::Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({"id": "5", "name": "g", "channels": [],
+                "premium_features": {"features": [], "additional_sound_slots": 16}}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch("GUILD_UPDATE", &serde_json::json!({"id": "5", "name": "g"}));
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "g", "premium_features": null}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 0);
+    }
+
+    #[test]
     fn guild_update_sets_preserves_and_clears_banner() {
         let mut stores = super::Stores::default();
         stores.dispatch(
@@ -6337,6 +6633,7 @@ mod tests {
                 .collect(),
             premium_tier: 0,
             premium_subscription_count: 0,
+            additional_sound_slots: 0,
             max_stage_video_channel_users: 0,
             max_video_channel_users: 0,
             max_members: None,
@@ -6573,7 +6870,14 @@ mod tests {
 
     #[test]
     fn settings_are_not_written_before_they_have_arrived() {
+        use settings::PickerSections::{Emoji, Sticker};
         let mut stores = Stores::default();
+        assert!(
+            stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
+        assert!(stores.collapsed_sections(Emoji).is_empty());
         // Nothing loaded: a patch would replace the whole message on the server.
         assert_eq!(stores.dismiss_content(133), "");
         assert_eq!(stores.set_pref(&settings::THEME, 2), "");
@@ -6583,10 +6887,37 @@ mod tests {
         // READY without the settings field leaves it so.
         stores.dispatch("READY", &json!({"users": []}));
         assert_eq!(stores.dismiss_content(133), "");
+        stores.dispatch(
+            "READY",
+            &json!({"users": [], "user_settings_proto": "invalid!"}),
+        );
+        assert!(
+            stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
         // An account whose settings are empty has still sent them.
         stores.dispatch("READY", &json!({"users": [], "user_settings_proto": ""}));
         assert_ne!(stores.dismiss_content(133), "");
         assert!(stores.content_dismissed(133));
+        assert!(
+            !stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
+        assert!(stores.collapsed_sections(Emoji).contains("RECENT"));
+        assert!(stores.collapsed_sections(Sticker).is_empty());
+        assert!(
+            stores
+                .set_section_collapsed(Emoji, "RECENT", true)
+                .is_empty()
+        );
+        assert!(
+            !stores
+                .set_section_collapsed(Emoji, "RECENT", false)
+                .is_empty()
+        );
+        assert!(stores.collapsed_sections(Emoji).is_empty());
     }
 
     #[test]
@@ -7222,6 +7553,11 @@ mod tests {
         // Typing: unseen until a view asks who types in that channel.
         let typing = json!({"channel_id": "23", "user_id": "11"});
         assert!(stores.unseen_by_views("TYPING_START", &typing));
+        // A notice that brings a user something showed as unknown is seen; any other new user is not.
+        let brings = |user: &str| json!({"channel_id": "24", "user_id": user, "member": {"user": {"id": user, "username": "new"}}});
+        assert!(stores.unseen_by_views("TYPING_START", &brings("31")));
+        assert!(stores.users.get(&32).is_none());
+        assert!(!stores.unseen_by_views("TYPING_START", &brings("32")));
         stores.dispatch("TYPING_START", &typing);
         assert!(!stores.typing_was_asked(23));
         assert_eq!(stores.typing_users(23, Instant::now()), [11]);
@@ -7349,6 +7685,25 @@ mod tests {
             &json!({"settings": {"type": 1, "proto": ""}, "partial": false}),
         );
         assert!(!stores.ignore_speedbump_disabled);
+    }
+
+    #[test]
+    fn focus_mode_keeps_presence_and_waits_for_loaded_account_settings() {
+        let mut stores = Stores::default();
+        assert!(stores.set_focus_mode(Some(0)).is_empty());
+        assert_eq!(stores.focus_mode_until(), None);
+        let (status, _) = settings::set_status(&[], "invisible", 0, 10);
+        stores.dispatch("READY", &json!({"user_settings_proto": status}));
+        let patch = stores.set_focus_mode(Some(0));
+        assert!(settings::notification_quiet_mode(&settings::decode(&patch)));
+        assert_eq!(stores.focus_mode_until(), Some(0));
+        assert_eq!(stores.status_at(11), "invisible");
+        stores.set_focus_mode(Some(1000));
+        assert_eq!(stores.focus_mode_until(), Some(1000));
+        assert!(!stores.notification_quiet_mode());
+        stores.set_focus_mode(None);
+        assert_eq!(stores.focus_mode_until(), None);
+        assert_eq!(stores.status_at(15), "invisible");
     }
 
     #[test]
@@ -7848,6 +8203,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_index_accepts_plain_ids_and_reminders() {
+        let mut stores = Stores::default();
+        stores.load_saved(&json!({
+            "bookmark_ids": ["12", "13"],
+            "reminders": [{"save_data": {"channel_id": "9", "message_id": "13", "due_at": "due"}}]
+        }));
+        assert!(stores.bookmark_ids.contains(&12));
+        assert!(!stores.bookmark_ids.contains(&13));
+        assert_eq!(stores.saved[&(9, 13)].as_deref(), Some("due"));
+        stores.load_saved(&json!({"fetch_failed": true}));
+        assert!(stores.bookmark_ids.contains(&12));
+        stores.load_saved(&json!({"bookmark_ids": [], "reminders": []}));
+        assert!(stores.bookmark_ids.is_empty() && stores.saved.is_empty());
+    }
+
+    #[test]
     fn load_saved_merges_results_and_bookmark_ids() {
         let mut stores = Stores::default();
         stores.load_saved(&json!({
@@ -7898,6 +8269,44 @@ mod tests {
         stores.dispatch("MESSAGE_REACTION_REMOVE", &reaction_event("10"));
         let reaction = &stores.messages[&23][0].reactions[0];
         assert_eq!((reaction.count, reaction.me), (1, false));
+    }
+
+    #[test]
+    fn a_gateway_message_can_be_older_than_the_request_it_arrives_during() {
+        // Deliberately old snowflakes simulate a delayed packet or a fast client clock.
+        let row = |id: u64| {
+            json!({
+                "id":id.to_string(), "channel_id":"20", "timestamp":"2026-11-09T12:00:00Z",
+                "author":{"id":"2","username":"sender"}, "content":"still here"
+            })
+        };
+        let start = chrono::Utc::now().timestamp_millis() as u64;
+        for history in [json!([]), json!([row(100)])] {
+            let mut stores = Stores::default();
+            stores.dispatch("MESSAGE_CREATE", &row(201));
+            stores.dispatch("MESSAGE_CREATE", &row(202));
+            stores.dispatch("MESSAGE_DELETE", &json!({"id":"201", "channel_id":"20"}));
+            stores.load_messages_since(20, &history, start);
+            let messages = &stores.messages[&20];
+            assert_eq!(messages.len(), history.as_array().unwrap().len() + 1);
+            assert_eq!(messages.last().unwrap().id, 202);
+            // A later complete page supersedes these arrivals.
+            stores.load_messages_since(20, &json!([]), u64::MAX);
+            assert!(stores.messages[&20].is_empty());
+        }
+    }
+
+    #[test]
+    fn local_or_historical_rows_cannot_claim_a_gateway_arrival() {
+        let mut stores = Stores::default();
+        let row = json!({
+            "id":"101", "channel_id":"20", "timestamp":"2026-11-09T12:00:00Z",
+            "author":{"id":"2","username":"sender"}, "content":"old page"
+        });
+        stores.load_messages(20, &json!([row.clone()]));
+        stores.receive_message(Message::from_value(&row).unwrap());
+        stores.load_messages_since(20, &json!([]), chrono::Utc::now().timestamp_millis() as u64);
+        assert!(stores.messages[&20].is_empty());
     }
 
     #[test]
@@ -8886,5 +9295,257 @@ mod tests {
                 .and_then(|u| u.display_name_styles.as_ref())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn loaded_and_received_messages_cache_departed_authors_in_user_store() {
+        let mut stores = Stores {
+            current_user: Some(User {
+                id: 1,
+                username: "me".to_owned(),
+                global_name: Some("Me".to_owned()),
+                ..User::default()
+            }),
+            ..Stores::default()
+        };
+        stores.users.insert(
+            1,
+            User {
+                id: 1,
+                username: "me".to_owned(),
+                global_name: Some("Me".to_owned()),
+                ..User::default()
+            },
+        );
+        // Simulate a guild welcome/logs channel where a user joined and later left the server:
+        // the message carries `author` (no `member`) and `type: 7` (USER_JOIN).
+        stores.load_messages(
+            500,
+            &json!([
+                {
+                    "id": "9001",
+                    "channel_id": "500",
+                    "type": 7,
+                    "content": "",
+                    "author": {
+                        "id": "424242",
+                        "username": "sleezythugg",
+                        "global_name": "maja",
+                        "avatar": "abc123"
+                    },
+                    "mentions": [
+                        {
+                            "id": "434343",
+                            "username": "mentioned_former_member",
+                            "global_name": "Mentioned"
+                        }
+                    ],
+                    "referenced_message": {
+                        "id": "9000",
+                        "author": {
+                            "id": "444444",
+                            "username": "replied_former_member"
+                        }
+                    }
+                },
+                {
+                    "id": "9002",
+                    "channel_id": "500",
+                    "type": 0,
+                    "state": "SENDING",
+                    "content": "optimistic",
+                    "author": {
+                        "id": "454545",
+                        "username": "should_not_cache"
+                    }
+                },
+                {
+                    "id": "9003",
+                    "channel_id": "500",
+                    "type": 0,
+                    "content": "mine",
+                    "author": {
+                        "id": "1",
+                        "username": "stale_me"
+                    }
+                }
+            ]),
+        );
+
+        let maja = stores
+            .users
+            .get(&424242)
+            .expect("departed join-message author must be cached in UserStore");
+        assert_eq!(maja.username, "sleezythugg");
+        assert_eq!(maja.global_name.as_deref(), Some("maja"));
+        assert_eq!(maja.avatar.as_deref(), Some("abc123"));
+        assert_eq!(
+            stores.users.get(&434343).map(|u| u.username.as_str()),
+            Some("mentioned_former_member")
+        );
+        assert_eq!(
+            stores.users.get(&444444).map(|u| u.username.as_str()),
+            Some("replied_former_member")
+        );
+        assert!(
+            !stores.users.contains_key(&454545),
+            "SENDING messages must not populate UserStore"
+        );
+        assert_eq!(
+            stores.users.get(&1).map(|u| u.username.as_str()),
+            Some("me"),
+            "current_user must not be overwritten by message payloads"
+        );
+
+        // MESSAGE_CREATE and MESSAGE_UPDATE also cache message authors without clobbering existing data.
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "9004",
+                "channel_id": "500",
+                "content": "hi",
+                "author": {
+                    "id": "464646",
+                    "username": "live_author",
+                    "global_name": "Live"
+                }
+            }),
+        );
+        assert_eq!(
+            stores.users.get(&464646).map(|u| u.display_name()),
+            Some("Live")
+        );
+    }
+
+    #[test]
+    fn thread_message_count_tracks_creates_and_deletes() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({
+                "id": "1",
+                "name": "g",
+                "channels": [
+                    {"id": "10", "type": 0, "name": "general"},
+                    {"id": "20", "type": 15, "name": "forum"}
+                ],
+                "threads": [
+                    {
+                        "id": "100",
+                        "parent_id": "10",
+                        "type": 11,
+                        "name": "text-thread",
+                        "message_count": 0,
+                        "total_message_sent": 0,
+                        "thread_metadata": {"archived": false}
+                    },
+                    {
+                        "id": "200",
+                        "parent_id": "20",
+                        "type": 11,
+                        "name": "forum-post",
+                        "message_count": 0,
+                        "total_message_sent": 0,
+                        "thread_metadata": {"archived": false}
+                    }
+                ]
+            }),
+        );
+
+        let msg = |id: &str, channel: &str, kind: u64| {
+            json!({
+                "id": id,
+                "channel_id": channel,
+                "type": kind,
+                "content": "hi",
+                "timestamp": "2026-12-09T18:00:00.000000+00:00",
+                "author": {"id": "42", "username": "u", "discriminator": "0"}
+            })
+        };
+
+        // Thread starter message (type 21) does not increment count.
+        stores.dispatch("MESSAGE_CREATE", &msg("101", "100", 21));
+        assert_eq!(stores.guild(1).unwrap().threads[0].message_count, 0);
+
+        // Forum post starter message (id == thread.id) does not increment count.
+        stores.dispatch("MESSAGE_CREATE", &msg("200", "200", 0));
+        assert_eq!(stores.guild(1).unwrap().threads[1].message_count, 0);
+
+        // Regular messages in both threads increment count, total_message_sent, and last_message_id.
+        stores.dispatch("MESSAGE_CREATE", &msg("102", "100", 0));
+        stores.dispatch("MESSAGE_CREATE", &msg("103", "100", 0));
+        stores.dispatch("MESSAGE_CREATE", &msg("201", "200", 0));
+        stores.dispatch("MESSAGE_CREATE", &msg("202", "200", 0));
+        stores.dispatch("MESSAGE_CREATE", &msg("203", "200", 0));
+
+        let t1 = stores
+            .guild(1)
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == 100)
+            .unwrap();
+        assert_eq!(t1.message_count, 2);
+        assert_eq!(t1.total_message_sent, 2);
+        assert_eq!(t1.last_message_id, Some(103));
+
+        let t2 = stores
+            .guild(1)
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == 200)
+            .unwrap();
+        assert_eq!(t2.message_count, 3);
+        assert_eq!(t2.total_message_sent, 3);
+        assert_eq!(t2.last_message_id, Some(203));
+
+        // Partial THREAD_UPDATE without message_count preserves live count.
+        stores.dispatch(
+            "THREAD_UPDATE",
+            &json!({
+                "id": "200",
+                "guild_id": "1",
+                "parent_id": "20",
+                "type": 11,
+                "name": "forum-post-renamed",
+                "thread_metadata": {"archived": false}
+            }),
+        );
+        let t2 = stores
+            .guild(1)
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == 200)
+            .unwrap();
+        assert_eq!(t2.message_count, 3);
+
+        // Deleting a message decrements once (deduped) and deleting the forum starter id is ignored.
+        stores.dispatch("MESSAGE_DELETE", &json!({"channel_id": "200", "id": "201"}));
+        stores.dispatch("MESSAGE_DELETE", &json!({"channel_id": "200", "id": "201"}));
+        stores.dispatch("MESSAGE_DELETE", &json!({"channel_id": "200", "id": "200"}));
+        let t2 = stores
+            .guild(1)
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == 200)
+            .unwrap();
+        assert_eq!(t2.message_count, 2);
+
+        // Bulk delete decrements only unique non-starter ids.
+        stores.dispatch(
+            "MESSAGE_DELETE_BULK",
+            &json!({"channel_id": "200", "ids": ["201", "202", "203"]}),
+        );
+        let t2 = stores
+            .guild(1)
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == 200)
+            .unwrap();
+        assert_eq!(t2.message_count, 0);
     }
 }

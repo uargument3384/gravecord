@@ -1,7 +1,7 @@
 //! Member nameplate artwork, timed playback and masks: modules 214881/351952 and AFi54G styles.
 use super::{
     Root,
-    nameplate_animation::{self, Clip, Playback},
+    nameplate_animation::{self, Playback, StoredFrame},
     theme,
 };
 use crate::parity::Parity;
@@ -18,6 +18,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+
+type Clip = nameplate_animation::Clip<StoredFrame>;
 
 pub(super) const ANIMATION_PREFIX: &str = "nameplate-animation:";
 
@@ -57,6 +59,9 @@ struct ComposedPlate {
     sku: Id,
     spec: Spec,
     frames: HashMap<usize, Arc<RenderImage>>,
+    /// The last tile actually painted, which may differ from the current clock in
+    /// a reused view. None means the most recent tile lives in Cache::frames.
+    painted: Option<usize>,
     bytes: usize,
 }
 
@@ -74,7 +79,7 @@ pub(super) struct Cache {
     animations: HashMap<Id, Option<Arc<Clip>>>,
     decoding: HashSet<Id>,
     clocks: HashMap<Id, (Id, Playback)>,
-    frozen: HashMap<Id, (Id, usize, Arc<RgbaImage>)>,
+    frozen: HashMap<Id, (Id, usize, Arc<StoredFrame>)>,
     deadline: Option<Instant>,
     generation: u64,
     retired_frames: u64,
@@ -90,9 +95,12 @@ pub(super) struct Cache {
     drawn_in: HashMap<Id, Option<EntityId>>,
     /// The plates playing after the last `prepare`.
     playing: Vec<Id>,
+    /// The plates that may play after the last `prepare` (on screen, hovered or selected, their clip in budget):
+    /// the only ones whose frames `prepare` keeps in `composed`.
+    active: HashSet<Id>,
     /// Frames of the playing clips already scaled to a plate's height, by sku, frame index and height: a clip
     /// loops, and scaling a frame of the file's size down is most of what painting a plate costs.
-    scaled: HashMap<(Id, usize, u32), Arc<RgbaImage>>,
+    scaled: HashMap<(Id, usize, u32), RgbaImage>,
 }
 
 impl Default for Cache {
@@ -118,6 +126,7 @@ impl Default for Cache {
             active_skus: Vec::new(),
             drawn_in: HashMap::new(),
             playing: Vec::new(),
+            active: HashSet::new(),
             scaled: HashMap::new(),
         }
     }
@@ -155,6 +164,47 @@ impl Cache {
             .values()
             .map(|frame| frame.sku)
             .chain(self.composed.values().map(|plate| plate.sku))
+    }
+
+    /// A fully covered window stops drawing. In particular the usual prepare pass may
+    /// never see the plates go inactive. Keep each painted tile for the cached view's
+    /// first frame on return, but no other frames of its loop. The small encoded file
+    /// stays here so resuming playback needs no network request.
+    fn suspend_if_idle(&mut self, now: Instant) -> Vec<Arc<RenderImage>> {
+        if self.touched.values().any(|at| {
+            now.saturating_duration_since(*at) < super::memory_release::HIDDEN_DETACH_AFTER
+        }) {
+            return Vec::new();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.deadline = None;
+        for (_, clock) in self.clocks.values_mut() {
+            clock.suspend();
+        }
+        self.active.clear();
+        self.playing.clear();
+        self.animations.retain(|_, clip| clip.is_none());
+        self.decoded.clear();
+        self.scaled.clear();
+        let mut retired = Vec::new();
+        for (user, mut plate) in self.composed.drain() {
+            if let Some(index) = plate.painted
+                && let Some(image) = plate.frames.remove(&index)
+            {
+                let still = CachedFrame {
+                    sku: plate.sku,
+                    spec: plate.spec,
+                    index: Some(index),
+                    image,
+                };
+                if let Some(old) = self.frames.insert(user, still) {
+                    retired.push(old.image);
+                }
+            }
+            retired.extend(plate.frames.into_values());
+        }
+        self.retired_frames += retired.len() as u64;
+        retired
     }
 
     fn composed_bytes(&self) -> usize {
@@ -246,6 +296,7 @@ impl Cache {
             .collect();
         let active = active.as_slice();
         let active_users: HashSet<_> = active.iter().map(|(user, _, _)| *user).collect();
+        self.active.clone_from(&active_users);
         let member_users: HashSet<_> = members.iter().map(|(user, _)| *user).collect();
         let member_skus: HashSet<_> = members.iter().map(|(_, sku)| *sku).collect();
         let now = now_instant.saturating_duration_since(self.epoch);
@@ -392,13 +443,20 @@ impl Cache {
         let newly_seen = !self.visible.contains(&user);
         let frozen = self.frozen.get(&user).filter(|(known, _, _)| *known == sku);
         let index = frozen.map(|(_, index, _)| *index);
+        // A frame of a plate that may play goes with its clip's other frames in `composed`. A plate stopped on a frame
+        // (the clip played once on hover, then the pointer left) is a still: it is kept in `frames`, since `prepare`
+        // lets go of `composed` for every plate that may not play, and a still painted from there was dropped from the
+        // atlas while a reused view still drew it, so the plate blinked off until that view was built again.
+        let composed_index =
+            index.filter(|_| self.active.contains(&user) && self.animations.contains_key(&sku));
         let mut retired_extra = Vec::new();
-        if let Some(idx) = index {
-            if let Some(plate) = self.composed.get(&user)
+        if let Some(idx) = composed_index {
+            if let Some(plate) = self.composed.get_mut(&user)
                 && plate.sku == sku
                 && plate.spec == spec
                 && let Some(cached) = plate.frames.get(&idx)
             {
+                plate.painted = Some(idx);
                 return Some(Frame {
                     image: cached.clone(),
                     retired: None,
@@ -433,16 +491,19 @@ impl Cache {
                 });
             }
         }
+        use std::borrow::Cow;
         let picture = if let Some((_, index, source)) = frozen {
-            let index = *index;
-            let source = source.clone();
             if source.height() == spec.height {
-                source
+                source.pixels()?
             } else {
-                self.scaled
-                    .entry((sku, index, spec.height))
-                    .or_insert_with(|| Arc::new(scale_to_height(&source, spec.height)))
-                    .clone()
+                let entry = self.scaled.entry((sku, *index, spec.height));
+                let scaled = match entry {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(scale_to_height(source.pixels()?.as_ref(), spec.height))
+                    }
+                };
+                Cow::Borrowed(&*scaled)
             }
         } else {
             self.decoded
@@ -450,10 +511,10 @@ impl Cache {
                 .or_insert_with(|| {
                     image::load_from_memory(encoded)
                         .ok()
-                        .map(|image| Arc::new(image.to_rgba8()))
+                        .map(|image| Arc::new(image.into_rgba8()))
                 })
                 .as_ref()
-                .map(|source| Arc::new(scale_to_height(source, spec.height)))?
+                .map(|source| Cow::Owned(scale_to_height(source, spec.height)))?
         };
         let mut buffer = compose_scaled(&picture, spec);
         for pixel in buffer.pixels_mut() {
@@ -461,7 +522,7 @@ impl Cache {
         }
         let frame_bytes = buffer.as_raw().len();
         let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        if let Some(idx) = index
+        if let Some(idx) = composed_index
             && self.composed_bytes() + frame_bytes <= COMPOSED_BUDGET
         {
             let retired = self.frames.remove(&user).map(|old| old.image);
@@ -470,8 +531,10 @@ impl Cache {
                 sku,
                 spec,
                 frames: HashMap::new(),
+                painted: None,
                 bytes: 0,
             });
+            plate.painted = Some(idx);
             plate.frames.insert(idx, frame.clone());
             plate.bytes += frame_bytes;
             return Some(Frame {
@@ -482,6 +545,9 @@ impl Cache {
             });
         }
         // Replace the previous geometry/state for this user instead of accumulating every hover frame.
+        if let Some(plate) = self.composed.get_mut(&user) {
+            plate.painted = None;
+        }
         let retired = self
             .frames
             .insert(
@@ -544,9 +610,9 @@ pub(super) fn shared_tick(
     )
 }
 
-/// The memory a decoded clip holds: every frame's pixels.
+/// Charge uncompressed pixels to the playback budget so a compact file cannot admit extra work.
 fn clip_bytes(clip: &Clip) -> usize {
-    clip.frames.iter().map(|frame| frame.as_raw().len()).sum()
+    clip.frames.iter().map(|frame| frame.pixel_bytes()).sum()
 }
 
 fn gradient_alpha(position: f32, hovered: bool, selected: bool, placement: Placement) -> f32 {
@@ -697,8 +763,20 @@ pub(super) fn animation_arrived(
 }
 
 impl Root {
+    pub(super) fn suspend_hidden_nameplates(&self, now: Instant, cx: &mut gpui::App) {
+        let images = self.nameplates.borrow_mut().suspend_if_idle(now);
+        Self::retire_nameplate_images(images, cx);
+    }
+
     pub(super) fn release_nameplates(&mut self, cx: &mut gpui::App) {
         let images = release_all(&mut self.nameplates.borrow_mut(), &mut self.requested);
+        Self::retire_nameplate_images(images, cx);
+    }
+
+    fn retire_nameplate_images(images: Vec<Arc<RenderImage>>, cx: &mut gpui::App) {
+        if images.is_empty() {
+            return;
+        }
         // The active window is back in App's window map when deferred effects run.
         cx.defer(move |cx| {
             for image in images {
@@ -1186,7 +1264,21 @@ impl Cache {
         }
         for clip in self.animations.values().flatten() {
             for frame in &clip.frames {
-                size.add(1, frame.as_raw().len());
+                size.add(1, frame.resident_bytes());
+            }
+        }
+        // Once paused, the last source frame can outlive its clip. Multiple users
+        // may still reference the very same frame of a single sku.
+        let mut counted = HashSet::new();
+        for (sku, index, frame) in self.frozen.values() {
+            let in_clip = self
+                .animations
+                .get(sku)
+                .and_then(Option::as_ref)
+                .and_then(|clip| clip.frames.get(*index))
+                .is_some_and(|live| Arc::ptr_eq(live, frame));
+            if !in_clip && counted.insert(Arc::as_ptr(frame)) {
+                size.add(1, frame.resident_bytes());
             }
         }
         for frame in self.scaled.values() {
@@ -1267,7 +1359,7 @@ mod tests {
             cache.animations.insert(sku, None);
             cache.encoded.insert(sku, Arc::new(vec![0]));
         }
-        let pixel = Arc::new(RgbaImage::new(1, 1));
+        let pixel = Arc::new(StoredFrame::Plain(RgbaImage::new(1, 1)));
         cache.frozen.insert(2, (20, 3, pixel.clone()));
         cache.frozen.insert(3, (30, 4, pixel));
         cache.seen.insert(1);
@@ -1507,6 +1599,81 @@ mod tests {
         let _ = solo.prepare(&[(3, 30, true)], &[(3, 30)], &HashSet::new());
         assert!(solo.animations.contains_key(&30));
         assert!(!solo.over_budget.contains(&30));
+    }
+
+    fn channel_spec() -> Spec {
+        Spec {
+            width: 32,
+            height: 16,
+            mask_start: 0f32.to_bits(),
+            scale: 1f32.to_bits(),
+            tint: None,
+            hovered: false,
+            selected: true,
+            placement: Placement::Channel,
+        }
+    }
+
+    #[test]
+    fn a_covered_plate_keeps_its_painted_tile_and_resumes_without_downloading() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let mut cache = Cache::with_epoch(start);
+        let spec = channel_spec();
+        let bytes = Arc::new(animated_gif());
+        cache.encoded.insert(10, bytes.clone());
+        cache.finish_decode(10, &bytes, spec.height);
+        let active = [(1, 10, true)];
+        let members = [(1, 10)];
+        let mut drawn = Vec::new();
+        for ms in [0, 80, 160, 240, 320] {
+            let at = start + Duration::from_millis(ms);
+            cache.seen.insert(1);
+            let work = cache.prepare_at(&active, &members, &HashSet::new(), at);
+            assert!(work.deadline.is_some());
+            cache.deadline = work.deadline;
+            drawn.push(cache.frame_at(1, 10, &[], spec, at).unwrap().image);
+        }
+        assert!(Arc::ptr_eq(&drawn[1], &drawn[4]));
+        assert!(
+            cache
+                .suspend_if_idle(start + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert_eq!(cache.composed[&1].frames.len(), 3);
+        let before = cache.perf_size();
+        let late = start + Duration::from_secs(35);
+        let discarded = cache.suspend_if_idle(late);
+        assert_eq!(discarded.len(), 2);
+        assert!(!discarded.iter().any(|old| Arc::ptr_eq(old, &drawn[4])));
+        assert!(cache.next_deadline().is_none());
+        assert!(cache.playing_users().is_empty() && cache.animations.is_empty());
+        assert!(cache.suspend_if_idle(late).is_empty());
+        assert!(cache.perf_size().bytes < before.bytes / 2);
+        assert_eq!(cache.perf_size().bytes, bytes.len() + 2 * 32 * 16 * 4);
+        let wake = cache.prepare_at(&active, &members, &HashSet::new(), late);
+        assert!(wake.fetch.is_empty());
+        assert_eq!(wake.decode.len(), 1);
+        let still = cache.frame_at(1, 10, &[], spec, late).unwrap();
+        assert!(Arc::ptr_eq(&still.image, &drawn[4]));
+        assert!(still.retired.is_none());
+        cache.finish_decode(10, &bytes, spec.height);
+        let again = cache.prepare_at(&active, &members, &HashSet::new(), late);
+        assert!(again.deadline.is_some());
+        assert_eq!(cache.frozen_index(1), Some(1));
+        let next = late + Duration::from_millis(80);
+        cache.seen.insert(1);
+        cache.prepare_at(&active, &members, &HashSet::new(), next);
+        assert_eq!(cache.frozen_index(1), Some(2));
+    }
+
+    #[test]
+    fn a_frozen_source_frame_shared_across_users_is_counted_once() {
+        let mut cache = Cache::default();
+        let frame = Arc::new(StoredFrame::Plain(RgbaImage::new(16, 8)));
+        cache.frozen.insert(1, (20, 0, frame.clone()));
+        cache.frozen.insert(2, (20, 0, frame));
+        assert_eq!(cache.perf_size().bytes, 16 * 8 * 4);
     }
 
     #[test]
@@ -1787,6 +1954,58 @@ mod tests {
         assert_eq!(cleanup.retired.len(), 1);
         assert!(Arc::ptr_eq(&f3.image, &cleanup.retired[0]));
         assert!(cache.composed.is_empty());
+    }
+
+    /// The account panel blinked: once its plate had played on hover, its still was kept with the playing frames, which
+    /// every `prepare` let go of, so a reused panel drew a frame dropped from the atlas. A stopped plate's still stays.
+    #[test]
+    fn a_plate_stopped_on_a_frame_keeps_its_still_through_prepares() {
+        let spec = Spec {
+            width: 16,
+            height: 8,
+            mask_start: 0f32.to_bits(),
+            scale: 1f32.to_bits(),
+            tint: None,
+            hovered: false,
+            selected: false,
+            placement: Placement::Account { light: false },
+        };
+        let mut cache = Cache::default();
+        let clip = Clip::from_frames_scaled(
+            [
+                (
+                    std::time::Duration::from_millis(100),
+                    RgbaImage::from_pixel(16, 8, Rgba([10, 20, 30, 255])),
+                ),
+                (std::time::Duration::from_millis(100), RgbaImage::new(16, 8)),
+            ],
+            Some(8),
+        )
+        .unwrap();
+        let panel = ACCOUNT_PANEL_SLOT;
+        cache.animations.insert(10, Some(clip));
+        cache.seen.insert(panel);
+        // Hovered: the plate plays, its frame goes with the clip's.
+        cache.prepare(&[(panel, 10, true)], &[(panel, 10)], &HashSet::new());
+        cache.frame(panel, 10, &[], spec).unwrap();
+        assert!(cache.composed.contains_key(&panel));
+
+        // The pointer leaves: the playing frames go, the plate stops on a frame.
+        cache.prepare(&[], &[(panel, 10)], &HashSet::new());
+        assert!(cache.frozen.contains_key(&panel));
+        let still = cache.frame(panel, 10, &[], spec).unwrap();
+        assert!(cache.composed.is_empty());
+
+        // The window is drawn again and again (a stream playing elsewhere): each prepare keeps the still, and the
+        // panel paints that same picture.
+        for _ in 0..3 {
+            cache.seen.insert(panel);
+            let preparation = cache.prepare(&[], &[(panel, 10)], &HashSet::new());
+            assert!(preparation.retired.is_empty());
+            let again = cache.frame(panel, 10, &[], spec).unwrap();
+            assert!(Arc::ptr_eq(&still.image, &again.image));
+            assert!(again.retired.is_none() && again.retired_extra.is_empty());
+        }
     }
 
     #[test]

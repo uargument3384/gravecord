@@ -20,7 +20,7 @@ use crate::{
         OutboundStats, OutboundVideoStats, RtcStatsSnapshot, RtcStatsStore, TransportStats,
     },
     rtp::{self, MAX_PACKET, Mode, Transport},
-    signal::{self, CLOSE_DISCONNECTED, Context, DaveAt, Ids, MAX_SIGNAL},
+    signal::{self, CLOSE_DISCONNECTED, CodecTable, Context, DaveAt, Ids, MAX_SIGNAL, VideoCodec},
     video::{
         RemoteFrame, VideoHub, VideoSource,
         receive::{self, Decoders, Receivers},
@@ -567,19 +567,27 @@ pub(crate) struct UdpFailures {
     consecutive: u32,
     pub sent_packets: u64,
     pub sent_bytes: u64,
+    /// Datagrams the socket refused, and the last reason, for the debug log.
+    pub failed_packets: u64,
+    pub last_error: Option<std::io::ErrorKind>,
 }
 impl UdpFailures {
     /// Best-effort datagram send (RTCP feedback, keepalives, discovery retransmits): never kills
     /// the call on transient routing/interface errors.
     pub(crate) fn send_best_effort(&mut self, socket: &UdpSocket, data: &[u8]) -> bool {
-        if socket.try_send(data).is_ok() {
-            self.since = None;
-            self.consecutive = 0;
-            self.sent_packets += 1;
-            self.sent_bytes += data.len() as u64;
-            true
-        } else {
-            false
+        match socket.try_send(data) {
+            Ok(_) => {
+                self.since = None;
+                self.consecutive = 0;
+                self.sent_packets += 1;
+                self.sent_bytes += data.len() as u64;
+                true
+            }
+            Err(error) => {
+                self.failed_packets += 1;
+                self.last_error = Some(error.kind());
+                false
+            }
         }
     }
 
@@ -847,7 +855,15 @@ pub(crate) async fn run(
     let mut remote_speaking = activity::RemoteSpeaking::default();
     let mut speakers_at = Instant::now();
     let mut speaking_buf: Vec<u64> = Vec::with_capacity(crate::dave::MAX_PARTICIPANTS);
+    struct ClearClipsSpeakingOnDrop;
+    impl Drop for ClearClipsSpeakingOnDrop {
+        fn drop(&mut self) {
+            dc_clips::recorder().clear_speaking();
+        }
+    }
+    let _clear_clips_speaking = ClearClipsSpeakingOnDrop;
     let mut last_speakers = BTreeSet::new();
+    let mut consented_clips = BTreeSet::new();
     let mut clients = BTreeSet::new();
     let mut stats_at = Instant::now() + Duration::from_millis(250);
     let mut fps_at = Instant::now() + Duration::from_secs(1);
@@ -861,10 +877,18 @@ pub(crate) async fn run(
 
     // Video: what arrives from the others, and our camera.
     let hub = shared.hub.clone();
-    let mut receivers = Receivers::default();
+    let mut codecs = CodecTable::build(
+        dc_media::video_capabilities(),
+        signal::disabled_encode_codecs(),
+        false,
+    );
+    let mut receivers = Receivers::with_codecs(codecs.clone());
     let mut decoders = Decoders::new(hub.clone(), |_| VideoSource::Camera);
-    let mut wants_video = false;
+    let mut sent_wants = crate::video::camera_wants::Wants::default();
+    let mut sources_changed = false;
     let mut wants_video_at = Instant::now();
+    let mut camera_limit = CAMERA_MAX_BITRATE;
+    let mut offscreen = crate::video::camera_wants::Offscreen::new(credentials.stage);
     let mut video_request_seen = 0u32;
     let mut camera_wish: Option<String> = None;
     let mut camera: Option<Camera> = None;
@@ -1214,7 +1238,8 @@ pub(crate) async fn run(
                     send_pacer.tick(&capture, enabled && !muted, now.into_std(), &mut send_steps)
                 };
                 local_activity = if (enabled || waiting) && !muted {
-                    activity::local_hold(latest.as_ref(), prefs().processing.push_to_talk(), local_activity)
+                    let bridge_jitter = waiting && !prefs().processing.push_to_talk();
+                    activity::local_hold(latest.as_ref(), bridge_jitter, local_activity)
                 } else {
                     0
                 };
@@ -1289,27 +1314,16 @@ pub(crate) async fn run(
                     hub.clear_stream_audio();
                 }
                 was_playout_active = playout_active;
-                // Combined voice track for the clip buffer (off when no live stream tap is attached): local mic plus consented remote speakers.
-                let remote_clips = if playout_active {
-                    playout.pop_clips_20ms()
+                // Per-user voice tracks for the clip buffer (`{userId}:voice`): local mic plus each consented remote speaker.
+                for local in &sent_voice {
+                    dc_clips::recorder().push_user_voice(own, local);
+                }
+                if playout_active {
+                    while let Some((user_id, remote)) = playout.pop_user_clips_20ms() {
+                        dc_clips::recorder().push_user_voice(user_id, &remote);
+                    }
                 } else {
                     playout.clear_clips_tap();
-                    None
-                };
-                match (sent_voice.first().copied(), remote_clips) {
-                    (Some(mut mixed), Some(remote)) => {
-                        for (sample, r) in mixed.iter_mut().zip(remote.iter()) {
-                            *sample = (*sample + *r).clamp(-1.0, 1.0);
-                        }
-                        dc_clips::recorder().push_voice(&mixed);
-                    }
-                    (Some(local), None) => dc_clips::recorder().push_voice(&local),
-                    (None, Some(remote)) => dc_clips::recorder().push_voice(&remote),
-                    (None, None) => {}
-                }
-                // A tick that carried more than one frame: the rest of the microphone goes in too.
-                for local in sent_voice.iter().skip(1) {
-                    dc_clips::recorder().push_voice(local);
                 }
                 // Video never gates audio: every step here fails alone.
                 secure = enabled && dave.media_secure();
@@ -1319,15 +1333,43 @@ pub(crate) async fn run(
                     }
                     camera_sent_keyframe = false;
                 }
-                let wants = hub.has_sink() && server_version >= 5 && transport.is_some() && !discovering && !resuming;
-                if ws.is_some() && !resuming && (wants != wants_video || (wants && now >= wants_video_at)) {
-                    wants_video = wants;
-                    wants_video_at = now + SINK_WANTS_INTERVAL;
-                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::media_sink_wants(if wants { 100 } else { 0 })).await?;
+                let visible = !offscreen.expired(hub.decode_paused(), now);
+                let wants = visible && hub.has_sink() && server_version >= 5 && transport.is_some() && !discovering && !resuming;
+                // Op 15 is independent of speaker playout. Recalculate only
+                // on a preference/source change or a periodic refresh.
+                let refresh = wants && now >= wants_video_at;
+                if ws.is_some() && !resuming && (refresh || sources_changed || wants != (sent_wants.any > 0)
+                    || (wants && hub.take_camera_change())) {
+                    sources_changed = false;
+                    let request = if wants { hub.camera_wants(&receivers) } else { Default::default() };
+                    receivers.apply_camera_wants(&request, |user| decoders.remove(user));
+                    if refresh || sent_wants != request {
+                        text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::camera_sink_wants(&request)).await?;
+                        wants_video_at = now + SINK_WANTS_INTERVAL;
+                        sent_wants = request;
+                    }
                 }
                 if secure {
                     // Repairs that expired since the last packet; arrivals are handed over as they come.
                     video_tally[2] += receive::hand_over(&mut receivers, &mut decoders, &mut dave, now);
+                    let unsupported = decoders.take_unsupported();
+                    if !unsupported.is_empty() {
+                        let mut changed = false;
+                        for failed in unsupported {
+                            if codecs.disable_decode(failed) {
+                                changed = true;
+                            }
+                        }
+                        if changed && ws.is_some() && transport.is_some() && !resuming {
+                            text_or_resume(
+                                &mut ws,
+                                &mut reconnect,
+                                true,
+                                signal::session_update(&codecs),
+                            )
+                            .await?;
+                        }
+                    }
                     if let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
                         for (header, body) in receivers.feedback(ssrc, now) {
                             // Feedback is best effort: a failed send is only a lost datagram.
@@ -1353,7 +1395,10 @@ pub(crate) async fn run(
                         );
                         camera_task = Some(tokio::task::spawn_blocking(move || {
                             let device = (!device.is_empty()).then_some(device);
-                            Camera::start(device.as_deref(), move |frame: CameraFrame| {
+                            // This worker is the only producer. Once it sees a
+                            // free slot, only the receiver can change capacity.
+                            let queue = frames.clone();
+                            Camera::start_paced(device.as_deref(), camera::Target::DEFAULT, move || queue.capacity() > 0, move |frame: CameraFrame| {
                                 dims.0.store(frame.preview.width, Ordering::Relaxed);
                                 dims.1.store(frame.preview.height, Ordering::Relaxed);
                                 frames_count.fetch_add(1, Ordering::Relaxed);
@@ -1410,7 +1455,15 @@ pub(crate) async fn run(
                 }
                 if camera.is_some() && !video_announced && ws.is_some() && transport.is_some() && !discovering && !resuming {
                     let mut sender = VideoSender::new(video_ssrc, rtx_ssrc, CAMERA_MIN_BITRATE, CALL_START_BITRATE, CAMERA_MAX_BITRATE);
+                    if let Some(h264) = codecs.entry_for(VideoCodec::H264) {
+                        sender.set_codec(
+                            VideoCodec::H264,
+                            h264.payload_type,
+                            h264.rtx_payload_type,
+                        );
+                    }
                     sender.set_framerate(camera::FPS);
+                    sender.set_camera_limit(camera_limit);
                     sender.set_keyframe_interval(keyframe_interval);
                     sender.set_round_trip(
                         loss_tracker
@@ -1612,9 +1665,13 @@ pub(crate) async fn run(
                         current.insert(own);
                     }
                     for user in last_speakers.difference(&current) {
+                        dc_clips::recorder().push_speaking(*user, false);
                         emit(&events, Event::SpeakingChanged { user_id: *user, speaking: false });
                     }
                     for user in current.difference(&last_speakers) {
+                        if *user == own || consented_clips.contains(user) {
+                            dc_clips::recorder().push_speaking(*user, true);
+                        }
                         emit(&events, Event::SpeakingChanged { user_id: *user, speaking: true });
                     }
                     // Global attenuation follows who speaks: this client, and anyone else.
@@ -1701,8 +1758,8 @@ pub(crate) async fn run(
                         inbound.entry(src.user).or_default().video = Some(InboundVideoStats {
                             ssrc: src.ssrc,
                             rtx_ssrc: src.rtx_ssrc,
-                            codec: "H264",
-                            payload_type: rtp::H264_PAYLOAD_TYPE,
+                            codec: src.codec.wire_name(),
+                            payload_type: src.payload_type,
                             width: dec.as_ref().map_or(0, |d| d.width),
                             height: dec.as_ref().map_or(0, |d| d.height),
                             bytes_received: src.bytes_received,
@@ -1758,7 +1815,9 @@ pub(crate) async fn run(
                         ssrc: vs.video_ssrc,
                         rtx_ssrc: vs.rtx_ssrc,
                         codec: "H264",
-                        payload_type: rtp::H264_PAYLOAD_TYPE,
+                        payload_type: video_sender
+                            .as_ref()
+                            .map_or(rtp::H264_PAYLOAD_TYPE, VideoSender::payload_type),
                         bitrate_target: avail_bitrate,
                         bitrate_actual: est.as_ref().map_or(0, |e| e.encoder_rate),
                         bytes_sent: vs.bytes_sent,
@@ -1851,7 +1910,7 @@ pub(crate) async fn run(
                     routing_time_ms = Some(elapsed_ms);
                     log_ws_stage_ok("call", "udp_discovery", &diag_host, diag_port, elapsed_ms, None);
                     let mode = mode.ok_or("Missing voice encryption mode")?;
-                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &credentials.rtc_connection_id)).await?;
+                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &credentials.rtc_connection_id, &codecs)).await?;
                     emit(&events, Event::ProtocolSelected);
                     discovering = false;
                     continue;
@@ -2100,6 +2159,7 @@ pub(crate) async fn run(
                                 );
                                 ssrc = ready.ssrc;
                                 video_ssrc = ready.video_ssrc;
+                                camera_limit = CAMERA_MAX_BITRATE;
                                 rtx_ssrc = ready.rtx_ssrc;
                                 mode = Some(ready.mode);
                                 if server_version >= 6 {
@@ -2142,7 +2202,11 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Init.as_str()).await);
                                 }
                                 let key = signal::session_description(data, mode)?;
-                                transport = Some(Transport::new(mode, &key));
+                                transport = Some(Transport::with_codecs(
+                                    mode,
+                                    &key,
+                                    codecs.payload_types(),
+                                ));
                                 secured_at = Some(Instant::now());
                                 last_healthy_at = Instant::now();
                                 log_ws_stage_ok(
@@ -2164,8 +2228,9 @@ pub(crate) async fn run(
                                 }
                                 // Ask for pictures from the start when someone is listening for them.
                                 if hub.has_sink() && server_version >= 5 {
-                                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::media_sink_wants(100)).await?;
-                                    wants_video = true;
+                                    sent_wants = hub.camera_wants(&receivers);
+                                    receivers.apply_camera_wants(&sent_wants, |user| decoders.remove(user));
+                                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::camera_sink_wants(&sent_wants)).await?;
                                     wants_video_at = Instant::now() + SINK_WANTS_INTERVAL;
                                 }
                             }
@@ -2195,7 +2260,14 @@ pub(crate) async fn run(
                                 if let (Ok(user_id), Some(flags)) =
                                     (signal::id(data, "user_id"), data["flags"].as_u64())
                                 {
-                                    playout.set_user_clips(user_id, (flags & 2) != 0);
+                                    let allow = (flags & 2) != 0;
+                                    if allow {
+                                        consented_clips.insert(user_id);
+                                    } else {
+                                        consented_clips.remove(&user_id);
+                                        dc_clips::recorder().push_speaking(user_id, false);
+                                    }
+                                    playout.set_user_clips(user_id, allow);
                                     emit(&events, Event::Flags { user_id, flags });
                                 }
                             }
@@ -2221,8 +2293,11 @@ pub(crate) async fn run(
                                 let user = signal::id(data, "user_id")?;
                                 playout.remove(user);
                                 remote_speaking.remove(user);
+                                consented_clips.remove(&user);
+                                dc_clips::recorder().push_speaking(user, false);
                                 playout.set_user_clips(user, false);
                                 receivers.remove(user);
+                                sources_changed = true;
                                 decoders.remove(user);
                                 if clients.remove(&user) {
                                     emit(&events, Event::ClientDisconnected { user_id: user });
@@ -2304,10 +2379,19 @@ pub(crate) async fn run(
                                 resuming = false;
                                 resume_attempts = 0;
                                 last_healthy_at = Instant::now();
+                                wants_video_at = Instant::now();
                                 if dave.ready || dave.waiting {
                                     deadline = None;
                                 }
                                 text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking(send_pacer.speaking(), ssrc)).await?;
+                            }
+                            Some(VoiceOp::MediaSinkWants) => {
+                                camera_limit = crate::video::camera_wants::encoder_limit(
+                                    signal::camera_level(data, video_ssrc), CAMERA_MIN_BITRATE, CAMERA_MAX_BITRATE,
+                                );
+                                if let Some(sender) = video_sender.as_mut() {
+                                    sender.set_camera_limit(camera_limit);
+                                }
                             }
                             Some(VoiceOp::Video) => {
                                 // Another participant's sources: their audio SSRC, and their camera if they send one.
@@ -2316,17 +2400,9 @@ pub(crate) async fn run(
                                     if remote.audio_ssrc != 0 && dave.contains(remote.user) {
                                         playout.announce(remote.user, remote.audio_ssrc)?;
                                     }
-                                    match remote.video {
-                                        Some((video, rtx)) => {
-                                            // A bad assignment from one sender costs only that picture.
-                                            if let Err(error) = receivers.announce(remote.user, video, rtx) {
-                                                debug!(error, "video source refused");
-                                            }
-                                        }
-                                        None => {
-                                            receivers.remove(remote.user);
-                                            decoders.remove(remote.user);
-                                        }
+                                    sources_changed = true;
+                                    if let Err(error) = receivers.announce_camera(&remote, |user| decoders.remove(user)) {
+                                        debug!(error, "video source refused");
                                     }
                                 }
                             }
@@ -2350,7 +2426,7 @@ pub(crate) async fn run(
                                 }
                                 _ => debug!("SFU update ignored"),
                             },
-                            // Session updates, sink wants, versions, flags, platform: logged (`Unhandled op`).
+                            // Session updates, versions, flags, platform: logged (`Unhandled op`).
                             _ => debug!(op = message.raw_op, "voice signaling op ignored"),
                         }
                     }

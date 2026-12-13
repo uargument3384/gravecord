@@ -32,8 +32,7 @@ pub(super) const DURATIONS: [(&str, Option<u64>); 6] = [
     ("Forever", None),
 ];
 
-/// The statuses of the menu: key and default en-US label / detail (localized via `status_label_and_detail`).
-const STATUS_KEYS: [&str; 4] = ["online", "idle", "dnd", "invisible"];
+const QUIET_MODE: &str = "quiet-mode";
 
 fn duration_label(index: usize) -> &'static str {
     match index {
@@ -186,8 +185,8 @@ pub(in crate::ui) enum Submenu {
     #[default]
     None,
     Statuses,
-    /// The durations of this status (index into `STATUS_KEYS`).
-    Durations(usize),
+    /// The durations of a presence status or Focus Mode.
+    Durations(&'static str),
     Accounts,
     PluginStatusPresets,
 }
@@ -215,6 +214,34 @@ pub(super) struct CustomStatusModal {
     pub prompt: Option<&'static str>,
     pub emoji: Option<StatusEmoji>,
     _events: Subscription,
+}
+
+/// Account Focus Mode (modules 970931 and 340137). This only affects
+/// notifications. It never changes presence or the keyboard focus.
+#[derive(Default)]
+pub(super) struct FocusMode {
+    timer: Option<gpui::Task<()>>,
+    active: bool,
+    serial: u64,
+    pending: Option<FocusWrite>,
+}
+
+struct FocusWrite {
+    account: dc_state::Id,
+    before: Option<u64>,
+    requested: Option<u64>,
+}
+
+fn focus_detail(until: Option<u64>, now: u64) -> String {
+    if let Some(deadline) = until
+        && deadline > now
+        && let Ok(ms) = i64::try_from(deadline)
+    {
+        let end = super::timestamps::intl_format(ms, "Mdjm");
+        dc_intl::format("BWD8fs", &[("endTime", end.into())])
+    } else {
+        dc_intl::t("Br1q+x").to_owned()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -365,17 +392,135 @@ impl Root {
     }
 
     pub(super) fn patch_settings(&mut self, patch: String) {
+        if patch.is_empty() {
+            return;
+        }
         // Headless runs set this so a scripted click can never change the account's visible status.
         #[cfg(feature = "capture")]
         if std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some() {
             return;
         }
-        let _ = self.requests.send(Request::Rest {
-            key: None,
-            method: reqwest::Method::PATCH,
-            route: SETTINGS_PROTO_ROUTE.to_owned(),
-            body: Some(settings_proto_body(&patch)),
+        self.send_settings_patch(patch, None);
+    }
+
+    fn send_settings_patch(&self, patch: String, key: Option<String>) -> bool {
+        !patch.is_empty()
+            && self
+                .requests
+                .send(Request::Rest {
+                    key,
+                    method: reqwest::Method::PATCH,
+                    route: SETTINGS_PROTO_ROUTE.to_owned(),
+                    body: Some(settings_proto_body(&patch)),
+                })
+                .is_ok()
+    }
+
+    pub(super) fn can_change_focus_mode(&self) -> bool {
+        self.stores.settings_loaded()
+            && self.stores.current_user.is_some()
+            && self.focus_mode.pending.is_none()
+    }
+
+    pub(super) fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.choose_focus_mode((!self.stores.notification_quiet_mode()).then_some(0), cx);
+    }
+
+    fn choose_focus_mode(&mut self, until: Option<u64>, cx: &mut Context<Self>) {
+        if !self.can_change_focus_mode() {
+            return;
+        }
+        let Some(account) = self.stores.current_user.as_ref().map(|user| user.id) else {
+            return;
+        };
+        let before = self.stores.focus_mode_until();
+        if before == until {
+            return;
+        }
+        let patch = self.stores.set_focus_mode(until);
+        self.focus_mode.serial = self.focus_mode.serial.wrapping_add(1);
+        let serial = self.focus_mode.serial;
+        self.focus_mode.pending = Some(FocusWrite {
+            account,
+            before,
+            requested: until,
         });
+        self.refresh_focus_mode(cx);
+        #[cfg(feature = "capture")]
+        if std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some() {
+            self.focus_mode_answered(serial, true, cx);
+            return;
+        }
+        let key = format!("focus-mode:{serial}");
+        if !self.send_settings_patch(patch, Some(key)) {
+            self.focus_mode_answered(serial, false, cx);
+        }
+    }
+
+    pub(super) fn focus_mode_answered(&mut self, serial: u64, ok: bool, cx: &mut Context<Self>) {
+        if serial != self.focus_mode.serial {
+            return;
+        }
+        let Some(write) = self.focus_mode.pending.take() else {
+            return;
+        };
+        cx.notify();
+        if self.stores.current_user.as_ref().map(|user| user.id) != Some(write.account)
+            || self.stores.focus_mode_until() != write.requested
+        {
+            return;
+        }
+        if ok {
+            let label = if write.requested.is_some() {
+                "WzZCGq"
+            } else {
+                "0lKQEi"
+            };
+            self.show_success_toast(dc_intl::t(label).to_owned(), cx);
+        } else {
+            // Revert just these two fields, retaining unrelated settings changes.
+            self.stores.set_focus_mode(write.before);
+            self.refresh_focus_mode(cx);
+            self.put_critical_toast(dc_intl::t("gvNWWr").to_owned(), cx);
+        }
+    }
+
+    /// Reads already compare the deadline to the wall clock. Wake up the
+    /// UI and any pending calls too, even when the gateway stays silent.
+    pub(super) fn refresh_focus_mode(&mut self, cx: &mut Context<Self>) {
+        let account = self.stores.current_user.as_ref().map(|user| user.id);
+        if self
+            .focus_mode
+            .pending
+            .as_ref()
+            .is_some_and(|write| Some(write.account) != account)
+        {
+            self.focus_mode.pending = None;
+        }
+        self.focus_mode.timer = None;
+        let active = self.stores.notification_quiet_mode();
+        if self.focus_mode.active != active {
+            self.focus_mode.active = active;
+            if active {
+                self.cancel_pending_notifications();
+            }
+            self.ring_reconcile(cx);
+        }
+        cx.notify();
+        let now = now_ms();
+        if let Some(until) = self.stores.focus_mode_until().filter(|end| *end > now) {
+            let delay = std::time::Duration::from_millis((until - now).min(72 * HOUR));
+            self.focus_mode.timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.stores.current_user.as_ref().map(|user| user.id) == account
+                        && this.stores.focus_mode_until() == Some(until)
+                    {
+                        this.refresh_focus_mode(cx);
+                    }
+                });
+            }));
+        }
     }
 
     pub(super) fn open_custom_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -699,7 +844,7 @@ impl Root {
         let status_icon =
             || icon(status_menu_icon(&status), 12., status_tint(&status)).into_any_element();
         let status_open = matches!(popout.submenu, Submenu::Statuses | Submenu::Durations(_));
-        let dnd_bell = (status == "dnd")
+        let dnd_bell = (status == "dnd" || self.stores.notification_quiet_mode())
             .then(|| tinted_icon("pm_dnd_bell", 12., icon_muted).into_any_element());
 
         let banner_img = self.profile_banner_image_in(user.id, None);
@@ -752,9 +897,12 @@ impl Root {
                                     .size(px(80.))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(self.profile_avatar_in(&user, None, &status, cx))
-                                    .child(super::profile::popout_avatar_hover_overlay(
+                                    .child(self.profile_avatar_hoverable(
+                                        &user,
+                                        None,
+                                        &status,
                                         "status-popout-avatar",
+                                        cx,
                                     ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.status_popout = None;
@@ -1181,8 +1329,14 @@ impl Root {
                         )
                     })
                     .children(
-                        self.game_collection("status-popout", user.id, &palette, cx)
-                            .map(|row| div().mt(px(12.)).child(row)),
+                        self.game_collection(
+                            "status-popout",
+                            super::dm_profile::BreadcrumbSurface::Popout,
+                            user.id,
+                            &palette,
+                            cx,
+                        )
+                        .map(|row| div().mt(px(12.)).child(row)),
                     )
                     // Module 646986 (`ni` in 993382's body, after the bio): the account's own activity cards, the
                     // Spotify track among them, as the user popout draws them.
@@ -1196,6 +1350,10 @@ impl Root {
                         )
                         .into_iter()
                         .map(|card| div().mt(px(12.)).child(card)),
+                    )
+                    .children(
+                        self.checkpoint_status_menu_card(cx)
+                            .map(|card| div().mt(px(12.)).child(card)),
                     )
                     .child(div().mt(px(12.)).child(first))
                     .child(div().mt(px(12.)).child(second)),
@@ -1212,6 +1370,9 @@ impl Root {
                 this.profile_effect_hover("status-popout", *inside, cx);
             }))
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .relative()
             .w(px(304.))
             .max_h((window.viewport_size().height - px(80. + height_cut)).max(px(164.)))
@@ -1462,24 +1623,50 @@ impl Root {
             return None;
         }
         let menu_bg = menu_surface("--background-surface-higher");
-        let row = |index: usize| {
-            let key = STATUS_KEYS[index];
-            let (label, detail) = status_label_and_detail(key);
-            let lit = open == Submenu::Durations(index);
-            let height = if detail.is_some() { 52. } else { 36. };
+        let focus_active = self.stores.notification_quiet_mode();
+        let row = |key: &'static str| {
+            let focus = key == QUIET_MODE;
+            let (label, shown_detail) = if focus {
+                (
+                    dc_intl::t("gJRnwK"),
+                    Some(SharedString::from(focus_detail(
+                        self.stores.focus_mode_until(),
+                        now_ms(),
+                    ))),
+                )
+            } else {
+                let (label, detail) = status_label_and_detail(key);
+                let detail = detail.filter(|_| {
+                    !(key == "invisible"
+                        && super::plugin_hooks::declutter::hides_invisible_warning())
+                });
+                (label, detail.map(SharedString::from))
+            };
+            let has_detail = shown_detail.is_some();
+            let lit = open == Submenu::Durations(key);
             div()
                 .id(SharedString::from(format!("set-status-submenu-{key}")))
-                .h(px(height))
-                .pl(px(13.))
-                .pr(px(8.))
-                .rounded(px(2.))
+                .min_h(px(36.))
+                .py(px(if has_detail { 8. } else { 6. }))
+                .px(px(10.))
+                .rounded(px(4.))
                 .flex()
-                .items_center()
-                .gap(px(13.))
+                .when(has_detail, |this| this.items_start())
+                .when(!has_detail, |this| this.items_center())
+                .gap(px(10.))
                 .cursor_pointer()
                 .when(lit, |this| this.bg(color("--interactive-background-hover")))
                 .hover(|style| style.bg(color("--interactive-background-hover")))
-                .child(icon(status_menu_icon(key), 10., status_tint(key)))
+                .child(
+                    div()
+                        .flex_none()
+                        .when(has_detail, |this| this.mt(px(4.)))
+                        .child(if focus {
+                            icon("pm_dnd_bell", 12., "--interactive-icon-default")
+                        } else {
+                            icon(status_menu_icon(key), 10., status_tint(key))
+                        }),
+                )
                 .child(
                     // The text may shrink: the chevron keeps its place at the row's end on every row.
                     div()
@@ -1487,50 +1674,66 @@ impl Root {
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child(label),
-                        )
-                        .children(
-                            detail
-                                .filter(|_| {
-                                    !(key == "invisible"
-                                        && super::plugin_hooks::declutter::hides_invisible_warning(
-                                        ))
-                                })
-                                .map(|detail| {
-                                    div()
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--text-muted"))
-                                        .child(detail)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().min_w_0().child(label))
+                                .when(focus && focus_active, |this| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .rounded(px(4.))
+                                            .px(px(4.))
+                                            .bg(color("--status-positive"))
+                                            .text_color(gpui::white())
+                                            .text_size(px(10.))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight(700.))
+                                            .child(dc_intl::t("ApAu9f")),
+                                    )
                                 }),
-                        ),
+                        )
+                        .children(shown_detail.map(|detail| {
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(400.))
+                                .text_color(color("--text-muted"))
+                                .child(detail)
+                        })),
                 )
                 .when(key != "online", |this| {
-                    this.child(icon("pm_chevron", 16., "--interactive-icon-default"))
+                    this.child(
+                        div()
+                            .flex_none()
+                            .when(has_detail, |this| this.mt(px(1.)))
+                            .child(icon("pm_chevron", 16., "--interactive-icon-default")),
+                    )
                 })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered && let Some(popout) = this.status_popout.as_mut() {
                         popout.submenu = if key == "online" {
                             Submenu::Statuses
                         } else {
-                            Submenu::Durations(index)
+                            Submenu::Durations(key)
                         };
                         cx.notify();
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if key == "online" {
+                    // Clicking any status row applies it immediately (Forever), matching official Discord;
+                    // hovering opens the timed duration submenu beside it.
+                    if focus {
+                        this.toggle_focus_mode(cx);
+                    } else {
                         this.choose_status(key, None, cx);
-                    } else if let Some(popout) = this.status_popout.as_mut() {
-                        popout.submenu = Submenu::Durations(index);
-                        cx.notify();
                     }
                     cx.stop_propagation();
                 }))
@@ -1538,10 +1741,13 @@ impl Root {
         let list = div()
             .id("status-menu")
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .absolute()
             .left(px(STATUS_MENU_LEFT))
             .bottom(px(79.))
-            .w(px(300.))
+            .w(px(STATUS_MENU_WIDTH))
             .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
@@ -1550,13 +1756,17 @@ impl Root {
             .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
-            .child(row(0))
+            .child(row("online"))
             .child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
-            .child(row(1))
-            .child(row(2))
-            .child(row(3));
+            .child(row("idle"))
+            .child(row("dnd"))
+            .child(row("invisible"))
+            .when(self.stores.settings_loaded(), |this| {
+                this.child(div().my(px(8.)).h(px(1.)).bg(color("--border-subtle")))
+                    .child(row(QUIET_MODE))
+            });
         let durations = match open {
-            Submenu::Durations(index) => Some(self.duration_submenu(index, menu_bg, cx)),
+            Submenu::Durations(key) => Some(self.duration_submenu(key, menu_bg, cx)),
             _ => None,
         };
         Some(
@@ -1571,20 +1781,28 @@ impl Root {
 
     fn duration_submenu(
         &self,
-        index: usize,
+        key: &'static str,
         menu_bg: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = STATUS_KEYS[index];
-        // Hung 9px above the hovered row: anchored relative to `self.viewport.1` (483 at 720px height).
-        let top: f32 = (self.viewport.1 - 237. + [0., 36., 88.][index.saturating_sub(1)])
-            .clamp(8., (self.viewport.1 - 230.).max(8.));
-        div()
+        let choices = if key == QUIET_MODE {
+            None
+        } else {
+            super::plugin_hooks::custom_status_timeouts::choices(&DURATIONS)
+        };
+        let standard = choices.is_none();
+        // Anchor cleanly beside `#status-menu` above the user panel so "Forever" is never clipped
+        // off the bottom edge of the window.
+        let bottom: f32 = match key {
+            "idle" => 115.,
+            _ => 79.,
+        };
+        let menu = div()
             .id("status-durations")
             .occlude()
-            .absolute()
-            .left(px(DURATIONS_LEFT))
-            .top(px(top))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .w(px(188.))
             .p(px(MENU_PADDING))
             .rounded(px(8.))
@@ -1594,42 +1812,40 @@ impl Root {
             .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
-            .when_some(
-                super::plugin_hooks::custom_status_timeouts::choices(&DURATIONS),
-                |this, choices| {
-                    this.max_h(px(320.)).overflow_y_scroll().children(
-                        choices.into_iter().enumerate().map(|(position, choice)| {
-                            let duration = choice.duration_ms;
-                            div()
-                                .id(SharedString::from(format!(
-                                    "set-status-submenu-{key}--{position}"
-                                )))
-                                .h(px(34.))
-                                .flex_none()
-                                .px(px(8.))
-                                .rounded(px(2.))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .hover(|style| style.bg(color("--interactive-background-hover")))
-                                .child(choice.label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_status(key, duration, cx);
-                                    cx.stop_propagation();
-                                }))
-                        }),
-                    )
-                },
-            )
-            .when(
-                super::plugin_hooks::custom_status_timeouts::choices(&DURATIONS).is_none(),
-                |this| {
-                    this.children(DURATIONS.iter().enumerate().map(
-                        |(position, (_, duration))| {
+            .when_some(choices, |this, choices| {
+                this.max_h(px(320.)).overflow_y_scroll().children(
+                    choices.into_iter().enumerate().map(|(position, choice)| {
+                        let duration = choice.duration_ms;
+                        div()
+                            .id(SharedString::from(format!(
+                                "set-status-submenu-{key}--{position}"
+                            )))
+                            .h(px(34.))
+                            .flex_none()
+                            .px(px(8.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .hover(|style| style.bg(color("--interactive-background-hover")))
+                            .child(choice.label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_status(key, duration, cx);
+                                cx.stop_propagation();
+                            }))
+                    }),
+                )
+            })
+            .when(standard, |this| {
+                this.children(
+                    DURATIONS
+                        .iter()
+                        .enumerate()
+                        .map(|(position, (_, duration))| {
                             let duration = *duration;
                             div()
                                 .id(SharedString::from(format!(
@@ -1637,7 +1853,7 @@ impl Root {
                                 )))
                                 .h(px(34.))
                                 .px(px(8.))
-                                .rounded(px(2.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -1648,13 +1864,28 @@ impl Root {
                                 .hover(|style| style.bg(color("--interactive-background-hover")))
                                 .child(duration_label(position))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_status(key, duration, cx);
+                                    if key == QUIET_MODE {
+                                        this.choose_focus_mode(
+                                            Some(expires_at(now_ms(), duration)),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.choose_status(key, duration, cx);
+                                    }
                                     cx.stop_propagation();
                                 }))
                         },
                     ))
                 },
-            )
+            );
+        // Include a 4px transparent left bridge so sliding the pointer from `#status-menu` into
+        // `#status-durations` never hits the outside backdrop.
+        div()
+            .absolute()
+            .left(px(STATUS_MENU_LEFT + STATUS_MENU_WIDTH))
+            .bottom(px(bottom))
+            .pl(px(DURATIONS_LEFT - (STATUS_MENU_LEFT + STATUS_MENU_WIDTH)))
+            .child(menu)
             .into_any_element()
     }
 
@@ -2112,10 +2343,12 @@ fn status_tint(status: &str) -> &'static str {
     }
 }
 
-/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`): 296,430, 300 x 211,
-/// its rows at x 305 inside the 1px border and the scroller's 8px padding; the durations `submenu_M3qk4j` at x 591.
+/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`):
+/// left 296, width 300; durations submenu sits 4px to its right (600) with a transparent hover bridge
+/// so it never overlaps the parent menu's right border.
 const STATUS_MENU_LEFT: f32 = 296.;
-const DURATIONS_LEFT: f32 = 591.;
+const STATUS_MENU_WIDTH: f32 = 300.;
+const DURATIONS_LEFT: f32 = STATUS_MENU_LEFT + STATUS_MENU_WIDTH + 4.;
 /// `scroller_M3qk4j`: 8px inside the 1px border.
 const MENU_PADDING: f32 = 8.;
 
@@ -2147,11 +2380,10 @@ mod tests {
 
     #[test]
     fn the_status_menu_rows_start_where_the_capture_has_them() {
-        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); the 211px menu is 2 + 16 + 36 + 17 + 36 + 52 + 52.
+        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); durations submenu sits strictly
+        // to the right of `#status-menu` without overlapping its right border.
         assert_eq!(STATUS_MENU_LEFT + 1. + MENU_PADDING, 305.);
-        assert_eq!(2. + 2. * MENU_PADDING + 36. + 17. + 36. + 52. + 52., 211.);
-        // The durations submenu's scroller content at 600 (591 + 1 + 8).
-        assert_eq!(DURATIONS_LEFT + 1. + MENU_PADDING, 600.);
+        const { assert!(DURATIONS_LEFT > STATUS_MENU_LEFT + STATUS_MENU_WIDTH) };
     }
 
     #[test]
@@ -2278,5 +2510,210 @@ mod tests {
         assert_eq!(format_orbs_label(None, 0, Some(300)), "300 Orbs");
         assert_eq!(format_orbs_label(None, 0, Some(-5)), "0 Orbs");
         assert_eq!(format_orbs_label(None, 0, None), "0 Orbs");
+    }
+
+    #[test]
+    fn focus_mode_only_shows_an_end_time_until_it_expires() {
+        let now = 1_797_060_000_000;
+        let description = dc_intl::t("Br1q+x");
+        for until in [None, Some(0), Some(now - 1), Some(now)] {
+            assert_eq!(focus_detail(until, now), description);
+        }
+        let end = expires_at(now, DURATIONS[0].1);
+        let detail = focus_detail(Some(end), now);
+        let time = super::super::timestamps::intl_format(end as i64, "Mdjm");
+        assert!(!time.is_empty());
+        assert!(detail.contains(&time), "{detail}");
+        assert!(!detail.contains("endTime"));
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn account_focus_mode_recovers_from_rejected_writes_and_ignores_late_replies() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, mut queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    let ready = |id: u64| {
+                        let (status, _) = dc_proto::settings::set_status(&[], "invisible", 0, 1);
+                        json!({"user":{"id":id.to_string(),"username":"fixture"},"user_settings_proto":status})
+                    };
+                    let reply = |serial, ok: bool| crate::net::Update::Fetched {
+                        key: format!("focus-mode:{serial}"), body: json!({"ok":ok})
+                    };
+                    root.toggle_focus_mode(cx);
+                    assert!(root.focus_mode.pending.is_none());
+                    root.stores.dispatch("READY", &ready(1));
+                    let end = expires_at(now_ms(), DURATIONS[1].1);
+                    root.choose_focus_mode(Some(end), cx);
+                    assert!(root.focus_mode.active);
+                    assert!(root.focus_mode.timer.is_some());
+                    assert_eq!(root.stores.status, "invisible");
+                    assert_eq!(root.notification_switch_value("focus_mode"), Some(true));
+                    if std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some() {
+                        assert!(root.focus_mode.pending.is_none());
+                        root.toggle_focus_mode(cx);
+                        assert!(!root.focus_mode.active);
+                        assert!(root.focus_mode.timer.is_none());
+                        return;
+                    }
+                    let first = root.focus_mode.serial;
+                    assert!(!root.can_change_focus_mode());
+                    root.toggle_focus_mode(cx);
+                    assert_eq!(root.focus_mode.serial, first);
+                    let patch = std::iter::from_fn(|| queue.try_recv())
+                        .find_map(|request| match request {
+                            Request::Rest { key: Some(key), method, route, body: Some(body) }
+                                if key == format!("focus-mode:{first}") => {
+                                    assert_eq!(route, SETTINGS_PROTO_ROUTE);
+                                    assert_eq!(method, reqwest::Method::PATCH);
+                                    Some(dc_proto::settings::decode(body["settings"].as_str().unwrap()))
+                                }
+                            _ => None,
+                        }).expect("account notification patch");
+                    assert_eq!(dc_proto::settings::focus_mode_until(&patch), Some(end));
+                    assert!(dc_proto::settings::read_status(&patch).is_none());
+                    root.apply_update(reply(first, false), cx);
+                    assert!(root.can_change_focus_mode());
+                    assert!(root.focus_mode.timer.is_none());
+                    assert!(!root.stores.notification_quiet_mode());
+                    assert!(root.app_toast.take().is_some_and(|toast| toast.critical));
+                    root.toggle_focus_mode(cx);
+                    let second = root.focus_mode.serial;
+                    root.apply_update(reply(first, false), cx);
+                    assert_eq!(root.stores.focus_mode_until(), Some(0));
+                    assert!(root.focus_mode.pending.is_some());
+                    root.apply_update(reply(second, true), cx);
+                    assert!(root.can_change_focus_mode());
+                    assert!(root.stores.notification_quiet_mode());
+                    assert_eq!(root.stores.status, "invisible");
+
+                    root.toggle_focus_mode(cx);
+                    let third = root.focus_mode.serial;
+                    assert_eq!(root.stores.focus_mode_until(), None);
+                    root.stores.dispatch("READY", &ready(2));
+                    root.refresh_focus_mode(cx);
+                    root.apply_update(reply(third, false), cx);
+                    assert_eq!(root.stores.focus_mode_until(), None);
+                    assert!(root.can_change_focus_mode());
+                    assert_eq!(root.stores.status, "invisible");
+                });
+                cx.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn status_menu_and_duration_rows_receive_clicks_without_outside_dismissal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, Render, size};
+        struct Harness {
+            chosen: Vec<(&'static str, Option<u64>)>,
+            dismissed: usize,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let dnd_row = div()
+                    .id("set-status-submenu-dnd")
+                    .min_h(px(36.))
+                    .py(px(8.))
+                    .px(px(10.))
+                    .child("Do Not Disturb")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.push(("dnd", None));
+                        cx.stop_propagation();
+                    }));
+                let list = div()
+                    .id("status-menu")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .left(px(STATUS_MENU_LEFT))
+                    .bottom(px(79.))
+                    .w(px(STATUS_MENU_WIDTH))
+                    .p(px(MENU_PADDING))
+                    .flex()
+                    .flex_col()
+                    .child(dnd_row);
+                let forever = div()
+                    .id("set-status-submenu-dnd--5")
+                    .h(px(34.))
+                    .px(px(8.))
+                    .child("Forever")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.push(("dnd", Some(15 * MINUTE)));
+                        cx.stop_propagation();
+                    }));
+                let durations = div()
+                    .absolute()
+                    .left(px(STATUS_MENU_LEFT + STATUS_MENU_WIDTH))
+                    .bottom(px(79.))
+                    .pl(px(DURATIONS_LEFT - (STATUS_MENU_LEFT + STATUS_MENU_WIDTH)))
+                    .child(
+                        div()
+                            .id("status-durations")
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .w(px(188.))
+                            .p(px(MENU_PADDING))
+                            .flex()
+                            .flex_col()
+                            .child(forever),
+                    );
+                div().size_full().child(
+                    deferred(
+                        div()
+                            .id("status-popout-layer")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismissed += 1;
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .size_full()
+                                    .child(list)
+                                    .child(durations),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            }
+        }
+        let window = cx.open_window(size(px(1000.), px(720.)), |_, _| Harness {
+            chosen: Vec::new(),
+            dismissed: 0,
+        });
+        let view = window.entity(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        // Click "Do Not Disturb" inside `#status-menu` (x: 296..596, bottom: 79).
+        vcx.simulate_click(point(px(350.), px(720. - 79. - 24.)), Modifiers::default());
+        // Click "Forever" inside `#status-durations` (x: 600..788, bottom: 79).
+        vcx.simulate_click(point(px(640.), px(720. - 79. - 24.)), Modifiers::default());
+        assert_eq!(
+            view.read_with(&vcx, |h, _| (h.chosen.clone(), h.dismissed)),
+            (vec![("dnd", None), ("dnd", Some(15 * MINUTE))], 0)
+        );
+        // Clicking outside dismisses the popout layer.
+        vcx.simulate_click(point(px(50.), px(50.)), Modifiers::default());
+        assert_eq!(view.read_with(&vcx, |h, _| h.dismissed), 1);
     }
 }

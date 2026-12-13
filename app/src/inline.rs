@@ -40,7 +40,16 @@ pub struct BoxStyle {
     pub icon_art: Option<IconArt>,
     /// Pieces of one group light up together while the pointer is over any of them.
     pub group: Option<u64>,
+    /// Whether a long box may wrap across lines (inline code spans).
+    pub wrap: bool,
 }
+
+/// How opaque the selection is over a selected picture. Chromium paints a selected `<img>`'s selection rect over it
+/// (`ReplacedPainter::Paint`) in the colour `HighlightStyleUtils::HighlightBackgroundColor` gives a replaced node,
+/// made translucent by `Color::BlendWithWhite` so the picture shows through; for a blue highlight (any channel under
+/// 51) that is the last of its alphas, 204 of 255. The highlight itself is drawn under the picture as under text, so
+/// the picture's clear parts match the text beside it.
+const PICTURE_TINT_OPACITY: f32 = 204. / 255.;
 
 /// A non-svg icon of a box: a picture with its corner radius, or a short text centred on a round background.
 #[derive(Clone)]
@@ -235,12 +244,19 @@ pub const TIMESTAMP_BLOCK: u32 = u32::MAX;
 pub const AUTHOR_BLOCK: u32 = u32::MAX - 1;
 pub const COMPACT_TIMESTAMP_BLOCK: u32 = u32::MAX - 2;
 
+#[derive(Clone, Copy)]
+enum ChatDrag {
+    Press(Point<Pixels>, Option<Position>),
+    Moved,
+}
+
 #[derive(Default)]
 pub struct Selection {
     anchor: Option<Position>,
     head: Option<Position>,
     dragging: bool,
     pub drag_pointer: Option<Point<Pixels>>,
+    chat_drag: Option<ChatDrag>,
     /// The original double-clicked word, kept intact when the drag changes direction.
     word_anchor: Option<(Position, Position)>,
     /// The anchor is a whole block (a triple click): the drag extends by whole blocks, as it does by words after a
@@ -249,6 +265,7 @@ pub struct Selection {
     blocks: BTreeMap<(u64, u32), SelectableBlock>,
     epoch: u64,
     header_labels: BTreeMap<(u64, u32), Rc<String>>,
+    side_messages: std::collections::HashSet<u64>,
 }
 
 impl std::fmt::Debug for Selection {
@@ -327,8 +344,118 @@ impl Selection {
         self.blocks.get(&key).map(|block| block.text.clone())
     }
 
+    /// The byte ranges of a block's pictures, each selected whole.
+    fn block_atoms(&self, key: (u64, u32)) -> Vec<(usize, usize)> {
+        self.blocks
+            .get(&key)
+            .and_then(|block| block.laid.as_ref())
+            .map_or_else(Vec::new, |laid| laid.borrow().atoms())
+    }
+
+    /// [`Self::range_in`] with each end moved out of any picture it falls inside, so the picture is copied whole.
+    pub fn atomic_range_in(&self, key: (u64, u32), length: usize) -> Option<(usize, usize)> {
+        let range = self.range_in(key, length)?;
+        Some(snap_to_atoms(range, &self.block_atoms(key)))
+    }
+
+    pub fn set_side_messages(&mut self, ids: impl Iterator<Item = u64>) {
+        if self.side_messages.is_empty() && ids.size_hint().1 == Some(0) {
+            return;
+        }
+        let old = self.in_side_panel();
+        self.side_messages.clear();
+        self.side_messages.extend(ids);
+        if old != self.in_side_panel() {
+            self.clear();
+        }
+    }
+
+    pub fn in_side_panel(&self) -> bool {
+        self.anchor.is_some_and(|a| block_scope(a.key.1) == 0 && self.side_messages.contains(&a.key.0))
+    }
+
+    fn shares_surface(&self, anchor: (u64, u32), key: (u64, u32)) -> bool {
+        same_document(anchor, key)
+            && (block_scope(anchor.1) != 0
+                || self.side_messages.contains(&anchor.0) == self.side_messages.contains(&key.0))
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.dragging
+    }
+
+    /// A row margin can start a selection on that row. A floating toolbar
+    /// may cover a different row on the same timeline.
+    pub fn arm_chat_drag(&mut self, point: Point<Pixels>, row: u64) {
+        self.arm_drag(point, row, false);
+    }
+
+    pub fn arm_toolbar_drag(&mut self, point: Point<Pixels>, owner: u64) {
+        self.arm_drag(point, owner, true);
+    }
+
+    fn arm_drag(&mut self, point: Point<Pixels>, row: u64, toolbar: bool) {
+        if self.dragging || self.chat_drag.is_some() {
+            return;
+        }
+        // A tooltip can repaint while the message list reuses its scene. In
+        // that case its last paint is still on screen. Once any body in this
+        // timeline paints again, don't reach into the old layout.
+        let body =
+            |key: (u64, u32)| key.1 < PINNED_BLOCK_OFFSET && self.shares_surface((row, 0), key);
+        let current = self
+            .blocks
+            .iter()
+            .any(|(&key, block)| block.epoch == self.epoch && body(key));
+        let candidate = self
+            .blocks
+            .iter()
+            .filter_map(|(&key, block)| {
+                if (current && block.epoch != self.epoch)
+                    || !body(key)
+                    || (!toolbar && row != key.0)
+                    || block.text.is_empty()
+                {
+                    return None;
+                }
+                let dx = (block.bounds.left() - point.x)
+                    .max(point.x - block.bounds.right())
+                    .max(px(0.));
+                let dy = (block.bounds.top() - point.y)
+                    .max(point.y - block.bounds.bottom())
+                    .max(px(0.));
+                // A drag from the right-hand end of the bar can start after the
+                // last glyph. Elsewhere leave the avatar and row controls alone.
+                let beside = dx <= px(14.) || (toolbar && point.x > block.bounds.right());
+                (beside && dy <= px(2.)).then_some((key, block, dy, dx))
+            })
+            .min_by(|a, b| a.2.cmp(&b.2).then(a.3.cmp(&b.3)));
+        let at = candidate.map(|(key, block, _, _)| Position {
+            key,
+            offset: block.offset_at(point),
+        });
+        if toolbar || at.is_some() {
+            self.chat_drag = Some(ChatDrag::Press(point, at));
+        }
+    }
+
+    pub fn start_chat_drag(&mut self, point: Point<Pixels>) -> bool {
+        let Some(ChatDrag::Press(origin, at)) = self.chat_drag else {
+            return false;
+        };
+        if self.dragging || (point - origin).magnitude() <= 3. {
+            return false;
+        }
+        if let Some(at) = at {
+            self.begin(at);
+        }
+        // Suppress a dragged button even over a gap with no selectable text.
+        self.chat_drag = Some(ChatDrag::Moved);
+        at.is_some()
+    }
+
+    pub fn finish_chat_drag(&mut self) -> bool {
+        matches!(self.chat_drag.take(), Some(ChatDrag::Moved))
     }
 
     /// Where the selection started, empty or not.
@@ -337,6 +464,7 @@ impl Selection {
     }
 
     pub fn begin(&mut self, at: Position) {
+        self.chat_drag = None;
         self.anchor = Some(at);
         self.head = Some(at);
         self.dragging = true;
@@ -370,10 +498,11 @@ impl Selection {
                 Position { offset: len, ..at },
             );
         }
+        let atoms = self.block_atoms(at.key);
         let (start, end) = self
             .block_text(at.key)
             .map_or((at.offset, at.offset), |text| {
-                Self::word_range_at(&text, at.offset)
+                word_range_with_atoms(&text, at.offset, &atoms)
             });
         (
             Position {
@@ -385,7 +514,7 @@ impl Selection {
     }
 
     pub fn extend(&mut self, to: Position) {
-        if !self.dragging {
+        if !self.dragging || self.anchor.is_some_and(|a| !self.shares_surface(a.key, to.key)) {
             return;
         }
         if let Some((start, end)) = self.word_anchor {
@@ -405,6 +534,7 @@ impl Selection {
 
     /// Shift+click extends an existing anchor (or starts from `to` if none yet).
     pub fn extend_click(&mut self, to: Position) {
+        self.chat_drag = None;
         self.word_anchor = None;
         self.whole_blocks = false;
         if self.anchor.is_none() {
@@ -418,12 +548,14 @@ impl Selection {
         self.anchor = Some(from);
         self.head = Some(to);
         self.dragging = false;
+        self.chat_drag = None;
         self.drag_pointer = None;
         self.word_anchor = None;
     }
 
     pub fn end(&mut self) {
         self.dragging = false;
+        self.chat_drag = None;
         self.drag_pointer = None;
         self.word_anchor = None;
         self.whole_blocks = false;
@@ -434,6 +566,7 @@ impl Selection {
         self.anchor = None;
         self.head = None;
         self.dragging = false;
+        self.chat_drag = None;
         self.drag_pointer = None;
         self.word_anchor = None;
         self.whole_blocks = false;
@@ -449,14 +582,17 @@ impl Selection {
         if !self.dragging || self.blocks.is_empty() {
             return false;
         }
-        let has_current = self.blocks.values().any(|block| block.epoch == self.epoch);
         let anchor = self.anchor.map(|anchor| anchor.key);
+        let has_current = self.blocks.iter().any(|(&key, block)| {
+            block.epoch == self.epoch
+                && anchor.is_none_or(|anchor| self.shares_surface(anchor, key))
+        });
         let mut active: Vec<((u64, u32), &SelectableBlock)> = self
             .blocks
             .iter()
             .filter(|(key, block)| {
                 (!has_current || block.epoch == self.epoch)
-                    && anchor.is_none_or(|anchor| same_document(anchor, **key))
+                    && anchor.is_none_or(|anchor| self.shares_surface(anchor, **key))
             })
             .map(|(key, block)| (*key, block))
             .collect();
@@ -568,7 +704,9 @@ impl Selection {
     pub fn range_in(&self, key: (u64, u32), length: usize) -> Option<(usize, usize)> {
         let (start, end) = self.range()?;
         let scope = block_scope(key.1);
-        if scope != block_scope(start.key.1) || scope != block_scope(end.key.1) {
+        if scope != block_scope(start.key.1) || scope != block_scope(end.key.1)
+            || !self.shares_surface(start.key, key) || !self.shares_surface(end.key, key)
+        {
             return None;
         }
         if document_key(key) < document_key(start.key) || document_key(key) > document_key(end.key)
@@ -593,7 +731,7 @@ impl Selection {
             .blocks
             .iter()
             .filter_map(|(&key, block)| {
-                let (from, to) = self.range_in(key, block.text.len())?;
+                let (from, to) = self.atomic_range_in(key, block.text.len())?;
                 let from = floor_char_boundary(&block.text, from);
                 let to = floor_char_boundary(&block.text, to);
                 (from < to).then(|| (key, block.text[from..to].to_owned()))
@@ -654,6 +792,50 @@ impl SelectableBlock {
             .nth(character)
             .map_or(self.text.len(), |(offset, _)| offset)
     }
+}
+
+/// The word around `offset` ([`Selection::word_range_at`]), where a picture is a word of its own and ends the words
+/// beside it, as an `<img>` does in Chromium.
+pub fn word_range_with_atoms(
+    text: &str,
+    offset: usize,
+    atoms: &[(usize, usize)],
+) -> (usize, usize) {
+    let probe = if offset >= text.len() {
+        // Past the end the last character counts, as in `word_range_at`.
+        text.char_indices().last().map_or(0, |(at, _)| at)
+    } else {
+        offset
+    };
+    if let Some(&atom) = atoms
+        .iter()
+        .find(|(start, end)| *start <= probe && probe < *end)
+    {
+        return atom;
+    }
+    let (mut start, mut end) = Selection::word_range_at(text, offset);
+    for &(atom_start, atom_end) in atoms {
+        if atom_end <= probe {
+            start = start.max(atom_end);
+        } else if atom_start > probe {
+            end = end.min(atom_start);
+        }
+    }
+    (start, end)
+}
+
+/// Moves the ends of `from..to` out of any picture they fall inside, so the range takes it whole.
+pub fn snap_to_atoms((from, to): (usize, usize), atoms: &[(usize, usize)]) -> (usize, usize) {
+    let (mut from, mut to) = (from, to);
+    for &(start, end) in atoms {
+        if start < from && from < end {
+            from = start;
+        }
+        if start < to && to < end {
+            to = end;
+        }
+    }
+    (from, to)
 }
 
 /// A selectable label whose glyphs are painted by a separate styled element.
@@ -723,6 +905,31 @@ struct Fragment {
     start: usize,
     /// A boxed piece inside an odd BiDi run reverses visually, swapping its inner and outer seams.
     join_reversed: bool,
+    /// The byte length of the text a picture stands for (an emoji's `alt`), which the fragment does not shape: the
+    /// picture is selected and copied whole. Zero for text.
+    atom: usize,
+}
+
+impl Fragment {
+    /// The byte offset just past the fragment's text.
+    fn end(&self) -> usize {
+        self.start
+            + if self.atom > 0 {
+                self.atom
+            } else {
+                self.shaped.text.len()
+            }
+    }
+
+    /// The caret a picture's edge nearer to `inside` (measured from the fragment's left) stands for: its start on
+    /// the left half, its end on the right, the other way round inside a right-to-left run.
+    fn atom_caret(&self, inside: Pixels, rtl: bool) -> usize {
+        if (inside < self.width / 2.) != rtl {
+            self.start
+        } else {
+            self.end()
+        }
+    }
 }
 
 /// The motion key of a piece's hover state: scoped to its inline target (`Selectable` message key or non-selectable
@@ -943,6 +1150,7 @@ fn place(
         piece,
         start,
         join_reversed: false,
+        atom: 0,
     });
     laid.width = laid.width.max(*x + visible_width);
     *x += width;
@@ -999,6 +1207,82 @@ fn split_long_word_slices(
     slices
 }
 
+/// Plans line-by-line byte ranges `(new_line_before, start, end)` for a wrappable inline box (such as
+/// `code.inline`), coalescing consecutive words on the same line into a single box fragment and splitting
+/// oversized unbreakable tokens with [`split_long_word_slices`].
+fn plan_wrapped_boxed_lines(
+    seg_text: &str,
+    words: &[(usize, &str, Option<u8>)],
+    start_x: f32,
+    limit: f32,
+    chrome: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<(bool, usize, usize)> {
+    let inner_limit = (limit - chrome).max(1.);
+    let mut line_x = start_x;
+    let mut out: Vec<(bool, usize, usize)> = Vec::new();
+    let mut current: Option<(bool, usize, usize, Option<u8>)> = None;
+    let mut pending_nl = false;
+
+    for &(at, word, level) in words {
+        let end = at + word.len();
+        if let Some((nl, s, e, cur_level)) = current {
+            if at == e && level == cur_level {
+                if line_x + measure(&seg_text[s..end]) + chrome <= limit {
+                    current = Some((nl, s, end, cur_level));
+                    continue;
+                }
+            } else {
+                let cur_w = measure(&seg_text[s..e]) + chrome;
+                if line_x + cur_w + measure(word) + chrome <= limit {
+                    out.push((nl, s, e));
+                    line_x += cur_w;
+                    current = Some((false, at, end, level));
+                    continue;
+                }
+            }
+            out.push((nl, s, e));
+            current = None;
+            line_x = 0.;
+            pending_nl = true;
+        }
+
+        let word_w = measure(word) + chrome;
+        if line_x + word_w <= limit {
+            current = Some((pending_nl, at, end, level));
+            pending_nl = false;
+        } else {
+            if line_x > 0. {
+                line_x = 0.;
+                pending_nl = true;
+            }
+            if word_w <= limit {
+                current = Some((pending_nl, at, end, level));
+                pending_nl = false;
+            } else {
+                let slices = split_long_word_slices(word, inner_limit, &measure);
+                let last = slices.len().saturating_sub(1);
+                for (i, (sub_at, sub)) in slices.into_iter().enumerate() {
+                    let sub_start = at + sub_at;
+                    let sub_end = sub_start + sub.len();
+                    if i < last {
+                        out.push((pending_nl, sub_start, sub_end));
+                        line_x = 0.;
+                        pending_nl = true;
+                    } else {
+                        current = Some((pending_nl, sub_start, sub_end, level));
+                        pending_nl = false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((nl, s, e, _)) = current {
+        out.push((nl, s, e));
+    }
+    out
+}
+
 struct SegmentBox {
     max_width: Option<Pixels>,
     truncate: bool,
@@ -1041,7 +1325,8 @@ fn lay_out_segment(
         );
         return true;
     }
-    if fits || piece.boxed.is_some() || seg_text.is_empty() {
+    let boxed_wrap = piece.boxed.as_ref().is_some_and(|style| style.wrap);
+    if fits || (piece.boxed.is_some() && !boxed_wrap) || seg_text.is_empty() {
         // Text that changes direction is cut where the level changes, so each part is one shaped fragment.
         if piece.boxed.is_none()
             && let Some(levels) = laid.bidi.clone()
@@ -1076,6 +1361,43 @@ fn lay_out_segment(
         return false;
     }
     let levels = laid.bidi.clone();
+    if boxed_wrap && let Some(limit) = cfg.max_width {
+        let words: Vec<(usize, &str, Option<u8>)> = split_words(levels.as_deref(), seg_text, seg_offset)
+            .into_iter()
+            .map(|(at, word)| {
+                let level = levels
+                    .as_deref()
+                    .map(|bidi| bidi.level_at(seg_offset + at));
+                (at, word, level)
+            })
+            .collect();
+        let chrome = f32::from(cfg.padding.0 + cfg.padding.1 + cfg.icon);
+        let planned = plan_wrapped_boxed_lines(
+            seg_text,
+            &words,
+            f32::from(*x),
+            f32::from(limit),
+            chrome,
+            |sub| f32::from(shape(piece, sub, window).width),
+        );
+        for (new_line, start, end) in planned {
+            if new_line {
+                laid.lines += 1;
+                *x = px(0.);
+            }
+            let shaped = shape(piece, &seg_text[start..end], window);
+            place(
+                laid,
+                x,
+                None,
+                (shaped, index, seg_offset + start),
+                cfg.padding,
+                cfg.icon,
+                false,
+            );
+        }
+        return false;
+    }
     for (at, word) in split_words(levels.as_deref(), seg_text, seg_offset) {
         let shaped = shape(piece, word, window);
         let trimmed_len = word.trim_end_matches([' ', '\t']).len();
@@ -1176,6 +1498,10 @@ fn lay_out(
                 *size,
                 false,
             );
+            // Chromium selects and copies an `<img>` whole, as its `alt`: the picture stands for the piece's text.
+            if let Some(fragment) = laid.fragments.last_mut() {
+                fragment.atom = piece.text.len();
+            }
             offset += piece.text.len();
             continue;
         }
@@ -1430,6 +1756,18 @@ fn press_matches_release(
             .is_some_and(|press| press.target == current_target && press.piece == release_piece)
 }
 
+/// Whether a selection keeps a release from being a click. A press and release on one picture still click it, as the
+/// browser's `click` on one `<img>` does, even when the pointer crossed the picture's middle and so selected it.
+fn selection_blocks_click(
+    range: Option<(Position, Position)>,
+    picture: Option<(usize, usize)>,
+) -> bool {
+    range.is_some_and(|(from, to)| {
+        !(from.key == to.key
+            && picture.is_some_and(|(start, end)| start <= from.offset && to.offset <= end))
+    })
+}
+
 pub fn inline(pieces: Vec<Piece>, line_height: Pixels) -> Inline {
     Inline {
         pieces: Rc::new(pieces),
@@ -1560,6 +1898,16 @@ impl Inline {
         self
     }
 
+    /// The selected bytes of this text.
+    fn selected_bytes(&self) -> Option<(usize, usize)> {
+        let selectable = self.selectable.as_ref()?;
+        let length = self.pieces.iter().map(|piece| piece.text.len()).sum();
+        selectable
+            .selection
+            .borrow()
+            .range_in(selectable.key, length)
+    }
+
     fn paint_selection(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let Some(selectable) = &self.selectable else {
             return;
@@ -1571,8 +1919,22 @@ impl Inline {
             return;
         };
         for fragment in &laid.fragments {
-            let end = fragment.start + fragment.shaped.text.len();
+            let end = fragment.end();
             if to <= fragment.start || from >= end {
+                continue;
+            }
+            // A picture is selected whole, over its width; its tint goes over it once it is drawn, in `paint`.
+            if fragment.atom > 0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(
+                            bounds.origin.x + fragment.x,
+                            bounds.origin.y + self.line_height * fragment.line as f32,
+                        ),
+                        size(fragment.width, self.line_height),
+                    ),
+                    selectable.highlight,
+                ));
                 continue;
             }
             let padding = fragment.text_offset;
@@ -1797,9 +2159,12 @@ impl Inline {
                     return;
                 }
                 let pressed = ACTIVE_PRESS.take();
+                let picture = laid
+                    .borrow()
+                    .atom_at(event.position - bounds.origin, line_height);
                 let has_selection = selection
                     .as_ref()
-                    .is_some_and(|sel| sel.borrow().range().is_some());
+                    .is_some_and(|sel| selection_blocks_click(sel.borrow().range(), picture));
                 if let Some((piece, _, rect)) = laid
                     .borrow()
                     .fragment_at(event.position - bounds.origin, line_height)
@@ -1836,11 +2201,18 @@ impl Inline {
                 && event.button == MouseButton::Left
                 && hitbox_down.is_hovered(window)
             {
-                let at = position_at(event.position, &down_laid.borrow(), down.key);
+                let mut at = position_at(event.position, &down_laid.borrow(), down.key);
                 let mut selection = down.selection.borrow_mut();
                 if event.click_count >= 3 {
                     selection.begin_block(at);
                 } else if event.click_count == 2 {
+                    // A double click anywhere on a picture selects the picture.
+                    if let Some((start, _)) = down_laid
+                        .borrow()
+                        .atom_at(event.position - bounds.origin, line_height)
+                    {
+                        at.offset = start;
+                    }
                     selection.begin_word(at);
                 } else if event.modifiers.shift {
                     selection.extend_click(at);
@@ -2039,6 +2411,7 @@ impl Element for Inline {
                 sync_fragment_hover(key, inside);
             }
         }
+        let selected = self.selected_bytes();
         // Plain text of different sizes shares a baseline, set by the line's largest text, as inline boxes do.
         let mut main: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
         for fragment in &laid.fragments {
@@ -2069,6 +2442,20 @@ impl Element for Inline {
                         Bounds::new(point(left.round(), top.round()), gpui::size(*size, *size));
                     let frame = crate::ui::frame_clock::frame_index(&data, window, cx);
                     let _ = window.paint_image(area, area, Corners::default(), data, frame, false);
+                }
+                // `ReplacedPainter::Paint`: a selected picture is tinted over its width and the line's height.
+                if let Some((selectable, (from, to))) = self.selectable.as_ref().zip(selected)
+                    && fragment.atom > 0
+                    && from < fragment.end()
+                    && to > fragment.start
+                {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(left.round(), top.round()),
+                            gpui::size(fragment.width, self.line_height),
+                        ),
+                        selectable.highlight.opacity(PICTURE_TINT_OPACITY),
+                    ));
                 }
                 continue;
             }
@@ -2407,6 +2794,29 @@ fn nearest_caret(line: &ShapedLine, x: Pixels) -> usize {
 }
 
 impl Laid {
+    /// The byte ranges of the pictures, each selected and copied whole.
+    fn atoms(&self) -> Vec<(usize, usize)> {
+        self.fragments
+            .iter()
+            .filter(|fragment| fragment.atom > 0)
+            .map(|fragment| (fragment.start, fragment.end()))
+            .collect()
+    }
+
+    /// The byte range of the picture under `position`, when the point is over one.
+    fn atom_at(&self, position: Point<Pixels>, line_height: Pixels) -> Option<(usize, usize)> {
+        let line = (position.y / line_height).floor().max(0.) as usize;
+        self.fragments
+            .iter()
+            .find(|fragment| {
+                fragment.atom > 0
+                    && fragment.line == line
+                    && position.x >= fragment.x
+                    && position.x < fragment.x + fragment.width
+            })
+            .map(|fragment| (fragment.start, fragment.end()))
+    }
+
     /// The byte offset closest to a point relative to the element's origin.
     /// The piece drawn under `position`, if any.
     pub fn piece_at(&self, position: Point<Pixels>, line_height: Pixels) -> Option<usize> {
@@ -2476,12 +2886,14 @@ impl Laid {
             .filter(|fragment| fragment.line == line);
         let mut last = 0;
         for fragment in on_line {
-            let end = fragment.start + fragment.shaped.text.len();
             if position.x < fragment.x + fragment.width {
+                if fragment.atom > 0 {
+                    return fragment.atom_caret(position.x - fragment.x, false);
+                }
                 let inside = (position.x - fragment.x - fragment.text_offset).max(px(0.));
                 return fragment.start + nearest_caret(&fragment.shaped, inside);
             }
-            last = end;
+            last = fragment.end();
         }
         last
     }
@@ -2495,17 +2907,26 @@ impl Laid {
             .iter()
             .filter(|fragment| fragment.line == line)
             .collect();
-        let caret_in = |fragment: &Fragment, inside: Pixels| {
-            fragment.start + nearest_caret(&fragment.shaped, inside)
+        // `from_left` is measured from the fragment's left edge, before its padding and icon.
+        let caret_in = |fragment: &Fragment, from_left: Pixels| {
+            if fragment.atom > 0 {
+                let rtl = self
+                    .bidi
+                    .as_ref()
+                    .is_some_and(|bidi| bidi.level_at(fragment.start) % 2 == 1);
+                return fragment.atom_caret(from_left, rtl);
+            }
+            fragment.start
+                + nearest_caret(
+                    &fragment.shaped,
+                    (from_left - fragment.text_offset).max(px(0.)),
+                )
         };
         if let Some(fragment) = on_line
             .iter()
             .find(|fragment| x >= fragment.x && x < fragment.x + fragment.width)
         {
-            return caret_in(
-                fragment,
-                (x - fragment.x - fragment.text_offset).max(px(0.)),
-            );
+            return caret_in(fragment, x - fragment.x);
         }
         let Some(first) = on_line.first().copied() else {
             return 0;
@@ -2520,11 +2941,7 @@ impl Laid {
         let leftmost = on_line.iter().min_by(by_x).copied().unwrap_or(first);
         let rightmost = on_line.iter().max_by(by_x).copied().unwrap_or(first);
         let line_start = on_line.iter().map(|f| f.start).min().unwrap_or(0);
-        let line_end = on_line
-            .iter()
-            .map(|f| f.start + f.shaped.text.len())
-            .max()
-            .unwrap_or(line_start);
+        let line_end = on_line.iter().map(|f| f.end()).max().unwrap_or(line_start);
         if x < leftmost.x {
             return if para_rtl { line_end } else { line_start };
         }
@@ -2558,6 +2975,23 @@ mod tests {
         spread_ligatures, visible_width, words,
     };
     use gpui::px;
+
+    #[test]
+    fn a_thread_drag_skips_interleaved_parent_messages_in_both_directions() {
+        let mut selection = Selection::default();
+        selection.set_side_messages([10, 30].into_iter());
+        let point = |id| Position { key: (id, 0), offset: 0 };
+        selection.begin(point(10));
+        selection.extend(point(20));
+        assert!(selection.range().is_none());
+        selection.extend(point(30));
+        assert!(selection.in_side_panel());
+        assert_eq!(selection.range_in((20, 0), 5), None);
+        selection.begin(point(9));
+        selection.extend(point(31));
+        assert_eq!(selection.range_in((10, 0), 5), None);
+        assert_eq!(selection.range_in((20, 0), 5), Some((0, 5)));
+    }
 
     /// Text file lines sit in their own surfaces, apart from search cards and the timeline's own blocks, and a drag
     /// that starts in one file never reaches another file or the other surface of the same file.
@@ -2961,6 +3395,108 @@ mod tests {
     }
 
     #[test]
+    fn a_toolbar_click_stays_a_click_but_its_drag_starts_underneath() {
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut selection = Selection::default();
+        let p = |x, y| point(px(x), px(y));
+        selection.begin_frame();
+        selection.register_block(
+            (1, 0),
+            Bounds::new(p(100., 100.), size(px(100.), px(20.))),
+            px(20.),
+            None,
+            Rc::new("abcdefghij".into()),
+        );
+        selection.arm_toolbar_drag(p(180., 110.), 1);
+        assert!(!selection.start_chat_drag(p(178., 111.)));
+        assert!(!selection.finish_chat_drag());
+        assert!(selection.anchor().is_none());
+        assert!(!selection.start_chat_drag(p(105., 110.)));
+
+        selection.arm_toolbar_drag(p(180., 110.), 1);
+        assert!(selection.start_chat_drag(p(120., 110.)));
+        assert!(selection.drag_to_point(p(120., 110.)));
+        assert_eq!(selection.range_in((1, 0), 10), Some((2, 8)));
+        assert!(selection.finish_chat_drag());
+        selection.end();
+        assert!(!selection.finish_chat_drag());
+        assert_eq!(selection.range_in((1, 0), 10), Some((2, 8)));
+    }
+
+    #[test]
+    fn a_toolbar_can_select_through_a_reused_timeline_but_not_a_different_surface() {
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+        let mut selection = Selection::default();
+        let p = |x, y| point(px(x), px(y));
+        let put = |s: &mut Selection, key, y| {
+            s.register_block(
+                key,
+                Bounds::new(p(100., y), size(px(100.), px(20.))),
+                px(20.),
+                None,
+                Rc::new("abcdefghij".into()),
+            );
+        };
+        selection.begin_frame();
+        put(&mut selection, (1, 0), 100.);
+        selection.begin_frame();
+        // A separate view drew while the toolbar stayed above the last paint.
+        put(&mut selection, (3, super::SEARCH_BLOCK_OFFSET), 100.);
+        selection.set_side_messages([12].into_iter());
+        put(&mut selection, (12, 0), 100.);
+        selection.arm_toolbar_drag(p(245., 110.), 2);
+        assert!(selection.start_chat_drag(p(120., 110.)));
+        assert!(selection.drag_to_point(p(120., 110.)));
+        assert_eq!(selection.range_in((1, 0), 10), Some((2, 10)));
+        assert!(selection.finish_chat_drag());
+        selection.clear();
+        // The old position is now empty, so moving cancels the button but
+        // doesn't select the previous paint, a result card or the side panel.
+        put(&mut selection, (2, 0), 150.);
+        selection.arm_toolbar_drag(p(165., 110.), 2);
+        assert!(!selection.start_chat_drag(p(152., 110.)));
+        assert!(selection.finish_chat_drag());
+        assert!(selection.anchor().is_none());
+        selection.arm_toolbar_drag(p(165., 110.), 2);
+        assert!(!selection.finish_chat_drag());
+    }
+
+    #[test]
+    fn a_drag_can_begin_in_the_text_padding_but_stays_out_of_other_surfaces() {
+        use gpui::{Bounds, point, size};
+        use std::rc::Rc;
+
+        let mut selection = Selection::default();
+        let p = |x, y| point(px(x), px(y));
+        selection.begin_frame();
+        for key in [(1, 0), (2, super::SEARCH_BLOCK_OFFSET)] {
+            selection.register_block(
+                key,
+                Bounds::new(p(100., 100.), size(px(100.), px(20.))),
+                px(20.),
+                None,
+                Rc::new("açık".into()),
+            );
+        }
+        for (at, row) in [(p(82., 110.), 1), (p(94., 110.), 2), (p(102., 124.), 1)] {
+            selection.arm_chat_drag(at, row);
+            assert!(!selection.start_chat_drag(p(152., 110.)));
+        }
+        selection.arm_chat_drag(p(94., 109.), 1);
+        assert!(selection.start_chat_drag(p(150., 110.)));
+        assert!(selection.drag_to_point(p(150., 110.)));
+        assert_eq!(selection.range_in((1, 0), 6), Some((0, 3)));
+        selection.clear_all();
+        assert!(!selection.finish_chat_drag());
+        selection.begin_frame();
+        selection.arm_chat_drag(p(100., 100.), 1);
+        assert!(!selection.start_chat_drag(p(150., 110.)));
+    }
+
+    #[test]
     fn drag_to_point_selects_across_blocks_gaps_and_viewport_edges() {
         use super::{Fragment, Laid};
         use gpui::{
@@ -3000,6 +3536,7 @@ mod tests {
                     piece: 0,
                     start: 0,
                     join_reversed: false,
+                    atom: 0,
                 }],
                 lines: 1,
                 width: px(text.len() as f32 * 10.),
@@ -3176,6 +3713,7 @@ mod tests {
                     piece: 0,
                     start: 0,
                     join_reversed: false,
+                    atom: 0,
                 },
                 Fragment {
                     shaped: s_ltr,
@@ -3186,6 +3724,7 @@ mod tests {
                     piece: 1,
                     start: rtl_part.len(),
                     join_reversed: false,
+                    atom: 0,
                 },
             ],
             lines: 1,
@@ -3275,6 +3814,7 @@ mod tests {
                     piece: 0,
                     start: 0,
                     join_reversed: false,
+                    atom: 0,
                 },
                 Fragment {
                     shaped: shaped_part(" ", false, 5.),
@@ -3285,6 +3825,7 @@ mod tests {
                     piece: 1,
                     start: "مرحبا".len(),
                     join_reversed: false,
+                    atom: 0,
                 },
             ],
             lines: 1,
@@ -3498,9 +4039,319 @@ mod tests {
             piece: 1,
             start: 5,
             join_reversed: false,
+            atom: 0,
         };
         let row_a = hover_key(&piece, &fragment, PressTarget::Position(52, 88));
         let row_b = hover_key(&piece, &fragment, PressTarget::Position(52, 132));
         assert_ne!(row_a, row_b);
+    }
+
+    #[test]
+    fn wrapped_inline_code_coalesces_words_per_line_and_splits_long_tokens() {
+        use super::{plan_wrapped_boxed_lines, words};
+
+        // 10px per char, 8px horizontal chrome, 120px max width -> 112px (11 chars) per line.
+        let measure = |s: &str| (s.chars().count() as f32) * 10.;
+        let chrome = 8.;
+        let limit = 120.;
+
+        let text = "alpha beta gamma delta";
+        let w: Vec<(usize, &str, Option<u8>)> = words(text)
+            .into_iter()
+            .map(|(at, word)| (at, word, None))
+            .collect();
+        let planned = plan_wrapped_boxed_lines(text, &w, 0., limit, chrome, measure);
+        let lines: Vec<(bool, &str)> = planned
+            .iter()
+            .map(|&(nl, s, e)| (nl, &text[s..e]))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(false, "alpha beta "), (true, "gamma delta")]
+        );
+        for &(_, s, e) in &planned {
+            assert!(measure(&text[s..e]) + chrome <= limit);
+        }
+
+        // A single long unbreakable token starting mid-line moves to a new line and splits within limit.
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let lw: Vec<(usize, &str, Option<u8>)> = words(long)
+            .into_iter()
+            .map(|(at, word)| (at, word, None))
+            .collect();
+        let planned_long = plan_wrapped_boxed_lines(long, &lw, 40., limit, chrome, measure);
+        let long_lines: Vec<(bool, &str)> = planned_long
+            .iter()
+            .map(|&(nl, s, e)| (nl, &long[s..e]))
+            .collect();
+        assert_eq!(
+            long_lines,
+            vec![
+                (true, "abcdefghijk"),
+                (true, "lmnopqrstuv"),
+                (true, "wxyz"),
+            ]
+        );
+        for &(_, s, e) in &planned_long {
+            assert!(measure(&long[s..e]) + chrome <= limit);
+        }
+
+        // Inline code box opts into wrapping while mention pills stay atomic.
+        assert!(crate::ui::inline_code_box().wrap);
+        assert!(!crate::ui::pill(2., 3., "--mention-background").wrap);
+    }
+
+    /// A message laid out on one line the way `lay_out` places it: text at 10px a character, each emoji a 22px
+    /// picture standing for its `alt` (`crate::ui::emoji_alt`), with no shaped text of its own.
+    fn emoji_line(content: &str) -> (std::rc::Rc<std::cell::RefCell<Laid>>, String) {
+        use super::Fragment;
+        use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedLine, ShapedRun, point};
+        use std::{cell::RefCell, rc::Rc, sync::Arc};
+        let shaped = |text: &str| {
+            let mut line = ShapedLine::default();
+            line.text = text.to_owned().into();
+            *line = Arc::new(LineLayout {
+                width: px(text.chars().count() as f32 * 10.),
+                len: text.len(),
+                runs: vec![ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: text
+                        .char_indices()
+                        .enumerate()
+                        .map(|(i, (index, _))| ShapedGlyph {
+                            id: GlyphId(0),
+                            position: point(px(i as f32 * 10.), px(0.)),
+                            index,
+                            is_emoji: false,
+                        })
+                        .collect(),
+                    rtl: false,
+                }],
+                ..Default::default()
+            });
+            line
+        };
+        let mut laid = Laid {
+            lines: 1,
+            ..Laid::default()
+        };
+        let mut text = String::new();
+        let mut x = px(0.);
+        for (piece, span) in dc_markdown::inline(content).iter().enumerate() {
+            let alt = crate::ui::emoji_alt(&span.kind, &span.text);
+            let (line, width, atom, label) = match alt {
+                Some(alt) => (shaped(""), px(22.), alt.len(), alt),
+                None => {
+                    let line = shaped(&span.text);
+                    let width = line.width;
+                    (line, width, 0, span.text.clone())
+                }
+            };
+            laid.fragments.push(Fragment {
+                shaped: line,
+                x,
+                width,
+                text_offset: if atom > 0 { width } else { px(0.) },
+                line: 0,
+                piece,
+                start: text.len(),
+                join_reversed: false,
+                atom,
+            });
+            x += width;
+            text.push_str(&label);
+        }
+        laid.width = x;
+        (Rc::new(RefCell::new(laid)), text)
+    }
+
+    /// The selection of one emoji line, registered as the inline element registers it when painted.
+    fn emoji_selection(
+        content: &str,
+    ) -> (Selection, std::rc::Rc<std::cell::RefCell<Laid>>, String) {
+        use gpui::{Bounds, point, size};
+        let (laid, text) = emoji_line(content);
+        let mut selection = Selection::default();
+        let width = laid.borrow().width;
+        selection.register_block(
+            (1, 0),
+            Bounds::new(point(px(0.), px(0.)), size(width, px(22.))),
+            px(22.),
+            Some(laid.clone()),
+            std::rc::Rc::new(text.clone()),
+        );
+        (selection, laid, text)
+    }
+
+    /// A drag from `from` to `to` (x positions on the line) and what it copies.
+    fn drag_copy(content: &str, from: f32, to: f32) -> String {
+        let (mut selection, laid, _) = emoji_selection(content);
+        let at = |x: f32| Position {
+            key: (1, 0),
+            offset: laid.borrow().index_at(gpui::point(px(x), px(11.)), px(22.)),
+        };
+        selection.begin(at(from));
+        selection.extend(at(to));
+        selection.end();
+        selection.selected_blocks_text()
+    }
+
+    /// Module 565645 draws a message emoji as an `<img>` whose `alt` is what Chromium copies: a unicode emoji as
+    /// written, a custom one (animated too) as `:name:`, never the `<:name:id>` token.
+    #[test]
+    fn emoji_alt_is_what_the_official_img_carries() {
+        let alt = |content: &str| {
+            let spans = dc_markdown::inline(content);
+            crate::ui::emoji_alt(&spans[0].kind, &spans[0].text)
+        };
+        assert_eq!(alt("\u{1f600}").as_deref(), Some("\u{1f600}"));
+        assert_eq!(alt("<:blob:123>").as_deref(), Some(":blob:"));
+        assert_eq!(alt("<a:party:456>").as_deref(), Some(":party:"));
+        assert_eq!(alt("plain"), None);
+    }
+
+    /// A drag over a unicode emoji highlights and copies it whole; a drag that ends on its left half leaves it out,
+    /// one that ends on its right half takes it.
+    #[test]
+    fn drag_copies_unicode_emoji() {
+        // "a " is 20px, the emoji 20..42, " b" 42..62.
+        let content = "a \u{1f600} b";
+        assert_eq!(drag_copy(content, 0., 61.), "a \u{1f600} b");
+        assert_eq!(drag_copy(content, 0., 36.), "a \u{1f600}");
+        assert_eq!(drag_copy(content, 0., 26.), "a ");
+        // Past the end of a line that ends on an emoji.
+        assert_eq!(drag_copy("hi \u{1f600}", 0., 200.), "hi \u{1f600}");
+    }
+
+    /// Custom emoji, static and animated, copy as `:name:` in mixed text.
+    #[test]
+    fn drag_copies_custom_and_animated_emoji() {
+        // "hi " 0..30, :blob: 30..52, " and " 52..102, :party: 102..124, "!" 124..134.
+        let content = "hi <:blob:123> and <a:party:456>!";
+        assert_eq!(drag_copy(content, 0., 134.), "hi :blob: and :party:!");
+        assert_eq!(drag_copy(content, 45., 110.), " and ");
+        assert_eq!(drag_copy(content, 35., 120.), ":blob: and :party:");
+    }
+
+    /// A selection that starts or ends on an emoji takes it whole from the half it starts on.
+    #[test]
+    fn selection_starting_or_ending_on_an_emoji() {
+        let content = "x <:blob:1> y";
+        // Starts on the left half of the emoji (20..42): the emoji is in.
+        assert_eq!(drag_copy(content, 25., 62.), ":blob: y");
+        // Starts on its right half: the emoji is out.
+        assert_eq!(drag_copy(content, 38., 62.), " y");
+        // Backwards, ending on its left half.
+        assert_eq!(drag_copy(content, 62., 22.), ":blob: y");
+        // Inside one emoji, from its left half to its right half.
+        assert_eq!(drag_copy(content, 23., 40.), ":blob:");
+    }
+
+    /// An emoji-only (jumbo) message is the same pictures in a row: every one is selected and copied.
+    #[test]
+    fn jumbo_emoji_line_copies_every_emoji() {
+        let content = "\u{1f600}<:blob:1><a:party:2>";
+        assert!(dc_markdown::is_jumbo(&dc_markdown::inline(content)));
+        assert_eq!(drag_copy(content, 0., 200.), "\u{1f600}:blob::party:");
+        assert_eq!(drag_copy(content, 30., 200.), ":blob::party:");
+        assert_eq!(drag_copy("\u{1f44b}", 0., 22.), "\u{1f44b}");
+        assert_eq!(drag_copy("\u{1f44b}", 2., 8.), "");
+    }
+
+    /// A press and release on one spot of an emoji selects nothing, so its click still opens the popout; a release
+    /// on the other half of the same emoji selects it and still clicks it, while a drag onto it from text does not.
+    #[test]
+    fn click_on_an_emoji_selects_nothing() {
+        let (mut selection, laid, _) = emoji_selection("hi <:blob:1>");
+        let offset = laid
+            .borrow()
+            .index_at(gpui::point(px(40.), px(11.)), px(22.));
+        selection.begin(Position {
+            key: (1, 0),
+            offset,
+        });
+        selection.end();
+        assert_eq!(selection.range(), None);
+
+        let picture = laid
+            .borrow()
+            .atom_at(gpui::point(px(40.), px(11.)), px(22.));
+        let at = |x: f32| Position {
+            key: (1, 0),
+            offset: laid.borrow().index_at(gpui::point(px(x), px(11.)), px(22.)),
+        };
+        selection.begin(at(33.));
+        selection.extend(at(48.));
+        selection.end();
+        assert_eq!(selection.selected_blocks_text(), ":blob:");
+        assert!(!super::selection_blocks_click(selection.range(), picture));
+        selection.begin(at(5.));
+        selection.extend(at(48.));
+        selection.end();
+        assert!(super::selection_blocks_click(selection.range(), picture));
+    }
+
+    /// A double click on an emoji selects that emoji; a word beside one stops at it. A triple click takes the line.
+    #[test]
+    fn double_and_triple_click_treat_an_emoji_as_one_word() {
+        let (mut selection, laid, _) = emoji_selection("go!<:blob:1>now");
+        // "go!" 0..30, :blob: 30..52, "now" 52..82.
+        let (start, _) = laid
+            .borrow()
+            .atom_at(gpui::point(px(48.), px(11.)), px(22.))
+            .expect("emoji under the pointer");
+        selection.begin_word(Position {
+            key: (1, 0),
+            offset: start,
+        });
+        selection.end();
+        assert_eq!(selection.selected_blocks_text(), ":blob:");
+        // On the "!", the punctuation run stops at the emoji's colon.
+        selection.begin_word(Position {
+            key: (1, 0),
+            offset: 2,
+        });
+        selection.end();
+        assert_eq!(selection.selected_blocks_text(), "!");
+        // On "now", the word does not reach back into the emoji.
+        selection.begin_word(Position {
+            key: (1, 0),
+            offset: "go!:blob:".len() + 1,
+        });
+        selection.end();
+        assert_eq!(selection.selected_blocks_text(), "now");
+        selection.begin_block(Position {
+            key: (1, 0),
+            offset: 0,
+        });
+        selection.end();
+        assert_eq!(selection.selected_blocks_text(), "go!:blob:now");
+    }
+
+    /// An end that falls inside an emoji's text moves out of it, so a copy never cuts `:name:` apart.
+    #[test]
+    fn range_inside_an_emoji_snaps_to_the_whole_emoji() {
+        use super::{snap_to_atoms, word_range_with_atoms};
+        let atoms = [(3, 9)];
+        assert_eq!(snap_to_atoms((5, 7), &atoms), (3, 9));
+        assert_eq!(snap_to_atoms((0, 4), &atoms), (0, 9));
+        assert_eq!(snap_to_atoms((8, 12), &atoms), (3, 12));
+        assert_eq!(snap_to_atoms((3, 9), &atoms), (3, 9));
+        assert_eq!(snap_to_atoms((0, 3), &atoms), (0, 3));
+        // Past the end of a line ending on an emoji, the word is the emoji.
+        assert_eq!(word_range_with_atoms("ab:blob:", 8, &[(2, 8)]), (2, 8));
+
+        let (mut selection, _, text) = emoji_selection("a <:blob:1> b");
+        selection.select_range(
+            Position {
+                key: (1, 0),
+                offset: 4,
+            },
+            Position {
+                key: (1, 0),
+                offset: text.len(),
+            },
+        );
+        assert_eq!(selection.selected_blocks_text(), ":blob: b");
     }
 }

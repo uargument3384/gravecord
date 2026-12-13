@@ -2,23 +2,23 @@
 use image::{AnimationDecoder, RgbaImage, imageops::FilterType};
 use std::{io::Cursor, sync::Arc, time::Duration};
 
-pub(super) struct Clip {
-    pub frames: Vec<Arc<RgbaImage>>,
+pub(super) struct Clip<F = RgbaImage> {
+    pub frames: Vec<Arc<F>>,
     ends: Vec<Duration>,
     pub duration: Duration,
     /// Height these frames were pre-scaled to during decode, or `None` when kept at source size.
     pub scaled_height: Option<u32>,
 }
 
-impl Clip {
+impl<F> Clip<F> {
     pub fn from_frames(
-        frames: impl IntoIterator<Item = (Duration, RgbaImage)>,
+        frames: impl IntoIterator<Item = (Duration, impl Into<F>)>,
     ) -> Option<Arc<Self>> {
         Self::from_frames_scaled(frames, None)
     }
 
     pub fn from_frames_scaled(
-        frames: impl IntoIterator<Item = (Duration, RgbaImage)>,
+        frames: impl IntoIterator<Item = (Duration, impl Into<F>)>,
         scaled_height: Option<u32>,
     ) -> Option<Arc<Self>> {
         let mut clip = Self {
@@ -33,7 +33,7 @@ impl Clip {
             }
             clip.duration = clip.duration.checked_add(delay)?;
             clip.ends.push(clip.duration);
-            clip.frames.push(Arc::new(frame));
+            clip.frames.push(Arc::new(frame.into()));
         }
         (!clip.frames.is_empty()).then(|| Arc::new(clip))
     }
@@ -78,13 +78,101 @@ pub(super) fn scale_to_height(source: &RgbaImage, height: u32) -> RgbaImage {
     image::imageops::resize(source, width, height, FilterType::Triangle)
 }
 
+/// A lossless copy of a decoded nameplate or inline video frame. Compress
+/// on the decoder worker and unpack only when that frame is painted.
+pub(super) enum StoredFrame {
+    Plain(RgbaImage),
+    Packed {
+        width: u32,
+        height: u32,
+        bytes: Box<[u8]>,
+    },
+}
+
+impl From<RgbaImage> for StoredFrame {
+    fn from(image: RgbaImage) -> Self {
+        Self::Plain(image)
+    }
+}
+
+impl StoredFrame {
+    pub(super) fn pack(
+        image: RgbaImage,
+        compressor: &mut Option<zstd::bulk::Compressor<'_>>,
+    ) -> Self {
+        let raw = image.as_raw();
+        if raw.len() >= 16 * 1024
+            && let Some(compressor) = compressor
+            && let Ok(bytes) = compressor.compress(raw)
+            && bytes.len() <= raw.len() * 3 / 4
+        {
+            return Self::Packed {
+                width: image.width(),
+                height: image.height(),
+                bytes: bytes.into_boxed_slice(),
+            };
+        }
+        Self::Plain(image)
+    }
+
+    pub(super) fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Plain(frame) => frame.as_raw().len(),
+            Self::Packed { bytes, .. } => bytes.len(),
+        }
+    }
+
+    pub(super) fn pixel_bytes(&self) -> usize {
+        match self {
+            Self::Plain(frame) => frame.as_raw().len(),
+            Self::Packed { width, height, .. } => *width as usize * *height as usize * 4,
+        }
+    }
+
+    pub(super) fn height(&self) -> u32 {
+        match self {
+            Self::Plain(frame) => frame.height(),
+            Self::Packed { height, .. } => *height,
+        }
+    }
+
+    pub(super) fn pixels(&self) -> Option<std::borrow::Cow<'_, RgbaImage>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Plain(frame) => Some(Cow::Borrowed(frame)),
+            Self::Packed {
+                width,
+                height,
+                bytes,
+            } => {
+                let raw = zstd::bulk::decompress(bytes, self.pixel_bytes()).ok()?;
+                RgbaImage::from_raw(*width, *height, raw).map(Cow::Owned)
+            }
+        }
+    }
+}
+
 pub(super) fn decode(bytes: &[u8]) -> Option<Arc<Clip>> {
-    decode_for_height(bytes, 0)
+    decode_frames(bytes, 0, |image| image)
 }
 
 /// Decodes an animated nameplate clip, optionally scaling each frame as it is decoded to `target_height`
 /// so full-resolution frames are never retained in memory simultaneously.
-pub(super) fn decode_for_height(bytes: &[u8], target_height: u32) -> Option<Arc<Clip>> {
+pub(super) fn decode_for_height(
+    bytes: &[u8],
+    target_height: u32,
+) -> Option<Arc<Clip<StoredFrame>>> {
+    let mut compressor = zstd::bulk::Compressor::new(1).ok();
+    decode_frames(bytes, target_height, |image| {
+        StoredFrame::pack(image, &mut compressor)
+    })
+}
+
+fn decode_frames<F>(
+    bytes: &[u8],
+    target_height: u32,
+    mut store: impl FnMut(RgbaImage) -> F,
+) -> Option<Arc<Clip<F>>> {
     let mut frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>> + '_> =
         if bytes.starts_with(b"RIFF") {
             let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
@@ -119,7 +207,7 @@ pub(super) fn decode_for_height(bytes: &[u8], target_height: u32) -> Option<Arc<
         } else {
             raw
         };
-        clip.frames.push(Arc::new(kept));
+        clip.frames.push(Arc::new(store(kept)));
     }
     (!clip.frames.is_empty()).then(|| Arc::new(clip))
 }
@@ -136,6 +224,16 @@ pub(super) struct Playback {
 }
 
 impl Playback {
+    /// Stop the clock at the last sampled frame while no window can draw it. A selection
+    /// that already played to the end stays finished until the next real activation.
+    pub(super) fn suspend(&mut self) {
+        if self.playing {
+            self.active = false;
+            self.playing = false;
+        }
+        self.last = None;
+    }
+
     pub fn tick(&mut self, now: Duration, active: bool, looping: bool, duration: Duration) {
         if self.playing
             && let Some(last) = self.last
@@ -201,6 +299,26 @@ mod tests {
     }
 
     #[test]
+    fn a_long_window_cover_neither_advances_the_clock_nor_restarts_finished_plates() {
+        let mut clock = Playback::default();
+        clock.tick(ms(0), true, false, ms(300));
+        clock.tick(ms(121), true, false, ms(300));
+        clock.suspend();
+        assert!(!clock.playing);
+        clock.tick(ms(40_000), true, false, ms(300));
+        assert!(clock.playing);
+        assert_eq!(clock.elapsed, ms(121));
+        clock.tick(ms(40_200), true, false, ms(300));
+        clock.suspend();
+        clock.tick(ms(90_000), true, false, ms(300));
+        assert!(!clock.playing);
+        assert_eq!(clock.elapsed, ms(300));
+        clock.tick(ms(90_100), true, true, ms(300));
+        assert!(clock.playing);
+        assert_eq!(clock.elapsed, ms(0));
+    }
+
+    #[test]
     fn frame_selection_uses_each_encoded_delay_and_holds_the_last_frame() {
         let frame = Arc::new(RgbaImage::new(1, 1));
         let clip = Clip {
@@ -214,6 +332,38 @@ mod tests {
         assert_eq!(clip.frame_at(ms(199)), 1);
         assert_eq!(clip.frame_at(ms(200)), 2);
         assert_eq!(clip.frame_at(ms(500)), 2);
+    }
+
+    #[test]
+    fn packing_keeps_all_color_and_alpha_bytes_or_uses_the_original_picture() {
+        let mut worker = zstd::bulk::Compressor::new(1).ok();
+        let original = RgbaImage::from_fn(288, 52, |x, y| {
+            image::Rgba([
+                (x & 63) as u8,
+                93,
+                (y & 31) as u8,
+                ((x / 4 + y) & 255) as u8,
+            ])
+        });
+        let packed = StoredFrame::pack(original.clone(), &mut worker);
+        assert!(packed.resident_bytes() < packed.pixel_bytes());
+        assert_eq!(packed.pixels().unwrap().as_ref(), &original);
+        let small = RgbaImage::new(10, 10);
+        let direct = StoredFrame::pack(small.clone(), &mut worker);
+        assert!(matches!(
+            direct.pixels(),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        let mut seed = 109711u32;
+        let noise = RgbaImage::from_fn(192, 48, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgba(seed.to_le_bytes())
+        });
+        let direct = StoredFrame::pack(noise.clone(), &mut worker);
+        assert_eq!(direct.resident_bytes(), direct.pixel_bytes());
+        assert_eq!(direct.pixels().unwrap().as_ref(), &noise);
     }
 
     #[test]
@@ -240,6 +390,7 @@ mod tests {
         assert_eq!(scaled.duration, full.duration);
         for (raw, pre) in full.frames.iter().zip(scaled.frames.iter()) {
             let expected = scale_to_height(raw, 8);
+            let pre = pre.pixels().unwrap();
             assert_eq!(pre.dimensions(), (16, 8));
             assert_eq!(pre.as_raw(), expected.as_raw());
         }

@@ -631,8 +631,8 @@ fn stand_in(mark: char) -> dc_intl::Arg<'static> {
     dc_intl::Arg::Str(mark.to_string().into())
 }
 
-/// The `itemHook` runs of a help line. The hooks sit inside plural arms, which `format_runs` prints as plain text,
-/// so the names are formatted as stand-ins and put back here.
+/// The `itemHook` runs of a help line. The names are formatted as stand-ins and put back here, so a name that holds
+/// text of the sentence still lands in a run of its own.
 fn mark_items(
     runs: &[(String, Option<Box<str>>)],
     roles: &[String],
@@ -916,6 +916,8 @@ impl Root {
                 options,
                 selected,
                 required: false,
+                single: false,
+                placeholder: None,
                 on_change: Rc::new(move |this, next, cx| {
                     for (option, on) in super::ds::combobox::changes(&before, &next) {
                         on_select(this, option, on, cx);

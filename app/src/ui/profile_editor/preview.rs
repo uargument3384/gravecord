@@ -332,7 +332,7 @@ impl Root {
         let geometry = open.geometry;
         let premium = self.profile_editor_premium();
         let guild_upsell = super::servers::guild_upsell_opens(open_guild, premium);
-        let banner = super::panel::banner_color(open, user);
+        let banner = self.profile_editor_banner_color(open, user);
         let custom_avatar = (open.avatar_image.is_some()
             || matches!(open.pending.avatar, Some(None)))
         .then(|| self.profile_editor_avatar_image(user))
@@ -896,9 +896,54 @@ impl Root {
                 )
         });
         let bio_section = if !nitro {
+            // 927071 `tA`/`tx`: over the cap the field takes `hasError_IEutSJ` (the error background and a 2px
+            // inset outline, `--radius-sm` corners) and `previewError_IEutSJ` sits under it: the 16px error
+            // icon in `--icon-feedback-critical` and the message in `body-xs/normal`, 4px apart, 4px below.
+            let bio_error = self.profile_editor_bio_error(cx);
+            let field = div()
+                .relative()
+                .ml(px(-7.))
+                .px(px(7.))
+                .rounded(px(8.))
+                .when(bio_error.is_some(), |field| {
+                    field
+                        .bg(palette.token("--input-background-error-default"))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(8.))
+                                .border_2()
+                                .border_color(palette.token("--input-border-error-default")),
+                        )
+                })
+                .child(bio);
+            let error_row = bio_error.map(|message| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(4.))
+                    .pt(px(4.))
+                    .child(tinted_icon(
+                        "shop_circle_error",
+                        16.,
+                        palette.token("--icon-feedback-critical"),
+                    ))
+                    .child(
+                        tinted_text(
+                            message,
+                            12.,
+                            16.,
+                            400.,
+                            palette.token("--text-feedback-critical"),
+                        )
+                        .flex_1(),
+                    )
+            });
             Some(
                 section(dc_intl::tr("Bio"), &palette)
-                    .child(div().ml(px(-7.)).px(px(7.)).child(bio))
+                    .child(field)
+                    .children(error_row)
                     .into_any_element(),
             )
         } else {
@@ -922,18 +967,27 @@ impl Root {
         };
         let connections = (!nitro).then(|| {
             let muted = palette.token("--text-muted");
-            // Module 927071: the button opens the Add Connection grid (`tQ`).
-            section(dc_intl::tr("Connections"), &palette).child(
-                div()
-                    .id("profile-editor-add-connection")
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(tinted_icon("plus_small", 18., muted))
-                    .child(tinted_text(dc_intl::tr("Add Connection"), 12., 16., 500., muted))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_add_connection(cx))),
-            )
+            let profile_body = self.fetched.get(&format!("profile:{}", user.id)).cloned();
+            let existing = self.full_profile_connections(
+                user.id,
+                profile_body.as_ref(),
+                &palette,
+                cx,
+            );
+            // Module 927071: existing connected accounts, then the button that opens Add Connection (`tQ`).
+            section(dc_intl::tr("Connections"), &palette)
+                .children(existing)
+                .child(
+                    div()
+                        .id("profile-editor-add-connection")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(tinted_icon("plus_small", 18., muted))
+                        .child(tinted_text(dc_intl::tr("Add Connection"), 12., 16., 500., muted))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_add_connection(cx))),
+                )
         });
         // `profileBody_s3DB6Y`: the card's padding, scrolling under the header when it does not fit.
         let body = div()
@@ -1476,6 +1530,8 @@ impl Root {
             return None;
         }
         let saving = open.saving;
+        // 974504: Save is `disabled: !canSubmit`.
+        let can_submit = self.profile_editor_can_submit();
         let save_error = (!nitro).then(|| open.error.clone()).flatten();
         let message: SharedString = if nitro {
             SharedString::from(dc_intl::tr(
@@ -1559,10 +1615,16 @@ impl Root {
                         .px(px(12.))
                         .rounded(px(8.))
                         .bg(color("--control-primary-background-default"))
-                        .opacity(if saving { 0.5 } else { 1. })
+                        .opacity(if saving || !can_submit { 0.5 } else { 1. })
                         .flex()
                         .items_center()
-                        .cursor_pointer()
+                        .map(|button| {
+                            if can_submit {
+                                button.cursor_pointer()
+                            } else {
+                                button.cursor_not_allowed()
+                            }
+                        })
                         .child(text(
                             dc_intl::tr("Save Changes"),
                             14.,
@@ -1627,6 +1689,7 @@ impl Root {
             open.widget_confirm_remove = None;
             open.board_widgets = open.saved.widgets.clone();
             open.error = None;
+            open.bio_edit = super::BioEdit::default();
             let (name, pronouns, bio) =
                 (open.name.clone(), open.pronouns.clone(), open.bio.clone());
             let (saved_pronouns, saved_bio) = (open.saved.pronouns.clone(), open.saved.bio.clone());

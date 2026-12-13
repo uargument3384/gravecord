@@ -194,9 +194,9 @@ fn clipboard_files(item: &ClipboardItem) -> Vec<PathBuf> {
 }
 
 impl Root {
-    /// The longest message the account may send.
+    /// The longest message the account may send (server-enforced tier, never spoofed by `NoNitroUpsell`).
     pub(super) fn max_message_length(&self) -> usize {
-        self.premium().max_message_length()
+        self.account_premium().max_message_length()
     }
 
     fn take_listed_for_image_editor(
@@ -269,6 +269,10 @@ impl Root {
                 }
                 PastedSource::Nothing => {}
             }
+        }
+        // A read-only composer swallows the paste: nothing is attached and nothing is uploaded.
+        if self.new_thread.is_none() && self.composer_disabled() {
+            return true;
         }
         let files = clipboard_files(item);
         if files.is_empty() {

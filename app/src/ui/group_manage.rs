@@ -20,7 +20,7 @@ use super::{Root, color, context_menu, editor_style, icon, modal};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
-use dc_state::{Id, PrivateChannel};
+use dc_state::{Id, PrivateChannel, User};
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, SharedString,
     Subscription, Window, div, img, prelude::*, px,
@@ -64,6 +64,32 @@ pub(super) struct Edit {
 pub(super) struct Leave {
     channel: Id,
     silent: bool,
+}
+
+/// Transfer Group Ownership confirm (module 183245 `make-dm-owner` -> `setDMOwner` in module 308528).
+pub(super) struct TransferOwner {
+    channel: Id,
+    user: Id,
+}
+
+/// `removeRecipient` (module 308528): `DELETE /channels/{channel}/recipients/{user}`.
+pub(super) fn remove_recipient_request(channel: Id, user: Id) -> Request {
+    Request::Rest {
+        key: None,
+        method: reqwest::Method::DELETE,
+        route: format!("/channels/{channel}/recipients/{user}"),
+        body: None,
+    }
+}
+
+/// `setDMOwner` (module 308528): `PATCH /channels/{channel}` with `{"owner": user_id}`.
+pub(super) fn set_owner_request(channel: Id, user: Id) -> Request {
+    Request::Rest {
+        key: None,
+        method: reqwest::Method::PATCH,
+        route: format!("/channels/{channel}"),
+        body: Some(json!({ "owner": user.to_string() })),
+    }
 }
 
 /// `{n} Members`: the group's people with this account.
@@ -305,8 +331,13 @@ impl Root {
                 } else if this.hovered_dm == Some(id) {
                     this.hovered_dm = None;
                 }
+                this.hover_channel(Some(id), *inside, cx);
                 cx.notify();
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, _| this.press_channel(Some(id))),
+            )
             .flex_none()
             .relative()
             .h(px(44.))
@@ -793,34 +824,68 @@ impl Root {
         });
     }
 
+    /// The group's member list is drawn: open, or sliding shut.
+    pub(super) fn group_members_drawn(&self) -> bool {
+        self.group_members_shown()
+            || super::motion::side_panel::is_closing(super::motion::side_panel::Slot::GroupMembers)
+    }
+
+    /// Its own hover state, so a group row never plays the same person's nameplate elsewhere (the DM list).
+    fn group_member_hover(&mut self, user: Id, inside: bool, cx: &mut Context<Self>) {
+        let old = self.hovered_group_member;
+        if inside {
+            self.hovered_group_member = Some(user);
+        } else if old == Some(user) {
+            self.hovered_group_member = None;
+        }
+        if old != self.hovered_group_member {
+            cx.notify();
+        }
+    }
+
+    /// The open group's people as its member list shows them: the account, then the recipients.
+    pub(super) fn group_member_people(&self) -> Vec<&User> {
+        let Some(channel) = self.current_dm() else {
+            return Vec::new();
+        };
+        let me = self.stores.current_user.as_ref();
+        me.map(|me| me.id)
+            .into_iter()
+            .chain(channel.recipients.iter().copied())
+            .filter_map(|id| {
+                self.stores
+                    .users
+                    .get(&id)
+                    .or_else(|| me.filter(|me| me.id == id))
+            })
+            .collect()
+    }
+
     /// The member list beside a group (`membersWrap_86es0b`): "Members\u{2014}n", a row per person (the owner with a
     /// crown) and the "Invite to Group DM" button under them while there is room for more.
     pub(super) fn group_members_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let closing =
-            super::motion::side_panel::is_closing(super::motion::side_panel::Slot::GroupMembers);
-        if !self.group_members_shown() && !closing {
+        if !self.group_members_drawn() {
             return None;
         }
         let channel = self.current_dm()?;
-        let mut people: Vec<Id> = self.stores.current_user.iter().map(|me| me.id).collect();
-        people.extend(channel.recipients.iter().copied());
         let owner = channel.owner_id;
-        let count = people.len();
+        let count = self.stores.current_user.iter().count() + channel.recipients.len();
+        let people = self.group_member_people();
         let mut rows = Vec::with_capacity(people.len());
-        for user in people.iter().filter_map(|id| {
-            self.stores
-                .users
-                .get(id)
-                .or_else(|| self.stores.current_user.as_ref().filter(|me| me.id == *id))
-        }) {
+        for user in people {
             let status = self.stores.status(user.id).to_owned();
-            let (avatar_key, avatar_url) = super::avatar_source(user);
-            let picture = self.images.get(&avatar_key).cloned();
-            if picture.is_none() {
-                self.want_image(avatar_key, avatar_url, cx);
-            }
-            let loading_avatar = picture.is_none();
             let uid = user.id;
+            let selected = self
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.user == uid);
+            let dimmed = super::member_avatars::member_row_dimmed(&status, selected);
+            let avatar_status = super::member_avatars::member_row_avatar_status(&status);
+            // Module 110574 hands the row's avatar `animateOnHover: !(selected || hovered)`, as in a server's list.
+            let decoration_hovered = super::member_avatars::member_row_decoration_hovered(
+                self.hovered_group_member == Some(uid),
+                selected,
+            );
             rows.push(
                 div()
                     .flex_none()
@@ -835,10 +900,16 @@ impl Root {
                             .pl(px(8.))
                             .rounded(px(8.))
                             .cursor_pointer()
-                            .hover(|style| style.bg(color("--background-mod-subtle")))
+                            .when(dimmed, |this| {
+                                this.opacity(super::member_avatars::OFFLINE_MEMBER_OPACITY)
+                            })
+                            .hover(|style| style.opacity(1.0).bg(color("--background-mod-subtle")))
                             .flex()
                             .items_center()
                             .gap(px(12.))
+                            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                                this.group_member_hover(uid, *inside, cx)
+                            }))
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 if event.modifiers().shift {
                                     this.composer.update(cx, |editor, cx| {
@@ -868,21 +939,14 @@ impl Root {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_none()
-                                    .size(px(32.))
-                                    .when(loading_avatar, |this| {
-                                        this.rounded_full().bg(color("--background-mod-subtle"))
-                                    })
-                                    .children(
-                                        picture.map(|picture| {
-                                            img(picture).size(px(32.)).rounded_full()
-                                        }),
-                                    )
-                                    .child(super::status_dot(&status, "--background-base-lower")),
-                            )
+                            // The server list's 32px avatar: status, decoration and its hover animation.
+                            .child(self.member_avatar(
+                                user,
+                                avatar_status,
+                                false,
+                                decoration_hovered,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .text_size(px(16.))
@@ -912,6 +976,7 @@ impl Root {
         }
         let room = count < super::group_dm::GROUP_LIMIT;
         let coachmark = room.then(|| self.group_coachmark(cx)).flatten();
+        let layout = super::theme_layout();
         Some(
             div()
                 .relative()
@@ -923,13 +988,20 @@ impl Root {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(1.))
+                        .w(px(Self::member_list_separation()))
                         .h_full()
-                        .bg(color("--background-mod-subtle")),
+                        .when(layout.is_none(), |border| border.bg(color("--background-mod-subtle"))),
                 )
                 .child(
                     div()
                         .parity("group-members")
+                        .when_some(layout, |members, layout| {
+                            members
+                                .rounded(px(layout.radius))
+                                .overflow_hidden()
+                                .border_color(layout.border_color.map(gpui::rgba).unwrap_or_else(|| color("--border-subtle")))
+                                .border(px(layout.border_width))
+                        })
                         .flex_none()
                         .w(px(self.member_list_width()))
                         .h_full()
@@ -1426,6 +1498,125 @@ impl Root {
         ))
     }
 
+    /// `removeRecipient` (module 183245 `remove` -> module 308528): kick a recipient from a Group DM.
+    pub(super) fn remove_group_dm_recipient(
+        &mut self,
+        channel: Id,
+        user: Id,
+        cx: &mut Context<Self>,
+    ) {
+        let me = self.stores.current_user.as_ref().map(|cur| cur.id);
+        let allowed = self.stores.private_channels.iter().any(|known| {
+            known.id == channel
+                && known.kind == 3
+                && known.application_id.is_none()
+                && known.owner_id.is_some()
+                && known.owner_id == me
+                && known.recipients.contains(&user)
+                && me != Some(user)
+        });
+        if !allowed {
+            return;
+        }
+        let _ = self.requests.send(remove_recipient_request(channel, user));
+        cx.notify();
+    }
+
+    /// Open the "Transfer Group Ownership" confirmation modal (module 183245 `make-dm-owner`).
+    pub(super) fn open_group_transfer_owner(
+        &mut self,
+        channel: Id,
+        user: Id,
+        cx: &mut Context<Self>,
+    ) {
+        let me = self.stores.current_user.as_ref().map(|cur| cur.id);
+        let allowed = self.stores.private_channels.iter().any(|known| {
+            known.id == channel
+                && known.kind == 3
+                && known.owner_id.is_some()
+                && known.owner_id == me
+                && known.recipients.contains(&user)
+                && me != Some(user)
+        });
+        if allowed {
+            self.group_transfer_owner = Some(TransferOwner { channel, user });
+            cx.notify();
+        }
+    }
+
+    /// Confirm transferring Group DM ownership (`PATCH /channels/{channel}` `{"owner": user_id}`).
+    pub(super) fn transfer_group_dm_owner(
+        &mut self,
+        channel: Id,
+        user: Id,
+        cx: &mut Context<Self>,
+    ) {
+        self.group_transfer_owner = None;
+        let _ = self.requests.send(set_owner_request(channel, user));
+        cx.notify();
+    }
+
+    /// The "Transfer Group Ownership" modal (module 183245 `WZoUsm` / `gsBb3F` / `cY+Oob` / `ETE/oC`).
+    pub(super) fn group_transfer_owner_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.group_transfer_owner.as_ref()?;
+        let channel = open.channel;
+        let user_id = open.user;
+        let display_name = self
+            .stores
+            .users
+            .get(&user_id)
+            .map(|known| known.display_name().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| user_id.to_string());
+        let runs = dc_intl::format_runs("gsBb3F", &[("usernameHook", display_name.into())]);
+        let mut full = String::new();
+        let mut highlights = Vec::new();
+        for (chunk, tag) in runs {
+            let start = full.len();
+            full.push_str(&chunk);
+            if tag.as_deref() == Some("usernameHook") && start < full.len() {
+                highlights.push((
+                    start..full.len(),
+                    gpui::HighlightStyle {
+                        font_weight: Some(FontWeight(600.)),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        let body = div()
+            .text_size(px(16.))
+            .line_height(px(20.))
+            .text_color(color("--text-default"))
+            .child(gpui::StyledText::new(full).with_highlights(highlights));
+        Some(modal::render_small(
+            modal::Spec {
+                id: "group-transfer-owner-modal",
+                title: dc_intl::t!("WZoUsm").into(),
+                subtitle: None,
+                body: Some(body.into_any_element()),
+                buttons: vec![
+                    modal::button(
+                        "group-transfer-owner-cancel",
+                        dc_intl::t!("ETE/oC"),
+                        modal::Tone::Secondary,
+                        |this, _, _| this.group_transfer_owner = None,
+                    ),
+                    modal::button(
+                        "group-transfer-owner-confirm",
+                        dc_intl::t!("cY+Oob"),
+                        modal::Tone::Critical,
+                        move |this, _, cx| {
+                            this.transfer_group_dm_owner(channel, user_id, cx);
+                        },
+                    ),
+                ],
+                close: Box::new(|this, _, _| this.group_transfer_owner = None),
+            },
+            cx,
+        ))
+    }
+
     /// Harness: `group-manage edit|leave|state` open or report the dialogs of the local group (`dmcall group`).
     #[cfg(feature = "capture")]
     pub(crate) fn script_group_manage(&mut self, args: &[&str], cx: &mut Context<Self>) -> String {
@@ -1682,5 +1873,35 @@ mod tests {
         let alert = rate_limit_alert(45.2);
         assert_eq!(alert.title, "You are being rate limited.");
         assert!(!dc_intl::t("VIJkAy").is_empty());
+    }
+
+    #[test]
+    fn group_dm_moderation_requests_match_308528() {
+        match remove_recipient_request(1234, 5678) {
+            Request::Rest {
+                method,
+                route,
+                body,
+                ..
+            } => {
+                assert_eq!(method, reqwest::Method::DELETE);
+                assert_eq!(route, "/channels/1234/recipients/5678");
+                assert_eq!(body, None);
+            }
+            _ => panic!("expected Rest request"),
+        }
+        match set_owner_request(1234, 5678) {
+            Request::Rest {
+                method,
+                route,
+                body,
+                ..
+            } => {
+                assert_eq!(method, reqwest::Method::PATCH);
+                assert_eq!(route, "/channels/1234");
+                assert_eq!(body, Some(json!({ "owner": "5678" })));
+            }
+            _ => panic!("expected Rest request"),
+        }
     }
 }

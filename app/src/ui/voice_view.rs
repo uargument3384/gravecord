@@ -5,7 +5,7 @@
 
 use super::lottie_icon::{self, Anim};
 use super::motion::{PopKind, PopSide, Popout as _};
-use super::tooltip::{Side, Tip};
+use super::tooltip::{Body, Side, Tip};
 use super::video_tiles::{self, Candidate, TileKind};
 use super::{Root, color, icon};
 use crate::parity::Parity;
@@ -608,6 +608,8 @@ struct FocusCrumb {
     quality: Option<String>,
     /// The viewers of a focused stream, for the pile of the header (`546871`): their avatars, in order.
     viewers: Vec<Option<std::sync::Arc<gpui::Image>>>,
+    /// Who those viewers are, for the pile's popout.
+    viewer_ids: Vec<Id>,
 }
 
 /// The quality half of a stream's live pill (module 872363, CSS 102137): the Nitro wheel (`premiumStreamIcon`, 14px,
@@ -712,7 +714,6 @@ fn viewer_pile(viewers: &[Option<std::sync::Arc<gpui::Image>>]) -> AnyElement {
     let shown = viewers.len().min(PILE_MAX);
     let overflow = viewers.len() > PILE_MAX;
     div()
-        .mr(px(16.))
         .flex()
         .items_center()
         .children(
@@ -1486,8 +1487,8 @@ impl Root {
                 .get(&state.user_id)
                 .is_some_and(|mix| mix.1);
             let marks = super::voice_marks::Marks::of(state, local_mute);
-            let speaking = self.speaking.contains(&state.user_id);
-            let playing_soundboard = self.soundboard.user_playing(state.user_id);
+            let speaking = self.voice_member_speaking(state);
+            let playing_soundboard = self.voice_member_soundboard_playing(state.user_id);
             let tile = Candidate {
                 user: state.user_id,
                 kind: TileKind::User,
@@ -1651,6 +1652,11 @@ impl Root {
     fn focus_crumb(&self, person: &Participant) -> FocusCrumb {
         let name = person.tile.name.clone();
         let stream = person.tile.kind == TileKind::Stream;
+        let viewers = if stream {
+            self.stream_viewer_users(person.user.id)
+        } else {
+            Vec::new()
+        };
         FocusCrumb {
             title: if stream {
                 dc_intl::format("+h0Z59", &[("username", name.into())])
@@ -1666,20 +1672,11 @@ impl Root {
                 .then(|| self.video_stream_of(person.user.id))
                 .flatten()
                 .and_then(|info| info.label),
-            viewers: stream
-                .then(|| self.video_stream_of(person.user.id))
-                .flatten()
-                .map(|info| {
-                    info.viewer_ids
-                        .into_iter()
-                        .map(|id| {
-                            self.images
-                                .get(&super::avatar_source(&self.user_of(id)).0)
-                                .cloned()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            viewers: viewers
+                .iter()
+                .map(|user| self.images.get(&super::avatar_source(user).0).cloned())
+                .collect(),
+            viewer_ids: viewers.iter().map(|user| user.id).collect(),
         }
     }
 
@@ -2126,6 +2123,13 @@ impl Root {
                     .iter()
                     .any(|person| person.tile.user == user && person.tile.kind == kind)
             });
+        }
+        if !outside && let Some(call) = &self.call {
+            let camera = match self.vv.focus.tile {
+                Some((user, TileKind::User)) => Some(user),
+                _ => None,
+            };
+            call.controls.set_focused_camera(camera);
         }
         // `selectedParticipant: v ? n : null`, `v` being in the call with video.
         let focused = self
@@ -2913,7 +2917,7 @@ impl Root {
                 ))
             })
             .when(!person.hidden && !person.ended, |this| {
-                this.child(self.tile_media(media, person, layout))
+                this.child(self.tile_media(media, person, layout, cx))
             })
             .when(person.hidden, |this| {
                 // `selected` is the strip's copy of the focused participant (module 163432); the focused tile
@@ -3109,7 +3113,13 @@ impl Root {
     }
 
     /// The tile's picture.
-    fn tile_media(&self, media: TileMedia, person: &Participant, layout: GridLayout) -> AnyElement {
+    fn tile_media(
+        &self,
+        media: TileMedia,
+        person: &Participant,
+        layout: GridLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match media {
             TileMedia::None => div().into_any_element(),
             TileMedia::Avatar => {
@@ -3126,23 +3136,68 @@ impl Root {
                 ) {
                     return full;
                 }
-                let (key, url) = super::avatar_source(&person.user);
-                let picture = self.images.get(&key).cloned();
-                if picture.is_none() {
-                    self.images.want(key, url);
-                }
-                let inner = match picture {
-                    Some(picture) => img(picture).size(px(80.)).rounded_full().into_any_element(),
-                    None => div()
-                        .size(px(80.))
-                        .rounded_full()
-                        .bg(color("--background-mod-strong"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("sb_discord", 40., "--text-muted"))
-                        .into_any_element(),
-                };
+                // Module 83982: the avatar (in the call's server, `guildId: channel.guild_id`) and its decoration,
+                // SIZE_40 in a tile narrower than 124px; both play while the person speaks
+                // (`avatar_play::user_tile_plays`, `user_tile_decoration_on_hover`). The popped-out window's focus does
+                // not change either result.
+                let focused = super::motion::window_active();
+                let size = super::avatar_play::user_tile_avatar_size(layout.tile_width);
+                let plays = super::avatar_play::user_tile_plays(
+                    person.speaking,
+                    focused,
+                    false,
+                    super::motion::reduced(),
+                    self.pref_on("animate_gifs", true),
+                );
+                let side = super::cdn::side_for(size, self.ui_scale.get());
+                let (still_key, _) = self.guild_avatar_source_at(&person.user, guild, side);
+                let (row_key, _) = self.guild_avatar_source_in(&person.user, guild);
+                let loading =
+                    self.images.get(&still_key).is_none() && self.images.get(&row_key).is_none();
+                let avatar = self.call_tile_avatar(
+                    &person.user,
+                    super::member_avatars::AvatarOptions {
+                        guild,
+                        status: super::member_avatars::HIDDEN_STATUS,
+                        size: if size < 80. {
+                            super::member_avatars::Size::Chat
+                        } else {
+                            super::member_avatars::Size::Profile
+                        },
+                        probe: false,
+                        hovered: false,
+                        only_animate_decoration_on_hover:
+                            super::avatar_play::user_tile_decoration_on_hover(
+                                person.speaking,
+                                focused,
+                                false,
+                            ),
+                        typing: false,
+                        avatar_override: None,
+                        decoration_override: None,
+                        speaking_ring: None,
+                        tile_scope: "call-tile",
+                    },
+                    plays,
+                    cx,
+                );
+                let inner = div()
+                    .relative()
+                    .size(px(size))
+                    .when(loading, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_full()
+                                .bg(color("--background-mod-strong"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("sb_discord", size / 2., "--text-muted")),
+                        )
+                    })
+                    .child(avatar);
                 div()
                     .absolute()
                     .inset_0()
@@ -3741,12 +3796,16 @@ impl Root {
             ),
         };
         let show_chat = private.is_none() && !self.vv.chat_open.contains(&channel);
+        // In the popped-out window Show Chat opens that window's own view of the channel: the main window stays
+        // where it is.
+        let in_popout = self.vv.popout_render;
         let chat = div()
             .id("voice-show-chat")
             .size(px(24.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(guild) = this.guild_of_channel(channel)
+                if !in_popout
+                    && let Some(guild) = this.guild_of_channel(channel)
                     && this.channel != Some(channel)
                 {
                     this.select(guild, Some(channel));
@@ -3902,7 +3961,23 @@ impl Root {
                 focus
                     .as_ref()
                     .filter(|crumb| !crumb.viewers.is_empty())
-                    .map(|crumb| viewer_pile(&crumb.viewers)),
+                    .map(|crumb| {
+                        // Module 546871: `disableInteraction` in the popped-out window and in full screen.
+                        let interactive = !self.vv.popout_render && !self.vv.fullscreen;
+                        let tip = Tip::body(
+                            Body::StreamViewers {
+                                channel,
+                                viewers: crumb.viewer_ids.clone(),
+                                interactive,
+                            },
+                            Side::Top,
+                        )
+                        .held(super::stream_viewers::POPOUT_TIMING)
+                        .spaced(super::stream_viewers::POPOUT_SPACING);
+                        // The popout is placed by the pile's own box; the toolbar's 16px after it is outside.
+                        self.with_tip("stream-viewers-pile", tip, viewer_pile(&crumb.viewers), cx)
+                            .mr(px(16.))
+                    }),
             )
             // Module 416528: the clips indicator, then the focused stream's quality and LIVE.
             .children(self.clips_enabled_badge(cx))
@@ -5905,6 +5980,29 @@ impl Root {
         panel_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let rows = gpui::list(
+            self.list.clone(),
+            cx.processor(|this, index, _, cx| this.row(index, cx)),
+        )
+        .size_full()
+        .into_any_element();
+        let composer = self.composer_bar(cx).into_any_element();
+        self.voice_chat_shell(guild, channel, panel_width, rows, composer, true, cx)
+    }
+
+    /// The docked chat's panel around `rows` and `composer`: the border, the header and its buttons. `overflow` shows
+    /// the header's More button, whose menu opens in the main window.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn voice_chat_shell(
+        &self,
+        guild: Id,
+        channel: Id,
+        panel_width: f32,
+        rows: AnyElement,
+        composer: AnyElement,
+        overflow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = self
             .stores
             .guild(guild)
@@ -5912,11 +6010,6 @@ impl Root {
             .map(|c| c.name.clone())
             .or_else(|| self.current_channel().map(|channel| channel.name.clone()))
             .unwrap_or_default();
-        let rows = gpui::list(
-            self.list.clone(),
-            cx.processor(|this, index, _, cx| this.row(index, cx)),
-        )
-        .size_full();
         div()
             .absolute()
             .top_0()
@@ -5948,27 +6041,33 @@ impl Root {
                     .text_color(color("--text-strong"))
                     .child(icon("voice_view_chat", 20., "--channels-default"))
                     .child(div().flex_1().child(name))
-                    .child(
-                        div()
-                            .id("voice-chat-overflow")
-                            .size(px(32.))
-                            .rounded(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color("--background-mod-subtle")))
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                this.tip = None;
-                                this.open_context_menu(
-                                    super::context_menu::Target::ChannelChatPanelOverflow(channel),
-                                    event.position(),
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }))
-                            .child(icon("more_horizontal", 20., "--interactive-icon-default")),
-                    )
+                    .when(overflow, |header| {
+                        header.child(
+                            div()
+                                .id("voice-chat-overflow")
+                                .size(px(32.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(color("--background-mod-subtle")))
+                                .on_click(cx.listener(
+                                    move |this, event: &gpui::ClickEvent, _, cx| {
+                                        this.tip = None;
+                                        this.open_context_menu(
+                                            super::context_menu::Target::ChannelChatPanelOverflow(
+                                                channel,
+                                            ),
+                                            event.position(),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                                .child(icon("more_horizontal", 20., "--interactive-icon-default")),
+                        )
+                    })
                     .child(
                         div()
                             .id("voice-chat-close")
@@ -5985,7 +6084,7 @@ impl Root {
                     ),
             )
             .child(div().flex_1().min_h(px(0.)).relative().child(rows))
-            .child(self.composer_bar(cx))
+            .child(composer)
             .into_any_element()
     }
 
@@ -6329,7 +6428,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let vv = &self.vv;
-        let show = if vv.soundboard_nux_preview {
+        // This deferred call-bar coachmark would otherwise cover the
+        // camera preview and its Turn On Camera button.
+        let show = if self.voice_dialog_open() || self.voice_alert.is_some() {
+            vv.soundboard_nux_since.set(None);
+            false
+        } else if vv.soundboard_nux_preview {
             true
         } else if !super::soundboard_nux::eligible(
             users,

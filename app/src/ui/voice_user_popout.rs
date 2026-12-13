@@ -167,6 +167,19 @@ pub(super) struct StreamOf {
     pub(super) owner: Id,
 }
 
+/// Whether hovering a voice user row in the channel list may open `VoiceUserPopout` (module 340851 / 772800).
+/// Suppressed while an embedded Activity stage is actively focused so brushing past call participants in the sidebar
+/// does not open a hover card over the live WebView2 stage and hide it.
+fn voice_user_hover_allowed(
+    context_open: bool,
+    voice_drag_active: bool,
+    other_client: bool,
+    profile_open: bool,
+    activity_stage_focused: bool,
+) -> bool {
+    !context_open && !voice_drag_active && !other_client && !profile_open && !activity_stage_focused
+}
+
 impl Root {
     /// The person whose popout is open, for the live cards' assets (`live_users`).
     pub(super) fn voice_popout_user(&self) -> Option<Id> {
@@ -199,16 +212,19 @@ impl Root {
                 .is_some_and(|state| {
                     self.stores.session_id.as_deref() != Some(state.session_id.as_str())
                 });
-        // `shouldShowHoverPopout && !em`: not while the row's own profile popout is open.
+        // `shouldShowHoverPopout && !em`: not while the row's own profile popout is open, and not while an
+        // embedded Activity stage is actively focused (the hover card would overlap and hide the WebView2 stage).
         let profile_open = self
             .profile
             .as_ref()
             .is_some_and(|open| open.user == target.user);
-        if self.context.open.is_some()
-            || self.voice_drag.active.is_some()
-            || other_client
-            || profile_open
-        {
+        if !voice_user_hover_allowed(
+            self.context.open.is_some(),
+            self.voice_drag.active.is_some(),
+            other_client,
+            profile_open,
+            self.activity_stage_focused(),
+        ) {
             return;
         }
         // Subscribe to this guild member's presence (op 37 `VoiceUserActivities`, module 772800) so large-guild
@@ -888,14 +904,27 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("conn_screen_stream", 16., "--interactive-text-active"))
+                .child(icon(
+                    "voice_view_eye_plus",
+                    16.,
+                    "--control-secondary-text-default",
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_watch_voice(guild, channel_id, owner, cx);
+                    cx.stop_propagation();
                     this.voice_hover_dismiss(cx);
+                    // Module 961272 passes forceMultiple for the eye button.
+                    // A stale popout must never watch the owner in a different room.
+                    if this
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| (call.guild, call.channel) == (guild, channel_id))
+                    {
+                        this.watch_stream_with(owner, true, cx);
+                    }
                 }));
             self.with_tip(
                 format!("voice-user-watch-multi-tip-{owner}"),
-                super::tooltip::Tip::text("Watch multiple streams", super::tooltip::Side::Top),
+                super::tooltip::Tip::text(dc_intl::t("wCrzut"), super::tooltip::Side::Top),
                 btn,
                 cx,
             )
@@ -1429,9 +1458,19 @@ impl Root {
 mod tests {
     use super::{
         double_click_watches, listed_activities, should_show_voice_user_popout, streamable_game,
-        voice_activity_shown,
+        voice_activity_shown, voice_user_hover_allowed,
     };
     use serde_json::json;
+
+    #[test]
+    fn voice_user_hover_popout_stays_closed_while_activity_stage_is_focused() {
+        assert!(voice_user_hover_allowed(false, false, false, false, false));
+        assert!(!voice_user_hover_allowed(false, false, false, false, true));
+        assert!(!voice_user_hover_allowed(true, false, false, false, false));
+        assert!(!voice_user_hover_allowed(false, true, false, false, false));
+        assert!(!voice_user_hover_allowed(false, false, true, false, false));
+        assert!(!voice_user_hover_allowed(false, false, false, true, false));
+    }
 
     #[test]
     fn idle_voice_user_never_opens_empty_popout() {

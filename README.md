@@ -9,6 +9,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <a href="https://github.com/LoreanXavier/gravecord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download gravecord for Windows"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
+<a href="https://discord.gg/8UV9SQTtAB"><img src="https://img.shields.io/badge/Join%20the%20Discord%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the official gravecord Discord server"></a>
 
 ![Release](https://img.shields.io/github/v/release/LoreanXavier/gravecord?style=flat-square&label=release&color=5865F2)
 ![Downloads](https://img.shields.io/github/downloads/LoreanXavier/gravecord/total?style=flat-square&color=2b2b2b)
@@ -18,7 +19,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <img src="docs/media/demo.gif" alt="gravecord running: switching servers, opening a chat, a profile and the plugin list" width="100%">
 
-**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Support](#support)**
+**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
 
 </div>
 
@@ -129,6 +130,9 @@ analytics service, so there is nothing of yours that I receive, keep or could se
     - content Discord shows from other sites, loaded as the official app loads it: Spotify players and cover art,
       Twitch and YouTube previews, GIF previews, and hCaptcha when Discord asks for a captcha
   - YouTube, Twitch and TikTok players load only when you press Play.
+  - If your system's DNS cannot reach Discord, gravecord looks up Discord's host names through Cloudflare and
+    Google DNS-over-HTTPS for the rest of that session.
+  - BetterDiscord's theme store is contacted only when you open the Store tab in Themes settings.
   - **Other sites get nothing of your Discord identity.** Requests gravecord makes to any host that is not Discord's
     use a separate, plain connection: a generic browser user agent and none of the Discord client's headers (no
     client information, no system language or time zone, no Discord referer), no cookies and no token. Such a site
@@ -161,6 +165,8 @@ analytics service, so there is nothing of yours that I receive, keep or could se
 | - | - | - |
 | Discord (API, gateway, CDN, media proxy, voice) | Everything the client does | Yes |
 | GitHub API and downloads | Update checks and update downloads (installed copies only) | Yes |
+| Cloudflare and Google DNS-over-HTTPS | Looking up Discord's hosts when the system DNS fails to reach them | Yes, only after that failure |
+| BetterDiscord theme store | The Store tab in Themes settings | Only when you open it |
 | Spotify (images, embedded player; API only if your Discord account has Spotify connected) | Activities, Spotify link players, Listen Along | Yes, as in the official app |
 | Twitch and YouTube image servers, the GIF provider's image host | Activity pictures and GIF previews | Yes, as in the official app |
 | hCaptcha, Activities (`*.discordsays.com`) | Captcha when Discord asks for one; an Activity you launch | When needed |
@@ -329,7 +335,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | Experiments | Vencord | Megumin, V, Nickyux, BanTheNons, Nuckyz | Adds a Staff Only Experiments page where you can override experiment buckets and variants. |
 | ExportMessages | Equicord | veygax, dat_insanity | Saves messages to Downloads as text files and can export your friends list from the Friends header. |
 | ExpressionManager | Vencord | V, Nuckyz, Amelia, sadan | Clone stickers into your servers, and edit, delete or copy stickers and emoji from their menus. |
-| FakeNitro | Vencord | ArjixWasTaken, D3SOX, V, fawn, Captain, Nuckyz, AutumnVN, sadan | Stream quality part only: every Go Live resolution and frame rate, 1440p 60 and Source included, without Nitro or server boosts. |
+| FakeNitro | Vencord | ArjixWasTaken, D3SOX, V, fawn, Captain, Nuckyz, AutumnVN, sadan | Every Go Live resolution and frame rate, 1440p 60 and Source included, without Nitro or server boosts; and fake emojis and stickers: the custom ones the account may not use go out as CDN links and are drawn back as the real emoji or sticker. |
 | FakeProfileThemes | Vencord | Alyxia Sother, Remty | Encodes and decodes 3y3 profile theme colors hidden in user bios. |
 | FastDeleteChannels | Equicord | thororen | Displays quick trash icons on channel rows while holding the configured hotkey. |
 | FavoriteAnything | Equicord | Davri, nin0dev | Favourite attachments and files via star buttons or context menus and browse them in a Files picker tab. |
@@ -887,6 +893,15 @@ More about the project:
 
 - [PLUGINS.md](PLUGINS.md): the built-in plugins.
 - [PRIVACY.md](PRIVACY.md): what is sent where, and what stays on your PC.
+
+## Community
+
+The official gravecord Discord server is the place to ask for help, talk about plugins, try nightly builds and follow
+releases: **[discord.gg/8UV9SQTtAB](https://discord.gg/8UV9SQTtAB)**.
+
+Bug reports and feature requests still go to [GitHub issues](https://github.com/LoreanXavier/gravecord/issues), so
+they are tracked in one place. I will never ask you to run a command or download a file from a chat message or an
+issue comment: the only downloads are on the [releases page](https://github.com/LoreanXavier/gravecord/releases).
 
 ## Contributing
 

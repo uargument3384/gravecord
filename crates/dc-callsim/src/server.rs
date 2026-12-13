@@ -9,7 +9,8 @@
 //!
 //! The media socket answers IP discovery and forwards every participant's RTP to the others in its room, re-sealed with
 //! each receiver's key and numbered on each receiver's own transport-wide sequence, video only to those whose op 15
-//! asks for video. It keeps the SSRCs it assigned in READY (they are unique per server, so nothing needs rewriting).
+//! asks for video. It keeps the SSRCs it assigned in READY (they are unique per server, so nothing needs rewriting),
+//! except retransmissions a scenario moved to a new SSRC with an op 12 (`VoiceServer::move_rtx`).
 //! Keyframe requests and NACKs from a receiver are relayed to the sender of the source they name; sender reports go to
 //! the receivers. What the server itself tells a sender is selectable, because Discord's choice is not known from the
 //! client: transport-wide feedback (every 100 ms, built by the receiving end `dc-voice` runs), receiver reports (every
@@ -19,7 +20,7 @@ use crate::mls::{self, Group};
 use crate::wire::{self, Crypto, Mode, Opened, Rtcp, SourceStats};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -106,6 +107,10 @@ pub struct ConnReport {
     pub audio_ssrc: u32,
     pub video: bool,
     pub wants_video: bool,
+    /// Maximum requested camera level in the simulated room, if publishing.
+    pub requested_level: Option<u8>,
+    /// Backwards timestamps on in-order video packets, once a video source is present.
+    pub video_timestamp_rewinds: Option<u64>,
     pub series: Series,
     /// Keyframe requests and NACKs this connection sent, and those relayed to it (about its own sources).
     pub plis_from: u64,
@@ -117,10 +122,41 @@ pub struct ConnReport {
     pub receiver_reports_to: u64,
     pub rembs_to: u64,
     pub last_remb_bps: u64,
+    /// Retransmissions of its own the server forwarded on the SSRC `VoiceServer::move_rtx` moved them to.
+    pub rtx_moved: u64,
     /// Datagrams of its uplink and downlink: sent into the path, lost, dropped at the queue.
     pub up: (u64, u64, u64),
     pub down: (u64, u64, u64),
+    /// Audio RTP only, in the same order as down. Keep separate from
+    /// video and RTCP so concealed gaps still show up in a link test.
+    pub audio_down: (u64, u64, u64),
     pub connected_for_ms: u64,
+}
+
+/// A simulated receiver's latest op 15. Resolve video and its RTX
+/// through the same primary SSRC. Audio is forwarded independently.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CameraWants {
+    any: u8,
+    sources: HashMap<u32, u8>,
+}
+
+impl CameraWants {
+    fn from_op(data: &Value) -> Self {
+        let level = |v: &Value| v.as_u64().map(|n| n.min(100) as u8);
+        let any = level(&data["any"]).unwrap_or(0);
+        let sources = data
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(s, v)| Some((s.parse::<u32>().ok()?, level(v)?)))
+            .collect();
+        Self { any, sources }
+    }
+
+    fn for_source(&self, ssrc: u32) -> u8 {
+        self.sources.get(&ssrc).copied().unwrap_or(self.any)
+    }
 }
 
 struct Conn {
@@ -133,12 +169,16 @@ struct Conn {
     audio_ssrc: u32,
     video_ssrc: u32,
     rtx_ssrc: u32,
+    /// The SSRC the room hears this connection's retransmissions on, when it is not `rtx_ssrc`
+    /// ([`VoiceServer::move_rtx`]).
+    rtx_alias: Option<u32>,
     key: [u8; 32],
     crypto: Option<Crypto>,
     addr: Option<SocketAddr>,
     described: bool,
     video: Option<Value>,
-    wants_video: bool,
+    wants: CameraWants,
+    requested_level: Option<u8>,
     up: Direction,
     down: Direction,
     twcc: dc_voice::sim::TransportFeedback,
@@ -205,6 +245,10 @@ struct State {
     started: Instant,
     /// Datagrams that matched no connection or did not open.
     strays: u64,
+    /// Client addresses whose datagrams no longer reach the server, while the server still sends to them.
+    deaf: HashSet<SocketAddr>,
+    /// Connections whose media no longer reaches the server from any socket.
+    muted: HashSet<u64>,
     udp_port: u16,
 }
 
@@ -223,6 +267,39 @@ impl State {
             .and_then(|c| self.rooms.get(&c.room))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// This simulator forwards one encoded camera layer. Ask each sender
+    /// for the maximum level wanted by *other* listeners, without changing
+    /// the configured link capacity, packet loss, or feedback mode.
+    fn camera_requests(&mut self, room: &[u64]) {
+        for &id in room {
+            let Some(sender) = self.conns.get(&id) else {
+                continue;
+            };
+            if sender.stream || sender.video.is_none() {
+                continue;
+            }
+            let ssrc = sender.video_ssrc;
+            let level = room
+                .iter()
+                .filter(|&&other| other != id)
+                .filter_map(|other| self.conns.get(other))
+                .map(|c| c.wants.for_source(ssrc))
+                .max()
+                .unwrap_or(0);
+            if sender.requested_level == Some(level) {
+                continue;
+            }
+            self.note(format!(
+                "{}: camera quality requested {level}",
+                sender.label
+            ));
+            if let Some(sender) = self.conns.get_mut(&id) {
+                sender.requested_level = Some(level);
+                sender.send(15, json!({ssrc.to_string(): level}));
+            }
+        }
     }
 
     fn apply_mls(&mut self, sends: Vec<mls::Send>) {
@@ -307,6 +384,8 @@ impl VoiceServer {
                 log: Vec::new(),
                 started: Instant::now(),
                 strays: 0,
+                deaf: HashSet::new(),
+                muted: HashSet::new(),
                 udp_port,
             }),
             network,
@@ -327,6 +406,9 @@ impl VoiceServer {
                             let bytes = &buffer[..length];
                             let shaped = {
                                 let mut state = shared.lock();
+                                if state.deaf.contains(&from) {
+                                    continue;
+                                }
                                 let id = state.by_addr.get(&from).copied();
                                 match id.and_then(|id| state.conns.get_mut(&id)) {
                                     Some(conn) if conn.up.shape != Shape::default() => {
@@ -493,6 +575,69 @@ impl VoiceServer {
         ids.len()
     }
 
+    /// From now on the room hears the retransmissions of `label`'s video on a new SSRC: the server rewrites them
+    /// as it forwards, and announces the move with an op 12 that keeps the video SSRC and the codec. Returns the new
+    /// SSRC, or `None` when `label` sends no video.
+    pub fn move_rtx(&self, label: &str) -> Option<u32> {
+        let mut state = self.shared.lock();
+        let conn_id = state
+            .conns
+            .iter()
+            .find(|(_, conn)| conn.label == label && conn.video.is_some())
+            .map(|(id, _)| *id)?;
+        let alias = state.next_ssrc;
+        state.next_ssrc = state.next_ssrc.wrapping_add(3);
+        let (user, before, announced) = {
+            let conn = state.conns.get_mut(&conn_id)?;
+            conn.rtx_alias = Some(alias);
+            (conn.user, conn.rtx_ssrc, conn.video.clone()?)
+        };
+        let mut forwarded = moved_rtx(&announced, before, Some(alias));
+        forwarded["user_id"] = json!(user.to_string());
+        for other in state.room_of(conn_id) {
+            if other != conn_id
+                && let Some(conn) = state.conns.get_mut(&other)
+            {
+                conn.send(12, forwarded.clone());
+            }
+        }
+        state.note(format!(
+            "{label}: retransmissions moved from {before} to {alias}"
+        ));
+        Some(alias)
+    }
+
+    /// From now on nothing `label`'s current stream (or call) socket sends reaches the server, while everything the
+    /// server sends to it still arrives: the outbound half of the path is gone, as when a NAT mapping or a socket
+    /// stops passing our datagrams. A new local socket is heard again. Returns how many sockets went deaf.
+    pub fn deafen_uplink(&self, label: &str, stream: bool) -> usize {
+        let mut state = self.shared.lock();
+        let addrs: Vec<SocketAddr> = state
+            .conns
+            .values()
+            .filter(|conn| conn.label == label && conn.stream == stream)
+            .filter_map(|conn| conn.addr)
+            .collect();
+        state.deaf.extend(addrs.iter().copied());
+        state.note(format!("{label}: {} uplink(s) went deaf", addrs.len()));
+        addrs.len()
+    }
+
+    /// Like [`Self::deafen_uplink`], but no socket of `label`'s current connection is heard any more, a fresh one
+    /// included: a path that only a new connection gets past. Returns how many connections went deaf.
+    pub fn deafen_connection(&self, label: &str, stream: bool) -> usize {
+        let mut state = self.shared.lock();
+        let ids: Vec<u64> = state
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.label == label && conn.stream == stream)
+            .map(|(id, _)| *id)
+            .collect();
+        state.muted.extend(ids.iter().copied());
+        state.note(format!("{label}: {} connection(s) went deaf", ids.len()));
+        ids.len()
+    }
+
     /// Every connection that is up, by label.
     pub fn reports(&self) -> Vec<ConnReport> {
         let state = self.shared.lock();
@@ -504,8 +649,14 @@ impl VoiceServer {
                 report.up = (conn.up.sent, conn.up.lost, conn.up.dropped);
                 report.down = (conn.down.sent, conn.down.lost, conn.down.dropped);
                 report.connected_for_ms = conn.since.elapsed().as_millis() as u64;
-                report.wants_video = conn.wants_video;
+                report.wants_video =
+                    conn.wants.any > 0 || conn.wants.sources.values().any(|&v| v > 0);
                 report.video = conn.video.is_some();
+                report.requested_level = conn.requested_level;
+                report.video_timestamp_rewinds = conn
+                    .sources
+                    .get(&conn.video_ssrc)
+                    .map(|stats| stats.timestamp_rewinds);
                 report
             })
             .collect();
@@ -682,12 +833,14 @@ fn text_op(
                 audio_ssrc: ssrc,
                 video_ssrc: ssrc + 1,
                 rtx_ssrc: ssrc + 2,
+                rtx_alias: None,
                 key: rand::random(),
                 crypto: None,
                 addr: None,
                 described: false,
                 video: None,
-                wants_video: false,
+                wants: CameraWants::default(),
+                requested_level: None,
                 up: up_direction,
                 down: down_direction,
                 twcc: dc_voice::sim::TransportFeedback::new(now),
@@ -779,7 +932,13 @@ fn text_op(
                 .iter()
                 .filter_map(|other| state.conns.get(other))
                 .filter(|other| other.described)
-                .map(|other| (other.user, other.audio_ssrc, other.video.clone()))
+                .map(|other| {
+                    let video = other
+                        .video
+                        .as_ref()
+                        .map(|video| moved_rtx(video, other.rtx_ssrc, other.rtx_alias));
+                    (other.user, other.audio_ssrc, video)
+                })
                 .collect();
             if let Some(conn) = state.conns.get_mut(&conn_id) {
                 if !other_users.is_empty() {
@@ -871,16 +1030,17 @@ fn text_op(
         12 => {
             let conn_id = (*id)?;
             let video_ssrc = d["video_ssrc"].as_u64().unwrap_or(0);
-            let (user, label) = {
+            let (user, label, rtx, alias) = {
                 let conn = state.conns.get_mut(&conn_id)?;
                 conn.video = (video_ssrc != 0).then(|| d.clone());
-                (conn.user, conn.label.clone())
+                conn.requested_level = None;
+                (conn.user, conn.label.clone(), conn.rtx_ssrc, conn.rtx_alias)
             };
             state.note(format!(
                 "{label}: video {}",
                 if video_ssrc != 0 { "announced" } else { "off" }
             ));
-            let mut forwarded = d;
+            let mut forwarded = moved_rtx(&d, rtx, alias);
             forwarded["user_id"] = json!(user.to_string());
             for other in state.room_of(conn_id) {
                 if other != conn_id
@@ -889,14 +1049,27 @@ fn text_op(
                     conn.send(12, forwarded.clone());
                 }
             }
+            let room = state.room_of(conn_id);
+            state.camera_requests(&room);
             None
         }
         // Media sink wants.
         15 => {
             let conn_id = (*id)?;
-            let wants = d["any"].as_u64().unwrap_or(0) > 0;
+            let wants = CameraWants::from_op(&d);
             let conn = state.conns.get_mut(&conn_id)?;
-            conn.wants_video = wants;
+            if conn.wants != wants {
+                let summary = format!(
+                    "{}: wants level {} with {} overrides",
+                    conn.label,
+                    wants.any,
+                    wants.sources.len()
+                );
+                conn.wants = wants;
+                state.note(summary);
+                let room = state.room_of(conn_id);
+                state.camera_requests(&room);
+            }
             None
         }
         16 => {
@@ -930,6 +1103,25 @@ fn text_op(
             None
         }
     }
+}
+
+/// A sender's op 12 with its retransmission SSRC `from` replaced by `alias`, at the top and in its streams.
+fn moved_rtx(video: &Value, from: u32, alias: Option<u32>) -> Value {
+    let mut d = video.clone();
+    let Some(alias) = alias else {
+        return d;
+    };
+    if d["rtx_ssrc"].as_u64() == Some(u64::from(from)) {
+        d["rtx_ssrc"] = json!(alias);
+    }
+    if let Some(streams) = d["streams"].as_array_mut() {
+        for stream in streams {
+            if stream["rtx_ssrc"].as_u64() == Some(u64::from(from)) {
+                stream["rtx_ssrc"] = json!(alias);
+            }
+        }
+    }
+    d
 }
 
 /// Op 12 as the room hears it: a participant's audio SSRC and, while it sends one, its video source.
@@ -1011,6 +1203,7 @@ fn gone(shared: &Shared, conn_id: u64) {
     let members = state.rooms.entry(room).or_default();
     members.retain(|id| *id != conn_id);
     let remaining = members.clone();
+    state.camera_requests(&remaining);
     state.note(format!("{} left room {}:{}", conn.label, room.0, room.1));
     for other in &remaining {
         if let Some(other) = state.conns.get_mut(other) {
@@ -1083,6 +1276,9 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
         state.strays += 1;
         return;
     };
+    if state.muted.contains(&sender_id) {
+        return;
+    }
     let now = Instant::now();
     if wire::is_rtcp(bytes) {
         rtcp(shared, &mut state, sender_id, bytes, now);
@@ -1109,7 +1305,7 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
             sender.twcc.receive(opened.ssrc, sequence, now);
         }
         let clock = if video { 90_000 } else { 48_000 };
-        if opened.payload_type != wire::H264_RTX {
+        if !wire::is_rtx(opened.payload_type) {
             sender
                 .sources
                 .entry(opened.ssrc)
@@ -1123,10 +1319,28 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
         };
         Series::add(series, bytes.len());
     }
-    forward(shared, &mut state, sender_id, &opened, video);
+    let alias = state
+        .conns
+        .get(&sender_id)
+        .and_then(|conn| conn.rtx_alias.filter(|_| opened.ssrc == conn.rtx_ssrc));
+    match alias {
+        Some(alias) if opened.header.len() >= 12 => {
+            if let Some(sender) = state.conns.get_mut(&sender_id) {
+                sender.report.rtx_moved += 1;
+            }
+            let mut moved = opened;
+            moved.header[8..12].copy_from_slice(&alias.to_be_bytes());
+            moved.ssrc = alias;
+            forward(shared, &mut state, sender_id, &moved, video);
+        }
+        _ => forward(shared, &mut state, sender_id, &opened, video),
+    }
 }
 
 fn forward(shared: &Shared, state: &mut State, sender_id: u64, opened: &Opened, video: bool) {
+    let Some(primary) = state.conns.get(&sender_id).map(|sender| sender.video_ssrc) else {
+        return;
+    };
     for receiver_id in state.room_of(sender_id) {
         if receiver_id == sender_id {
             continue;
@@ -1134,7 +1348,7 @@ fn forward(shared: &Shared, state: &mut State, sender_id: u64, opened: &Opened, 
         let Some(receiver) = state.conns.get_mut(&receiver_id) else {
             continue;
         };
-        if !receiver.described || (video && !receiver.wants_video) {
+        if !receiver.described || (video && receiver.wants.for_source(primary) == 0) {
             continue;
         }
         receiver.out_sequence = receiver.out_sequence.wrapping_add(1);
@@ -1152,7 +1366,18 @@ fn forward(shared: &Shared, state: &mut State, sender_id: u64, opened: &Opened, 
             &mut receiver.report.series.audio_out
         };
         Series::add(series, sealed.len());
+        let before = (
+            receiver.down.sent,
+            receiver.down.lost,
+            receiver.down.dropped,
+        );
         shared.send_to(receiver, sealed);
+        if !video {
+            let audio = &mut receiver.report.audio_down;
+            audio.0 += receiver.down.sent - before.0;
+            audio.1 += receiver.down.lost - before.1;
+            audio.2 += receiver.down.dropped - before.2;
+        }
     }
 }
 
@@ -1255,11 +1480,12 @@ fn tick(shared: &Shared, second: &mut Instant) {
     let ids: Vec<u64> = state.conns.keys().copied().collect();
     for id in ids {
         let room = state.room_of(id);
+        let primary = state.conns[&id].video_ssrc;
         let receivers_cap: Vec<u64> = room
             .iter()
             .filter(|other| **other != id)
             .filter_map(|other| state.conns.get(other))
-            .filter(|other| other.wants_video)
+            .filter(|other| other.wants.for_source(primary) > 0)
             .filter_map(|other| other.down.shape.capacity_bps)
             .collect();
         let Some(conn) = state.conns.get_mut(&id) else {

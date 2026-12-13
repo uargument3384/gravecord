@@ -15,6 +15,25 @@ use gpui::{
 /// `ZOOM`: `setZoomed(true)` scales to this.
 const ZOOM: f32 = 2.5;
 
+/// Where the zoomed picture goes after a wheel turn: the zoomed viewer scrolls it as an overflowing box does, down
+/// (positive `delta.1`) shows more of its bottom and right more of its right side, and it stops where its edge meets
+/// the viewer's (an axis it does not overflow stays centred). `delta` is in pixels.
+fn zoomed_wheel_offset(
+    offset: (f32, f32),
+    delta: (f32, f32),
+    picture: (f32, f32),
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    let axis = |offset: f32, delta: f32, picture: f32, viewport: f32| {
+        let reach = ((picture - viewport) / 2.).max(0.);
+        (offset - delta).clamp(-reach, reach)
+    };
+    (
+        axis(offset.0, delta.0, picture.0, viewport.0),
+        axis(offset.1, delta.1, picture.1, viewport.1),
+    )
+}
+
 fn midnight(name: &str) -> gpui::Rgba {
     rgba(Theme::Midnight.color(name))
 }
@@ -446,6 +465,28 @@ pub(super) fn stage_target_pixels(
     (tw, th)
 }
 
+/// Module 541041 `H` + 248643: an attachment video's poster in the viewer is its proxy frame (`format=webp`) asked for
+/// at the stage's size by the `LazyImage` around the player, not the message's thumbnail stretched.
+fn video_poster_target(
+    item: &Item,
+    many: bool,
+    viewport: (f32, f32),
+    dpr: f32,
+) -> Option<(String, String)> {
+    if !item.key.starts_with("attachment:") {
+        return None;
+    }
+    let (tw, th) = stage_target_pixels(many, item.width, item.height, viewport, dpr);
+    Some((
+        video_poster_key(&item.key),
+        super::media_image::image_url(&item.proxy, false, tw, th),
+    ))
+}
+
+fn video_poster_key(key: &str) -> String {
+    format!("lightbox:stage:{key}")
+}
+
 fn lightbox_fetch_target(
     item: &Item,
     many: bool,
@@ -454,8 +495,11 @@ fn lightbox_fetch_target(
     viewport: (f32, f32),
     dpr: f32,
 ) -> Option<(String, String)> {
-    if item.is_video || item.gifv_src.is_some() || item.proxy.is_empty() {
+    if item.gifv_src.is_some() || item.proxy.is_empty() {
         return None;
+    }
+    if item.is_video {
+        return video_poster_target(item, many, viewport, dpr);
     }
     let original_key = format!("lightbox:original:{}", item.key);
     if plain {
@@ -752,6 +796,43 @@ impl Root {
         cx.notify();
     }
 
+    /// The wheel over the zoomed viewer scrolls the picture (Shift+wheel sideways); unzoomed it does nothing.
+    fn lightbox_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        let viewport = self.viewport;
+        let Some(open) = self.lightbox.as_mut().filter(|open| open.zoomed) else {
+            return;
+        };
+        let Some(item) = open.items.get(open.index).filter(|item| !item.is_video) else {
+            return;
+        };
+        let (x, y) = match event.delta {
+            gpui::ScrollDelta::Lines(lines) => (
+                -lines.x * super::smooth_scroll::PIXELS_PER_LINE,
+                -lines.y * super::smooth_scroll::PIXELS_PER_LINE,
+            ),
+            gpui::ScrollDelta::Pixels(pixels) => (-f32::from(pixels.x), -f32::from(pixels.y)),
+        };
+        let delta = if event.modifiers.shift && x == 0. {
+            (y, 0.)
+        } else {
+            (x, y)
+        };
+        let (width, height) = stage(open.items.len() > 1, item.width, item.height, viewport);
+        let picture = (width as f32 * ZOOM, height as f32 * ZOOM);
+        let (offset_x, offset_y) = zoomed_wheel_offset(
+            (f32::from(open.offset.x), f32::from(open.offset.y)),
+            delta,
+            picture,
+            viewport,
+        );
+        let offset = Point::new(px(offset_x), px(offset_y));
+        if offset != open.offset {
+            open.offset = offset;
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     /// Save Image (`saveImage` of module 253400) or Save Video: Save As named after the file.
     fn lightbox_save(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.lightbox.as_mut() else {
@@ -832,6 +913,7 @@ impl Root {
             .images
             .get(&avatar_source(&open.message.author).0)
             .cloned();
+        let author_guild = self.guild_of_channel(open.message.channel_id);
         let panel = midnight("--background-surface-highest");
         let zoomed = open.zoomed;
         let (offset_x, offset_y) = (open.offset.x, open.offset.y);
@@ -881,8 +963,14 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(22.))
                             .font_weight(FontWeight(500.))
-                            .text_color(midnight("--text-strong"))
-                            .child(open.message.author.display_name().to_owned()),
+                            // `eu.A` of module 2323 (module 943220, over the username of module 315934) is the
+                            // message's own author name: the member's name in the server, in their role colour.
+                            .text_color(self.guild_author_color_for(
+                                author_guild,
+                                open.message.author.id,
+                                "--text-strong",
+                            ))
+                            .child(self.guild_display_name_in(author_guild, &open.message.author)),
                     )
                     .child(
                         div()
@@ -1083,7 +1171,12 @@ impl Root {
                     height: (height as f32).max(110.0),
                     aspect_size: (item.width.max(1), item.height.max(1)),
                     radius: 0.0,
-                    poster_key: Some(item.key.clone()),
+                    // The stage-sized poster once it is in; the message's thumbnail until then.
+                    poster_key: Some(
+                        Some(video_poster_key(&item.key))
+                            .filter(|key| self.images.get(key).is_some())
+                            .unwrap_or_else(|| item.key.clone()),
+                    ),
                     auto_play: true,
                     allow_fullscreen: true,
                     is_fullscreen_view: false,
@@ -1362,7 +1455,9 @@ impl Root {
                 };
                 if this.image_zoom_scroll(delta, event.modifiers.shift, cx) {
                     cx.stop_propagation();
+                    return;
                 }
+                this.lightbox_wheel(event, cx);
             }))
             .child({
                 // Not in the pinned client: with the shared transition the picture is not faded, and the controls
@@ -1799,6 +1894,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_wheel_scrolls_a_zoomed_picture_up_to_its_edges() {
+        // A 736x552 stage zoomed 2.5x (1840x1380) in a 1280x720 viewer overflows by 280px each side across and 330px
+        // each side down.
+        let (picture, viewport) = ((1840., 1380.), (1280., 720.));
+        // A notch down (100px) moves the picture up, showing more of its bottom.
+        assert_eq!(
+            zoomed_wheel_offset((0., 0.), (0., 100.), picture, viewport),
+            (0., -100.)
+        );
+        // Shift+wheel's sideways delta moves it left; up moves it back down.
+        assert_eq!(
+            zoomed_wheel_offset((0., -100.), (100., -100.), picture, viewport),
+            (-100., 0.)
+        );
+        // It stops where its edge meets the viewer's.
+        assert_eq!(
+            zoomed_wheel_offset((0., -300.), (0., 100.), picture, viewport),
+            (0., -330.)
+        );
+        assert_eq!(
+            zoomed_wheel_offset((250., 0.), (-100., 0.), picture, viewport),
+            (280., 0.)
+        );
+        // An axis the zoomed picture does not overflow stays centred.
+        assert_eq!(
+            zoomed_wheel_offset((0., 0.), (0., 100.), (1840., 600.), viewport),
+            (0., 0.)
+        );
+    }
+
+    #[test]
     fn stepping_wraps_at_both_ends() {
         assert_eq!(step(0, 3, -1), 2);
         assert_eq!(step(2, 3, 1), 0);
@@ -1875,6 +2001,43 @@ mod tests {
         assert_eq!(fav.url, "https://tenor.com/view/demo-gif-123");
         assert_eq!(fav.format, 2);
         assert_eq!((fav.width, fav.height), (498, 280));
+    }
+
+    #[test]
+    fn an_attachment_videos_poster_is_asked_for_at_the_stage_size() {
+        let video = Item {
+            key: "attachment:9".into(),
+            url: "https://cdn.discordapp.com/attachments/2/9/clip.mp4?ex=1&is=2&hm=3".into(),
+            proxy: "https://media.discordapp.net/attachments/2/9/clip.mp4?ex=1&is=2&hm=3".into(),
+            width: 1920,
+            height: 1080,
+            filename: "clip.mp4".into(),
+            animated: false,
+            is_video: true,
+            video_src: Some("https://media.discordapp.net/attachments/2/9/clip.mp4?ex=1&is=2&hm=3".into()),
+            gifv_src: None,
+            favorite: None,
+            details: None,
+        };
+        let items = [video];
+        let (key, url) =
+            lightbox_fetch_target(&items[0], false, false, false, (1280., 720.), 2.0).unwrap();
+        assert_eq!(key, "lightbox:stage:attachment:9");
+        let (tw, th) = stage_target_pixels(false, 1920, 1080, (1280., 720.), 2.0);
+        assert!(url.contains("format=webp"), "{url}");
+        assert!(url.contains(&format!("width={tw}&height={th}")), "{url}");
+        assert!(url.contains("ex=1") && url.contains("hm=3"), "{url}");
+        // Larger than the message's thumbnail (550 x 350 at most).
+        assert!(tw > 550 * 2);
+        // An embed's video keeps its own thumbnail.
+        let embed = Item {
+            key: "embed:1:0:thumbnail".into(),
+            ..items[0].clone()
+        };
+        assert_eq!(
+            lightbox_fetch_target(&embed, false, false, false, (1280., 720.), 2.0),
+            None
+        );
     }
 
     #[test]

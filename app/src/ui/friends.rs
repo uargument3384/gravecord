@@ -1,8 +1,8 @@
 //! The Friends page: the tab bar (Online, All, Pending while requests wait, Add Friend), the people column with its
 //! search, and Add Friend's form. Measured in `design/dom/friends/*-darker-cozy.json` and `home/friends-darker-cozy`.
-//! Requests: `POST /users/@me/relationships {username, discriminator, note}` (module 49229), accept with
-//! `PUT /users/@me/relationships/{id}`, ignore, cancel and remove with `DELETE` on the same route; a DM opens with
-//! `POST /users/@me/channels {recipients}` when none exists.
+//! Requests: `POST /users/@me/relationships {username, discriminator, note}` (module 49229, `relationship_write.rs`),
+//! accept with `PUT /users/@me/relationships/{id}`, ignore, cancel and remove with `DELETE` on the same route; a DM
+//! opens with `POST /users/@me/channels {recipients}` when none exists.
 
 use super::motion::{self, Transitions as _};
 use super::tooltip::{Side, Tip};
@@ -22,7 +22,45 @@ pub(super) const RELATIONSHIP_INCOMING: u64 = 3;
 pub(super) const RELATIONSHIP_OUTGOING: u64 = 4;
 const NOTE_LIMIT: usize = 120;
 pub(super) const FRIEND_REQUEST_KEY: &str = "friend-request:";
-pub(super) const OPEN_DM_KEY: &str = "open-dm";
+const OPEN_DM_PREFIX: &str = "open-dm:";
+
+/// Only direct, single-recipient channels can carry a person's messages.
+/// An outstanding creation can serve several submissions to that recipient.
+pub(super) struct PendingDm {
+    key: String,
+    account: Id,
+    recipient: Id,
+    main: Option<DmRoute>,
+    sidebar_popout: Option<bool>,
+    messages: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum DmRoute {
+    Chat,
+    Call { video: bool },
+}
+
+impl PendingDm {
+    /// REST normally returns user objects. A channel with only recipient ids is
+    /// also valid, but a one-peer group or a different user must not be cached.
+    fn channel_id(&self, body: &serde_json::Value) -> Option<Id> {
+        let recipient = if let Some(ids) = body["recipient_ids"].as_array() {
+            let [id] = ids.as_slice() else { return None };
+            id
+        } else {
+            let [user] = body["recipients"].as_array()?.as_slice() else {
+                return None;
+            };
+            &user["id"]
+        };
+        if body["type"] != 1 || recipient.as_str()?.parse::<Id>().ok()? != self.recipient {
+            return None;
+        }
+        body["id"].as_str()?.parse().ok()
+    }
+}
+
 const WUMPUS: &str = "https://discordapp.com/assets/25c27c1328c986f6.svg";
 
 /// `getRelationshipCounts` of the four kinds `Az` reads: friends, incoming and outgoing requests, and blocked.
@@ -98,47 +136,6 @@ pub(crate) enum FriendRequestError {
     TooManyBlocked,
     TooManyPending,
     InvalidNote,
-}
-
-/// Maps `/users/@me/relationships` failures to official Discord error strings (modules 395422 & 237309).
-fn friend_request_error(
-    code: Option<u64>,
-    note_error: bool,
-    username: String,
-) -> FriendRequestError {
-    if note_error {
-        return FriendRequestError::InvalidNote;
-    }
-    match code {
-        Some(80000) => FriendRequestError::IncomingDisabled(username),
-        Some(30002) => FriendRequestError::TooManyFriends,
-        Some(80007) => FriendRequestError::AlreadyFriends,
-        Some(40068 | 340007) => FriendRequestError::LimitedAccess,
-        Some(30059) => FriendRequestError::TooManyBlocked,
-        Some(30078) => FriendRequestError::TooManyPending,
-        _ => FriendRequestError::Generic,
-    }
-}
-
-/// Normalizes an Add Friend target (`@handle` -> `handle` unless legacy `#1234` tag) and note (237309.js).
-fn normalize_friend_request(raw: &str, note: &str) -> (String, Option<u64>, String) {
-    let trimmed = raw.trim();
-    let cleaned = if !trimmed.contains('#') {
-        trimmed.strip_prefix('@').unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    let (name, discriminator) = match cleaned.split_once('#') {
-        Some((name, tag)) => (name.to_owned(), tag.parse::<u64>().ok()),
-        None => (cleaned.to_owned(), None),
-    };
-    let clean_note: String = note
-        .replace('\n', " ")
-        .trim()
-        .chars()
-        .take(NOTE_LIMIT)
-        .collect();
-    (name, discriminator, clean_note)
 }
 
 /// Add Friend's two fields and what the last request answered.
@@ -290,6 +287,8 @@ impl Root {
         field
     }
 
+    /// Send Friend Request (module 596339 with module 237309): a tag or note refused before sending shows its
+    /// reason at once; otherwise the request goes with the page's location.
     pub(super) fn send_friend_request(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.add_friend.as_ref() else {
             return;
@@ -299,24 +298,21 @@ impl Root {
             return;
         }
         let raw_note = form.note.read(cx).text().to_owned();
-        let (name, discriminator, note) = normalize_friend_request(&raw, &raw_note);
-        if name.is_empty() {
-            return;
+        match super::relationship_write::add_friend_request(&raw, &raw_note) {
+            Ok(prepared) => self.send_relationship_write(
+                format!("{FRIEND_REQUEST_KEY}{}", prepared.tag),
+                super::relationship_write::PendingWrite {
+                    method: reqwest::Method::POST,
+                    route: "/users/@me/relationships".to_owned(),
+                    body: prepared.body,
+                    location: super::relationship_write::location::ADD_FRIEND,
+                    user: None,
+                    previous: None,
+                    tag: Some(prepared.tag),
+                },
+            ),
+            Err(reason) => self.friend_request_failed(reason),
         }
-        let shown = match discriminator {
-            Some(tag) => format!("{name}#{tag:04}"),
-            None => name.clone(),
-        };
-        let mut body = json!({"username": name, "discriminator": discriminator});
-        if !note.is_empty() {
-            body["note"] = json!(note);
-        }
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{FRIEND_REQUEST_KEY}{shown}")),
-            method: reqwest::Method::POST,
-            route: "/users/@me/relationships".to_owned(),
-            body: Some(body),
-        });
         cx.notify();
     }
 
@@ -328,36 +324,33 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = report["ok"].as_bool().unwrap_or(false);
-        if let Some(username) = key.strip_prefix(FRIEND_REQUEST_KEY) {
-            tracing::debug!(
-                "friend request answered {}: {}",
-                report["status"],
-                report["body"]["code"]
-            );
-            let outcome = if ok {
-                Ok(username.to_owned())
-            } else {
-                let note_error = !report["body"]["note"].is_null();
-                let code = report["body"]["code"].as_u64();
-                Err(friend_request_error(code, note_error, username.to_owned()))
+        if key.starts_with(OPEN_DM_PREFIX) {
+            // Only a matching account, request and recipient may consume the
+            // queue. The user may already have navigated somewhere else.
+            let Some(index) = self.pending_dms.iter().position(|dm| dm.key == key) else {
+                return true;
             };
-            self.friend_request_answered(outcome, cx);
-            return true;
-        }
-        if key == OPEN_DM_KEY {
-            if ok {
-                self.stores.add_private_channel(&report["body"]);
-                if let Some(channel) = report["body"]["id"]
-                    .as_str()
-                    .and_then(|id| id.parse::<Id>().ok())
-                {
-                    self.select_home(Some(channel));
-                    if let Some(video) = self.pending_call.take() {
-                        self.start_call(channel, video, true, cx);
-                    }
-                }
+            let pending = self.pending_dms.swap_remove(index);
+            if self.stores.current_user.as_ref().map(|me| me.id) != Some(pending.account) {
+                return true;
             }
-            self.pending_call = None;
+            if ok && let Some(channel) = pending.channel_id(&report["body"]) {
+                // CHANNEL_CREATE may already have delivered a newer copy.
+                if self.dm_channel_for_user(pending.recipient) != Some(channel) {
+                    self.stores.add_private_channel(&report["body"]);
+                }
+                for content in pending.messages {
+                    self.start_local_text(channel, content);
+                }
+                if let Some(route) = pending.main {
+                    self.enter_person_dm(channel, route, cx);
+                }
+                if let Some(as_popout) = pending.sidebar_popout {
+                    self.open_sidebar_dm(channel, as_popout, cx);
+                }
+            } else if !pending.messages.is_empty() {
+                self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+            }
             cx.notify();
             return true;
         }
@@ -377,6 +370,13 @@ impl Root {
             return true;
         }
         false
+    }
+
+    /// Add Friend's reason for a refused request, under its field.
+    pub(super) fn friend_request_failed(&mut self, reason: FriendRequestError) {
+        if let Some(form) = self.add_friend.as_mut() {
+            form.result = Some(Err(reason));
+        }
     }
 
     /// The answer to a friend request from the network side.
@@ -400,72 +400,125 @@ impl Root {
 
     /// The DM with `user`, opened; created first when there is none.
     pub(super) fn open_dm_with(&mut self, user: Id, cx: &mut Context<Self>) {
-        let existing = self
-            .stores
-            .private_channels
+        self.open_person_dm(user, DmRoute::Chat, cx);
+    }
+
+    /// A route change only cancels the jump or the call. Text the user
+    /// already submitted and a separate SidebarChat request still belong to
+    /// their original recipient.
+    pub(super) fn cancel_pending_dm_navigation(&mut self) {
+        self.pending_dms.retain_mut(|dm| {
+            dm.main = None;
+            dm.sidebar_popout.is_some() || !dm.messages.is_empty()
+        });
+    }
+
+    pub(super) fn cancel_pending_sidebar_dm(&mut self) {
+        self.pending_dms.retain_mut(|dm| {
+            dm.sidebar_popout = None;
+            dm.main.is_some() || !dm.messages.is_empty()
+        });
+    }
+
+    fn pending_dm_index(&self, recipient: Id) -> Option<usize> {
+        let account = self.stores.current_user.as_ref()?.id;
+        self.pending_dms
             .iter()
-            .find(|channel| channel.recipients == [user])
-            .map(|channel| channel.id);
-        match existing {
-            Some(channel) => self.select_home(Some(channel)),
-            None => {
-                let _ = self.requests.send(Request::Rest {
-                    key: Some(OPEN_DM_KEY.to_owned()),
-                    method: reqwest::Method::POST,
-                    route: "/users/@me/channels".to_owned(),
-                    body: Some(json!({"recipients": [user.to_string()]})),
-                });
+            .position(|dm| dm.account == account && dm.recipient == recipient)
+    }
+
+    fn request_person_dm(&mut self, recipient: Id) -> Option<&mut PendingDm> {
+        let account = self.stores.current_user.as_ref()?.id;
+        if let Some(index) = self.pending_dm_index(recipient) {
+            return self.pending_dms.get_mut(index);
+        }
+        let key = format!("{OPEN_DM_PREFIX}{}", crate::net::nonce());
+        self.requests
+            .send(Request::Rest {
+                key: Some(key.clone()),
+                method: reqwest::Method::POST,
+                route: "/users/@me/channels".to_owned(),
+                body: Some(json!({"recipients": [recipient.to_string()]})),
+            })
+            .ok()?;
+        self.pending_dms.push(PendingDm {
+            key,
+            account,
+            recipient,
+            main: None,
+            sidebar_popout: None,
+            messages: Vec::new(),
+        });
+        self.pending_dms.last_mut()
+    }
+
+    pub(super) fn request_sidebar_dm(&mut self, user: Id, as_popout: bool) {
+        if let Some(pending) = self.request_person_dm(user) {
+            pending.sidebar_popout = Some(as_popout);
+        }
+    }
+
+    /// Sending from a profile opens the chat. Invites use the same DM,
+    /// but should never take over a pending profile's destination.
+    pub(super) fn send_person_dm(&mut self, user: Id, content: String, open: bool) {
+        if open {
+            self.cancel_pending_dm_navigation();
+        }
+        // A gateway CHANNEL_CREATE can precede the POST reply. Do not
+        // overtake messages already waiting for that reply.
+        if self.pending_dm_index(user).is_none()
+            && let Some(channel) = self.dm_channel_for_user(user)
+        {
+            self.start_local_text(channel, content);
+            if open {
+                self.select_home(Some(channel));
             }
+        } else if let Some(pending) = self.request_person_dm(user) {
+            pending.messages.push(content);
+            if open {
+                pending.main = Some(DmRoute::Chat);
+            }
+        }
+    }
+
+    fn open_person_dm(&mut self, user: Id, route: DmRoute, cx: &mut Context<Self>) {
+        self.cancel_pending_dm_navigation();
+        if let Some(channel) = self.dm_channel_for_user(user) {
+            self.enter_person_dm(channel, route, cx);
+        } else if let Some(pending) = self.request_person_dm(user) {
+            pending.main = Some(route);
         }
         cx.notify();
     }
 
-    /// `addRelationship` / `blockUser` / `removeRelationship` of module 49229: `PUT /users/@me/relationships/{id}`
-    /// with `{}` (a friend request, or accepting one) or `{type: 2}` (block), `DELETE` for `None`. The store
-    /// changes at once; the gateway's RELATIONSHIP events confirm it.
-    pub(super) fn set_relationship(&mut self, user: Id, kind: Option<u64>, cx: &mut Context<Self>) {
-        // Accepting an incoming request goes through `maybeConfirmFriendRequestAccept` (module 393426).
-        if matches!(kind, Some(kind) if kind != 2)
-            && self.stores.relationships.get(&user) == Some(&RELATIONSHIP_INCOMING)
-        {
-            self.accept_friend_request(user, cx);
-            return;
+    fn enter_person_dm(&mut self, channel: Id, route: DmRoute, cx: &mut Context<Self>) {
+        self.select_home(Some(channel));
+        if let DmRoute::Call { video } = route {
+            let active = self.stores.calls.is_call_active(channel, None);
+            self.start_call(channel, video, !active, cx);
         }
-        let body = match kind {
-            Some(2) => Some(json!({"type": 2})),
-            Some(_) => Some(json!({})),
-            None => None,
-        };
+    }
+
+    /// `blockUser` / `removeRelationship` of module 49229: `PUT /users/@me/relationships/{id}` with `{type: 2}` to
+    /// block, `DELETE` otherwise (a friend request is `add_friend`). The store changes at once; the gateway's
+    /// RELATIONSHIP events confirm it.
+    pub(super) fn set_relationship(&mut self, user: Id, block: bool, cx: &mut Context<Self>) {
         let _ = self.requests.send(Request::Rest {
             key: None,
-            method: if kind.is_some() {
+            method: if block {
                 reqwest::Method::PUT
             } else {
                 reqwest::Method::DELETE
             },
             route: format!("/users/@me/relationships/{user}"),
-            body,
+            body: block.then(|| json!({"type": 2})),
         });
-        // Not in the pinned client: RelationshipNotifier keeps quiet about a removal of your own.
-        if kind.is_none() {
+        if block {
+            self.stores.relationships.insert(user, 2);
+        } else {
+            // Not in the pinned client: RelationshipNotifier keeps quiet about a removal of your own.
             super::plugin_hooks::relationship_removed_by_you(Some(user), None, None);
-        }
-        match kind {
-            Some(2) => {
-                self.stores.relationships.insert(user, 2);
-            }
-            // Accepting makes a friend; otherwise the request waits.
-            Some(_) => {
-                let next = if self.stores.relationships.get(&user) == Some(&RELATIONSHIP_INCOMING) {
-                    RELATIONSHIP_FRIEND
-                } else {
-                    RELATIONSHIP_OUTGOING
-                };
-                self.stores.relationships.insert(user, next);
-            }
-            None => {
-                self.stores.relationships.remove(&user);
-            }
+            self.stores.relationships.remove(&user);
         }
         self.stores.clear_relationship_request_flags(user);
         self.rebuild_rows();
@@ -473,26 +526,16 @@ impl Root {
     }
 
     /// Ignore, cancel and remove are `DELETE` on the relationship (accept is `accept_friend_request`).
-    fn relationship_action(&mut self, user: Id, accept: bool) {
+    fn remove_relationship(&mut self, user: Id) {
         let _ = self.requests.send(Request::Rest {
             key: None,
-            method: if accept {
-                reqwest::Method::PUT
-            } else {
-                reqwest::Method::DELETE
-            },
+            method: reqwest::Method::DELETE,
             route: format!("/users/@me/relationships/{user}"),
-            body: accept.then(|| json!({})),
+            body: None,
         });
         // Not in the pinned client: RelationshipNotifier keeps quiet about a removal of your own.
-        if !accept {
-            super::plugin_hooks::relationship_removed_by_you(Some(user), None, None);
-        }
-        if accept {
-            self.stores.relationships.insert(user, RELATIONSHIP_FRIEND);
-        } else {
-            self.stores.relationships.remove(&user);
-        }
+        super::plugin_hooks::relationship_removed_by_you(Some(user), None, None);
+        self.stores.relationships.remove(&user);
         self.stores.clear_relationship_request_flags(user);
     }
 
@@ -644,7 +687,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.accept_friend_request(id, cx);
+                    this.accept_friend_request(id, super::relationship_write::location::FRIENDS, cx);
                 }))
                 .into_any_element(),
                 action(
@@ -654,7 +697,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.relationship_action(id, false);
+                    this.remove_relationship(id);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -667,7 +710,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.relationship_action(id, false);
+                    this.remove_relationship(id);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -1303,6 +1346,34 @@ impl Root {
             .into_any_element()
     }
 
+    /// The part of a people list of `count` rows to build, or `None` to build all of it. Only the sections whose rows
+    /// are all alike are windowed: Pending puts a title between its rows.
+    fn near_people(&self, count: usize) -> Option<NearPeople> {
+        if self.friends_tab == FriendsTab::Pending || count <= PEOPLE_BUILT_UNMEASURED {
+            return None;
+        }
+        let scroll = people_scroll();
+        let viewport = scroll.bounds().size.height;
+        // The first row is always built, so its height is the one every row had in the last layout.
+        let row = scroll
+            .bounds_for_item(0)
+            .map(|bounds| bounds.size.height)
+            .filter(|row| *row > px(0.) && viewport > px(1.));
+        Some(match row {
+            Some(row) => NearPeople {
+                rows: near_people_rows(count, row, -scroll.offset().y, viewport),
+                row,
+                settled: true,
+            },
+            // Never laid out: the first rows now, the rest once their height is known.
+            None => NearPeople {
+                rows: 0..PEOPLE_BUILT_UNMEASURED,
+                row: px(0.),
+                settled: false,
+            },
+        })
+    }
+
     pub(super) fn friends_people(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.friends_tab == FriendsTab::Add {
             return self.add_friend_form(cx);
@@ -1353,6 +1424,7 @@ impl Root {
             }
         }
         let no_results = searching && people.is_empty();
+        let near = self.near_people(people.len());
         div()
             .flex()
             .flex_col()
@@ -1453,10 +1525,7 @@ impl Root {
                             .child(label),
                     )
                     .child({
-                        thread_local! {
-                            static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
-                        }
-                        let scroll = SCROLL.with(Clone::clone);
+                        let scroll = people_scroll();
                         div()
                             .relative()
                             .flex_1()
@@ -1480,6 +1549,12 @@ impl Root {
                                                 == FriendsTab::Pending
                                                 && received > 0
                                                 && index == received;
+                                            if let Some(near) = &near
+                                                && index != 0
+                                                && !near.rows.contains(&index)
+                                            {
+                                                return far_person_row(near.row, near.settled);
+                                            }
                                             div()
                                                 .flex_none()
                                                 .when(sent_title, |rows| {
@@ -1499,6 +1574,7 @@ impl Root {
                                                     )
                                                 })
                                                 .child(self.person_row(user, *kind, index == 0, cx))
+                                                .into_any_element()
                                         },
                                     )),
                             )
@@ -1598,27 +1674,10 @@ impl Root {
         )
     }
 
-    /// A call from the friends list: the DM opens and the call starts there.
     /// Start Voice Call / Start Video Call of a person: their DM opens (created first when there is none) and the
     /// call starts in it.
     pub(super) fn start_dm_call_with(&mut self, user: Id, video: bool, cx: &mut Context<Self>) {
-        let existing = self
-            .stores
-            .private_channels
-            .iter()
-            .find(|channel| channel.recipients == [user])
-            .map(|channel| channel.id);
-        match existing {
-            Some(channel) => {
-                self.select_home(Some(channel));
-                let active = self.stores.calls.is_call_active(channel, None);
-                self.start_call(channel, video, !active, cx);
-            }
-            None => {
-                self.pending_call = Some(video);
-                self.open_dm_with(user, cx);
-            }
-        }
+        self.open_person_dm(user, DmRoute::Call { video }, cx);
     }
 
     /// "Remove 'name'" (`fPLvZd`, `l5FFq6`).
@@ -1664,7 +1723,7 @@ impl Root {
                     super::modal::Tone::Critical,
                     move |this, _, _| {
                         this.confirm_remove_friend = None;
-                        this.relationship_action(user, false);
+                        this.remove_relationship(user);
                     },
                 ),
             ],
@@ -1679,6 +1738,61 @@ impl Root {
 pub(super) enum RemoveFriend {
     Menu(Id),
     Friends(Id),
+}
+
+/// The rows of a people list built before any of them has been measured.
+const PEOPLE_BUILT_UNMEASURED: usize = 64;
+
+thread_local! {
+    static PEOPLE_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+}
+
+/// The scroll handle of the people list.
+fn people_scroll() -> gpui::ScrollHandle {
+    PEOPLE_SCROLL.with(Clone::clone)
+}
+
+/// The rows of a people list that are built; the others are drawn as empty boxes `row` tall, so the list keeps its
+/// height and scroll position.
+struct NearPeople {
+    rows: std::ops::Range<usize>,
+    row: gpui::Pixels,
+    /// False until the rows have been measured once.
+    settled: bool,
+}
+
+/// The rows of a list of `count` rows, each `row` tall, within a viewport of the visible part, which starts `top`
+/// into the list and is `height` tall.
+fn near_people_rows(
+    count: usize,
+    row: gpui::Pixels,
+    top: gpui::Pixels,
+    height: gpui::Pixels,
+) -> std::ops::Range<usize> {
+    let row = f32::from(row);
+    let (top, height) = (f32::from(top).max(0.), f32::from(height));
+    let first = (((top - height) / row).floor().max(0.) as usize).min(count);
+    let last = (((top + height + height) / row).ceil().max(0.) as usize).min(count);
+    first..last
+}
+
+/// An empty stand-in for a row of the people list far from view. Should it come into view before the list is drawn
+/// again (a jump that moves the list without drawing it), or stand for a row not measured yet, it asks for the list
+/// to be drawn again at once.
+fn far_person_row(height: gpui::Pixels, settled: bool) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = people_scroll().bounds();
+            if !settled || (bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()) {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(height)
+    .into_any_element()
 }
 
 fn pending_people_rows(
@@ -1831,8 +1945,24 @@ mod section_tests {
 
 #[cfg(test)]
 mod pending_tests {
-    use super::{RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING, pending_section_counts};
+    use super::{
+        RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING, near_people_rows, pending_section_counts,
+    };
     use dc_state::User;
+    use gpui::px;
+
+    #[test]
+    fn only_people_rows_within_a_viewport_of_view_are_built() {
+        // 328 rows of 62px in a 620px viewport scrolled to row 100 (6200..6820): rows touching 5580..7440 are built.
+        let near = near_people_rows(328, px(62.), px(6200.), px(620.));
+        assert_eq!(near, 90..120);
+        // At the top nothing lies above; at the end nothing lies below.
+        assert_eq!(near_people_rows(328, px(62.), px(0.), px(620.)), 0..20);
+        let end = px(328. * 62. - 620.);
+        assert_eq!(near_people_rows(328, px(62.), end, px(620.)), 308..328);
+        // A list shorter than the window is built whole, and an offset past the top counts as the top.
+        assert_eq!(near_people_rows(5, px(62.), px(-40.), px(620.)), 0..5);
+    }
 
     #[test]
     fn pending_splits_into_received_and_sent() {
@@ -1851,50 +1981,17 @@ mod pending_tests {
     }
 
     #[test]
-    fn add_friend_strips_at_prefix_and_maps_api_error_codes() {
-        assert_eq!(
-            super::normalize_friend_request("  @alice  ", "hello\nworld"),
-            ("alice".to_owned(), None, "hello world".to_owned())
-        );
-        assert_eq!(
-            super::normalize_friend_request("bob#0123", ""),
-            ("bob".to_owned(), Some(123), String::new())
-        );
-        assert_eq!(
-            super::friend_request_error(Some(80000), false, "alice".to_owned()),
-            super::FriendRequestError::IncomingDisabled("alice".to_owned())
-        );
-        assert_eq!(
-            super::friend_request_error(Some(30002), false, "alice".to_owned()),
-            super::FriendRequestError::TooManyFriends
-        );
-        assert_eq!(
-            super::friend_request_error(Some(80007), false, "alice".to_owned()),
-            super::FriendRequestError::AlreadyFriends
-        );
-        assert_eq!(
-            super::friend_request_error(Some(40068), false, "alice".to_owned()),
-            super::FriendRequestError::LimitedAccess
-        );
-        assert_eq!(
-            super::friend_request_error(Some(340007), false, "alice".to_owned()),
-            super::FriendRequestError::LimitedAccess
-        );
-        assert_eq!(
-            super::friend_request_error(Some(30059), false, "alice".to_owned()),
-            super::FriendRequestError::TooManyBlocked
-        );
-        assert_eq!(
-            super::friend_request_error(Some(30078), false, "alice".to_owned()),
-            super::FriendRequestError::TooManyPending
-        );
-        assert_eq!(
-            super::friend_request_error(None, true, "alice".to_owned()),
-            super::FriendRequestError::InvalidNote
-        );
-        assert_eq!(
-            super::friend_request_error(Some(80004), false, "alice".to_owned()),
-            super::FriendRequestError::Generic
-        );
+    fn add_friend_maps_api_error_codes() {
+        use super::super::relationship_write::reason;
+        use super::FriendRequestError as E;
+        assert_eq!(reason(Some(80000), "alice"), E::IncomingDisabled("alice".to_owned()));
+        assert_eq!(reason(Some(30002), "alice"), E::TooManyFriends);
+        assert_eq!(reason(Some(80007), "alice"), E::AlreadyFriends);
+        assert_eq!(reason(Some(40068), "alice"), E::LimitedAccess);
+        assert_eq!(reason(Some(340007), "alice"), E::LimitedAccess);
+        assert_eq!(reason(Some(30059), "alice"), E::TooManyBlocked);
+        assert_eq!(reason(Some(30078), "alice"), E::TooManyPending);
+        assert_eq!(reason(Some(80004), "alice"), E::Generic);
+        assert_eq!(reason(None, "alice"), E::Generic);
     }
 }

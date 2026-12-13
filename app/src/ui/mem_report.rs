@@ -131,6 +131,33 @@ impl Root {
             generated.add(1, image.bytes.len());
         }
         rows.push(row("images.generated", generated, Accuracy::Exact));
+        let mut thumbnails = Size::default();
+        for picture in self.clips.engine.ui.pictures.borrow().values().flatten() {
+            thumbnails.add(1, crate::mem_size::render_bytes(picture));
+        }
+        rows.push(row("clips.thumbnails", thumbnails, Accuracy::Exact));
+        let mut embedded = Size::default();
+        for clip in self.clips.engine.clips.values() {
+            embedded.add(1, clip.meta.thumbnail.capacity());
+        }
+        rows.push(row("clips.embedded_thumbnails", embedded, Accuracy::Exact));
+        let (bytes, application, voice) = dc_clips::recorder().held();
+        rows.push(row(
+            "clips.video_in_memory",
+            Size {
+                items: usize::from(bytes != 0),
+                bytes,
+            },
+            Accuracy::Exact,
+        ));
+        rows.push(row(
+            "clips.audio_packets",
+            Size {
+                items: application + voice,
+                bytes: 0,
+            },
+            Accuracy::Count,
+        ));
         rows.push(row(
             "animated.gif_tiles",
             Size {
@@ -243,6 +270,11 @@ impl Root {
         rows.push(row(
             "store.message_previews",
             shallow::<dc_state::Message>(stores.previews.len()),
+            Accuracy::Shallow,
+        ));
+        rows.push(row(
+            "store.members",
+            shallow::<dc_state::members::Member>(stores.members.total_len()),
             Accuracy::Shallow,
         ));
         let members: usize = stores

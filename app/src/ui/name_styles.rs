@@ -22,7 +22,8 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, EntityId, Font,
     FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, LayoutId, ParentElement as _, Pixels, RenderImage, ShapedLine, SharedString, Size,
-    Style, Styled as _, TextAlign, TextOverflow, TextRun, Window, point, px, size,
+    Style, Styled as _, TextAlign, TextOverflow, TextRun, Window, WindowTextSystem, point, px,
+    size,
 };
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -515,7 +516,17 @@ struct Plan {
 }
 
 fn shape(text: &str, font: &Font, font_size: Pixels, color: Hsla, window: &Window) -> ShapedLine {
-    window.text_system().shape_line(
+    shape_in(window.text_system(), text, font, font_size, color)
+}
+
+fn shape_in(
+    text_system: &WindowTextSystem,
+    text: &str,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+) -> ShapedLine {
+    text_system.shape_line(
         SharedString::from(text.to_owned()),
         font_size,
         &[TextRun {
@@ -528,6 +539,72 @@ fn shape(text: &str, font: &Font, font_size: Pixels, color: Hsla, window: &Windo
         }],
         None,
     )
+}
+
+/// Whether two font ids name the same face. The text system can hand a run of the name's face back under another id
+/// than the one the name's font resolves to: every font description (weight, features, fallbacks) that selects the
+/// face gets an id of its own, and a run is reported under whichever of them claimed the face last. Fallback faces
+/// (system fonts, emoji) differ from the name's face in their metrics.
+fn same_face(text_system: &WindowTextSystem, a: gpui::FontId, b: gpui::FontId) -> bool {
+    if a == b {
+        return true;
+    }
+    // A large size keeps the rounded metrics apart for faces that differ in a few font units.
+    let size = px(1000.);
+    text_system.units_per_em(a) == text_system.units_per_em(b)
+        && text_system.ascent(a, size) == text_system.ascent(b, size)
+        && text_system.descent(a, size) == text_system.descent(b, size)
+        && text_system.cap_height(a, size) == text_system.cap_height(b, size)
+        && text_system.x_height(a, size) == text_system.x_height(b, size)
+        && text_system.bounding_box(a, size) == text_system.bounding_box(b, size)
+}
+
+/// The glyphs of the planned name that come from its own face, each where its cluster puts it, for the rasteriser,
+/// which draws them from the face's outlines. Glyphs of fallback faces are left out.
+fn face_glyphs(plan: &Plan, text_system: &WindowTextSystem) -> Option<Vec<raster::GlyphAt>> {
+    let mut glyphs = Vec::new();
+    let mut letter = 0usize;
+    let mut faces: Vec<(gpui::FontId, bool)> = Vec::new();
+    for cluster in &plan.clusters {
+        let line = shape_in(
+            text_system,
+            &cluster.text,
+            &plan.font,
+            plan.font_size,
+            Hsla::black(),
+        );
+        for run in line.runs.iter() {
+            let ours = match faces.iter().find(|(id, _)| *id == run.font_id) {
+                Some(&(_, ours)) => ours,
+                None => {
+                    let ours = same_face(text_system, run.font_id, plan.font_id);
+                    faces.push((run.font_id, ours));
+                    ours
+                }
+            };
+            if !ours {
+                continue;
+            }
+            for (at, glyph) in run.glyphs.iter().enumerate() {
+                let next = run
+                    .glyphs
+                    .get(at + 1)
+                    .map_or(line.width, |next| next.position.x);
+                let character = cluster.text[glyph.index..].chars().next();
+                let colored = character.is_some_and(|c| !c.is_whitespace()) && !glyph.is_emoji;
+                glyphs.push(raster::GlyphAt {
+                    id: u16::try_from(glyph.id.0).ok()?,
+                    x: f32::from(cluster.x + glyph.position.x),
+                    advance: f32::from(next - glyph.position.x),
+                    letter: colored.then(|| {
+                        letter += 1;
+                        letter - 1
+                    }),
+                });
+            }
+        }
+    }
+    Some(glyphs)
 }
 
 /// The face's ascent and descent for a line, rounded one by one the way the browser rounds them.
@@ -638,6 +715,48 @@ fn plan(
         font,
         font_size,
         spacing,
+    }
+}
+
+/// What of a planned name is drawn when it overflows its box and ends in an ellipsis (`text-overflow: ellipsis`): the
+/// clusters that fit whole before the ellipsis, then as many characters of the next cluster as fit. A name the face
+/// does not fully cover is planned as one cluster, so cutting only between clusters would leave the ellipsis alone.
+#[derive(Debug, PartialEq)]
+struct Fit {
+    /// How many clusters are drawn whole.
+    whole: usize,
+    /// The drawn start of the cluster after them: its length in bytes and its width.
+    part: Option<(usize, Pixels)>,
+}
+
+/// Fits `planned` into `limit` with an ellipsis `ellipsis` wide after it. `width_of` shapes the start of a cluster.
+fn fit(
+    planned: &[Cluster],
+    spacing: Pixels,
+    ellipsis: Pixels,
+    limit: Pixels,
+    mut width_of: impl FnMut(&str) -> Pixels,
+) -> Fit {
+    for (whole, cluster) in planned.iter().enumerate() {
+        if cluster.x + cluster.advance - spacing + ellipsis <= limit {
+            continue;
+        }
+        let mut ends: Vec<usize> = Vec::new();
+        let mut end = 0;
+        for piece in clusters(&cluster.text) {
+            end += piece.len();
+            ends.push(end);
+        }
+        ends.pop();
+        let part = ends.into_iter().rev().find_map(|end| {
+            let width = width_of(&cluster.text[..end]);
+            (cluster.x + width + ellipsis <= limit).then_some((end, width))
+        });
+        return Fit { whole, part };
+    }
+    Fit {
+        whole: planned.len(),
+        part: None,
     }
 }
 
@@ -788,6 +907,10 @@ fn fingerprint(spec: &raster::Spec, text: &str, family: &str) -> u64 {
     spec.effect.hash(&mut hasher);
     for rgb in &spec.colors {
         (rgb.0, rgb.1, rgb.2).hash(&mut hasher);
+    }
+    // The glyphs themselves: a picture drawn while some letters were missing must not stand in for the whole name.
+    for glyph in &spec.glyphs {
+        (glyph.id, glyph.x.to_bits(), glyph.letter).hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1243,14 +1366,22 @@ impl Element for NameText {
         } else {
             px(0.)
         };
-        let mut visible: Vec<&Cluster> = Vec::new();
-        for cluster in &plan.clusters {
-            if overflow && cluster.x + cluster.advance - plan.spacing + ellipsis_width > limit {
-                break;
+        let fitted = if overflow {
+            fit(
+                &plan.clusters,
+                plan.spacing,
+                ellipsis_width,
+                limit,
+                |text| shape(text, &plan.font, plan.font_size, Hsla::black(), window).width,
+            )
+        } else {
+            Fit {
+                whole: plan.clusters.len(),
+                part: None,
             }
-            visible.push(cluster);
-        }
-        let truncated = overflow && visible.len() < plan.clusters.len();
+        };
+        let visible = &plan.clusters[..fitted.whole];
+        let truncated = overflow && fitted.whole < plan.clusters.len();
 
         // Plain text colour: the parent's, as opaque as `boldFontOpacity` says for the two bold fonts.
         let mut text_color = inherited.color;
@@ -1351,7 +1482,7 @@ impl Element for NameText {
         evict_idle(window, cx);
 
         // Plain text: the font's face, one cluster at a time so the letter-spacing applies.
-        for cluster in &visible {
+        for cluster in visible {
             let line = shape(
                 &cluster.text,
                 &plan.font,
@@ -1370,7 +1501,27 @@ impl Element for NameText {
             );
         }
         if truncated {
-            let x = visible.last().map_or(px(0.), |last| last.x + last.advance);
+            let mut x = visible.last().map_or(px(0.), |last| last.x + last.advance);
+            if let Some((len, width)) = fitted.part {
+                let cluster = &plan.clusters[fitted.whole];
+                let line = shape(
+                    &cluster.text[..len],
+                    &plan.font,
+                    plan.font_size,
+                    text_color,
+                    window,
+                );
+                let lift = baseline_shift(plan, &line, line_height);
+                let _ = line.paint(
+                    point(bounds.origin.x + cluster.x, bounds.origin.y + lift),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                x = cluster.x + width;
+            }
             let line = shape("\u{2026}", &plan.font, plan.font_size, text_color, window);
             let lift = baseline_shift(plan, &line, line_height);
             let _ = line.paint(
@@ -1396,36 +1547,7 @@ impl NameText {
         line_height: Pixels,
         window: &Window,
     ) -> Option<raster::Spec> {
-        let mut glyphs = Vec::new();
-        let mut letter = 0usize;
-        for cluster in &plan.clusters {
-            let line = shape(
-                &cluster.text,
-                &plan.font,
-                plan.font_size,
-                Hsla::black(),
-                window,
-            );
-            for run in line.runs.iter().filter(|run| run.font_id == plan.font_id) {
-                for (at, glyph) in run.glyphs.iter().enumerate() {
-                    let next = run
-                        .glyphs
-                        .get(at + 1)
-                        .map_or(line.width, |next| next.position.x);
-                    let character = cluster.text[glyph.index..].chars().next();
-                    let colored = character.is_some_and(|c| !c.is_whitespace()) && !glyph.is_emoji;
-                    glyphs.push(raster::GlyphAt {
-                        id: u16::try_from(glyph.id.0).ok()?,
-                        x: f32::from(cluster.x + glyph.position.x),
-                        advance: f32::from(next - glyph.position.x),
-                        letter: colored.then(|| {
-                            letter += 1;
-                            letter - 1
-                        }),
-                    });
-                }
-            }
-        }
+        let glyphs = face_glyphs(plan, window.text_system())?;
         let zero = shape("0", &plan.font, plan.font_size, Hsla::black(), window).width;
         Some(raster::Spec {
             // Loaded lazily off the UI thread inside `image()` only on a raster cache miss.
@@ -1510,6 +1632,273 @@ pub(super) fn perf_size() -> crate::mem_size::Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NAME_FACE: &str = "Name Face";
+
+    /// A text system with a name face and a fallback face that reports runs the way DirectWrite does: every font
+    /// description gets an id of its own, and a run of a face comes back under the id of the description that
+    /// selected that face last. Letters outside ASCII come from the fallback face.
+    #[derive(Default)]
+    struct SharedFaces {
+        fonts: Mutex<Vec<(Font, u8)>>,
+        claimed: Mutex<HashMap<u8, gpui::FontId>>,
+    }
+
+    impl SharedFaces {
+        fn select(&self, descriptor: &Font) -> gpui::FontId {
+            let mut fonts = self.fonts.lock().unwrap();
+            if let Some(at) = fonts.iter().position(|(font, _)| font == descriptor) {
+                return gpui::FontId(at);
+            }
+            let face = if descriptor.family.as_ref() == NAME_FACE {
+                1
+            } else {
+                2
+            };
+            let id = gpui::FontId(fonts.len());
+            fonts.push((descriptor.clone(), face));
+            self.claimed.lock().unwrap().insert(face, id);
+            id
+        }
+    }
+
+    impl gpui::PlatformTextSystem for SharedFaces {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            vec![NAME_FACE.to_owned()]
+        }
+
+        fn font_id(&self, descriptor: &Font) -> anyhow::Result<gpui::FontId> {
+            Ok(self.select(descriptor))
+        }
+
+        fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+            let face = self.fonts.lock().unwrap()[font_id.0].1;
+            let (units, ascent) = if face == 1 {
+                (1000, 800.)
+            } else {
+                (2048, 1900.)
+            };
+            gpui::FontMetrics {
+                units_per_em: units,
+                ascent,
+                descent: -200.,
+                line_gap: 0.,
+                underline_position: -100.,
+                underline_thickness: 50.,
+                cap_height: 700.,
+                x_height: 500.,
+                bounding_box: Bounds::new(point(0., -200.), size(1000., ascent + 200.)),
+            }
+        }
+
+        fn typographic_bounds(
+            &self,
+            _: gpui::FontId,
+            _: gpui::GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            Ok(Bounds::default())
+        }
+
+        fn advance(&self, _: gpui::FontId, _: gpui::GlyphId) -> anyhow::Result<Size<f32>> {
+            Ok(size(500., 0.))
+        }
+
+        fn glyph_for_char(&self, _: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+            Some(gpui::GlyphId(ch as u32))
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            _: &gpui::RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<gpui::DevicePixels>> {
+            Ok(Bounds::default())
+        }
+
+        fn rasterize_glyph(
+            &self,
+            _: &gpui::RenderGlyphParams,
+            _: Bounds<gpui::DevicePixels>,
+        ) -> anyhow::Result<(Size<gpui::DevicePixels>, Vec<u8>)> {
+            Ok((Size::default(), Vec::new()))
+        }
+
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: Pixels,
+            runs: &[gpui::FontRun],
+        ) -> gpui::LineLayout {
+            let fallback = self.select(&gpui::font("Fallback Face"));
+            let fonts = self.fonts.lock().unwrap();
+            let mut claimed = self.claimed.lock().unwrap();
+            let mut shaped: Vec<gpui::ShapedRun> = Vec::new();
+            let mut x = 0.;
+            let mut offset = 0;
+            for run in runs {
+                let requested = fonts[run.font_id.0].1;
+                for (at, ch) in text[offset..offset + run.len].char_indices() {
+                    let face = if ch.is_ascii() { requested } else { 2 };
+                    let font_id = *claimed.entry(face).or_insert(fallback);
+                    let glyph = gpui::ShapedGlyph {
+                        id: gpui::GlyphId(ch as u32),
+                        position: point(px(x), px(0.)),
+                        index: offset + at,
+                        is_emoji: false,
+                    };
+                    match shaped.last_mut() {
+                        Some(last) if last.font_id == font_id => last.glyphs.push(glyph),
+                        _ => shaped.push(gpui::ShapedRun {
+                            font_id,
+                            glyphs: vec![glyph],
+                            rtl: false,
+                        }),
+                    }
+                    x += 10.;
+                }
+                offset += run.len;
+            }
+            gpui::LineLayout {
+                font_size,
+                width: px(x),
+                ascent: px(12.),
+                descent: px(4.),
+                runs: shaped,
+                len: text.len(),
+            }
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            _: gpui::FontId,
+            _: Pixels,
+        ) -> gpui::TextRenderingMode {
+            gpui::TextRenderingMode::Grayscale
+        }
+    }
+
+    fn name_font() -> Font {
+        Font {
+            family: NAME_FACE.into(),
+            features: super::super::kerning(),
+            fallbacks: None,
+            weight: FontWeight(400.),
+            style: FontStyle::Normal,
+        }
+    }
+
+    fn plan_of(parts: &[&str], font: Font, font_id: gpui::FontId) -> Plan {
+        let clusters: Vec<Cluster> = parts
+            .iter()
+            .enumerate()
+            .map(|(at, part)| Cluster {
+                text: SharedString::from((*part).to_owned()),
+                x: px(10. * at as f32),
+                advance: px(10.),
+            })
+            .collect();
+        Plan {
+            width: px(10. * clusters.len() as f32),
+            clusters,
+            ascent: px(12.),
+            descent: px(4.),
+            metrics: None,
+            font,
+            font_size: px(16.),
+            spacing: px(0.),
+            font_id,
+        }
+    }
+
+    /// A name's letters are shaped one at a time and kept in the line layout cache. Once another description of the
+    /// name's face (a mention's font with fallbacks) has been resolved, the text system reports runs of that face
+    /// under the newer id: letters shaped afterwards came back under it while the cached ones kept the name's id,
+    /// and the effect picture kept only those, so "lawleis" drew as "a e s".
+    #[test]
+    fn effect_picture_keeps_every_letter_after_another_font_claims_the_face() {
+        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(SharedFaces::default())));
+        let layouts = WindowTextSystem::new(text_system.clone());
+        let font = name_font();
+        let font_id = text_system.resolve_font(&font);
+        // Letters another name in the same font keeps shaped from earlier frames.
+        for letter in ["a", "e", "s"] {
+            shape_in(&layouts, letter, &font, px(16.), Hsla::black());
+        }
+        let mention = Font {
+            fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+                "Fallback Face".into(),
+            ])),
+            ..font.clone()
+        };
+        assert_ne!(text_system.resolve_font(&mention), font_id);
+
+        let text = "lawleis";
+        let plan = plan_of(&clusters(text), font, font_id);
+        let glyphs = face_glyphs(&plan, &layouts).expect("glyph ids fit the rasteriser");
+        let drawn: Vec<(u16, f32)> = glyphs.iter().map(|glyph| (glyph.id, glyph.x)).collect();
+        let expected: Vec<(u16, f32)> = text
+            .chars()
+            .enumerate()
+            .map(|(at, ch)| (ch as u16, 10. * at as f32))
+            .collect();
+        assert_eq!(drawn, expected);
+        assert_eq!(
+            glyphs
+                .iter()
+                .filter_map(|glyph| glyph.letter)
+                .collect::<Vec<_>>(),
+            (0..text.len()).collect::<Vec<_>>()
+        );
+    }
+
+    /// Glyphs of a fallback face stay out of the picture, which draws only the name's own face.
+    #[test]
+    fn effect_picture_leaves_out_fallback_glyphs() {
+        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(SharedFaces::default())));
+        let layouts = WindowTextSystem::new(text_system.clone());
+        let font = name_font();
+        let font_id = text_system.resolve_font(&font);
+        let plan = plan_of(&["a", "\u{4e2d}", "b"], font, font_id);
+        let glyphs = face_glyphs(&plan, &layouts).expect("glyph ids fit the rasteriser");
+        let drawn: Vec<(u16, f32)> = glyphs.iter().map(|glyph| (glyph.id, glyph.x)).collect();
+        assert_eq!(drawn, vec![(u16::from(b'a'), 0.), (u16::from(b'b'), 20.)]);
+    }
+
+    /// A picture made while letters were missing is not reused for the whole name.
+    #[test]
+    fn fingerprint_follows_the_glyphs() {
+        let glyph = |id: u16, x: f32| raster::GlyphAt {
+            id,
+            x,
+            advance: 10.,
+            letter: Some(0),
+        };
+        let spec = |glyphs: Vec<raster::GlyphAt>| raster::Spec {
+            font: Arc::new(Vec::new()),
+            size: 16.,
+            glyphs,
+            width: 70.,
+            line_height: 20.,
+            ascent: 15.,
+            descent: 4.,
+            effect: Effect::Solid,
+            palette: Palette::of(Rgb(255, 0, 0)),
+            colors: vec![Rgb(255, 0, 0)],
+            name_len: 7,
+            zero_width: 9.,
+            scale: 1.,
+            shift_x: 0.,
+        };
+        let partial = spec(vec![glyph(1, 10.), glyph(2, 40.)]);
+        let whole = spec(vec![glyph(3, 0.), glyph(1, 10.), glyph(2, 40.)]);
+        assert_ne!(
+            fingerprint(&partial, "lawleis", NAME_FACE),
+            fingerprint(&whole, "lawleis", NAME_FACE)
+        );
+    }
 
     #[test]
     fn clusters_keep_marks_and_joiners_together() {
@@ -1747,5 +2136,140 @@ mod tests {
             true,
             false
         ));
+    }
+
+    /// One cluster holding the whole name, as `plan` makes it for a name the face does not fully cover.
+    fn one_cluster(text: &str, advance: f32) -> Vec<Cluster> {
+        vec![Cluster {
+            text: SharedString::from(text.to_owned()),
+            x: px(0.),
+            advance: px(advance),
+        }]
+    }
+
+    /// Every character 10px wide, emoji sequences counted once.
+    fn ten_per_character(text: &str) -> Pixels {
+        px(10. * clusters(text).len() as f32)
+    }
+
+    /// A name in a style font without letter-spacing (Pricedown) that has a character the font lacks (a letter of a
+    /// decorative Unicode alphabet, an emoji) is planned as one cluster. When it overflowed, the whole name was
+    /// dropped and only the ellipsis was drawn; characters are kept up to the last one that fits before the ellipsis,
+    /// as `text-overflow: ellipsis` does.
+    #[test]
+    fn an_overflowing_name_in_one_cluster_keeps_the_characters_that_fit() {
+        for (name, kept) in [
+            ("𝔊𝔗𝔄 𝔙𝔍 𝔙𝔢𝔯𝔠𝔢𝔱𝔱𝔦", "𝔊𝔗𝔄 "),
+            ("𝐆𝐓𝐀 𝟔 𝐕𝐞𝐫𝐜𝐞𝐭𝐭𝐢", "𝐆𝐓𝐀 "),
+            ("𝓖𝓣𝓐 𝓥𝓘 𝓥𝓮𝓻𝓬𝓮𝓽𝓽𝓲", "𝓖𝓣𝓐 "),
+            ("ＧＴＡ６ＶＥＲＣＥＴＴＩ", "ＧＴＡ６"),
+            ("ɢᴛᴀ ᴠɪ ᴠᴇʀᴄᴇᴛᴛɪ", "ɢᴛᴀ "),
+            ("GTA VI ✨ Vercetti", "GTA "),
+            ("👨‍👩‍👧🅶🆃🅰 🆅🅸", "👨‍👩‍👧🅶🆃🅰"),
+        ] {
+            let planned = one_cluster(name, f32::from(ten_per_character(name)));
+            // Room for four characters and a 10px ellipsis, with a few pixels to spare.
+            let fitted = fit(&planned, px(0.), px(10.), px(53.), ten_per_character);
+            assert_eq!(fitted.whole, 0, "{name}");
+            let (len, width) = fitted
+                .part
+                .unwrap_or_else(|| panic!("{name}: nothing kept"));
+            assert_eq!(&name[..len], kept, "{name}");
+            assert_eq!(width, px(40.), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_family_emoji_is_kept_or_dropped_whole() {
+        let name = "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧";
+        let planned = one_cluster(name, 30.);
+        let fitted = fit(&planned, px(0.), px(10.), px(25.), ten_per_character);
+        let (len, _) = fitted.part.expect("one emoji fits");
+        assert_eq!(&name[..len], "👨‍👩‍👧");
+    }
+
+    #[test]
+    fn a_name_that_fits_is_drawn_whole() {
+        let planned = one_cluster("𝔊𝔗𝔄 𝔙𝔍", 60.);
+        assert_eq!(
+            fit(&planned, px(0.), px(10.), px(70.), ten_per_character),
+            Fit {
+                whole: 1,
+                part: None
+            }
+        );
+    }
+
+    #[test]
+    fn letter_spaced_clusters_are_cut_between_clusters() {
+        let planned: Vec<Cluster> = ["G", "T", "A", " ", "V", "I"]
+            .iter()
+            .enumerate()
+            .map(|(at, letter)| Cluster {
+                text: SharedString::from(*letter),
+                x: px(12. * at as f32),
+                advance: px(12.),
+            })
+            .collect();
+        // Each cluster is 10px of glyph and 2px of letter-spacing; the ellipsis follows the glyph.
+        assert_eq!(
+            fit(&planned, px(2.), px(10.), px(45.), ten_per_character),
+            Fit {
+                whole: 3,
+                part: None
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_ellipsis_when_not_one_character_fits() {
+        let planned = one_cluster("𝔊𝔗𝔄", 30.);
+        assert_eq!(
+            fit(&planned, px(0.), px(10.), px(15.), ten_per_character),
+            Fit {
+                whole: 0,
+                part: None
+            }
+        );
+    }
+
+    /// The interface font's fallback chain (the locale's `--font-primary` families, then the system fallback) finds
+    /// a face with glyphs for Mathematical Alphanumeric Symbols, fullwidth forms and small capitals, also when Arial
+    /// is the only listed family installed. Shaped with the system's DirectWrite.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn interface_fallbacks_cover_decorative_alphabets() {
+        let platform = gpui_platform::current_platform(false);
+        let text_system = Arc::new(gpui::TextSystem::new(platform.text_system()));
+        let layouts = WindowTextSystem::new(text_system.clone());
+        for fallbacks in [
+            crate::intl::font_fallbacks(),
+            gpui::FontFallbacks::from_fonts(vec!["Arial".to_owned()]),
+        ] {
+            let font = Font {
+                family: "Arial".into(),
+                features: super::super::kerning(),
+                fallbacks: Some(fallbacks),
+                weight: FontWeight(500.),
+                style: FontStyle::Normal,
+            };
+            let primary = text_system.resolve_font(&font);
+            for name in ["𝔊𝔗𝔄", "𝐆𝐓𝐀𝟔", "𝓖𝓣𝓐", "𝙂𝙏𝘼", "ＧＴＡ６", "ɢᴛᴀ"]
+            {
+                let line = shape_in(&layouts, name, &font, px(16.), Hsla::black());
+                let glyphs: Vec<_> = line.runs.iter().flat_map(|run| run.glyphs.iter()).collect();
+                assert_eq!(glyphs.len(), name.chars().count(), "{name}");
+                assert!(
+                    glyphs.iter().all(|glyph| glyph.id.0 != 0),
+                    "{name}: a character has no glyph"
+                );
+                assert!(line.width > px(name.chars().count() as f32 * 4.), "{name}");
+            }
+            let math = shape_in(&layouts, "𝔊", &font, px(16.), Hsla::black());
+            assert!(
+                math.runs.iter().all(|run| run.font_id != primary),
+                "Arial has no Fraktur letters: a fallback face draws them"
+            );
+        }
     }
 }

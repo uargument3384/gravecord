@@ -3,6 +3,7 @@
 //!
 //! The audio path never waits for any of this: decoded pictures are handed over on decoder threads, every queue is
 //! bounded, and a full queue drops the picture and asks the sender for a keyframe.
+pub(crate) mod camera_wants;
 pub(crate) mod depacketize;
 #[cfg(test)]
 mod loopback;
@@ -92,6 +93,10 @@ impl AtomicOptionU64 {
 #[derive(Clone)]
 pub struct VideoHub {
     sink: Arc<Mutex<Option<VideoSink>>>,
+    /// Only the call socket consumes these. Watching a stream from a
+    /// person whose camera is hidden still requests their stream.
+    camera_prefs: Arc<Mutex<camera_wants::Preferences>>,
+    camera_changed: Arc<AtomicBool>,
     /// Level of each watched stream's audio in the mixer, 0.0 to 2.0, by the stream's owner (the app's per-stream
     /// volume); 1.0 for an owner without one.
     stream_volumes: Arc<Mutex<HashMap<u64, f32>>>,
@@ -125,6 +130,8 @@ impl VideoHub {
     pub fn new() -> Self {
         Self {
             sink: Arc::default(),
+            camera_prefs: Arc::default(),
+            camera_changed: Arc::default(),
             stream_volumes: Arc::default(),
             stream_audio: Arc::default(),
             sidechain: Arc::default(),
@@ -167,6 +174,32 @@ impl VideoHub {
     /// Registers the sink for every connection that shares this hub; `None` removes it.
     pub fn set_sink(&self, sink: Option<VideoSink>) {
         *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    pub(crate) fn set_disabled_cameras(&self, users: impl IntoIterator<Item = u64>) {
+        let disabled = users.into_iter().collect();
+        let mut prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if prefs.disabled != disabled {
+            prefs.disabled = disabled;
+            self.camera_changed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_focused_camera(&self, user: Option<u64>) {
+        let mut prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if prefs.focus != user {
+            prefs.focus = user;
+            self.camera_changed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn take_camera_change(&self) -> bool {
+        self.camera_changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn camera_wants(&self, receivers: &receive::Receivers) -> camera_wants::Wants {
+        let prefs = self.camera_prefs.lock().unwrap_or_else(|e| e.into_inner());
+        receivers.camera_wants(&prefs)
     }
 
     pub fn has_sink(&self) -> bool {
@@ -398,31 +431,6 @@ impl VideoHub {
     pub(crate) fn stream_stats(&self) -> &crate::rtc_stats::StreamStatsMap {
         &self.stream_stats
     }
-}
-
-/// Returns true if an Annex-B H.264 access unit contains an IDR slice NAL unit (type 5).
-pub(crate) fn h264_has_idr(frame: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 3 < frame.len() {
-        let nal_offset = if i + 4 < frame.len() && frame[i..i + 4] == [0, 0, 0, 1] {
-            Some(i + 4)
-        } else if frame[i..i + 3] == [0, 0, 1] {
-            Some(i + 3)
-        } else {
-            None
-        };
-        if let Some(pos) = nal_offset {
-            if let Some(&hdr) = frame.get(pos)
-                && (hdr & 0x1f) == 5
-            {
-                return true;
-            }
-            i = pos;
-        } else {
-            i += 1;
-        }
-    }
-    false
 }
 
 /// Watched stream audio between the stream connection's clock and the call's. Both tick every 20 ms but neither

@@ -548,11 +548,16 @@ pub(crate) fn transport_sequence(profile: [u8; 2], mut block: &[u8]) -> Option<u
 pub(crate) struct Transport {
     cipher: Cipher,
     counter: u32,
+    video_payload_types: Vec<u8>,
     /// Every RTP packet this transport numbered and sealed, for the transport-wide feedback that comes back.
     pub sent: SentHistory,
 }
 impl Transport {
+    #[cfg(test)]
     pub fn new(mode: Mode, key: &[u8; 32]) -> Self {
+        Self::with_codecs(mode, key, vec![H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE])
+    }
+    pub fn with_codecs(mode: Mode, key: &[u8; 32], video_payload_types: Vec<u8>) -> Self {
         let cipher = match mode {
             Mode::Aes256GcmRtpSize => Cipher::Aes(Box::new(Aes256Gcm::new(key.into()))),
             Mode::XChaCha20Poly1305RtpSize => {
@@ -562,6 +567,7 @@ impl Transport {
         Self {
             cipher,
             counter: 0,
+            video_payload_types,
             sent: SentHistory::default(),
         }
     }
@@ -688,17 +694,17 @@ impl Transport {
     pub fn feedback(&self, packet: &[u8], video_ssrc: u32) -> Option<Feedback> {
         feedback(&self.open_rtcp(packet)?, video_ssrc)
     }
-    /// Authenticate and decrypt one RTP packet of a payload type this client offered: Opus, H.264 or H.264 RTX.
-    /// Anything else (RTCP, other payload types, malformed or forged datagrams) is `None`.
+    /// Authenticate and decrypt one RTP packet of a payload type this client offered: Opus or any negotiated video
+    /// media / RTX payload type. Anything else (RTCP, other payload types, malformed or forged datagrams) is `None`.
     pub fn open(&self, packet: &[u8]) -> Option<Rtp> {
         if packet.len() < 12 + TAG + NONCE_SUFFIX
             || packet.len() > MAX_PACKET
             || packet[0] >> 6 != 2
-            || !matches!(
-                packet[1] & 0x7f,
-                OPUS_PAYLOAD_TYPE | H264_PAYLOAD_TYPE | H264_RTX_PAYLOAD_TYPE
-            )
         {
+            return None;
+        }
+        let payload_type = packet[1] & 0x7f;
+        if payload_type != OPUS_PAYLOAD_TYPE && !self.video_payload_types.contains(&payload_type) {
             return None;
         }
         let csrc_end = 12 + usize::from(packet[0] & 15) * 4;
@@ -813,6 +819,11 @@ pub(crate) fn keepalive(sequence: u32) -> [u8; 8] {
     packet
 }
 
+/// The server's echo of a [`keepalive`]: it hands the eight bytes back unchanged.
+pub(crate) fn is_keepalive(packet: &[u8]) -> bool {
+    packet.len() == 8 && packet[..4] == [0x13, 0x37, 0xca, 0xfe]
+}
+
 /// Voice servers advertise public addresses; anything else would point media at the LAN.
 pub(crate) fn public_ip(ip: IpAddr) -> bool {
     // The call simulator listens on loopback, and only there.
@@ -903,6 +914,9 @@ mod tests {
     #[test]
     fn keepalive_counter_is_little_endian() {
         assert_eq!(keepalive(0x0102_0304), [0x13, 0x37, 0xca, 0xfe, 4, 3, 2, 1]);
+        assert!(is_keepalive(&keepalive(7)));
+        assert!(!is_keepalive(&keepalive(7)[..7]));
+        assert!(!is_keepalive(&[0x80, 0xc8, 0, 1, 0, 0, 0, 0]));
     }
 
     #[test]

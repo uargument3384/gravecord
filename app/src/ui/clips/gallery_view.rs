@@ -17,6 +17,25 @@ const RAIL: f32 = 73.;
 /// `--custom-clips-header-height`.
 const HEADER: f32 = 68.;
 
+/// A large scrollbar jump may move a row into view after layout. Ask
+/// for the real cards on the next frame instead of leaving a blank row.
+fn distant_row(scroll: gpui::ScrollHandle, height: f32) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = scroll.bounds();
+            if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom() {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(px(height))
+    .mb(px(20.))
+    .into_any_element()
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -29,6 +48,17 @@ impl Root {
     pub(in crate::ui) fn clips_open_gallery(&mut self, facet: Facet, cx: &mut Context<Self>) {
         self.clips_close_menus();
         self.clips_close_editor(cx);
+        let gallery = self.clips_new_gallery(facet);
+        self.clips.engine.ui.modal = Some(Modal {
+            editor: None,
+            direct: false,
+            gallery: Some(gallery),
+        });
+        cx.notify();
+    }
+
+    /// A gallery on `facet`, with the rail's game names and icons asked for.
+    pub(super) fn clips_new_gallery(&mut self, facet: Facet) -> State {
         let game_ids: Vec<String> = gallery::games(&self.clips.engine.clips)
             .into_iter()
             .map(|game| game.id)
@@ -37,15 +67,10 @@ impl Root {
         for id in &game_ids {
             self.overlay_request_game_icon(id);
         }
-        self.clips.engine.ui.modal = Some(Modal {
-            editor: None,
-            direct: false,
-            gallery: Some(State::new(facet)),
-        });
-        cx.notify();
+        State::new(facet)
     }
 
-    fn clips_gallery_mut(&mut self) -> Option<&mut State> {
+    pub(super) fn clips_gallery_mut(&mut self) -> Option<&mut State> {
         self.clips
             .engine
             .ui
@@ -104,19 +129,28 @@ impl Root {
             Some(state) => {
                 let list = gallery::visible(&self.clips.engine.clips, &state.facet);
                 let ids: Vec<&str> = list.iter().map(|clip| clip.meta.id.as_str()).collect();
+                let editing = self
+                    .clips
+                    .engine
+                    .ui
+                    .modal
+                    .as_ref()
+                    .is_some_and(|modal| modal.editor.is_some());
                 format!(
-                    "grid: facet {:?} clips {} {:?} menu {}",
+                    "grid: facet {:?} clips {} {:?} menu {} scroll {} editor {}",
                     state.facet,
                     list.len(),
                     ids,
-                    state.menu.is_some()
+                    state.menu.is_some(),
+                    -f32::from(state.scroll.offset().y),
+                    editing
                 )
             }
             None => "grid: closed".to_owned(),
         }
     }
 
-    fn clips_view_state(&self) -> Option<&State> {
+    pub(super) fn clips_view_state(&self) -> Option<&State> {
         self.clips
             .engine
             .ui
@@ -152,7 +186,7 @@ impl Root {
                     .child(if clips.is_empty() || list.is_empty() {
                         self.clips_empty(clips.is_empty())
                     } else {
-                        self.clips_grid(state, &list, content_width, cx)
+                        self.clips_grid(state, &list, content_width, size.1 - HEADER, cx)
                     }),
             )
             .into_any_element()
@@ -199,6 +233,7 @@ impl Root {
             "clips_star_outline",
             Facet::Favorites,
         );
+        let auto_link = link("clips-rail-auto", "clips_auto", Facet::AutoClips);
         let mut games = div().flex().flex_col().items_center().gap(px(4.));
         for game in gallery::games(&self.clips.engine.clips) {
             let selected = state.facet == Facet::Game(game.id.clone());
@@ -263,9 +298,10 @@ impl Root {
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
-                    // `dPVrEv` All Clips, `9rlCk1` Favorites.
+                    // `dPVrEv` All Clips, `9rlCk1` Favorites, Auto Clips.
                     .child(all_link)
-                    .child(favourites_link),
+                    .child(favourites_link)
+                    .child(auto_link),
             )
             .child(
                 div()
@@ -316,6 +352,7 @@ impl Root {
         let title = match &state.facet {
             Facet::All => "All Clips".to_owned(),
             Facet::Favorites => "Favorites".to_owned(),
+            Facet::AutoClips => "Auto Clips".to_owned(),
             Facet::Game(id) => self
                 .clips
                 .engine
@@ -425,21 +462,27 @@ impl Root {
         state: &State,
         list: &[&Clip],
         width: f32,
+        viewport: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = chrono::Local::now();
         let columns = gallery::columns(width);
         let tile = gallery::tile_width(width, columns);
+        let top = -f32::from(state.scroll.offset().y);
+        let height = gallery::tile_height(tile);
+        let mut y = 0.;
         let mut body = div().flex().flex_col().px(px(24.));
         for section in gallery::sections(list, now) {
             let auto = list[section.start..section.end]
                 .iter()
                 .any(|clip| clip.meta.clip_method == "auto");
             let described = section.title == "Today" && auto;
+            let heading = if described { 66. } else { 44. };
+            y += heading;
             body = body.child(
                 div()
                     .flex_none()
-                    .h(px(if described { 66. } else { 44. }))
+                    .h(px(heading))
                     .py(px(12.))
                     .child(
                         div()
@@ -460,6 +503,17 @@ impl Root {
                     })),
             );
             for row in list[section.start..section.end].chunks(columns) {
+                let near = gallery::near_row(y, height, top, viewport);
+                y += height + 20.;
+                if !near
+                    && !state
+                        .menu
+                        .as_ref()
+                        .is_some_and(|(id, _)| row.iter().any(|clip| &clip.meta.id == id))
+                {
+                    body = body.child(distant_row(state.scroll.clone(), height));
+                    continue;
+                }
                 body = body.child(
                     div()
                         .flex_none()
@@ -494,6 +548,7 @@ impl Root {
         let group = SharedString::from(format!("clips-card-{id}"));
         let picture = self.clip_picture(clip, cx);
         let is_new = self.clips.engine.new_clip_ids.contains(&id);
+        let auto_badge = super::model::auto_clip_badge(&clip.meta);
         let favourite = clip.meta.is_favorite.unwrap_or(false);
         let title = super::model::title(&clip.meta);
         let seconds = gallery::shown_length_ms(clip) / 1000;
@@ -618,19 +673,46 @@ impl Root {
                     .items_start()
                     .justify_between()
                     .gap(px(8.))
-                    .child(div().children(is_new.then(|| {
+                    .child(
                         div()
-                            .rounded(px(100.))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .bg(color("--badge-notification-background"))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--white"))
-                            // `y2b7CA`, upper-cased by the style.
-                            .child("NEW")
-                    })))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(is_new.then(|| {
+                                div()
+                                    .rounded(px(100.))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .bg(color("--badge-notification-background"))
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--white"))
+                                    // `y2b7CA`, upper-cased by the style.
+                                    .child("NEW")
+                            }))
+                            .children(auto_badge.map(|badge| {
+                                div()
+                                    .rounded(px(100.))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .bg(gpui::rgba(0x131318cc))
+                                    .border_1()
+                                    .border_color(color("--border-subtle"))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(icon("clips_auto", 12., "--text-brand"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .line_height(px(14.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--white"))
+                                            .child(badge),
+                                    )
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -962,11 +1044,20 @@ impl Root {
         let mut meta = clip.meta.clone();
         meta.name = edit.name.clone();
         let title = super::model::title(&meta);
+        let start_ms = (edit.crop.start * 1000.).round() as u64;
+        let end_ms = (edit.crop.end * 1000.).round() as u64;
+        let clip_meta = super::model::build_clip_upload_meta(
+            &meta,
+            start_ms,
+            end_ms,
+            edit.voice_audio,
+            &edit.muted_users,
+        );
         Some(actions::ShareClip {
             source: clip.filepath.clone(),
-            start_ms: (edit.crop.start * 1000.).round() as u64,
-            end_ms: (edit.crop.end * 1000.).round() as u64,
-            keep: edit.kept_tracks(),
+            start_ms,
+            end_ms,
+            edit,
             stem: actions::file_stem(&title),
             title,
             thumbnail: self
@@ -978,6 +1069,7 @@ impl Root {
                 .get(id)
                 .cloned()
                 .flatten(),
+            clip_meta: Some(clip_meta),
         })
     }
 
@@ -993,8 +1085,14 @@ impl Root {
     }
 
     pub(super) fn clips_export_clip(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(clip) = self.clips.engine.clips.get(id) else {
+            return;
+        };
+        let (edit, _) = super::model::Edit::of(&clip.meta, clip.meta.length as f64 / 1000.);
+        let file_name =
+            actions::export_file_name(edit.name.as_deref(), clip.meta.created_at, "mp4");
         if let Some(job) = self.clips_stored_job(id) {
-            self.clips_export_job(job, cx);
+            self.clips_export_job(job, file_name, cx);
         }
     }
 

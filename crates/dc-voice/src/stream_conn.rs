@@ -21,7 +21,7 @@ use crate::{
         rebind_udp, refuse, sanitized_ws_error, send_or_resume, text, text_or_resume,
         transient_receive, ws_resume_backoff,
     },
-    signal::{self, CLOSE_DISCONNECTED, Context, DaveAt, Limits},
+    signal::{self, CLOSE_DISCONNECTED, CodecTable, Context, DaveAt, Limits, VideoCodec},
     streams::{Role, StreamJoin},
     video::{
         RemoteFrame, VideoHub, VideoSource,
@@ -57,9 +57,21 @@ use zeroize::Zeroizing;
 
 const SCREEN_CAPTURE_ENDED: &str = "Screen capture ended";
 const SCREEN_CAPTURE_FAILED: &str = "Screen capture could not start";
+pub(crate) const SCREEN_CAPTURE_DENIED: &str = "Windows denied screen capture access";
+
+fn capture_start_error(error: &dc_media::Error) -> &'static str {
+    if matches!(error, dc_media::Error::WindowsCaptureDenied) {
+        SCREEN_CAPTURE_DENIED
+    } else {
+        SCREEN_CAPTURE_FAILED
+    }
+}
+
 const NO_SOURCE: &str = "A stream sender needs a source";
 const PACER_STOPPED: &str = "Pacer clock stopped";
 const MEDIA_CLOCK_STOPPED: &str = "Media clock stopped";
+/// The server stopped hearing the stream's media and fresh sockets did not bring it back: NO_ROUTE.
+const NO_FEEDBACK_ROUTE: &str = "Discord voice found no route to the server; reconnecting";
 
 /// Whether a stream connection ended for a reason of this machine (its capture, its clocks, a stop asked for) rather
 /// than of its socket. Module 921747 `_handleDisconnect` reconnects after a socket disconnect; a sender whose capture
@@ -70,6 +82,7 @@ pub fn ended_locally(reason: &DisconnectReason) -> bool {
         DisconnectReason::Failed(text) => [
             SCREEN_CAPTURE_ENDED,
             SCREEN_CAPTURE_FAILED,
+            SCREEN_CAPTURE_DENIED,
             NO_SOURCE,
             PACER_STOPPED,
             MEDIA_CLOCK_STOPPED,
@@ -233,7 +246,64 @@ fn start_simulated_capture(
     }))
 }
 
+/// The capture service and the audio driver can block on close. Keep servicing
+/// the socket and the media clock, but never open another encoder over a
+/// session whose shutdown we could not confirm.
+struct CaptureStop {
+    started: Instant,
+    done: tokio::sync::oneshot::Receiver<bool>,
+}
+
+impl CaptureStop {
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn start(stop: impl FnOnce() -> bool + Send + 'static) -> Result<Self, &'static str> {
+        let started = Instant::now();
+        let (send, done) = tokio::sync::oneshot::channel();
+        // A stuck audio driver must not hold up shutdown of the Tokio runtime.
+        std::thread::Builder::new()
+            .name("dc-voice-stop-capture".into())
+            .spawn(move || {
+                let _ = send.send(stop());
+            })
+            .map_err(|_| {
+                warn!("could not start screen capture shutdown");
+                SCREEN_CAPTURE_FAILED
+            })?;
+        Ok(Self { started, done })
+    }
+
+    fn finished(&mut self, now: Instant) -> Result<bool, &'static str> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let elapsed = now.saturating_duration_since(self.started);
+        match self.done.try_recv() {
+            Ok(true) => {
+                debug!(?elapsed, "previous stream capture released");
+                Ok(true)
+            }
+            Err(TryRecvError::Empty) if elapsed < Self::LIMIT => Ok(false),
+            outcome => {
+                warn!(
+                    ?elapsed,
+                    ?outcome,
+                    "ending share without opening a second capture"
+                );
+                Err(SCREEN_CAPTURE_FAILED)
+            }
+        }
+    }
+}
+
 impl Capture {
+    fn stop_for_replacement(self) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Self::Screen(worker) = self {
+            return worker.stop_for_replacement(CaptureStop::LIMIT);
+        }
+        drop(self);
+        true
+    }
+
     fn force_keyframe(&self) {
         match self {
             Self::Screen(worker) => worker.force_keyframe(),
@@ -265,6 +335,21 @@ impl Capture {
         #[cfg(feature = "sim")]
         if let Self::Sim(share) = self {
             share.source.hold(held);
+        }
+    }
+    fn set_codec(&self, codec: VideoCodec) {
+        if let Self::Screen(worker) = self {
+            worker.set_codec(codec.to_media());
+        }
+    }
+    fn take_codec_failure(&self) -> Option<VideoCodec> {
+        match self {
+            Self::Screen(worker) => worker
+                .take_codec_failure()
+                .and_then(VideoCodec::from_media),
+            Self::Synthetic(..) => None,
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => None,
         }
     }
     fn encoder_name(&self) -> &'static str {
@@ -369,14 +454,31 @@ impl Capture {
             Self::Sim(share) => share.source.take_preview(),
         }
     }
-    fn finished(&self) -> Option<String> {
+    fn end_reason(&self) -> Option<DisconnectReason> {
         match self {
-            Self::Screen(worker) => worker
-                .finished()
-                .then(|| worker.error().unwrap_or_else(|| "capture ended".into())),
-            Self::Synthetic(source, ..) => source.finished().then(|| "capture ended".into()),
+            Self::Screen(worker) => worker.finished().then(|| {
+                let closed = worker.source_closed();
+                if closed {
+                    debug!(
+                        captured = worker.captured(),
+                        encoded = worker.encoded(),
+                        "shared window or display closed"
+                    );
+                } else {
+                    warn!(
+                        error = ?worker.error(),
+                        captured = worker.captured(),
+                        encoded = worker.encoded(),
+                        backend = ?worker.backend(),
+                        fallback = worker.fell_back(),
+                        "stream capture stopped unexpectedly"
+                    );
+                }
+                capture_end_reason(closed)
+            }),
+            Self::Synthetic(source, ..) => source.finished().then(|| capture_end_reason(false)),
             #[cfg(feature = "sim")]
-            Self::Sim(share) => share.source.finished().then(|| "capture ended".into()),
+            Self::Sim(share) => share.source.finished().then(|| capture_end_reason(false)),
         }
     }
 }
@@ -415,30 +517,48 @@ fn stream_start_bitrate(max_bitrate: u32) -> u32 {
     }
 }
 
+// Keep native errors in the debug log. Disconnect reasons leave this
+// thread and must remain static, free of window titles and identifiers.
+fn capture_end_reason(source_closed: bool) -> DisconnectReason {
+    if source_closed {
+        DisconnectReason::Requested
+    } else {
+        DisconnectReason::Failed(SCREEN_CAPTURE_ENDED)
+    }
+}
+
 fn start_capture(
     source: StreamSource,
+    active_codec: VideoCodec,
     initial_bitrate: Option<u32>,
     frames: mpsc::Sender<EncodedFrame>,
     audio: mpsc::Sender<AudioChunk>,
-    clips: dc_clips::Tap,
+    clips: Option<dc_clips::Tap>,
     dropped: Arc<AtomicBool>,
 ) -> Result<Capture, &'static str> {
-    // The clip buffer sees every picture and every chunk of audio the capture makes, before the loop does: it is a
-    // second consumer of the stream's own encode (plan section 1.2). It does nothing while clipping is off.
+    // Only H.264 streams attach to `dc_clips::recorder()`. HEVC/AV1 streams leave the clip buffer
+    // untouched so standalone H.264 game clip capture keeps recording without interruption.
     let video_tap = clips.clone();
     let video = move |frame: EncodedFrame| {
-        video_tap.push_video(&frame);
+        if frame.codec == dc_media::VideoCodec::H264
+            && let Some(tap) = video_tap.as_ref()
+        {
+            tap.push_video(&frame);
+        }
         if frames.try_send(frame).is_err() {
             dropped.store(true, Ordering::Release);
         }
     };
     let audio_tap = clips.clone();
     let sound = move |chunk: AudioChunk| {
-        audio_tap.push_audio(dc_clips::Track::Application, &chunk.samples);
+        if let Some(tap) = audio_tap.as_ref() {
+            tap.push_audio(dc_clips::Track::Application, &chunk.samples);
+        }
         let _ = audio.try_send(chunk);
     };
     match source {
-        StreamSource::Screen(settings) => {
+        StreamSource::Screen(mut settings) => {
+            settings.codec = active_codec.to_media();
             let start = initial_bitrate
                 .map(|bps| {
                     bps.clamp(
@@ -466,7 +586,17 @@ fn start_capture(
                     worker.set_bitrate(start);
                     Capture::Screen(worker)
                 })
-                .map_err(|_| SCREEN_CAPTURE_FAILED)
+                .map_err(|error| {
+                    warn!(
+                        %error,
+                        codec = active_codec.wire_name(),
+                        width = settings.width,
+                        height = settings.height,
+                        fps = settings.fps,
+                        "stream capture could not start"
+                    );
+                    capture_start_error(&error)
+                })
         }
         StreamSource::Synthetic {
             width,
@@ -474,7 +604,9 @@ fn start_capture(
             fps,
             bitrate,
         } => {
-            test_tone(clips);
+            if let Some(tap) = clips {
+                test_tone(tap);
+            }
             Synthetic::start(width, height, fps, bitrate, video)
                 .map(|source| Capture::Synthetic(source, width, height))
                 .map_err(|_| "Test source could not start")
@@ -542,10 +674,95 @@ const SINK_WANTS_INTERVAL: Duration = Duration::from_secs(5);
 const STREAM_MIN_BITRATE: u32 = screen::BITRATE_MIN;
 /// Encoded pictures the sender keeps while its pacer is busy (a keyframe at a reduced rate takes several frame times).
 const FRAME_QUEUE: usize = 8;
+const AUDIO_QUEUE: usize = 32;
 /// Waiting pictures from which the capture is held.
 const HOLD_AT: usize = 2;
 /// Longest stream audio backlog before the oldest frame goes.
 const AUDIO_BACKLOG: usize = 1920 * 6;
+/// A soundshare frame's 48 kHz ticks per channel (20 ms).
+const SOUNDSHARE_FRAME: u32 = rtp::FRAME_SAMPLES;
+/// How far behind the wall clock the soundshare's RTP clock may fall before it moves on: three frames, more than a
+/// late tick and the capture's packet size together.
+const SOUNDSHARE_DRIFT: u32 = 3 * SOUNDSHARE_FRAME;
+
+/// The soundshare's RTP clock. Counting only the frames sent leaves every frame after a stretch of audio that never
+/// went out (a backlog trimmed after a late tick, chunks dropped on a full channel, a capture that stopped and opened
+/// again) stamped as older than it is, which a watcher's jitter buffer reads as network delay. RTP timestamps follow
+/// the sampling instant (RFC 3550 section 5.1): once the sound is further behind the wall clock than a late tick
+/// explains, the clock moves on by the time that passed, in whole frames, and the sender report pairs its wall time
+/// with the RTP time of now rather than of the last packet.
+#[derive(Debug)]
+struct SoundshareClock {
+    next: u32,
+    /// Time of the first batch and the RTP timestamp at the end of that batch.
+    /// Re-basing on each packet would hide consecutive sub-threshold gaps.
+    anchor: Option<(Instant, u32)>,
+    last_send: Option<Instant>,
+    /// For the stream tally: pauses the clock moved on across, and the longest wait between two sends (a burst after
+    /// a late tick shows here) since the tally last read them.
+    jumps: u32,
+    longest_wait: Duration,
+}
+
+impl SoundshareClock {
+    fn new(start: u32) -> Self {
+        Self {
+            next: start,
+            anchor: None,
+            last_send: None,
+            jumps: 0,
+            longest_wait: Duration::ZERO,
+        }
+    }
+
+    /// The timestamp of a frame sent at `now` while `waiting` ticks per channel (this frame's included) wait to go:
+    /// the frame was captured that long before the newest sound.
+    fn stamp(&mut self, now: Instant, waiting: u32) -> u32 {
+        if let Some(at) = self.last_send.replace(now) {
+            self.longest_wait = self.longest_wait.max(now.saturating_duration_since(at));
+        }
+        if let Some(newest) = self.now(now) {
+            let due = newest.wrapping_sub(waiting);
+            let behind = due.wrapping_sub(self.next);
+            if behind > SOUNDSHARE_DRIFT && behind < u32::MAX / 2 {
+                // Skip only lost audio. A late tick with all its samples queued
+                // remains contiguous even when several frames go out together.
+                self.next = self
+                    .next
+                    .wrapping_add(behind / SOUNDSHARE_FRAME * SOUNDSHARE_FRAME);
+                self.jumps += 1;
+            } else if self.next.wrapping_sub(due) > SOUNDSHARE_DRIFT && behind > u32::MAX / 2 {
+                // A faster capture device can get ahead. Move the report clock
+                // forward to match the samples, never rewind a packet timestamp.
+                self.anchor = Some((now, self.next.wrapping_add(waiting)));
+            }
+        } else {
+            self.anchor = Some((now, self.next.wrapping_add(waiting)));
+        }
+        let stamp = self.next;
+        self.next = self.next.wrapping_add(SOUNDSHARE_FRAME);
+        stamp
+    }
+
+    /// Pauses moved across and the longest wait between sends, in milliseconds, since the last call.
+    fn take_tally(&mut self) -> (u32, u64) {
+        let tally = (self.jumps, self.longest_wait.as_millis() as u64);
+        self.jumps = 0;
+        self.longest_wait = Duration::ZERO;
+        tally
+    }
+
+    /// The RTP time of `now` for a sender report, once a frame went.
+    fn now(&self, now: Instant) -> Option<u32> {
+        let (at, end) = self.anchor?;
+        Some(end.wrapping_add(ticks(now.saturating_duration_since(at))))
+    }
+}
+
+/// 48 kHz ticks in `elapsed`.
+fn ticks(elapsed: Duration) -> u32 {
+    (elapsed.as_micros() * 48 / 1000) as u32
+}
 
 /// Drops a watched stream's audio queue, playout slot, and stream telemetry when its connection ends.
 struct ForgetAudio {
@@ -712,10 +929,11 @@ pub(crate) async fn run(
     // Sender state.
     // Encoded pictures waiting for the pacer. From `HOLD_AT` waiting the capture skips pictures before encoding them;
     // only a full queue drops an encoded one, and that costs a keyframe.
-    let (frame_send, mut frames) = mpsc::channel::<EncodedFrame>(FRAME_QUEUE);
-    let dropped = Arc::new(AtomicBool::new(false));
-    let (audio_send, mut sound) = mpsc::channel::<AudioChunk>(32);
+    let (mut frame_send, mut frames) = mpsc::channel::<EncodedFrame>(FRAME_QUEUE);
+    let mut dropped = Arc::new(AtomicBool::new(false));
+    let (mut audio_send, mut sound) = mpsc::channel::<AudioChunk>(AUDIO_QUEUE);
     let mut capture: Option<Capture> = None;
+    let mut capture_stop: Option<CaptureStop> = None;
     let mut capture_task: Option<tokio::task::JoinHandle<Result<Capture, &'static str>>> = None;
     // The clip buffer's tap while this sender runs; dropping it, on any exit, frees the buffer.
     let mut _clip_guard: Option<dc_clips::TapGuard> = None;
@@ -751,7 +969,9 @@ pub(crate) async fn run(
         false => None,
     };
     let mut audio_sequence: u16 = rand::random();
-    let mut audio_timestamp: u32 = rand::random();
+    let mut audio_clock_out = SoundshareClock::new(rand::random());
+    // The loudest soundshare sample sent since the tally last read it: a capture that runs but hears nothing shows 0.
+    let mut soundshare_peak = 0.0f32;
     let mut audio_speaking = false;
     let mut encoded = [0u8; 1275];
     let mut preview_at = Instant::now() + PREVIEW_FIRST;
@@ -764,8 +984,16 @@ pub(crate) async fn run(
     let mut shown_locally = false;
     let mut last_local_preview = controls.borrow().local_preview;
 
+    let allow_hw_codecs = !matches!(source, Some(StreamSource::Synthetic { .. }));
+    let mut codecs = CodecTable::build(
+        dc_media::video_capabilities(),
+        signal::disabled_encode_codecs(),
+        allow_hw_codecs,
+    );
+    let mut active_outbound_codec = codecs.preferred_encode_codec();
+
     // Watcher state.
-    let mut receivers = Receivers::default();
+    let mut receivers = Receivers::with_codecs(codecs.clone());
     let mut decoders = Decoders::new(hub.clone(), VideoSource::Stream);
     // The owner's soundshare is stereo; fallback headless mixer used when no CallPlayout is attached.
     let mut mixer = Mixer::stereo();
@@ -795,6 +1023,8 @@ pub(crate) async fn run(
     let mut stream_audio_packets = 0u64;
     let mut stream_audio_bytes = 0u64;
     let mut decryption_failures = 0u64;
+    let mut outbound_watch = crate::outbound_watch::OutboundWatch::default();
+    let mut keepalive_echoes = 0u64;
     let mut video_packets_lost = 0u64;
     let mut outbound_loss_rate: Option<f32> = None;
     let mut loss_tracker = crate::outbound_loss::OutboundLossTracker::default();
@@ -1074,14 +1304,21 @@ pub(crate) async fn run(
                 if sending {
                     if capture_task.as_ref().is_some_and(|task| task.is_finished()) {
                         let task = capture_task.take().ok_or("Capture task missing")?;
-                        let started = task.await.map_err(|_| "Capture task failed")??;
+                        let started = task.await.map_err(|error| {
+                            warn!(panicked = error.is_panic(), "stream capture task failed");
+                            SCREEN_CAPTURE_FAILED
+                        })??;
+                        started.set_codec(active_outbound_codec);
                         shown_locally = started.show_locally(hub.clone(), owner);
                         last_local_preview = controls.borrow().local_preview;
                         started.set_local_preview_enabled(last_local_preview);
                         capture = Some(started);
                     }
-                    // Apply any live source / quality / audio switch once no capture open is in flight, coalescing
-                    // rapid clicks and releasing the old encoder session before spawning its replacement.
+                    if let Some(stop) = &mut capture_stop && stop.finished(now)? {
+                        capture_stop = None;
+                    }
+                    // Keep just the latest settings while the old capture drains. Replace
+                    // the queues immediately so no old picture or audio reaches the new source.
                     if capture_task.is_none()
                         && let Some((seq, new_source)) = controls.borrow().reconfigure
                         && seq != last_reconfigure_seq
@@ -1094,13 +1331,16 @@ pub(crate) async fn run(
                         }
                         let limits = new_source.limits();
                         sent_dims = Some((limits.width, limits.height));
-                        capture = None;
+                        if let Some(old) = capture.take() {
+                            old.set_local_preview_enabled(false);
+                            capture_stop = Some(CaptureStop::start(move || old.stop_for_replacement())?);
+                        }
                         _clip_guard = None;
                         shown_locally = false;
                         last_preview = None;
-                        while frames.try_recv().is_ok() {}
-                        dropped.store(false, Ordering::Release);
-                        while sound.try_recv().is_ok() {}
+                        (frame_send, frames) = mpsc::channel(FRAME_QUEUE);
+                        (audio_send, sound) = mpsc::channel(AUDIO_QUEUE);
+                        dropped = Arc::new(AtomicBool::new(false));
                         pending_audio.clear();
                         if matches!(new_source, StreamSource::Screen(s) if !s.audio) && audio_speaking {
                             if !resuming && ws.is_some() {
@@ -1137,16 +1377,20 @@ pub(crate) async fn run(
                             "stream source reconfigured in place"
                         );
                     }
-                    if announce_update_pending && announced && ws.is_some() && !discovering && !resuming && let Some(source) = source {
+                    if capture_stop.is_none() && announce_update_pending && announced && ws.is_some() && !discovering && !resuming && let Some(source) = source {
                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::video(ssrc, Some((video_ssrc, rtx_ssrc, Context::Stream, Some(source.limits()))))).await?;
                         announce_update_pending = false;
                     }
                     // Capture starts once the connection is secured or waiting; the blocking start runs off the loop.
-                    if (enabled || waiting) && capture.is_none() && capture_task.is_none() && let Some(source) = source {
+                    if (enabled || waiting) && capture.is_none() && capture_task.is_none()
+                        && capture_stop.is_none() && let Some(source) = source
+                    {
                         let (frames, audio, dropped) = (frame_send.clone(), audio_send.clone(), dropped.clone());
                         let initial_bitrate = pending_capture_bitrate.take();
-                        let tap = dc_clips::recorder().attach();
-                        _clip_guard = Some(dc_clips::TapGuard(tap.clone()));
+                        let initial_codec = active_outbound_codec;
+                        let tap = (initial_codec == VideoCodec::H264)
+                            .then(|| dc_clips::recorder().attach_stream());
+                        _clip_guard = tap.clone().map(dc_clips::TapGuard);
                         #[cfg(feature = "sim")]
                         let simulated = crate::sim::active().then(|| crate::sim::plan(&join.session_id));
                         capture_task = Some(tokio::task::spawn_blocking(move || {
@@ -1154,7 +1398,7 @@ pub(crate) async fn run(
                             if let Some(plan) = simulated {
                                 return start_simulated_capture(plan, source, frames, audio, dropped);
                             }
-                            start_capture(source, initial_bitrate, frames, audio, tap, dropped)
+                            start_capture(source, initial_codec, initial_bitrate, frames, audio, tap, dropped)
                         }));
                     }
                     if let Some(capture) = &capture {
@@ -1163,13 +1407,42 @@ pub(crate) async fn run(
                             last_local_preview = want_local;
                             capture.set_local_preview_enabled(want_local);
                         }
+                        if let Some(failed) = capture.take_codec_failure() {
+                            warn!(
+                                codec = failed.wire_name(),
+                                "hardware encoder failed at runtime; falling back to H264"
+                            );
+                            codecs.disable_encode(failed);
+                            active_outbound_codec = VideoCodec::H264;
+                            if let Some(h264) = codecs.entry_for(VideoCodec::H264)
+                                && let Some(sender) = sender.as_mut()
+                            {
+                                sender.set_codec(
+                                    VideoCodec::H264,
+                                    h264.payload_type,
+                                    h264.rtx_payload_type,
+                                );
+                            }
+                            while frames.try_recv().is_ok() {}
+                            awaiting_keyframe = true;
+                            sent_keyframe = false;
+                            if ws.is_some() && transport.is_some() && !resuming {
+                                text_or_resume(
+                                    &mut ws,
+                                    &mut reconnect,
+                                    true,
+                                    signal::session_update(&codecs),
+                                )
+                                .await?;
+                            }
+                        }
                     }
-                    if let Some(capture) = &capture && let Some(reason) = capture.finished() {
-                        debug!(reason, "stream capture ended");
+                    if let Some(capture) = &capture && let Some(reason) = capture.end_reason() {
+                        debug!(?reason, "stream capture ended");
                         if let Some(sock) = ws.as_mut() {
                             let _ = text(sock, signal::video(ssrc, None)).await;
                         }
-                        return Err(SCREEN_CAPTURE_ENDED);
+                        return Ok(reason);
                     }
                     // Announce the source once, as soon as both ends are ready for it.
                     if !announced && capture.is_some() && ws.is_some() && transport.is_some() && !discovering && !resuming && let Some(source) = source {
@@ -1184,6 +1457,16 @@ pub(crate) async fn run(
                             |s| s.clamp(min_bitrate, bitrate),
                         );
                         let mut video = VideoSender::new(video_ssrc, rtx_ssrc, min_bitrate, start, bitrate);
+                        if let Some(entry) = codecs
+                            .entry_for(active_outbound_codec)
+                            .or_else(|| codecs.entry_for(VideoCodec::H264))
+                        {
+                            video.set_codec(
+                                entry.codec,
+                                entry.payload_type,
+                                entry.rtx_payload_type,
+                            );
+                        }
                         video.set_keyframe_interval(keyframe_interval);
                         video.set_screen_share(true);
                         video.set_congestion_window(true);
@@ -1241,6 +1524,53 @@ pub(crate) async fn run(
                         send_watch.forced(Force::Escalated);
                         capture.force_keyframe();
                     }
+                    // Media leaves but no transport-wide feedback describes it any more: the server stopped hearing
+                    // this socket while its own reports still arrive. A fresh socket (`fastUdpReconnect`) brings the
+                    // path back; when it does not, the connection ends as NO_ROUTE and is connected again. Without
+                    // either the viewers keep the last picture until the share is started again.
+                    let verdict = sender
+                        .as_ref()
+                        .map(|sender| outbound_watch.poll(now, sender.stats_snapshot().packets_sent));
+                    if verdict == Some(crate::outbound_watch::Verdict::GiveUp) {
+                        warn!(
+                            silent_ms = outbound_watch.silent_for(now).map(|d| d.as_millis() as u64),
+                            reconnects = outbound_watch.reconnects,
+                            udp_send_failures = udp_failures.failed_packets,
+                            last_udp_error = ?udp_failures.last_error,
+                            keepalive_echoes,
+                            "stream media still gets no transport-wide feedback on a fresh socket; no route"
+                        );
+                        return Err(NO_FEEDBACK_ROUTE);
+                    }
+                    if verdict == Some(crate::outbound_watch::Verdict::Reconnect) {
+                        warn!(
+                            silent_ms = outbound_watch.silent_for(now).map(|d| d.as_millis() as u64),
+                            reconnects = outbound_watch.reconnects,
+                            udp_send_failures = udp_failures.failed_packets,
+                            last_udp_error = ?udp_failures.last_error,
+                            keepalive_echoes,
+                            "stream media gets no transport-wide feedback; fast UDP reconnect"
+                        );
+                        if let Some(peer) = udp_peer
+                            && let Some(fresh_udp) = rebind_udp(peer).await
+                        {
+                            qos_flow = None;
+                            qos_wanted = None;
+                            udp = Some(fresh_udp);
+                            sync_stream_qos(
+                                udp.as_ref(),
+                                &mut qos_flow,
+                                &mut qos_wanted,
+                                crate::prefs().qos(),
+                            );
+                            udp_failures.reset();
+                            next_udp_ping = now;
+                            if let Some(capture) = &capture {
+                                send_watch.forced(Force::UdpReconnect);
+                                capture.force_keyframe();
+                            }
+                        }
+                    }
                     if let (Some(sender), Some(capture)) = (sender.as_mut(), &capture)
                         && let Some(bitrate) = sender.tick_rate(now)
                     {
@@ -1286,15 +1616,18 @@ pub(crate) async fn run(
                     let audio_open = secure && !controls.borrow().paused && sent_keyframe;
                     while audio_open && pending_audio.len() >= 1920 {
                         let stereo: Vec<f32> = pending_audio.drain(..1920).collect();
-                        if !audio_speaking {
-                            if !resuming {
-                                text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(2, ssrc)).await?;
-                            }
-                            audio_speaking = true;
+                        soundshare_peak = stereo.iter().fold(soundshare_peak, |peak, s| peak.max(s.abs()));
+                        // Soundshare speaking goes out once the socket can take it; while it resumes, the next frame
+                        // tries again.
+                        if !audio_speaking && !resuming && ws.is_some() {
+                            text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(2, ssrc)).await?;
+                            audio_speaking = reconnect.is_none();
                         }
                         let encoder = audio_encoder.as_mut().ok_or("Stream audio encoder missing")?;
                         let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Stream audio encoding failed")?;
                         let data = dave.encrypt(davey::MediaType::AUDIO, davey::Codec::OPUS, &encoded[..length]).map_err(|_| "DAVE stream audio encryption failed")?.into_owned();
+                        let waiting = (pending_audio.len() / 2 + 960) as u32;
+                        let audio_timestamp = audio_clock_out.stamp(now, waiting);
                         let header = rtp::header(audio_sequence, audio_timestamp, ssrc);
                         if let Some(crypto) = transport.as_mut() {
                             let wire = crypto.seal_soundshare(&header, &data, now)?;
@@ -1325,7 +1658,6 @@ pub(crate) async fn run(
                             }
                         }
                         audio_sequence = audio_sequence.wrapping_add(1);
-                        audio_timestamp = audio_timestamp.wrapping_add(rtp::FRAME_SAMPLES);
                     }
                     if !secure {
                         pending_audio.clear();
@@ -1371,7 +1703,7 @@ pub(crate) async fn run(
                                     ssrc,
                                     ntp_sec,
                                     ntp_frac,
-                                    last_audio_timestamp,
+                                    audio_clock_out.now(now).unwrap_or(last_audio_timestamp),
                                     outbound_audio_packets as u32,
                                     outbound_audio_bytes as u32,
                                 );
@@ -1429,6 +1761,24 @@ pub(crate) async fn run(
                         }
                         // Repairs that expired since the last packet; arrivals are handed over as they come.
                         tally[3] += receive::hand_over(&mut receivers, &mut decoders, &mut dave, now);
+                        let unsupported = decoders.take_unsupported();
+                        if !unsupported.is_empty() {
+                            let mut changed = false;
+                            for failed in unsupported {
+                                if codecs.disable_decode(failed) {
+                                    changed = true;
+                                }
+                            }
+                            if changed && ws.is_some() && transport.is_some() && !resuming {
+                                text_or_resume(
+                                    &mut ws,
+                                    &mut reconnect,
+                                    true,
+                                    signal::session_update(&codecs),
+                                )
+                                .await?;
+                            }
+                        }
                         if let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
                             for (header, body) in receivers.feedback(ssrc, now) {
                                 // Feedback is best effort: a transient UDP error is only a lost RTCP packet.
@@ -1459,6 +1809,8 @@ pub(crate) async fn run(
                     last_received = counts;
                     last_tally_at = now;
                     let decoded = (!sending).then(|| decoders.video_stats(owner)).flatten().unwrap_or_default();
+                    let (soundshare_clock_jumps, soundshare_longest_wait_ms) = audio_clock_out.take_tally();
+                    let sent_peak = std::mem::take(&mut soundshare_peak);
                     let (stream_audio_underruns, stream_audio_trimmed) = playout.as_ref().map_or_else(
                         || hub.stream_audio_counts(owner),
                         |p| (p.stats_snapshot().stream_underruns, 0),
@@ -1481,6 +1833,12 @@ pub(crate) async fn run(
                         nacks_sent = received.nacks,
                         plis_sent = received.plis,
                         rtx_repaired = received.repaired,
+                        rtx_received = received.rtx_received,
+                        rtx_unknown_ssrc = received.rtx_unknown_ssrc,
+                        rtx_outside_window = received.rtx_outside_window,
+                        rtx_late = received.rtx_late,
+                        unknown_payload_type = received.unknown_payload_type,
+                        video_unknown_ssrc = received.video_unknown_ssrc,
                         holes_expired = received.expired,
                         window_resets = received.window_resets,
                         transport_feedback_sent = received.feedback_reports,
@@ -1499,7 +1857,20 @@ pub(crate) async fn run(
                         decoder_restarts = received.decoder_restarts,
                         stream_audio_underruns,
                         stream_audio_trimmed,
+                        stream_audio_ssrc = stream_audio_ssrc.unwrap_or(0),
+                        stream_audio_packets,
+                        outbound_audio_packets,
+                        soundshare_speaking = audio_speaking,
+                        soundshare_clock_jumps,
+                        soundshare_longest_wait_ms,
+                        soundshare_peak = sent_peak,
+                        soundshare_failed = capture.as_ref().is_some_and(Capture::soundshare_failed),
                         repairs_sent = sender.as_ref().map_or(0, |sender| sender.repairs),
+                        udp_sent = udp_failures.sent_packets,
+                        udp_send_failures = udp_failures.failed_packets,
+                        last_udp_error = ?udp_failures.last_error,
+                        keepalive_echoes,
+                        udp_reconnects = outbound_watch.reconnects,
                         bitrate = sender.as_ref().map_or(0, VideoSender::bitrate),
                         "stream packet tally"
                     );
@@ -1569,6 +1940,10 @@ pub(crate) async fn run(
                     tally_at = now + Duration::from_secs(5);
                 }
                 if now >= stats_at {
+                    #[cfg(feature = "sim")]
+                    if !sending && crate::sim::active() {
+                        crate::sim::publish_stream_received(&join.session_id, owner, receivers.tally());
+                    }
                     let sf_version = if dave.ready || dave.unencrypted() {
                         u32::from(dave.protocol())
                     } else {
@@ -1631,8 +2006,8 @@ pub(crate) async fn run(
                             owner_stats.video = Some(InboundVideoStats {
                                 ssrc: src.ssrc,
                                 rtx_ssrc: src.rtx_ssrc,
-                                codec: "H264",
-                                payload_type: rtp::H264_PAYLOAD_TYPE,
+                                codec: src.codec.wire_name(),
+                                payload_type: src.payload_type,
                                 width: dec.as_ref().map_or(0, |d| d.width),
                                 height: dec.as_ref().map_or(0, |d| d.height),
                                 bytes_received: src.bytes_received,
@@ -1699,8 +2074,13 @@ pub(crate) async fn run(
                             video: video_snap.as_ref().map(|vs| OutboundVideoStats {
                                 ssrc: vs.video_ssrc,
                                 rtx_ssrc: vs.rtx_ssrc,
-                                codec: "H264",
-                                payload_type: rtp::H264_PAYLOAD_TYPE,
+                                codec: sender
+                                    .as_ref()
+                                    .map_or(active_outbound_codec, VideoSender::codec)
+                                    .wire_name(),
+                                payload_type: sender
+                                    .as_ref()
+                                    .map_or(rtp::H264_PAYLOAD_TYPE, VideoSender::payload_type),
                                 bitrate_target: avail_bitrate,
                                 bitrate_actual: est.as_ref().map_or(0, |e| e.encoder_rate),
                                 bytes_sent: vs.bytes_sent,
@@ -1791,13 +2171,18 @@ pub(crate) async fn run(
                     routing_time_ms = Some(elapsed_ms);
                     log_ws_stage_ok("stream", "udp_discovery", &diag_host, diag_port, elapsed_ms, None);
                     let mode = mode.ok_or("Missing voice encryption mode")?;
-                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &rtc_connection_id)).await?;
+                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::select_protocol(address, port, mode, &rtc_connection_id, &codecs)).await?;
                     discovering = false;
                     continue;
                 }
                 inbound_packets += 1;
                 inbound_bytes += length as u64;
                 tally[0] += 1;
+                if rtp::is_keepalive(&packet[..length]) {
+                    // The server echoes every keepalive: it still hears this socket.
+                    keepalive_echoes += 1;
+                    continue;
+                }
                 let Some(crypto) = &transport else { continue };
                 if rtp::is_rtcp(&packet[..length]) {
                     let now = Instant::now();
@@ -1843,6 +2228,9 @@ pub(crate) async fn run(
                                     loss_tracker.observe_transport(&packets, now);
                                     resolved_twcc.push(packets);
                                 }
+                                outbound_watch.feedback(
+                                    sender.as_ref().map_or(0, |sender| sender.stats_snapshot().packets_sent),
+                                );
                                 if first_twcc {
                                     debug!(
                                         "transport-wide feedback received; send-side estimation runs"
@@ -1914,7 +2302,7 @@ pub(crate) async fn run(
                             mixer.push(rtp.ssrc, rtp.sequence, rtp.timestamp, &opus);
                         }
                     }
-                    rtp::H264_PAYLOAD_TYPE | rtp::H264_RTX_PAYLOAD_TYPE => {
+                    pt if codecs.accepts_payload_type(pt) => {
                         tally[2] += 1;
                         let now = arrived;
                         receivers.push(rtp, now);
@@ -1931,7 +2319,7 @@ pub(crate) async fn run(
                             }
                         }
                     }
-                    _ => {}
+                    _ => receivers.refuse_payload_type(),
                 }
             },
             event = async {
@@ -2090,7 +2478,48 @@ pub(crate) async fn run(
                                     return Ok(refuse(&mut ws, close::DAVE_DOWNGRADE_REFUSED, DaveAt::Init.as_str()).await);
                                 }
                                 let key = signal::session_description(data, mode)?;
-                                transport = Some(Transport::new(mode, &key));
+                                transport = Some(Transport::with_codecs(
+                                    mode,
+                                    &key,
+                                    codecs.payload_types(),
+                                ));
+                                if sending && let Some(selected) = signal::video_codec(data) {
+                                    if let Some(entry) =
+                                        codecs.entry_for(selected).filter(|e| e.encode)
+                                    {
+                                        if active_outbound_codec != selected {
+                                            info!(
+                                                from = active_outbound_codec.wire_name(),
+                                                to = selected.wire_name(),
+                                                payload_type = entry.payload_type,
+                                                "stream outbound video codec selected by server"
+                                            );
+                                            active_outbound_codec = selected;
+                                            if selected != VideoCodec::H264 {
+                                                _clip_guard = None;
+                                            }
+                                            if let Some(sender) = sender.as_mut() {
+                                                sender.set_codec(
+                                                    selected,
+                                                    entry.payload_type,
+                                                    entry.rtx_payload_type,
+                                                );
+                                            }
+                                            if let Some(capture) = &capture {
+                                                capture.set_codec(selected);
+                                            }
+                                            while frames.try_recv().is_ok() {}
+                                            awaiting_keyframe = true;
+                                            sent_keyframe = false;
+                                        }
+                                    } else {
+                                        debug!(
+                                            requested = selected.wire_name(),
+                                            active = active_outbound_codec.wire_name(),
+                                            "ignoring unsupported outbound video codec selection"
+                                        );
+                                    }
+                                }
                                 secured_at = Some(Instant::now());
                                 last_healthy_at = Instant::now();
                                 log_ws_stage_ok(
@@ -2123,6 +2552,43 @@ pub(crate) async fn run(
                                     }
                                     debug!(interval, "stream keyframe interval");
                                 }
+                                if sending && let Some(selected) = signal::video_codec(data) {
+                                    if let Some(entry) =
+                                        codecs.entry_for(selected).filter(|e| e.encode)
+                                    {
+                                        if active_outbound_codec != selected {
+                                            info!(
+                                                from = active_outbound_codec.wire_name(),
+                                                to = selected.wire_name(),
+                                                payload_type = entry.payload_type,
+                                                "stream outbound video codec updated by server"
+                                            );
+                                            active_outbound_codec = selected;
+                                            if selected != VideoCodec::H264 {
+                                                _clip_guard = None;
+                                            }
+                                            if let Some(sender) = sender.as_mut() {
+                                                sender.set_codec(
+                                                    selected,
+                                                    entry.payload_type,
+                                                    entry.rtx_payload_type,
+                                                );
+                                            }
+                                            if let Some(capture) = &capture {
+                                                capture.set_codec(selected);
+                                            }
+                                            while frames.try_recv().is_ok() {}
+                                            awaiting_keyframe = true;
+                                            sent_keyframe = false;
+                                        }
+                                    } else {
+                                        debug!(
+                                            requested = selected.wire_name(),
+                                            active = active_outbound_codec.wire_name(),
+                                            "ignoring unsupported outbound video codec update"
+                                        );
+                                    }
+                                }
                             }
                             Some(VoiceOp::Speaking) => {
                                 // The owner's audio source (stream audio).
@@ -2152,6 +2618,29 @@ pub(crate) async fn run(
                                             mixer.announce(remote.user, remote.audio_ssrc)?;
                                         }
                                     }
+                                    let before = receivers.source_of(remote.user);
+                                    let streams = remote
+                                        .streams
+                                        .iter()
+                                        .map(|s| format!("{}/{}/q{}{}", s.ssrc, s.rtx_ssrc, s.quality, if s.active { "" } else { "/off" }))
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    debug!(
+                                        video_ssrc = remote.video.map_or(0, |(video, _)| video),
+                                        rtx_ssrc = remote.video.map_or(0, |(_, rtx)| rtx),
+                                        previous_video_ssrc = before.map_or(0, |(video, ..)| video),
+                                        previous_rtx_ssrc = before.map_or(0, |(_, rtx, ..)| rtx),
+                                        codec = before.and_then(|(.., codec, _)| codec).map_or("none", VideoCodec::wire_name),
+                                        payload_type = before.map_or(0, |(.., pt)| pt),
+                                        rtx_payload_type = before
+                                            .and_then(|(.., codec, _)| codec)
+                                            .and_then(|codec| codecs.entry_for(codec))
+                                            .map_or(0, |entry| entry.rtx_payload_type),
+                                        height = remote.quality.and_then(|(height, _)| height).unwrap_or(0),
+                                        fps = remote.quality.map_or(0, |(_, fps)| fps),
+                                        streams = %streams,
+                                        "stream op 12 announced the video source"
+                                    );
                                     match remote.video {
                                         Some((video, rtx)) => {
                                             receivers.announce(remote.user, video, rtx)?;
@@ -2396,6 +2885,7 @@ enum Force {
     QueueFull,
     PictureError,
     DaveEpoch,
+    UdpReconnect,
 }
 
 /// How long a stream may wait for a keyframe from its encoder before it warns and asks again. An encoder answers a
@@ -2477,6 +2967,148 @@ impl SendWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_shutdown_keeps_the_transport_thread_free_to_tick() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut stop =
+            CaptureStop::start(move || blocked.recv_timeout(Duration::from_secs(5)).is_ok())
+                .unwrap();
+        let started = stop.started;
+        assert_eq!(stop.finished(started + Duration::from_secs(3)), Ok(false));
+        release.send(()).unwrap();
+        while !stop.finished(Instant::now()).unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_stalled_capture_cannot_authorize_a_replacement() {
+        let started = Instant::now();
+        let (send, done) = tokio::sync::oneshot::channel();
+        let mut stop = CaptureStop { started, done };
+        for tick in 0..500 {
+            assert_eq!(
+                stop.finished(started + Duration::from_millis(10 * tick)),
+                Ok(false)
+            );
+        }
+        let error = stop.finished(started + CaptureStop::LIMIT).unwrap_err();
+        assert!(ended_locally(&DisconnectReason::Failed(error)));
+        drop(stop);
+        assert!(send.send(true).is_err());
+    }
+
+    #[test]
+    fn only_confirmed_shutdown_can_start_the_next_capture() {
+        let started = Instant::now();
+        for outcome in [Some(true), Some(false), None] {
+            let (send, done) = tokio::sync::oneshot::channel();
+            let mut stop = CaptureStop { started, done };
+            assert_eq!(stop.finished(started), Ok(false));
+            if let Some(result) = outcome {
+                send.send(result).unwrap();
+            } else {
+                drop(send);
+            }
+            let expected = if outcome == Some(true) {
+                Ok(true)
+            } else {
+                Err(SCREEN_CAPTURE_FAILED)
+            };
+            assert_eq!(stop.finished(started + Duration::from_secs(3)), expected);
+        }
+    }
+
+    #[test]
+    fn short_audio_gaps_do_not_add_up_to_a_permanent_delay() {
+        let start = Instant::now();
+        let seed = u32::MAX - 3 * SOUNDSHARE_FRAME;
+        let mut clock = SoundshareClock::new(seed);
+        let mut previous = clock.stamp(start, SOUNDSHARE_FRAME);
+        // At 60 ms intervals one more 20 ms chunk is missing. Each
+        // individual slip is below the threshold for adjusting the clock.
+        for i in 1..=200 {
+            let at = start + Duration::from_millis(i * 60);
+            let stamp = clock.stamp(at, SOUNDSHARE_FRAME * 2);
+            assert!(stamp.wrapping_sub(previous) >= SOUNDSHARE_FRAME);
+            previous = clock.stamp(at, SOUNDSHARE_FRAME);
+            assert_eq!(previous.wrapping_sub(stamp), SOUNDSHARE_FRAME);
+            let expected = seed.wrapping_add(ticks(at.duration_since(start)));
+            assert!(
+                expected.wrapping_sub(previous) <= SOUNDSHARE_DRIFT,
+                "accumulated lag at burst {i}: {} ticks",
+                expected.wrapping_sub(previous)
+            );
+        }
+        assert!(clock.take_tally().0 > 0);
+    }
+
+    #[test]
+    fn a_late_audio_batch_keeps_all_samples_in_order_without_drift() {
+        let start = Instant::now();
+        let mut clock = SoundshareClock::new(0);
+        let mut want = 0u32;
+        for group in 0..120 {
+            let now = start + Duration::from_millis(group * 100);
+            for waiting in (1..=5).rev() {
+                assert_eq!(clock.stamp(now, waiting * SOUNDSHARE_FRAME), want);
+                want += SOUNDSHARE_FRAME;
+            }
+        }
+        assert_eq!(clock.take_tally(), (0, 100));
+    }
+
+    #[test]
+    fn windows_permission_errors_survive_the_capture_task_boundary() {
+        assert_eq!(
+            capture_start_error(&dc_media::Error::WindowsCaptureDenied),
+            SCREEN_CAPTURE_DENIED
+        );
+        let unavailable = dc_media::Error::Unavailable("source unavailable".into());
+        assert_eq!(capture_start_error(&unavailable), SCREEN_CAPTURE_FAILED);
+        assert!(ended_locally(&DisconnectReason::Failed(
+            SCREEN_CAPTURE_DENIED
+        )));
+    }
+
+    #[test]
+    fn a_closed_window_stops_quietly_but_failed_capture_is_a_local_error() {
+        assert_eq!(capture_end_reason(true), DisconnectReason::Requested);
+        let failure = capture_end_reason(false);
+        assert_eq!(failure, DisconnectReason::Failed(SCREEN_CAPTURE_ENDED));
+        assert!(ended_locally(&failure));
+        assert!(ended_locally(&DisconnectReason::Failed(
+            SCREEN_CAPTURE_FAILED
+        )));
+    }
+
+    /// Steady sound, even sent in late bursts, keeps 20 ms steps; a pause moves the clock on by the time it lasted.
+    #[test]
+    fn the_soundshare_clock_follows_the_wall_clock_across_silence() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut clock = SoundshareClock::new(u32::MAX - 960);
+        assert_eq!(clock.now(start), None);
+        assert_eq!(clock.stamp(ms(0), 960), u32::MAX - 960);
+        // A tick 70 ms late finds three frames and a part waiting: still one step each, wrapping.
+        let late: Vec<u32> = (0..3u32)
+            .map(|n| clock.stamp(ms(70), 960 * (3 - n) + 480))
+            .collect();
+        assert_eq!(late, [u32::MAX - 960 + 960, 959, 1919]);
+        // One second of silence, then sound again: the frame is stamped where the second put it.
+        let resumed = clock.stamp(ms(1070), 960);
+        assert_eq!(resumed, 1919 + 960 + 48_000 - 960);
+        assert_eq!(resumed % 960, 1919 % 960, "whole frames");
+        // A report follows the wall clock, including the 10 ms partial frame
+        // left over from the burst. The packet itself stays on its 20 ms grid.
+        assert_eq!(clock.now(ms(1150)), Some(u32::MAX.wrapping_add(1150 * 48)));
+        // A clock ahead of the sound (a burst of backlog) never runs backwards.
+        let next = clock.stamp(ms(1150), 960 * 20);
+        assert_eq!(next, resumed + 960);
+        assert_eq!(clock.take_tally(), (1, 1000), "one pause, a second long");
+        assert_eq!(clock.take_tally(), (0, 0));
+    }
 
     #[test]
     fn keyframes_are_asked_for_the_clip_buffer_only_while_clipping_and_at_most_every_ten_seconds() {

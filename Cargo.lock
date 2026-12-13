@@ -2195,6 +2195,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-themes"
+version = "0.0.0"
+dependencies = [
+ "cssparser",
+ "dc-tokens",
+ "serde",
+]
+
+[[package]]
 name = "dc-tokens"
 version = "0.0.0"
 dependencies = [
@@ -3905,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3926,6 +3935,7 @@ dependencies = [
  "dc-release",
  "dc-rpc",
  "dc-state",
+ "dc-themes",
  "dc-tokens",
  "dc-voice",
  "dc-webauthn",
@@ -3937,6 +3947,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "iana-time-zone",
+ "icu_segmenter",
  "image",
  "ksni",
  "log",

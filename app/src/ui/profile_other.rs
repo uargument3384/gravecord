@@ -300,7 +300,7 @@ impl Root {
             .map(|known| known.display_name().to_owned())
             .unwrap_or_default();
         let palette = self.profile_palette(user, self.guild, false);
-        let max_len = self.premium().max_message_length();
+        let max_len = self.account_premium().max_message_length();
         let editor = cx.new(|cx| {
             // `editor_q6l9qz`: 14px on 22px lines on the profile's own tokens.
             let style = crate::editor::EditorStyle {
@@ -322,7 +322,8 @@ impl Root {
                 EditorEvent::Submit(text) => {
                     let content = text.trim().to_owned();
                     if !content.is_empty()
-                        && content.encode_utf16().count() <= this.premium().max_message_length()
+                        && content.encode_utf16().count()
+                            <= this.account_premium().max_message_length()
                     {
                         this.message_from_popout(user, content, cx);
                     }
@@ -343,17 +344,7 @@ impl Root {
     /// `p.p({userId, content, openChannel: true})`: the message in their DM (made first when there is none), the DM
     /// opened, the popout closed.
     fn message_from_popout(&mut self, user: Id, content: String, cx: &mut Context<Self>) {
-        let existing = self
-            .stores
-            .private_channels
-            .iter()
-            .find(|channel| channel.recipients == [user])
-            .map(|channel| channel.id);
-        self.send_link_to_dm(user, content);
-        match existing {
-            Some(channel) => self.select_home(Some(channel)),
-            None => self.open_dm_after_send = true,
-        }
+        self.send_person_dm(user, content, true);
         self.profile = None;
         cx.notify();
     }
@@ -481,9 +472,12 @@ impl Root {
                                             this.profile = None;
                                             this.open_full_profile(id, window, cx);
                                         }))
-                                        .child(self.profile_avatar(&user, &presence, cx))
-                                        .child(super::profile::popout_avatar_hover_overlay(
+                                        .child(self.profile_avatar_hoverable(
+                                            &user,
+                                            self.guild,
+                                            &presence,
                                             "other-popout-avatar",
+                                            cx,
                                         )),
                                     cx,
                                 ),
@@ -736,7 +730,13 @@ impl Root {
                     cx,
                 ))
             })
-            .children(self.game_collection("popout", id, &palette, cx))
+            .children(self.game_collection(
+                "popout",
+                super::dm_profile::BreadcrumbSurface::Popout,
+                id,
+                &palette,
+                cx,
+            ))
             .children(self.live_activity_cards(
                 id,
                 super::live_activity::Surface::Popout,
@@ -1009,6 +1009,10 @@ impl Root {
             point(popout.anchor.right() + px(popout.gap), popout.anchor.top())
         };
         let card = card.child(self.popout_card_probe(super::keyboard::Layer::Profile));
+        // A user popout opened from the activity popout's header is one of its portals.
+        let card = card.when(self.inventory_profile_child(), |card| {
+            card.child(self.inventory_child_probe(cx))
+        });
         let card = super::keyboard::outside(card, super::keyboard::Layer::Profile, cx);
         Some(
             deferred(
@@ -1076,9 +1080,9 @@ impl Root {
             .when(!outgoing, |this| this.cursor_pointer())
             .on_click(cx.listener(move |this, _, _, cx| match relationship {
                 Some(super::friends::RELATIONSHIP_OUTGOING) if cancel => {
-                    this.set_relationship(user, None, cx)
+                    this.set_relationship(user, false, cx)
                 }
-                None | Some(0) => this.set_relationship(user, Some(0), cx),
+                None | Some(0) => this.add_friend(user, super::relationship_write::location::profile(probe), cx),
                 Some(
                     super::friends::RELATIONSHIP_OUTGOING | super::blocked::RELATIONSHIP_BLOCKED,
                 ) => {}

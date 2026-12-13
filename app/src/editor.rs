@@ -452,9 +452,14 @@ pub struct Editor {
     tokens: Option<TokenSource>,
     /// A one-line field whose text ends at the right edge (`text-align: end`).
     align_end: bool,
+    /// Opt-in horizontal panning for a single-line input in a clipped parent.
+    single_line_scroll: Option<std::cell::Cell<Pixels>>,
     /// Keeps the visual column across short lines and the side of a soft-wrap boundary.
     vertical: Option<VerticalMove>,
     tab_stop: bool,
+    /// A read-only text area (`readOnly`, `canFocus: false`): keys, input methods, presses, pasting, inserting and
+    /// Enter do nothing, while `set_text` still swaps the text it keeps.
+    disabled: bool,
     /// How each void of the text is drawn (the composer's mentions and custom emoji); a token with no look is text.
     looks: Rc<std::collections::HashMap<AtomKind, Rc<AtomLook>>>,
 }
@@ -502,11 +507,13 @@ impl Editor {
             masked: false,
             keeps_text: false,
             align_end: false,
+            single_line_scroll: None,
             spell: None,
             markdown: false,
             tokens: None,
             vertical: None,
             tab_stop: false,
+            disabled: false,
             looks: Rc::default(),
         }
     }
@@ -810,7 +817,7 @@ impl Editor {
     }
 
     pub fn cut_selection(&mut self, cx: &mut Context<Self>) {
-        if self.masked || self.buffer.selection().is_empty() {
+        if self.disabled || self.masked || self.buffer.selection().is_empty() {
             return;
         }
         self.copy_selection(cx);
@@ -821,6 +828,9 @@ impl Editor {
     }
 
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.insert(&text, cx);
         }
@@ -862,6 +872,50 @@ impl Editor {
 
     pub fn set_single_line(&mut self, on: bool) {
         self.buffer.set_single_line(on);
+        if !on {
+            self.single_line_scroll = None;
+        }
+    }
+
+    /// Like a text input, keep the whole value on one line and reveal the
+    /// caret when it moves. The containing field clips the overflow.
+    pub fn set_scrolling_single_line(&mut self) {
+        self.set_single_line(true);
+        self.single_line_scroll = Some(std::cell::Cell::new(px(0.)));
+    }
+
+    fn scrolled_input_bounds(
+        &self,
+        mut bounds: Bounds<Pixels>,
+        lines: &[(Line, usize)],
+        focused: bool,
+    ) -> Bounds<Pixels> {
+        let Some(scroll) = &self.single_line_scroll else {
+            return bounds;
+        };
+        let mut offset = px(0.);
+        if focused && let Some((line, _)) = lines.first() {
+            let caret = self.buffer.caret();
+            let index = if self.masked {
+                self.buffer.text()[..caret].chars().count() * MASK.len_utf8()
+            } else {
+                caret
+            };
+            let height = px(self.style.line_height);
+            if let Some(at) = line.position(index, height) {
+                let available = (bounds.size.width - px(2.)).max(px(0.));
+                let last = (line.width(height) - available).max(px(0.));
+                offset = scroll
+                    .get()
+                    .max(at.x - available)
+                    .min(at.x)
+                    .clamp(px(0.), last);
+            }
+        }
+        scroll.set(offset);
+        bounds.origin.x -= offset;
+        bounds.size.width += offset;
+        bounds
     }
 
     /// The containing view excludes a field covered by a dialog from the page's tab order.
@@ -871,6 +925,20 @@ impl Editor {
             self.focus = self.focus.clone().tab_index(0).tab_stop(on);
             cx.notify();
         }
+    }
+
+    /// Makes the field read-only, or takes input again. The text it holds is kept either way.
+    pub fn set_disabled(&mut self, on: bool) {
+        self.disabled = on;
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// The input method owns Enter while a candidate is being composed.
+    pub fn is_composing(&self) -> bool {
+        self.buffer.marked().is_some()
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -950,6 +1018,9 @@ impl Editor {
 
     /// Types `text` at the caret, replacing any selection, as a paste would.
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         self.buffer.insert(text);
         cx.emit(EditorEvent::Edited);
@@ -979,6 +1050,9 @@ impl Editor {
         text: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         self.buffer.replace(Some(range), text);
         cx.emit(EditorEvent::Edited);
@@ -987,6 +1061,9 @@ impl Editor {
 
     /// Enter. An empty field still submits, because the composer may have files to send; listeners decide.
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         if self.keeps_text {
             cx.emit(EditorEvent::Submit(String::new()));
@@ -1051,10 +1128,13 @@ impl Editor {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         let stroke = &event.keystroke;
         let (control, shift) = (stroke.modifiers.control, stroke.modifiers.shift);
         // While the input method composes, it owns these keys.
-        if self.buffer.marked().is_some() {
+        if self.is_composing() {
             return;
         }
         let vertical = matches!(stroke.key.as_str(), "up" | "down")
@@ -1235,6 +1315,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         window.prevent_default();
         cx.stop_propagation();
@@ -1350,6 +1433,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
         self.buffer.replace(range, text);
@@ -1369,6 +1455,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         self.vertical = None;
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
         let caret = selection.map(|inner| TextBuffer::utf16_range_in(text, &inner));
@@ -1647,6 +1736,11 @@ fn active_code_font() -> SharedString {
 fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, usize)> {
     use crate::markup_preview::{self as mp, LineKind};
     let system = window.text_system();
+    let width = if editor.single_line_scroll.is_some() {
+        None
+    } else {
+        width
+    };
     let mut lines = Vec::new();
     let mut offset = 0;
     let text = editor.buffer.text();
@@ -1900,6 +1994,13 @@ impl Element for EditorElement {
             )
         };
         let signature = self.editor.read(cx).blink_signature();
+        let lines = shape(self.editor.read(cx), Some(bounds.size.width), window);
+        // Keep the input method, hit tests and drawing at the same origin.
+        let bounds = self.editor.read(cx).scrolled_input_bounds(
+            bounds,
+            &lines,
+            focus.is_focused(window),
+        );
         window.handle_input(
             &focus,
             ElementInputHandler::new(bounds, self.editor.clone()),
@@ -1917,7 +2018,6 @@ impl Element for EditorElement {
             }
         }
 
-        let lines = shape(self.editor.read(cx), Some(bounds.size.width), window);
         // `text-align: end`: everything below is drawn from an origin moved right by the free width.
         let bounds = if align_end && !multiline {
             let width = lines
@@ -2432,6 +2532,129 @@ mod navigation_tests {
     }
 
     #[gpui::test]
+    fn a_scrolling_name_stays_on_one_line_and_follows_the_caret(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(size(px(140.), px(90.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_text("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
+            editor
+        });
+        for caret in [32, 0, 16, 32] {
+            window
+                .update(cx, |editor, window, cx| {
+                    window.focus(&editor.focus_handle(cx), cx);
+                    editor.buffer.set_caret(caret);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |editor, _, _| {
+                    let laid = editor.laid.borrow();
+                    let bounds = laid.bounds.unwrap();
+                    let at = laid.position(caret).unwrap();
+                    assert_eq!(at.y, px(0.));
+                    let x = bounds.origin.x + at.x;
+                    assert!(x >= px(0.) && x < px(140.), "caret at {x:?}");
+                    assert_eq!(laid.index_at(at), caret);
+                    assert_eq!(bounds.origin.x < px(0.), caret != 0);
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn long_inline_code_wraps_in_the_field_and_grows_it(cx: &mut gpui::TestAppContext) {
+        crate::markup_preview::set_enabled(true);
+        let window = cx.open_window(size(px(180.), px(600.)), |_, cx| {
+            let mut editor = Editor::new(style(), cx);
+            editor.set_markdown_preview(true);
+            editor
+        });
+        // The third breaks at the code's spaces, which hang past the row's end, so its rows are not held to the width.
+        let cases = [
+            (format!("`{}`", "a".repeat(120)), true),
+            (format!("`{}`{}", "a".repeat(40), "b".repeat(80)), true),
+            (format!("say `{}` ok", "c d ".repeat(30)), false),
+        ];
+        for (text, unbroken) in cases {
+            window
+                .update(cx, |editor, _, cx| {
+                    editor.set_text(&text);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |editor, window, cx| {
+                    let laid = editor.laid.borrow();
+                    let bounds = laid.bounds.expect("the field was laid out");
+                    let line_height = laid.line_height();
+                    let [(line, 0)] = laid.lines.as_slice() else {
+                        panic!("one paragraph");
+                    };
+                    assert!(
+                        matches!(line, Line::Rich(_)),
+                        "{text}: code makes a rich line"
+                    );
+                    let rows = (line.height(line_height) / line_height).round() as usize;
+                    assert!(rows >= 3, "{text}: {rows} rows");
+                    assert!(
+                        !unbroken || line.width(line_height) <= bounds.size.width,
+                        "{text}: {:?} wider than {:?}",
+                        line.width(line_height),
+                        bounds.size.width
+                    );
+                    // The field grows by one line per row.
+                    assert_eq!(bounds.size.height, line_height * rows as f32, "{text}");
+                    // The caret at the end sits on the last row, within the field.
+                    let end = laid.position(text.len()).unwrap();
+                    assert_eq!(end.y, line_height * (rows - 1) as f32, "{text}");
+                    assert!(end.x <= bounds.size.width, "{text}");
+                    // Selecting everything paints one box per row, each inside the field.
+                    let boxes = laid.selection_bounds(0..text.len());
+                    assert_eq!(boxes.len(), rows, "{text}");
+                    for rect in &boxes {
+                        assert!(
+                            !unbroken || rect.origin.x + rect.size.width <= bounds.size.width,
+                            "{text}"
+                        );
+                    }
+                    // A press on the last row's start lands on that row.
+                    let row_start = laid.index_at(point(px(0.), end.y + line_height / 2.));
+                    assert_eq!(laid.position(row_start).unwrap().y, end.y, "{text}");
+                    drop(laid);
+                    // Up from the end goes to the row above; down comes back to the end.
+                    fn press(
+                        editor: &mut Editor,
+                        key: &'static str,
+                        window: &mut Window,
+                        cx: &mut Context<Editor>,
+                    ) {
+                        editor.on_key(
+                            &KeyDownEvent {
+                                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                                is_held: false,
+                                prefer_character_input: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    editor.buffer.set_caret(text.len());
+                    press(editor, "up", window, cx);
+                    let caret = editor.buffer.caret();
+                    let above = editor.laid.borrow().position(caret).unwrap();
+                    assert_eq!(above.y, end.y - line_height, "{text}");
+                    assert!(caret < text.len(), "{text}");
+                    press(editor, "down", window, cx);
+                    assert_eq!(editor.buffer.caret(), text.len(), "{text}");
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn vertical_keys_keep_column_selection_and_wrapped_row(cx: &mut gpui::TestAppContext) {
         let window = cx.open_window(size(px(180.), px(200.)), |_, cx| Editor::new(style(), cx));
         cx.run_until_parked();
@@ -2533,6 +2756,55 @@ mod navigation_tests {
             })
             .unwrap();
         assert_eq!(*events.borrow(), vec!["submit"]);
+    }
+
+    #[gpui::test]
+    fn a_disabled_editor_keeps_its_text_and_takes_no_input(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| Editor::new(style(), cx));
+        let editor = window.root(cx).unwrap();
+        let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
+        let recorded = events.clone();
+        let _sub = window
+            .update(cx, |_, _, cx| {
+                cx.subscribe(&editor, move |_, _, event, _| match event {
+                    EditorEvent::Submit(_) => recorded.borrow_mut().push("submit"),
+                    EditorEvent::Edited => recorded.borrow_mut().push("edited"),
+                    EditorEvent::Cancel => recorded.borrow_mut().push("cancel"),
+                })
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                editor.set_text("draft");
+                editor.set_disabled(true);
+                let key = |key: &str, character: Option<&str>| KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: gpui::Modifiers::default(),
+                        key: key.to_owned(),
+                        key_char: character.map(str::to_owned),
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                };
+                editor.on_key(&key("a", Some("a")), window, cx);
+                editor.on_key(&key("backspace", None), window, cx);
+                editor.on_key(&key("enter", None), window, cx);
+                editor.replace_text_in_range(None, "typed", window, cx);
+                editor.insert(":smile:", cx);
+                editor.replace_range(0..5, "x", cx);
+                editor.submit(cx);
+                assert_eq!(editor.text(), "draft");
+                // A press neither focuses the field nor moves the caret.
+                editor.on_mouse_down(&MouseDownEvent::default(), window, cx);
+                assert!(!editor.focus.is_focused(window));
+                // Swapping drafts still works, and input comes back with the permission.
+                editor.set_text("other draft");
+                editor.set_disabled(false);
+                editor.insert("!", cx);
+                assert_eq!(editor.text(), "other draft!");
+            })
+            .unwrap();
+        assert_eq!(*events.borrow(), vec!["edited"]);
     }
 
     #[gpui::test]

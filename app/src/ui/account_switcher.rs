@@ -17,9 +17,21 @@ use serde_json::{Value, json};
 /// The store keeps at most five accounts (`splice(5)` in `CONNECTION_OPEN`); the one that would be sixth is dropped
 /// with its token.
 pub(super) const MAX_ACCOUNTS: usize = 5;
-/// The list's natural top: the "Switch Accounts" row's top edge in the avatar popout (capture).
-const SUBMENU_TOP: f32 = 589.;
+/// Distance from the viewport bottom to the "Switch Accounts" row's top edge in the account popout:
+/// card `.bottom(72)` + card `.p(2)` + inner `.pb(4)` + body `.pb(18)` + group `.p(8)` + row `.h(32)`.
+const SUBMENU_ROW_TOP_FROM_BOTTOM: f32 = 136.;
+/// Extra height below "Switch Accounts" when Developer Mode adds the separator (17px) + "Copy User ID" (32px).
+const COPY_ID_ROW_EXTRA: f32 = 49.;
 const STORAGE_KEY: &str = "MultiAccountStore";
+
+/// `Popout` (module 265872) aligns the Switch Accounts submenu's top with the "Switch Accounts" row,
+/// and `nudgeTopAlignment` (module 623646) shifts it up so its bottom stays at least 12px above the viewport bottom.
+fn accounts_submenu_top(viewport_height: f32, account_count: usize, has_copy_id: bool) -> f32 {
+    let height = 109. + 40. * account_count.saturating_sub(1) as f32;
+    let row_top = viewport_height
+        - (SUBMENU_ROW_TOP_FROM_BOTTOM + if has_copy_id { COPY_ID_ROW_EXTRA } else { 0. });
+    row_top.min(viewport_height - 12. - height).max(12.)
+}
 
 /// One entry of `MultiAccountStore.users`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,7 +128,7 @@ impl Accounts {
     /// Updates cached switcher rows when fresher user metadata is present in `users`.
     pub(super) fn sync_known_users(
         &mut self,
-        users: &std::collections::HashMap<dc_state::Id, User>,
+        users: &dc_state::users::Users,
     ) -> bool {
         let mut changed = false;
         for account in &mut self.users {
@@ -424,11 +436,17 @@ impl Root {
                 }))
                 .into_any_element(),
         );
-        // `Popout` (module 265872) puts the list at the row's top edge, right of it; `nudgeTopAlignment` (module
-        // 623646) then moves it up until it ends 12px above the window's bottom. 107 high with one account.
-        let height =
-            107. + 40. * self.account_switcher.accounts.users.len().saturating_sub(1) as f32;
-        let top = SUBMENU_TOP.min(self.viewport.1 - 12. - height);
+        let has_copy_id = self.developer_mode()
+            && self
+                .stores
+                .current_user
+                .as_ref()
+                .is_some_and(|user| user.id != 0);
+        let top = accounts_submenu_top(
+            self.viewport.1,
+            self.account_switcher.accounts.users.len(),
+            has_copy_id,
+        );
         div()
             .absolute()
             .size_full()
@@ -436,6 +454,9 @@ impl Root {
                 div()
                     .id("status-accounts")
                     .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .absolute()
                     .left(px(296.))
                     .top(px(top))
@@ -1033,6 +1054,7 @@ mod tests {
         known.discriminator = "1234".into();
         let mut map = std::collections::HashMap::new();
         map.insert(77u64, known);
+        let map = dc_state::users::Users::from(map);
 
         assert!(accounts.sync_known_users(&map));
         assert_eq!(accounts.users[0].username, "freshname");
@@ -1051,5 +1073,27 @@ mod tests {
 
         let no_avatar = user(100, "plain");
         assert!(fallback_default_avatar_source(&no_avatar).is_none());
+    }
+
+    #[test]
+    fn accounts_submenu_tracks_viewport_bottom_and_copy_id_row() {
+        // At 1080p, the Switch Accounts row sits 136px from the bottom (944px), not stuck at 720p's 589px.
+        let top_1080 = accounts_submenu_top(1080., 1, false);
+        assert_eq!(top_1080, 1080. - SUBMENU_ROW_TOP_FROM_BOTTOM);
+
+        // Developer mode adds the Copy User ID row + separator below Switch Accounts, lifting the row by 49px.
+        let top_1080_dev = accounts_submenu_top(1080., 1, true);
+        assert_eq!(
+            top_1080_dev,
+            1080. - SUBMENU_ROW_TOP_FROM_BOTTOM - COPY_ID_ROW_EXTRA
+        );
+
+        // With multiple accounts, nudgeTopAlignment keeps the bottom 12px above the viewport bottom
+        // while still spanning the Switch Accounts row.
+        let top_multi = accounts_submenu_top(1080., 4, false);
+        let height_multi = 109. + 40. * 3.;
+        assert_eq!(top_multi, 1080. - 12. - height_multi);
+        assert!(top_multi <= 1080. - SUBMENU_ROW_TOP_FROM_BOTTOM);
+        assert!(top_multi + height_multi >= 1080. - SUBMENU_ROW_TOP_FROM_BOTTOM + 32.);
     }
 }

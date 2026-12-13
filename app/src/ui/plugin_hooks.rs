@@ -122,7 +122,7 @@ pub(in crate::ui) mod questify;
 pub(in crate::ui) mod quick_theme_switcher;
 pub(in crate::ui) mod random_voice;
 pub(in crate::ui) mod reaction_timestamps;
-mod recent_dm_switcher;
+pub(super) mod recent_dm_switcher;
 pub(in crate::ui) mod remix_revived;
 pub(in crate::ui) mod repeat_messages;
 pub(in crate::ui) mod replace_google_search;
@@ -217,7 +217,7 @@ pub(in crate::ui) use equibop_stream_fixes::{equibop_can_stream, equibop_screen_
 mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
-mod fake_nitro;
+pub(in crate::ui) mod fake_nitro;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
 pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
@@ -232,7 +232,8 @@ mod gif_maker;
 pub(in crate::ui) use gif_maker::gif_maker_picker;
 mod gif_provider_switcher;
 pub(in crate::ui) use gif_provider_switcher::{
-    gif_provider, gif_provider_badge, gif_provider_placeholder,
+    PROVIDER_OPTIONS as GIF_PROVIDER_OPTIONS, gif_provider, gif_provider_badge, gif_provider_key,
+    gif_provider_label, gif_provider_placeholder, gif_provider_switcher_on, set_gif_provider,
 };
 mod global_badges;
 mod greet_sticker_picker;
@@ -921,8 +922,10 @@ impl super::Root {
     }
 }
 
-/// NoNitroUpsell (Equicord `src/equicordplugins/noNitroUpsell`): `premiumTypeOverride = 2` while it is on, so every
-/// place that reads the account's tier takes it as Nitro and leaves its upsell out, as the original tricks the client.
+/// NoNitroUpsell (Equicord `src/equicordplugins/noNitroUpsell`): `premiumTypeOverride = 2` while it is on, so the
+/// upsells, labels and hints read the account as Nitro and are left out (`Root::premium`). What may really be sent,
+/// used or saved keeps the account's own tier (`Root::account_premium`, the original's `premiumTypeActual`), as
+/// FakeNitro's `canUseEmotes` and `canUseStickers` read it.
 pub(super) fn premium_type_override() -> Option<u64> {
     if crate::plugins::bypassed() {
         return None;
@@ -930,7 +933,7 @@ pub(super) fn premium_type_override() -> Option<u64> {
     crate::plugins::with(premium_type_override_in)
 }
 
-fn premium_type_override_in(state: &State) -> Option<u64> {
+pub(in crate::ui) fn premium_type_override_in(state: &State) -> Option<u64> {
     state.is_on("NoNitroUpsell").then_some(2)
 }
 
