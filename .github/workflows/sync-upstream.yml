@@ -1,0 +1,90 @@
+name: sync-upstream
+
+# Merges upstream main into this fork's main with the correct merge base.
+# The fork's early history was built from web uploads, so GitHub's own
+# merge base is far older than the last synced upstream commit and a plain
+# PR/Sync-fork merge conflicts everywhere. This workflow reconstructs the
+# merge the way it was resolved locally (synthetic commit: fork tree on top
+# of the last synced upstream commit, then merge the new upstream head),
+# verifies the resulting tree hash against the locally computed expectation,
+# and only then pushes a merge commit (parents: fork main + upstream head)
+# to main. Any mismatch or unexpected conflict fails the run without pushing.
+#
+# .github/workflows/comment-guard.yml is excluded from the pushed tree
+# because GITHUB_TOKEN may not create workflow files; it is uploaded
+# separately through the web UI when needed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: "Upstream head commit to merge"
+        required: true
+        default: "ad3f5495ce7feb1e31b43c62b54fbf41177bcba7"
+      base_sha:
+        description: "Last synced upstream commit (merge base)"
+        required: true
+        default: "2eecffb885c96700f2237dee86b37121e0976d73"
+      expected_tree:
+        description: "Expected tree hash of the merge result (minus comment-guard.yml, plus this workflow)"
+        required: true
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out this fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream with the correct base and push
+        env:
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          EXPECTED_TREE: ${{ inputs.expected_tree }}
+        run: |
+          set -euo pipefail
+          git config user.name "taso"
+          git config user.email "muse@kakyu0630.xyz"
+          FORK_HEAD="$(git rev-parse HEAD)"
+          echo "fork main: $FORK_HEAD"
+          git remote add upstream https://github.com/LoreanXavier/gravecord.git
+          git fetch --no-tags upstream main
+          git cat-file -e "$UPSTREAM_SHA^{commit}"
+          git cat-file -e "$BASE_SHA^{commit}"
+          SYNTH="$(git commit-tree "$FORK_HEAD^{tree}" -p "$BASE_SHA" -m "fork tree at sync base")"
+          git checkout -q -B sync-work "$SYNTH"
+          if ! git merge --no-commit --no-ff "$UPSTREAM_SHA"; then
+            echo "merge reported conflicts; resolving known files to upstream version"
+            for f in app/src/ui/voice_video.rs crates/dc-media/src/screen/enumerate_linux.rs; do
+              if git diff --name-only --diff-filter=U | grep -qx "$f"; then
+                git checkout --theirs -- "$f"
+                git add -- "$f"
+              fi
+            done
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "unexpected conflicts remain:"
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+          fi
+          # GITHUB_TOKEN cannot push workflow files; drop the upstream one.
+          git rm -q --cached --ignore-unmatch .github/workflows/comment-guard.yml
+          rm -f .github/workflows/comment-guard.yml
+          ACTUAL_TREE="$(git write-tree)"
+          echo "actual tree:   $ACTUAL_TREE"
+          echo "expected tree: $EXPECTED_TREE"
+          if [ "$ACTUAL_TREE" != "$EXPECTED_TREE" ]; then
+            echo "tree mismatch; refusing to push"
+            git diff --cached --stat "$FORK_HEAD" | tail -20
+            exit 1
+          fi
+          MERGE="$(git commit-tree "$ACTUAL_TREE" -p "$FORK_HEAD" -p "$UPSTREAM_SHA" -m "sync upstream 0.6.0 ($UPSTREAM_SHA)")"
+          echo "merge commit: $MERGE"
+          git push origin "$MERGE:refs/heads/main"
