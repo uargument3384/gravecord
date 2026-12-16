@@ -291,6 +291,7 @@ impl Root {
                 .channel_muted(0, id, chrono::Utc::now()),
         );
         let tint = look.row;
+        let row_height = self.dm_row_height();
         // Module 181254 `eX`: a group is typing when anyone but this account is, and online when any member is; the
         // typing pill is drawn in the online colour.
         let me = self.stores.current_user.as_ref().map(|user| user.id);
@@ -340,22 +341,27 @@ impl Root {
             )
             .flex_none()
             .relative()
-            .h(px(44.))
+            .h(px(row_height))
             .pt(px(1.))
             .pl(px(9.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform) && this.background_tab(None, Some(id), cx) {
+                    return;
+                }
                 this.select_home(Some(id));
                 cx.notify();
             }))
-            .children(look.pill.then(|| super::home::unread_pill(look.dimmed)))
+            .children(look.pill.then(|| super::home::unread_pill(look.dimmed, row_height)))
             .child(
                 div()
                     .id(SharedString::from(format!("dm-inner-{id}")))
                     .relative()
                     .overflow_hidden()
                     .children(peek_time)
-                    .h(px(42.))
+                    .h(px(row_height - 2.))
                     .w(px(self.sidebar_row_width()))
                     .pl(px(8.))
                     .pr(px(8.))
@@ -1101,7 +1107,7 @@ impl Root {
             input.set_keeps_text(true);
             input.set_reports_all_edits(true);
             input.set_max_utf16(NAME_LIMIT);
-            input.set_single_line(true);
+            input.set_scrolling_single_line();
             input.set_placeholder(placeholder);
             input.set_text(&original);
             input
@@ -1343,7 +1349,13 @@ impl Root {
                 window.focus(&input.read(cx).focus_handle(cx), cx);
                 cx.notify();
             }))
-            .child(div().flex_1().min_w(px(0.)).child(open.input.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(open.input.clone()),
+            );
         let body = div()
             .flex()
             .flex_col()

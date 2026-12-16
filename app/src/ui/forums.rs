@@ -349,7 +349,65 @@ fn measure_label(window: &mut Window, text: &str, size: f32, weight: f32) -> f32
     )
 }
 
+/// Discord assigns the forum starter the same snowflake as the post.
+fn removed_forum_starter(event: &str, data: &Value) -> Option<Id> {
+    if event == "THREAD_DELETE" {
+        return data["id"].as_str()?.parse().ok();
+    }
+    let channel = data["channel_id"].as_str()?;
+    let includes_first = match event {
+        "MESSAGE_DELETE" => data["id"].as_str() == Some(channel),
+        "MESSAGE_DELETE_BULK" => data["ids"]
+            .as_array()?
+            .iter()
+            .any(|id| id.as_str() == Some(channel)),
+        _ => false,
+    };
+    if includes_first {
+        channel.parse().ok()
+    } else {
+        None
+    }
+}
+
 impl Root {
+    /// Keep the independent post preview in sync with message deletions.
+    pub(super) fn forget_forum_starter(
+        &mut self,
+        event: &str,
+        data: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forums.is_empty()
+            || !matches!(
+                event,
+                "THREAD_DELETE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK"
+            )
+        {
+            return;
+        }
+        let Some(thread) = removed_forum_starter(event, data) else {
+            return;
+        };
+        for view in self.forums.values_mut() {
+            if view.posts.remove(&thread).is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Forum previews can have the opener even when the thread's history
+    /// has never been requested. An arbitrary reply is not the opener.
+    pub(super) fn forum_starter_author(&self, forum: Id, thread: Id) -> Option<Id> {
+        self.stores
+            .messages
+            .get(&thread)
+            .and_then(|messages| messages.iter().find(|message| message.id == thread))
+            .or_else(|| self.forums.get(&forum)?.posts.get(&thread))
+            .filter(|message| message.channel_id == thread && message.id == thread)
+            .map(|message| message.author.id)
+    }
+
     /// The forum on screen: the open forum channel, or the forum of the open post (the list stays beside the post).
     pub(super) fn forum_id(&self) -> Option<Id> {
         let channel = self.channel?;
@@ -572,7 +630,7 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(div().h(px(32.)).child(form.title.clone()))
+                                .child(div().min_h(px(32.)).child(form.title.clone()))
                                 .child(div().min_h(px(80.)).child(form.body.clone())),
                         ),
                 )
@@ -707,6 +765,7 @@ impl Root {
                 style.line_height = 28.;
                 style.font.weight = FontWeight(600.);
                 let mut editor = Editor::new(style, cx);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 editor.set_placeholder(
                     if can_post {
@@ -1257,8 +1316,13 @@ impl Root {
                     })
             })
             .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if event.modifiers().shift {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
+                    return;
+                }
+                if mods.shift {
                     this.open_forum_post_full_view(id, cx);
                 } else if let Some(guild) = guild {
                     this.select(guild, Some(id));
@@ -1750,8 +1814,16 @@ impl Root {
             .bg(color("--background-base-low"))
             .overflow_hidden()
             .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(Self::keep_input_for_background_tab),
+            )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if event.modifiers().shift {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
+                    return;
+                }
+                if mods.shift {
                     this.open_forum_post_full_view(id, cx);
                 } else if let Some(guild) = guild {
                     this.select(guild, Some(id));
@@ -3441,6 +3513,26 @@ mod tests {
         assert_eq!(
             found.iter().map(|r| &title[r.clone()]).collect::<Vec<_>>(),
             ["buluş"]
+        );
+    }
+
+    #[test]
+    fn only_a_removed_opener_or_thread_clears_a_forum_preview() {
+        let one = |id| removed_forum_starter("MESSAGE_DELETE", &json!({"channel_id":"83","id":id}));
+        let bulk = |ids: &[&str]| {
+            removed_forum_starter("MESSAGE_DELETE_BULK", &json!({"channel_id":"83","ids":ids}))
+        };
+        assert_eq!(one("84"), None);
+        assert_eq!(bulk(&["84", "86"]), None);
+        assert_eq!(one("83"), Some(83));
+        assert_eq!(bulk(&["87", "83"]), Some(83));
+        assert_eq!(
+            removed_forum_starter("THREAD_DELETE", &json!({"id":"83"})),
+            Some(83)
+        );
+        assert_eq!(
+            removed_forum_starter("MESSAGE_CREATE", &json!({"channel_id":"83","id":"83"})),
+            None
         );
     }
 

@@ -1010,6 +1010,7 @@ impl Root {
                 .id("clips-title-field")
                 .flex_1()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.clips_end_title_edit(cx)))
                 .child(editor.title.clone())
                 .into_any_element()

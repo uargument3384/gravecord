@@ -27,6 +27,76 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
 const IDLE_REPEAT: Duration = Duration::from_millis(500);
 /// A keyframe request on a still desktop re-encodes the last frame after this long.
 const KEYFRAME_WAIT: Duration = Duration::from_millis(100);
+/// How long after `GraphicsCaptureItem::Closed` a still-existing window or display is re-checked before treating the
+/// closure as an unexpected capture failure. A closing window can still return `true` from `IsWindow` briefly while
+/// `DestroyWindow` finishes.
+pub(super) const CLOSED_CONFIRM_GRACE: Duration = Duration::from_millis(250);
+/// Poll interval while waiting out [`CLOSED_CONFIRM_GRACE`] so a user stop or a finishing `DestroyWindow` exits promptly.
+const CLOSED_CONFIRM_POLL: Duration = Duration::from_millis(25);
+
+/// Result of checking whether a running capture and its underlying window or display are still live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceState {
+    /// Capture is running and the source is alive.
+    Alive,
+    /// The capture session closed while the underlying source still exists; wait out [`CLOSED_CONFIRM_GRACE`] to
+    /// rule out a window that is mid-destruction.
+    Closing,
+    /// The shared window closed, the display went away, or the caller requested stop (normal quiet end).
+    Closed,
+    /// The system ended the capture session while the shared window or display still exists.
+    Failed,
+}
+
+/// How a capture backend's close signal relates to the underlying window or display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClosePolicy {
+    /// True when the close signal itself already confirms the source ended (DXGI Desktop Duplication after
+    /// `DUPLICATION_OUTPUT_GONE`, or Linux ScreenCast portal / PipeWire end). False for Windows Graphics Capture,
+    /// where `GraphicsCaptureItem::Closed` can arrive while the window or display still exists.
+    pub close_confirms_gone: bool,
+    /// True when `source_exists` is checked while capture is open (Win32 `IsWindow` on a window handle).
+    pub poll_source_while_open: bool,
+}
+
+/// Decides whether a capture is still live, waiting out window teardown, closed normally, or failed unexpectedly.
+///
+/// Matches the official client's `DesktopSourceEnd(endReason, errorCode)` distinction across modules 31595, 754712,
+/// 616356 (`ApplicationStreamingStore`), and 596339: a normal source end (`errorCode == null`) stops quietly, whereas
+/// an unexpected capture end while the source still exists transitions the share to failed.
+pub(super) fn classify_source_state(
+    stop_requested: bool,
+    closed_event: bool,
+    source_exists: bool,
+    policy: ClosePolicy,
+    closed_elapsed: Option<Duration>,
+) -> SourceState {
+    if stop_requested {
+        return SourceState::Closed;
+    }
+    if !closed_event {
+        return if policy.poll_source_while_open && !source_exists {
+            SourceState::Closed
+        } else {
+            SourceState::Alive
+        };
+    }
+    if policy.close_confirms_gone || !source_exists {
+        return SourceState::Closed;
+    }
+    if closed_elapsed.is_some_and(|elapsed| elapsed >= CLOSED_CONFIRM_GRACE) {
+        SourceState::Failed
+    } else {
+        SourceState::Closing
+    }
+}
+
+fn source_kind(source: super::SourceId) -> &'static str {
+    match source {
+        super::SourceId::Window(_) => "window",
+        super::SourceId::Display(_) => "display",
+    }
+}
 /// Waiting for the capture to start covers the system consent prompt.
 #[cfg(windows)]
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -51,7 +121,8 @@ fn u8_to_codec(raw: u8) -> VideoCodec {
 }
 
 struct State {
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
+    source_closed: AtomicBool,
     finished: AtomicBool,
     keyframe: AtomicBool,
     bitrate: AtomicU32,
@@ -116,9 +187,25 @@ impl Worker {
         video: impl FnMut(EncodedFrame) + Send + 'static,
         audio: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_until(settings, bitrate, Arc::default(), video, audio)
+    }
+
+    /// Start on a background thread. The picker can set the same stop
+    /// flag while the OS is still waiting for a capture decision.
+    pub fn start_until(
+        settings: Settings,
+        bitrate: u32,
+        stop: Arc<AtomicBool>,
+        video: impl FnMut(EncodedFrame) + Send + 'static,
+        audio: impl FnMut(AudioChunk) + Send + 'static,
+    ) -> Result<Self> {
         settings.validate()?;
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen capture cancelled"));
+        }
         let state = Arc::new(State {
-            stop: AtomicBool::new(false),
+            stop,
+            source_closed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
             bitrate: AtomicU32::new(settings.clamp_bitrate(bitrate)),
@@ -178,6 +265,9 @@ impl Worker {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(Error::failed("screen worker ended"));
             }
+        }
+        if worker.state.stop.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen capture cancelled"));
         }
         if settings.audio {
             let started = start_audio(settings.source, audio);
@@ -334,10 +424,12 @@ impl Worker {
         self.state.finished.load(Ordering::Acquire)
     }
 
-    /// A finished share whose source closed is a normal stop. A worker failure
-    /// leaves the stop flag unset and reports its error separately.
+    /// A finished share whose source closed (or that the caller stopped) is a normal stop. A worker failure leaves
+    /// both flags unset and reports its error separately.
     pub fn source_closed(&self) -> bool {
-        self.finished() && self.state.stop.load(Ordering::Acquire)
+        self.finished()
+            && (self.state.source_closed.load(Ordering::Acquire)
+                || self.state.stop.load(Ordering::Acquire))
     }
 
     /// Why the share ended by itself (source closed, capture or encoder failure), if it did.
@@ -730,16 +822,16 @@ fn run(
         }
         newer.deliver(frame, &frames_send);
     };
-    let closed = state.clone();
-    let on_closed = move || {
-        *closed.error.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some("The shared window or display was closed".into());
-        closed.stop.store(true, Ordering::Release);
-    };
+    // Close events are recorded by `Capture` and classified on this worker loop via `source_state` so a
+    // `GraphicsCaptureItem::Closed` on a still-existing window or display is not mistaken for a normal stop.
+    let on_closed = || {};
     // Declared BEFORE `last_frame` and `encoder` so reverse declaration drop order ALWAYS releases `encoder` (which
     // borrows `capture`'s `IMFDXGIDeviceManager`) and any pooled GPU `last_frame` strictly before `capture` drops.
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut capture = Capture::start(
+    #[cfg(windows)]
+    let prepare = Capture::prepare;
+    #[cfg(not(windows))]
+    let prepare = Capture::start;
+    let mut capture = prepare(
         settings.source,
         settings.cursor,
         settings.fps,
@@ -751,14 +843,6 @@ fn run(
     state
         .hdr_capable
         .store(capture.hdr_capable(), Ordering::Release);
-    #[cfg(windows)]
-    tracing::info!(
-        method = ?capture.method(),
-        border_required = ?capture.border_required(),
-        "screen capture started"
-    );
-    let _ = started.try_send(Ok(()));
-
     let clips_preset = settings.overrides.clips_preset;
     let mut active_codec = u8_to_codec(state.requested_codec.load(Ordering::Acquire));
     state
@@ -855,8 +939,19 @@ fn run(
                 }
             }
         }
+        if state.stop.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen capture cancelled"));
+        }
         ready.store(true, Ordering::Release);
+        capture.begin_frames()?;
+        tracing::info!(
+            method = ?capture.method(),
+            border_required = ?capture.border_required(),
+            "screen capture started"
+        );
     }
+    let _ = started.try_send(Ok(()));
+
     let mut last_encoded = Instant::now();
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
     // Standalone clips have no stream tile. Don't allocate an upload thumbnail
@@ -869,16 +964,43 @@ fn run(
     let mut last_out: Option<Duration> = None;
     // The last fresh frame and the stale-source steps taken since.
     let mut last_fresh = Instant::now();
+    let recovery = |elapsed, taken, _opening: bool| {
+        #[cfg(windows)]
+        if _opening && matches!(settings.source, super::SourceId::Window(_)) {
+            return super::capture::opening_window_step(elapsed, taken);
+        }
+        stale_step(elapsed, taken)
+    };
     let mut stale_taken = 0u32;
     let mut window = WindowDrop::default();
 
     while !state.stop.load(Ordering::Acquire) {
         capture.pump_events();
-        if !capture.is_source_alive() {
-            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some("The shared window or display was closed".into());
-            state.stop.store(true, Ordering::Release);
-            break;
+        match capture.source_state(state.stop.load(Ordering::Acquire)) {
+            SourceState::Alive => {}
+            SourceState::Closing => {
+                std::thread::sleep(CLOSED_CONFIRM_POLL);
+                continue;
+            }
+            SourceState::Closed => {
+                if !state.stop.load(Ordering::Acquire) {
+                    *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some("The shared window or display was closed".into());
+                    state.source_closed.store(true, Ordering::Release);
+                }
+                break;
+            }
+            SourceState::Failed => {
+                tracing::warn!(
+                    source = source_kind(settings.source),
+                    captured = state.captured.load(Ordering::Relaxed),
+                    encoded = state.encoded.load(Ordering::Relaxed),
+                    "screen capture ended while the shared source still exists"
+                );
+                return Err(Error::unavailable(
+                    "Screen capture ended while the shared source still exists",
+                ));
+            }
         }
         let timeout = if keyframe_wait.is_some() {
             KEYFRAME_WAIT
@@ -889,11 +1011,32 @@ fn run(
             break;
         };
         capture.pump_events();
-        if state.stop.load(Ordering::Acquire) || !capture.is_source_alive() {
-            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some("The shared window or display was closed".into());
-            state.stop.store(true, Ordering::Release);
+        if state.stop.load(Ordering::Acquire) {
             break;
+        }
+        match capture.source_state(false) {
+            SourceState::Alive => {}
+            SourceState::Closing => {
+                std::thread::sleep(CLOSED_CONFIRM_POLL);
+                continue;
+            }
+            SourceState::Closed => {
+                *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("The shared window or display was closed".into());
+                state.source_closed.store(true, Ordering::Release);
+                break;
+            }
+            SourceState::Failed => {
+                tracing::warn!(
+                    source = source_kind(settings.source),
+                    captured = state.captured.load(Ordering::Relaxed),
+                    encoded = state.encoded.load(Ordering::Relaxed),
+                    "screen capture ended while the shared source still exists"
+                );
+                return Err(Error::unavailable(
+                    "Screen capture ended while the shared source still exists",
+                ));
+            }
         }
         // A new picture is stamped with its capture time; a repeat of the last one with now.
         let captured_at = fresh.as_ref().map_or_else(Instant::now, |frame| frame.at);
@@ -901,10 +1044,9 @@ fn run(
             Some(frame) => {
                 keyframe_wait = None;
                 last_fresh = Instant::now();
-                state.last_fresh_ms.store(
-                    state.origin.elapsed().as_millis() as u64,
-                    Ordering::Release,
-                );
+                state
+                    .last_fresh_ms
+                    .store(state.origin.elapsed().as_millis() as u64, Ordering::Release);
                 stale_taken = 0;
                 last_frame = Some(frame);
                 if !window.fresh(state.drop_every.load(Ordering::Acquire)) {
@@ -953,18 +1095,46 @@ fn run(
                 // Held frames are skipped on purpose; only a source that stopped delivering is stale.
                 if state.held.load(Ordering::Acquire) {
                     last_fresh = Instant::now();
-                } else if let Some(step) = stale_step(last_fresh.elapsed(), stale_taken) {
-                    tracing::debug!(?step, "screen share source is stale");
+                } else if let Some(step) =
+                    recovery(last_fresh.elapsed(), stale_taken, last_frame.is_none())
+                {
+                    tracing::debug!(
+                        ?step,
+                        captured = state.captured.load(Ordering::Relaxed),
+                        encoded = state.encoded.load(Ordering::Relaxed),
+                        "screen share source is stale"
+                    );
                     if !capture.refresh(step) {
-                        if capture.is_source_alive() {
-                            return Err(Error::unavailable(
-                                "screen capture could not refresh a live source",
-                            ));
+                        match capture.source_state(state.stop.load(Ordering::Acquire)) {
+                            SourceState::Alive => {
+                                return Err(Error::unavailable(
+                                    "screen capture could not refresh a live source",
+                                ));
+                            }
+                            SourceState::Closing => {
+                                std::thread::sleep(CLOSED_CONFIRM_POLL);
+                                continue;
+                            }
+                            SourceState::Closed => {
+                                if !state.stop.load(Ordering::Acquire) {
+                                    *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some("The shared window or display was closed".into());
+                                    state.source_closed.store(true, Ordering::Release);
+                                }
+                                break;
+                            }
+                            SourceState::Failed => {
+                                tracing::warn!(
+                                    source = source_kind(settings.source),
+                                    captured = state.captured.load(Ordering::Relaxed),
+                                    encoded = state.encoded.load(Ordering::Relaxed),
+                                    "screen capture ended while the shared source still exists"
+                                );
+                                return Err(Error::unavailable(
+                                    "Screen capture ended while the shared source still exists",
+                                ));
+                            }
                         }
-                        *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some("The shared window or display was closed".into());
-                        state.stop.store(true, Ordering::Release);
-                        break;
                     }
                     stale_taken += 1;
                 }
@@ -1029,7 +1199,10 @@ fn run(
             let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
             #[cfg_attr(not(windows), allow(unused_mut))]
             let mut try_open = |codec: VideoCodec| -> Result<Encoder> {
-                let cfg = Config { codec, ..base_config };
+                let cfg = Config {
+                    codec,
+                    ..base_config
+                };
                 #[cfg(windows)]
                 if super::capture::gpu_encode_enabled()
                     && let Some(manager_raw) = capture.d3d11_manager_raw()
@@ -1294,7 +1467,12 @@ fn run(
                                     "hardware encoder failed on CPU path ({err}); falling back to H.264"
                                 );
                                 encode_fallback_to_h264 = true;
-                                (convert_elapsed, re_encoding.elapsed(), None, Chroma::Interleaved)
+                                (
+                                    convert_elapsed,
+                                    re_encoding.elapsed(),
+                                    None,
+                                    Chroma::Interleaved,
+                                )
                             }
                             Err(err) => return Err(err),
                         }
@@ -1323,7 +1501,12 @@ fn run(
                         "hardware encoder failed ({err}); falling back to H.264"
                     );
                     encode_fallback_to_h264 = true;
-                    (convert_elapsed, encoding.elapsed(), None, Chroma::Interleaved)
+                    (
+                        convert_elapsed,
+                        encoding.elapsed(),
+                        None,
+                        Chroma::Interleaved,
+                    )
                 }
                 Err(err) => return Err(err),
             }
@@ -1501,9 +1684,7 @@ fn run(
                 crate::picture::is_hd_bt709(settings.height),
                 Ordering::Release,
             );
-            if local_nv12_ready
-                && let Some(sink) = local
-            {
+            if local_nv12_ready && let Some(sink) = local {
                 publish_local(&sink, settings.width, settings.height, local_chroma, &yuv);
             }
         } else if let Some(sink) = local {
@@ -1518,13 +1699,9 @@ fn run(
             let mut produced_preview = false;
             #[cfg(windows)]
             if let Some(gpu) = frame.gpu.as_ref() {
-                if let Some(downscaled) = capture.read_gpu_preview(
-                    gpu,
-                    frame_w,
-                    frame_h,
-                    PREVIEW_WIDTH,
-                    PREVIEW_HEIGHT,
-                ) {
+                if let Some(downscaled) =
+                    capture.read_gpu_preview(gpu, frame_w, frame_h, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                {
                     *state.preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(downscaled);
                     produced_preview = true;
                 }
@@ -1900,6 +2077,32 @@ impl WindowDrop {
 mod tests {
     /// A capture thread stuck closing its session (an unanswered `StopCapture`) no longer holds the caller: stopping
     /// gives up after the limit and leaves it running. One that stops in time is joined.
+    #[test]
+    fn an_abandoned_open_does_not_ask_the_os_for_video_or_audio() {
+        use crate::screen::{Resolution, Source, SourceId};
+        let source = Source {
+            id: SourceId::Window(u64::MAX),
+            name: "Cancelled test".into(),
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            icon: None,
+        };
+        let settings = Settings::new(&source, Resolution::P720, 30, true, true).unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = Worker::start_until(
+            settings,
+            settings.bitrate,
+            cancel,
+            |_| panic!("video after cancellation"),
+            |_| panic!("sound after cancellation"),
+        );
+        let Some(error) = result.err() else {
+            panic!("unexpected capture")
+        };
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
     #[test]
     fn stopping_waits_a_bounded_time_for_the_capture_thread() {
         let (release, stuck) = mpsc::channel::<()>();
@@ -2299,5 +2502,108 @@ mod tests {
         drop(receive);
         handoff.deliver(11, &send);
         assert!(!handoff.has_pending());
+    }
+
+    #[test]
+    fn source_state_classification_distinguishes_real_close_from_unexpected_capture_end() {
+        let wgc_window = ClosePolicy {
+            close_confirms_gone: false,
+            poll_source_while_open: true,
+        };
+        let wgc_display = ClosePolicy {
+            close_confirms_gone: false,
+            poll_source_while_open: false,
+        };
+        let duplication_or_linux = ClosePolicy {
+            close_confirms_gone: true,
+            poll_source_while_open: false,
+        };
+        let short = Some(CLOSED_CONFIRM_GRACE.saturating_sub(Duration::from_millis(1)));
+        let settled = Some(CLOSED_CONFIRM_GRACE);
+
+        // User stop, source switch, or call leave stays quiet in every state.
+        for policy in [wgc_window, wgc_display, duplication_or_linux] {
+            for closed_event in [false, true] {
+                for source_exists in [false, true] {
+                    assert_eq!(
+                        classify_source_state(true, closed_event, source_exists, policy, settled),
+                        SourceState::Closed
+                    );
+                }
+            }
+        }
+
+        // Running capture without a close event.
+        assert_eq!(
+            classify_source_state(false, false, true, wgc_window, None),
+            SourceState::Alive
+        );
+        // A destroyed window ends quietly even before `GraphicsCaptureItem::Closed` is pumped.
+        assert_eq!(
+            classify_source_state(false, false, false, wgc_window, None),
+            SourceState::Closed
+        );
+        // Display captures stay alive while no close signal has fired.
+        assert_eq!(
+            classify_source_state(false, false, true, wgc_display, None),
+            SourceState::Alive
+        );
+        assert_eq!(
+            classify_source_state(false, false, false, wgc_display, None),
+            SourceState::Alive
+        );
+        assert_eq!(
+            classify_source_state(false, false, true, duplication_or_linux, None),
+            SourceState::Alive
+        );
+
+        // A genuinely closed window or removed display ends quietly immediately on `Closed`.
+        assert_eq!(
+            classify_source_state(false, true, false, wgc_window, Some(Duration::ZERO)),
+            SourceState::Closed
+        );
+        assert_eq!(
+            classify_source_state(false, true, false, wgc_display, Some(Duration::ZERO)),
+            SourceState::Closed
+        );
+
+        // A window (or display) still mid-destruction when `Closed` arrives waits out the grace window.
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_window, None),
+            SourceState::Closing
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_window, short),
+            SourceState::Closing
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_display, short),
+            SourceState::Closing
+        );
+        // If `IsWindow` flips false during the grace window, it finishes quietly without an error.
+        assert_eq!(
+            classify_source_state(false, true, false, wgc_window, short),
+            SourceState::Closed
+        );
+
+        // `Closed` while the window or display still exists past the grace window is a capture failure.
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_window, settled),
+            SourceState::Failed
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, wgc_display, settled),
+            SourceState::Failed
+        );
+
+        // Desktop duplication (after DUPLICATION_OUTPUT_GONE) and Linux portal/PipeWire close quietly.
+        assert_eq!(
+            classify_source_state(false, true, false, duplication_or_linux, settled),
+            SourceState::Closed
+        );
+        assert_eq!(
+            classify_source_state(false, true, true, duplication_or_linux, settled),
+            SourceState::Closed
+        );
     }
 }

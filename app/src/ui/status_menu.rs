@@ -2059,13 +2059,14 @@ impl Root {
                     .mt(px(4.))
                     .child(
                         div()
-                            .h(px(47.))
+                            .min_h(px(47.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(color("--border-focus"))
                             .bg(color("--input-background-default"))
                             .pl(px(48.))
                             .pr(px(36.))
+                            .py(px(11.5))
                             .flex()
                             .items_center()
                             .child(div().flex_1().min_w(px(0.)).child(open.input.clone())),

@@ -10,7 +10,9 @@ use gpui::{
     AnyElement, Context, Corners, EntityId, IntoElement, RenderImage, Window, canvas, div,
     prelude::*, px,
 };
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
+#[cfg(test)]
+use image::Rgba;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -27,7 +29,7 @@ pub(super) const ANIMATION_PREFIX: &str = "nameplate-animation:";
 /// until one leaves the screen. Sized so HiDPI and multi-plate `AlwaysAnimate` views stay resident instead of
 /// self-evicting into `over_budget`.
 const CLIP_BUDGET: usize = 24 * 1024 * 1024;
-/// Maximum total bytes of composed animated `RenderImage` frames kept resident across playing plates.
+/// Bound the size of the GPU tiles even when they no longer have a CPU copy.
 const COMPOSED_BUDGET: usize = 8 * 1024 * 1024;
 
 /// The user slot ID reserved for the bottom-left account panel nameplate so its animation and
@@ -83,6 +85,10 @@ pub(super) struct Cache {
     deadline: Option<Instant>,
     generation: u64,
     retired_frames: u64,
+    #[cfg(feature = "capture")]
+    refilled: u64,
+    #[cfg(feature = "capture")]
+    unrecovered: u64,
     /// The users whose plate was painted on screen since the last `prepare`.
     seen: HashSet<Id>,
     /// Those of the frame before: the plates on screen, which alone may play (a row out of view, or in a member
@@ -120,6 +126,10 @@ impl Default for Cache {
             deadline: None,
             generation: 0,
             retired_frames: 0,
+            #[cfg(feature = "capture")]
+            refilled: 0,
+            #[cfg(feature = "capture")]
+            unrecovered: 0,
             seen: HashSet::new(),
             visible: HashSet::new(),
             over_budget: HashSet::new(),
@@ -425,6 +435,75 @@ impl Cache {
         (!views.is_empty()).then_some(views)
     }
 
+    /// A plate is composed at its physical size. Keep the tile id and the
+    /// source frame that produced it, without pinning a second copy of the
+    /// whole tinted row in system memory for each position in the loop.
+    fn paint_frame(
+        &mut self,
+        user: Id,
+        image: Arc<RenderImage>,
+        mut paint: impl FnMut(Arc<RenderImage>) -> bool,
+    ) {
+        if !image.is_transient() {
+            paint(image);
+            return;
+        }
+        if image.has_pixels() {
+            if paint(image.clone())
+                && let Some(plate) = self.composed.get_mut(&user)
+                && let Some(index) = plate.painted
+                && let Some(cached) = plate.frames.get_mut(&index)
+                && Arc::ptr_eq(cached, &image)
+            {
+                *cached = Arc::new(image.without_pixels());
+            }
+        } else if !paint(image.clone()) {
+            // The atlas was reset or another window is drawing this frame.
+            // Complete the upload in this paint so the row never goes blank.
+            let restored = self
+                .refill_frame(user, &image)
+                .is_some_and(|full| paint(Arc::new(full)));
+            #[cfg(feature = "capture")]
+            if restored {
+                self.refilled += 1;
+            } else {
+                self.unrecovered += 1;
+            }
+            #[cfg(not(feature = "capture"))]
+            let _ = restored;
+        }
+    }
+
+    fn refill_frame(&self, user: Id, image: &RenderImage) -> Option<RenderImage> {
+        let (sku, index, source) = self.frozen.get(&user)?;
+        let spec = if let Some(plate) = self.composed.get(&user)
+            && plate.sku == *sku
+            && plate.painted == Some(*index)
+            && plate
+                .frames
+                .get(index)
+                .is_some_and(|held| held.id == image.id)
+        {
+            plate.spec
+        } else {
+            // Suspending a covered window moves its last painted tile here.
+            let last = self.frames.get(&user)?;
+            if last.sku != *sku || last.index != Some(*index) || last.image.id != image.id {
+                return None;
+            }
+            last.spec
+        };
+        let pixels = source.pixels()?;
+        let scaled;
+        let picture = if source.height() == spec.height {
+            pixels.as_ref()
+        } else {
+            scaled = scale_to_height(&pixels, spec.height);
+            &scaled
+        };
+        image.with_pixels_from(plate_image(picture, spec))
+    }
+
     fn frame(&mut self, user: Id, sku: Id, encoded: &[u8], spec: Spec) -> Option<Frame> {
         self.frame_at(user, sku, encoded, spec, Instant::now())
     }
@@ -473,23 +552,29 @@ impl Cache {
                 self.retired_frames += old.frames.len() as u64;
                 retired_extra.extend(old.frames.into_values());
             }
-        } else {
-            if let Some(old) = self.composed.remove(&user) {
-                self.retired_frames += old.frames.len() as u64;
-                retired_extra.extend(old.frames.into_values());
+        } else if let Some(old) = self.composed.remove(&user) {
+            self.retired_frames += old.frames.len() as u64;
+            retired_extra.extend(old.frames.into_values());
+        }
+        // A plate past the atlas budget keeps just one image. A repaint
+        // between animation ticks still has the same picture. Keep its ID
+        // until the source index, size, hover state or colours change.
+        if let Some(known) = self.frames.get(&user)
+            && known.sku == sku
+            && known.spec == spec
+            && known.index == index
+        {
+            if let Some(plate) = self.composed.get_mut(&user) {
+                // A previous tick may have used one of the cached tiles.
+                // Suspending must preserve the picture actually on screen.
+                plate.painted = None;
             }
-            if let Some(known) = self.frames.get(&user)
-                && known.sku == sku
-                && known.spec == spec
-                && known.index == index
-            {
-                return Some(Frame {
-                    image: known.image.clone(),
-                    retired: None,
-                    retired_extra,
-                    newly_seen,
-                });
-            }
+            return Some(Frame {
+                image: known.image.clone(),
+                retired: None,
+                retired_extra,
+                newly_seen,
+            });
         }
         use std::borrow::Cow;
         let picture = if let Some((_, index, source)) = frozen {
@@ -516,15 +601,12 @@ impl Cache {
                 .as_ref()
                 .map(|source| Cow::Owned(scale_to_height(source, spec.height)))?
         };
-        let mut buffer = compose_scaled(&picture, spec);
-        for pixel in buffer.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        let frame_bytes = buffer.as_raw().len();
-        let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        let rendered = plate_image(&picture, spec);
+        let frame_bytes = crate::mem_size::render_bytes(&rendered);
         if let Some(idx) = composed_index
             && self.composed_bytes() + frame_bytes <= COMPOSED_BUDGET
         {
+            let frame = Arc::new(rendered.transient());
             let retired = self.frames.remove(&user).map(|old| old.image);
             self.retired_frames += u64::from(retired.is_some());
             let plate = self.composed.entry(user).or_insert_with(|| ComposedPlate {
@@ -544,6 +626,7 @@ impl Cache {
                 newly_seen,
             });
         }
+        let frame = Arc::new(rendered);
         // Replace the previous geometry/state for this user instead of accumulating every hover frame.
         if let Some(plate) = self.composed.get_mut(&user) {
             plate.painted = None;
@@ -649,6 +732,105 @@ fn compose(source: &RgbaImage, spec: Spec) -> RgbaImage {
     compose_scaled(&scale_to_height(source, spec.height), spec)
 }
 
+fn plate_image(picture: &RgbaImage, spec: Spec) -> RenderImage {
+    RenderImage::new(vec![image::Frame::new(plate_bgra(picture, spec))])
+}
+
+/// The mask and the tint vary only horizontally. Compute them once per
+/// column and write the final BGRA pixels straight into the atlas buffer.
+fn plate_bgra(picture: &RgbaImage, spec: Spec) -> RgbaImage {
+    let mut output = RgbaImage::new(spec.width, spec.height);
+    if spec.width == 0 || spec.height == 0 {
+        return output;
+    }
+    let w = spec.width as usize;
+    let src_w = picture.width() as usize;
+    let count = w.min(src_w);
+    let start = f32::from_bits(spec.mask_start);
+    let transition = 50. * f32::from_bits(spec.scale);
+    let tint = spec.tint.unwrap_or(0);
+    let rgb = [
+        ((tint >> 16) & 255) as f32,
+        ((tint >> 8) & 255) as f32,
+        (tint & 255) as f32,
+    ];
+    let mask = spec.tint.is_some() && !matches!(spec.placement, Placement::Account { .. });
+    let opacity = match spec.placement {
+        Placement::Account { .. } => 0.4,
+        _ if spec.selected => 0.9,
+        _ => 0.6,
+    };
+    let mut columns = Vec::with_capacity(count);
+    let mut blank = Vec::with_capacity(w);
+    for x in 0..w {
+        let center = x as f32 + 0.5;
+        let backdrop = if spec.tint.is_some() {
+            gradient_alpha(
+                center / w as f32,
+                spec.hovered,
+                spec.selected,
+                spec.placement,
+            )
+        } else {
+            0.
+        };
+        blank.push(if backdrop > 0. {
+            [
+                rgb[2] as u8,
+                rgb[1] as u8,
+                rgb[0] as u8,
+                (backdrop * 255.).round() as u8,
+            ]
+        } else {
+            [0; 4]
+        });
+        if x >= w - count {
+            let coverage = if mask {
+                0.3 + 0.7 * ((center - start) / transition).clamp(0., 1.)
+            } else {
+                1.
+            };
+            columns.push((coverage, backdrop, rgb.map(|v| v * backdrop)));
+        }
+    }
+    let dst = output.as_chunks_mut::<4>().0;
+    let src = picture.as_raw().as_chunks::<4>().0;
+    let split = w - count;
+    for (y, row) in dst.chunks_exact_mut(w).enumerate() {
+        if y >= picture.height() as usize {
+            row.copy_from_slice(&blank);
+            continue;
+        }
+        let end = (y + 1) * src_w;
+        row[..split].copy_from_slice(&blank[..split]);
+        for (x, (out, &[r, g, b, a])) in row[split..]
+            .iter_mut()
+            .zip(&src[end - count..end])
+            .enumerate()
+        {
+            if a == 0 {
+                *out = blank[split + x];
+                continue;
+            }
+            let (mask, backdrop, [tr, tg, tb]) = columns[x];
+            let image_alpha = a as f32 / 255. * mask * opacity;
+            let exposed = 1. - image_alpha;
+            let alpha = image_alpha + backdrop * exposed;
+            let channel = |pixel: u8, tint: f32| {
+                ((pixel as f32 * image_alpha + tint * exposed) / alpha).round() as u8
+            };
+            *out = [
+                channel(b, tb),
+                channel(g, tg),
+                channel(r, tr),
+                (alpha * 255.).round() as u8,
+            ];
+        }
+    }
+    output
+}
+
+#[cfg(test)]
 /// The plate from a picture already at the plate's height: placed at the right, masked and over its tint.
 fn compose_scaled(picture: &RgbaImage, spec: Spec) -> RgbaImage {
     let picture_width = picture.width();
@@ -1039,6 +1221,35 @@ impl Root {
         }
     }
 
+    /// Rehearse atlas loss on an inert capture window without restarting
+    /// the graphics device or touching the source animation.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_nameplate_atlas(&self, evict: bool, cx: &mut Context<Self>) -> String {
+        let cache = self.nameplates.borrow();
+        let mut uploaded = 0;
+        for image in cache
+            .composed
+            .values()
+            .flat_map(|p| p.frames.values())
+            .chain(cache.frames.values().map(|f| &f.image))
+            .filter(|image| !image.has_pixels())
+        {
+            if evict {
+                cx.drop_image(image.clone(), None);
+            }
+            uploaded += 1;
+        }
+        if evict {
+            cx.notify();
+        }
+        format!(
+            "uploaded={uploaded} budget={} refilled={} missed={}",
+            cache.composed_bytes(),
+            cache.refilled,
+            cache.unrecovered
+        )
+    }
+
     #[cfg(feature = "capture")]
     pub(super) fn nameplate_status(&self) -> String {
         let cache = self.nameplates.borrow();
@@ -1223,14 +1434,18 @@ impl Root {
                                 if frame.newly_seen {
                                     super::regions::notify_root_next_frame(window);
                                 }
-                                let _ = window.paint_image(
-                                    bounds,
-                                    bounds,
-                                    corners,
-                                    frame.image,
-                                    0,
-                                    false,
-                                );
+                                cache
+                                    .borrow_mut()
+                                    .paint_frame(cache_id, frame.image, |image| {
+                                        // A transient image has only its native-size tile. GPUI
+                                        // records a stand-in synchronously when that tile is
+                                        // missing, even if there is no substitute to draw.
+                                        let before = gpui::image_stand_ins();
+                                        window
+                                            .paint_image(bounds, bounds, corners, image, 0, false)
+                                            .is_ok()
+                                            && gpui::image_stand_ins() == before
+                                    });
                             }
                         },
                     )
@@ -1252,11 +1467,11 @@ impl Cache {
             size.add(1, image.as_raw().len());
         }
         for frame in self.frames.values() {
-            size.add(1, crate::mem_size::render_bytes(&frame.image));
+            size.add(1, frame.image.as_bytes(0).map_or(0, <[u8]>::len));
         }
         for plate in self.composed.values() {
             for image in plate.frames.values() {
-                size.add(1, crate::mem_size::render_bytes(image));
+                size.add(1, image.as_bytes(0).map_or(0, <[u8]>::len));
             }
         }
         for bytes in self.encoded.values() {
@@ -1351,6 +1566,53 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositing_matches_the_reference_on_every_channel_and_alpha() {
+        let mut cases = 0;
+        let mut reference = std::time::Duration::ZERO;
+        let mut current = std::time::Duration::ZERO;
+        for (width, height, art_width) in [(273, 44, 278), (171, 39, 81), (21, 12, 21), (13, 7, 0)]
+        {
+            let art = RgbaImage::from_fn(art_width, height, |x, y| {
+                let i = (x + y * art_width) as u8;
+                Rgba([i.wrapping_mul(71), 255 - i, i.wrapping_mul(33), i])
+            });
+            for placement in [
+                Placement::MemberList,
+                Placement::Channel,
+                Placement::Account { light: true },
+                Placement::Account { light: false },
+            ] {
+                for tint in [Some(0xf0074a), None, Some(0x11fdf0)] {
+                    for (selected, hovered) in [(false, true), (true, false), (false, false)] {
+                        let spec = Spec {
+                            width,
+                            height,
+                            mask_start: 21.25f32.to_bits(),
+                            scale: 1.25f32.to_bits(),
+                            tint,
+                            hovered,
+                            selected,
+                            placement,
+                        };
+                        let start = Instant::now();
+                        let mut expected = compose_scaled(&art, spec);
+                        for pixel in expected.pixels_mut() {
+                            pixel.0.swap(0, 2);
+                        }
+                        reference += start.elapsed();
+                        let start = Instant::now();
+                        let actual = plate_bgra(&art, spec);
+                        current += start.elapsed();
+                        assert!(actual == expected, "case {cases}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        println!("nameplate compositor cases={cases} reference={reference:?} current={current:?}");
+    }
 
     #[test]
     fn inactive_clips_are_discarded_and_departed_members_release_cached_assets() {
@@ -1612,6 +1874,91 @@ mod tests {
             selected: true,
             placement: Placement::Channel,
         }
+    }
+
+    #[test]
+    fn an_uploaded_loop_keeps_its_atlas_budget_and_refills_the_exact_tile_on_loss() {
+        let spec = channel_spec();
+        check_tile_recovery(spec, spec.height);
+        // An unscaled clip can serve several heights. A clip pre-scaled
+        // for another height would be invalidated by the next prepare.
+        check_tile_recovery(
+            Spec {
+                width: 48,
+                height: 24,
+                ..spec
+            },
+            0,
+        );
+    }
+
+    fn check_tile_recovery(spec: Spec, decoded_height: u32) {
+        use std::time::Duration;
+        let start = Instant::now();
+        let mut cache = Cache::with_epoch(start);
+        let bytes = Arc::new(animated_gif());
+        cache.encoded.insert(10, bytes.clone());
+        cache.finish_decode(10, &bytes, decoded_height);
+        let active = [(1, 10, true)];
+        let mut originals = Vec::new();
+        let frame_size = spec.width as usize * spec.height as usize * 4;
+        for ms in [0, 80, 160] {
+            let at = start + Duration::from_millis(ms);
+            cache.seen.insert(1);
+            let work = cache.prepare_at(&active, &[(1, 10)], &HashSet::new(), at);
+            cache.deadline = work.deadline;
+            let frame = cache.frame_at(1, 10, &[], spec, at).unwrap().image;
+            let before = cache.perf_size().bytes;
+            assert!(frame.has_pixels() && frame.is_transient());
+            cache.paint_frame(1, frame.clone(), |_| false);
+            assert_eq!(
+                cache.perf_size().bytes,
+                before,
+                "a failed upload keeps its pixels"
+            );
+            cache.paint_frame(1, frame.clone(), |_| true);
+            assert_eq!(cache.perf_size().bytes + frame_size, before);
+            originals.push(frame);
+            assert_eq!(cache.composed_bytes(), frame_size * originals.len());
+        }
+        for (index, ms) in [240, 320, 400].into_iter().enumerate() {
+            let at = start + Duration::from_millis(ms);
+            cache.seen.insert(1);
+            let work = cache.prepare_at(&active, &[(1, 10)], &HashSet::new(), at);
+            cache.deadline = work.deadline;
+            let frame = cache.frame_at(1, 10, &[], spec, at).unwrap().image;
+            assert!(!frame.has_pixels());
+            assert_eq!(frame.id, originals[index].id);
+            let mut calls = 0;
+            cache.paint_frame(1, frame.clone(), |tile| {
+                calls += 1;
+                assert!(!tile.has_pixels());
+                true
+            });
+            assert_eq!(calls, 1);
+            let mut restored = false;
+            cache.paint_frame(1, frame, |tile| {
+                assert_eq!(tile.id, originals[index].id);
+                if !tile.has_pixels() {
+                    return false;
+                }
+                assert_eq!(tile.as_bytes(0), originals[index].as_bytes(0));
+                restored = true;
+                true
+            });
+            assert!(restored);
+        }
+        let late = start + Duration::from_secs(36);
+        let retired = cache.suspend_if_idle(late);
+        assert_eq!(retired.len(), 2);
+        assert_eq!(cache.composed_bytes(), 0);
+        assert!(cache.refill_frame(1, &retired[0]).is_none());
+        let last = &cache.frames[&1].image;
+        assert!(!last.has_pixels());
+        let restored = cache.refill_frame(1, last).unwrap();
+        assert_eq!(restored.id, originals[2].id);
+        assert_eq!(restored.as_bytes(0), originals[2].as_bytes(0));
+        assert!(cache.refill_frame(2, last).is_none());
     }
 
     #[test]
@@ -1894,6 +2241,88 @@ mod tests {
         assert_eq!(image.get_pixel(19, 10).0, [0; 4]);
         assert_eq!(image.get_pixel(20, 10).0, [255, 0, 0, 153]);
         assert_eq!(image.get_pixel(39, 10).0, [255, 0, 0, 153]);
+    }
+
+    #[test]
+    fn a_plate_past_the_budget_reuses_its_only_image_between_ticks() {
+        let spec = Spec {
+            width: 16,
+            height: 8,
+            mask_start: 0,
+            scale: 1f32.to_bits(),
+            tint: Some(0x845612),
+            hovered: false,
+            selected: false,
+            placement: Placement::Channel,
+        };
+        let mut cache = Cache::default();
+        let source = Clip::from_frames_scaled(
+            [
+                (
+                    std::time::Duration::from_millis(100),
+                    RgbaImage::from_pixel(16, 8, Rgba([23, 44, 55, 255])),
+                ),
+                (
+                    std::time::Duration::from_millis(100),
+                    RgbaImage::from_pixel(16, 8, Rgba([99, 77, 55, 255])),
+                ),
+            ],
+            Some(8),
+        )
+        .unwrap();
+        cache.animations.insert(10, Some(source.clone()));
+        cache.active.insert(1);
+        cache.frozen.insert(1, (10, 0, source.frames[0].clone()));
+        let first = cache.frame(1, 10, &[], spec).unwrap();
+        assert!(first.image.is_transient());
+        // Simulate the other visible plates filling the atlas.
+        cache.composed.insert(
+            99,
+            ComposedPlate {
+                sku: 20,
+                spec,
+                frames: HashMap::new(),
+                painted: None,
+                bytes: COMPOSED_BUDGET - cache.composed_bytes(),
+            },
+        );
+        cache.frozen.insert(1, (10, 1, source.frames[1].clone()));
+        let fallback = cache.frame(1, 10, &[], spec).unwrap();
+        assert!(!fallback.image.is_transient());
+        for _ in 0..4 {
+            let again = cache.frame(1, 10, &[], spec).unwrap();
+            assert!(Arc::ptr_eq(&again.image, &fallback.image));
+            assert!(again.retired.is_none() && again.retired_extra.is_empty());
+        }
+        cache.frozen.insert(1, (10, 0, source.frames[0].clone()));
+        assert!(Arc::ptr_eq(
+            &cache.frame(1, 10, &[], spec).unwrap().image,
+            &first.image
+        ));
+        assert_eq!(cache.composed[&1].painted, Some(0));
+        cache.frozen.insert(1, (10, 1, source.frames[1].clone()));
+        assert!(Arc::ptr_eq(
+            &cache.frame(1, 10, &[], spec).unwrap().image,
+            &fallback.image
+        ));
+        assert_eq!(cache.composed[&1].painted, None);
+        let changed = cache
+            .frame(
+                1,
+                10,
+                &[],
+                Spec {
+                    hovered: true,
+                    ..spec
+                },
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            changed.retired.as_ref().unwrap(),
+            &fallback.image
+        ));
+        assert_eq!(changed.retired_extra.len(), 1);
+        assert!(Arc::ptr_eq(&changed.retired_extra[0], &first.image));
     }
 
     #[test]

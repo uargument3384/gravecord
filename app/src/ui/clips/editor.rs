@@ -118,16 +118,18 @@ pub(in crate::ui) struct Editor {
     /// The waveform's bars and the row width (in whole pixels) they were computed for.
     pub waveform: Option<(u32, Arc<Vec<f32>>)>,
     waveform_pending: bool,
+    waveform_resize: waveform::Resize,
+    waveform_peak: Option<f32>,
     _title_events: Subscription,
 }
 
 fn editor_audio_tracks(
     tracks: &[player::AudioTrack],
     edit: &Edit,
-) -> Vec<Arc<dc_voice::voice_player::Clip>> {
+) -> Vec<Arc<dc_clips::preview_audio::PreviewTrack>> {
     tracks
         .iter()
-        .filter(|(name, clip)| edit.keeps_track(name) && !clip.samples().is_empty())
+        .filter(|(name, clip)| edit.keeps_track(name) && !clip.is_empty())
         .map(|(_, clip)| Arc::clone(clip))
         .collect()
 }
@@ -155,7 +157,7 @@ impl Editor {
             let mut field = Field::new(editor_style(), cx);
             field.set_keeps_text(true);
             field.set_reports_all_edits(true);
-            field.set_single_line(true);
+            field.set_scrolling_single_line();
             field.set_max_utf16(200);
             field
         });
@@ -194,6 +196,8 @@ impl Editor {
             refocus: Cell::new(true),
             waveform: None,
             waveform_pending: false,
+            waveform_resize: waveform::Resize::default(),
+            waveform_peak: None,
             _title_events: events,
         }
     }
@@ -545,10 +549,11 @@ impl Editor {
         let row = layout.strip.floor() as u32;
         if self.audio_loaded
             && !self.waveform_pending
-            && self
-                .waveform
-                .as_ref()
-                .is_none_or(|(width, _)| *width != row)
+            && self.waveform_resize.needs_bars(
+                self.waveform.as_ref().map(|(width, _)| *width),
+                row,
+                std::time::Instant::now(),
+            )
         {
             let voice: Vec<_> = self
                 .player
@@ -565,13 +570,15 @@ impl Editor {
                 return true;
             }
             self.waveform_pending = true;
+            let mut peak = self.waveform_peak;
+            let cancelled = self.player.shared.audio_cancelled.clone();
             let generation = self.generation;
             cx.spawn(async move |this, cx| {
-                let bars = cx
+                let (bars, peak) = cx
                     .background_executor()
                     .spawn(async move {
-                        let sources: Vec<_> = voice.iter().map(|clip| clip.samples()).collect();
-                        waveform::bars(&sources, row as f32)
+                        let bars = waveform::preview_bars(voice, row as f32, &mut peak, &cancelled);
+                        (bars, peak)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -579,6 +586,7 @@ impl Editor {
                         && editor.generation == generation
                     {
                         editor.waveform_pending = false;
+                        editor.waveform_peak = peak;
                         editor.waveform = Some((row, Arc::new(bars)));
                         cx.notify();
                     }
@@ -1008,7 +1016,7 @@ mod tests {
         let track = |name: &str, samples| {
             (
                 name.to_owned(),
-                Arc::new(dc_voice::voice_player::Clip::from_samples(samples)),
+                dc_clips::preview_audio::PreviewTrack::from_mono(samples),
             )
         };
         let tracks = [

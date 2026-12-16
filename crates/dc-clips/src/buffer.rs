@@ -79,8 +79,16 @@ impl SampleBytes for VideoData {
     }
 
     fn write_sample(&self, out: &mut impl Write, scratch: &mut Vec<u8>) -> io::Result<()> {
+        out.write_all(self.read_into(scratch)?)
+    }
+}
+
+impl VideoData {
+    /// Borrow a live frame directly, or verify a saved frame before using it
+    /// for either the thumbnail or the next clip. Call outside the ring lock.
+    pub(crate) fn read_into<'a>(&'a self, scratch: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
         match &self.0 {
-            Storage::Memory(bytes) => out.write_all(bytes),
+            Storage::Memory(bytes) => Ok(bytes),
             Storage::Saved {
                 reader,
                 offset,
@@ -101,7 +109,7 @@ impl SampleBytes for VideoData {
                         "saved video changed during the clip window",
                     ));
                 }
-                out.write_all(scratch)
+                Ok(scratch)
             }
         }
     }
@@ -116,13 +124,13 @@ enum Identity {
 pub(crate) struct SavedFrames(HashMap<Identity, VideoData>);
 
 impl SavedFrames {
-    /// Calculate checksums outside the recorder lock. Keep keyframes in
-    /// memory so cutting a window and building its thumbnail never do I/O.
+    /// Calculate checksums outside the recorder lock. A later snapshot
+    /// only materializes the one keyframe needed for its thumbnail.
     pub(crate) fn new(reader: File, samples: &[VideoSample<VideoData>], offsets: Vec<u64>) -> Self {
         let reader = Arc::new(Mutex::new(reader));
         let mut saved = HashMap::with_capacity(samples.len());
         for (sample, offset) in samples.iter().zip(offsets) {
-            if sample.sync || sample.data.size_bytes() == 0 {
+            if sample.data.size_bytes() == 0 {
                 continue;
             }
             let signature = match &sample.data.0 {
@@ -187,9 +195,7 @@ impl VideoRing {
 
     pub(crate) fn use_saved(&mut self, saved: &SavedFrames) {
         for frame in &mut self.frames {
-            if !frame.keyframe
-                && let Some(replacement) = saved.0.get(&frame.data.identity())
-            {
+            if let Some(replacement) = saved.0.get(&frame.data.identity()) {
                 if frame.data.memory().is_some() {
                     self.backed += frame.data.size_bytes();
                 }

@@ -788,6 +788,8 @@ pub(crate) async fn run(
     let mut media_session_id: Option<String> = None;
     let mut ping_ms: Option<u64> = None;
     let mut loss_tracker = crate::outbound_loss::OutboundLossTracker::default();
+    let mut inbound_loss_at = Instant::now() + Duration::from_secs(1);
+    let mut inbound_loss = None;
     let mut last_audio_timestamp = 0u32;
     let mut last_sr_audio_packets = 0u64;
     let mut last_sr_video_packets = 0u64;
@@ -884,7 +886,8 @@ pub(crate) async fn run(
     );
     let mut receivers = Receivers::with_codecs(codecs.clone());
     let mut decoders = Decoders::new(hub.clone(), |_| VideoSource::Camera);
-    let mut sent_wants = crate::video::camera_wants::Wants::default();
+    let mut sent_wants = None;
+    let mut cameras_visible = false;
     let mut sources_changed = false;
     let mut wants_video_at = Instant::now();
     let mut camera_limit = CAMERA_MAX_BITRATE;
@@ -1334,19 +1337,30 @@ pub(crate) async fn run(
                     camera_sent_keyframe = false;
                 }
                 let visible = !offscreen.expired(hub.decode_paused(), now);
-                let wants = visible && hub.has_sink() && server_version >= 5 && transport.is_some() && !discovering && !resuming;
-                // Op 15 is independent of speaker playout. Recalculate only
-                // on a preference/source change or a periodic refresh.
-                let refresh = wants && now >= wants_video_at;
-                if ws.is_some() && !resuming && (refresh || sources_changed || wants != (sent_wants.any > 0)
-                    || (wants && hub.take_camera_change())) {
+                let sink = hub.has_sink();
+                let cameras = visible && sink;
+                let refresh = now >= wants_video_at;
+                // Keep the media default positive for speech even with no visible
+                // cameras. Visibility can no longer be inferred from the default.
+                if ws.is_some() && !resuming && !discovering && server_version >= 5
+                    && transport.is_some() && (sink || sent_wants.is_some())
+                    && (refresh || sources_changed || cameras != cameras_visible
+                        || (cameras && hub.take_camera_change())) {
                     sources_changed = false;
-                    let request = if wants { hub.camera_wants(&receivers) } else { Default::default() };
+                    let request = if cameras {
+                        hub.camera_wants(&receivers)
+                    } else {
+                        receivers.offscreen_camera_wants()
+                    };
                     receivers.apply_camera_wants(&request, |user| decoders.remove(user));
-                    if refresh || sent_wants != request {
+                    if cameras != cameras_visible {
+                        debug!(cameras, default_level = request.any, overrides = request.overrides.len(), "call camera subscription");
+                        cameras_visible = cameras;
+                    }
+                    if refresh || sent_wants.as_ref() != Some(&request) {
                         text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::camera_sink_wants(&request)).await?;
                         wants_video_at = now + SINK_WANTS_INTERVAL;
-                        sent_wants = request;
+                        sent_wants = Some(request);
                     }
                 }
                 if secure {
@@ -1552,8 +1566,16 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                if let Some(percent) = loss_tracker.poll_emit(now, false) {
-                    emit(&events, Event::OutboundLoss { percent });
+                if let Some(update) = loss_tracker.poll_emit(now, false) {
+                    emit(&events, Event::OutboundLoss { percent: update.percent });
+                }
+                if now >= inbound_loss_at {
+                    inbound_loss_at = now + Duration::from_secs(1);
+                    let percent = receivers.sample_inbound_audio_loss(now);
+                    if inbound_loss != percent {
+                        inbound_loss = percent;
+                        emit(&events, Event::InboundAudioLoss { percent });
+                    }
                 }
                 if now >= tally_at {
                     let (numbered, unnumbered) = receivers.transport_counts();
@@ -1619,6 +1641,9 @@ pub(crate) async fn run(
                         known = tally[2],
                         decrypted = tally[3],
                         sent = tally[4],
+                        outbound_loss_pct = ?loss_tracker.current_percent(now),
+                        inbound_audio_loss_pct = ?inbound_loss,
+                        outbound_feedback = transport.as_ref().map_or(0, |t| t.sent.reports),
                         ready = dave.ready,
                         // Alone in a DAVE call nothing is keyed or sent until a peer joins: `waiting`, not stuck.
                         waiting = dave.waiting,
@@ -1965,8 +1990,8 @@ pub(crate) async fn run(
                                 }
                             }
                         }
-                        if saw_rr && let Some(percent) = loss_tracker.poll_emit(now, true) {
-                            emit(&events, Event::OutboundLoss { percent });
+                        if saw_rr && let Some(update) = loss_tracker.poll_emit(now, true) {
+                            emit(&events, Event::OutboundLoss { percent: update.percent });
                         }
                         // A viewer of our camera: keyframe requests, repairs and rate hints; and the transport-wide
                         // feedback of everything this connection sent.
@@ -2226,13 +2251,9 @@ pub(crate) async fn run(
                                 } else {
                                     send_or_resume(&mut ws, &mut reconnect, transport.is_some(), Message::Binary(dave.key_package()?.into())).await?;
                                 }
-                                // Ask for pictures from the start when someone is listening for them.
-                                if hub.has_sink() && server_version >= 5 {
-                                    sent_wants = hub.camera_wants(&receivers);
-                                    receivers.apply_camera_wants(&sent_wants, |user| decoders.remove(user));
-                                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::camera_sink_wants(&sent_wants)).await?;
-                                    wants_video_at = Instant::now() + SINK_WANTS_INTERVAL;
-                                }
+                                // Use the same visibility and per-camera policy on the first tick.
+                                sent_wants = None;
+                                wants_video_at = Instant::now();
                             }
                             Some(VoiceOp::SessionUpdate) => {
                                 if let Some(interval) = signal::keyframe_interval(data) {

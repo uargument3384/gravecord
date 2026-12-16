@@ -23,6 +23,35 @@ pub(super) const RELATIONSHIP_OUTGOING: u64 = 4;
 const NOTE_LIMIT: usize = 120;
 pub(super) const FRIEND_REQUEST_KEY: &str = "friend-request:";
 const OPEN_DM_PREFIX: &str = "open-dm:";
+const LISTEN_INVITE_PREFIX: &str = "listen-invite:";
+
+enum DmMessage {
+    Text(String),
+    Listen(ListenInvite),
+}
+
+struct ListenInvite {
+    session_id: String,
+    party_id: Option<String>,
+}
+
+impl ListenInvite {
+    fn request(self, channel: Id) -> Request {
+        let mut activity = json!({
+            "type": super::activity_invite_embed::ACTIVITY_LISTEN,
+            "session_id": self.session_id,
+        });
+        if let Some(party) = self.party_id.filter(|id| !id.is_empty()) {
+            activity["party_id"] = json!(party);
+        }
+        Request::Rest {
+            key: Some(format!("{LISTEN_INVITE_PREFIX}{channel}")),
+            method: reqwest::Method::POST,
+            route: format!("/channels/{channel}/messages"),
+            body: Some(json!({"content": "", "activity": activity})),
+        }
+    }
+}
 
 /// Only direct, single-recipient channels can carry a person's messages.
 /// An outstanding creation can serve several submissions to that recipient.
@@ -32,7 +61,7 @@ pub(super) struct PendingDm {
     recipient: Id,
     main: Option<DmRoute>,
     sidebar_popout: Option<bool>,
-    messages: Vec<String>,
+    messages: Vec<DmMessage>,
 }
 
 #[derive(Clone, Copy)]
@@ -116,7 +145,7 @@ fn friends_empty_with(note: &'static str, after: Option<AnyElement>) -> gpui::Di
         )
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum FriendsTab {
     #[default]
     Online,
@@ -151,7 +180,21 @@ pub(crate) struct AddFriend {
 pub(crate) struct PeopleSearch {
     pub field: Entity<Editor>,
     _events: Subscription,
-    pub query: String,
+    /// Module 596339 keeps a separate query for each Friends section.
+    /// The active one lives in the field, never in a second filter string.
+    inactive: SectionQueries,
+}
+
+#[derive(Default)]
+struct SectionQueries(std::collections::HashMap<FriendsTab, String>);
+
+impl SectionQueries {
+    fn switch(&mut self, from: FriendsTab, to: FriendsTab, text: &str) -> String {
+        if !text.is_empty() && from != FriendsTab::Add {
+            self.0.insert(from, text.to_owned());
+        }
+        self.0.remove(&to).unwrap_or_default()
+    }
 }
 
 /// A friend row's open menu (Start Video Call, Start Voice Call, Remove Friend).
@@ -174,6 +217,19 @@ impl Root {
             || std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
         {
             return "friends tab requires Home and settings-write guard".into();
+        }
+        if name == "state" {
+            let field = self
+                .people_search
+                .as_ref()
+                .map(|search| search.field.read(cx));
+            let chars = field.map_or(0, |editor| editor.text().chars().count());
+            let focused = field.is_some_and(|editor| editor.focus_handle(cx).is_focused(window));
+            return format!(
+                "friends {:?} chars {chars} rows {} focused {focused}",
+                self.friends_tab,
+                self.people_rows(cx).1.len()
+            );
         }
         let tab = match name {
             "all" => FriendsTab::All,
@@ -212,18 +268,29 @@ impl Root {
 
     /// The section change of `set_friends_tab`, without moving the focus.
     fn select_friends_tab(&mut self, tab: FriendsTab, cx: &mut Context<Self>) {
+        if self.friends_tab != tab {
+            people_scroll().set_offset(Default::default());
+            if let Some(search) = self.people_search.as_mut() {
+                let next =
+                    search
+                        .inactive
+                        .switch(self.friends_tab, tab, search.field.read(cx).text());
+                search.field.update(cx, |editor, cx| {
+                    editor.set_text(&next);
+                    cx.notify();
+                });
+            }
+        }
         self.friends_tab = tab;
         if tab == FriendsTab::Add {
             self.request_image("friends-wumpus".to_owned(), WUMPUS.to_owned());
-        } else {
-            for (user, _) in self.people_rows().1 {
-                let (key, url) = avatar_source(&user);
-                self.request_image(key, url);
-            }
         }
+        // person_row asks for missing avatars when a row approaches the
+        // viewport. Selecting All must not enqueue the entire address book.
         if tab == FriendsTab::Add && self.add_friend.is_none() {
             let name = cx.new(|cx| {
                 let mut editor = Editor::new(editor_style(), cx);
+                editor.set_scrolling_single_line();
                 editor.set_placeholder_message("Enter a username");
                 editor
             });
@@ -269,20 +336,21 @@ impl Root {
             return search.field.clone();
         }
         let field = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder_message("Search");
             editor
         });
-        let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
-            if let (EditorEvent::Edited, Some(search)) = (event, this.people_search.as_mut()) {
-                search.query = editor.read(cx).text().to_owned();
+        let events = cx.subscribe(&field, |_, _, event: &EditorEvent, cx| {
+            if matches!(event, EditorEvent::Edited) {
+                people_scroll().set_offset(Default::default());
+                cx.notify();
             }
-            cx.notify();
         });
         self.people_search = Some(PeopleSearch {
             field: field.clone(),
             _events: events,
-            query: String::new(),
+            inactive: SectionQueries::default(),
         });
         field
     }
@@ -324,6 +392,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = report["ok"].as_bool().unwrap_or(false);
+        if key.starts_with(LISTEN_INVITE_PREFIX) {
+            if ok {
+                self.show_success_toast(dc_intl::t("PuLLzP").to_owned(), cx);
+            } else {
+                self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+            }
+            return true;
+        }
         if key.starts_with(OPEN_DM_PREFIX) {
             // Only a matching account, request and recipient may consume the
             // queue. The user may already have navigated somewhere else.
@@ -339,8 +415,11 @@ impl Root {
                 if self.dm_channel_for_user(pending.recipient) != Some(channel) {
                     self.stores.add_private_channel(&report["body"]);
                 }
-                for content in pending.messages {
-                    self.start_local_text(channel, content);
+                for message in pending.messages {
+                    match message {
+                        DmMessage::Text(content) => self.start_local_text(channel, content),
+                        DmMessage::Listen(invite) => self.post_listen_invite(channel, invite, cx),
+                    }
                 }
                 if let Some(route) = pending.main {
                     self.enter_person_dm(channel, route, cx);
@@ -474,10 +553,47 @@ impl Root {
                 self.select_home(Some(channel));
             }
         } else if let Some(pending) = self.request_person_dm(user) {
-            pending.messages.push(content);
+            pending.messages.push(DmMessage::Text(content));
             if open {
                 pending.main = Some(DmRoute::Chat);
             }
+        }
+    }
+
+    pub(super) fn send_listen_invite(
+        &mut self,
+        user: Id,
+        session_id: Option<String>,
+        party_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Local Spotify presence has no session until Discord echoes it back.
+        // A presence from another device carries its own session.
+        let Some(session_id) = session_id
+            .or_else(|| self.stores.session_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+            return;
+        };
+        let invite = ListenInvite {
+            session_id,
+            party_id,
+        };
+        if self.pending_dm_index(user).is_none()
+            && let Some(channel) = self.dm_channel_for_user(user)
+        {
+            self.post_listen_invite(channel, invite, cx);
+        } else if let Some(pending) = self.request_person_dm(user) {
+            pending.messages.push(DmMessage::Listen(invite));
+        } else {
+            self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+        }
+    }
+
+    fn post_listen_invite(&mut self, channel: Id, invite: ListenInvite, cx: &mut Context<Self>) {
+        if self.requests.send(invite.request(channel)).is_err() {
+            self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
         }
     }
 
@@ -539,38 +655,38 @@ impl Root {
         self.stores.clear_relationship_request_flags(user);
     }
 
-    fn people_rows(&self) -> (String, Vec<(User, u64)>) {
+    fn people_rows(&self, cx: &gpui::App) -> (String, Vec<(&User, u64)>) {
         let query = self
             .people_search
             .as_ref()
-            .map(|search| search.query.trim().to_lowercase())
+            .map(|search| people_search_key(search.field.read(cx).text()))
             .unwrap_or_default();
         let matches = |user: &User| {
             query.is_empty()
                 || self
                     .nickname_for(user.id)
-                    .is_some_and(|name| name.to_lowercase().contains(&query))
-                || user.display_name().to_lowercase().contains(&query)
-                || user.username.to_lowercase().contains(&query)
+                    .is_some_and(|name| people_search_key(name).contains(&query))
+                || people_search_key(user.display_name()).contains(&query)
+                || people_search_key(&user.username).contains(&query)
         };
         match self.friends_tab {
             FriendsTab::Online | FriendsTab::Add => {
-                let list: Vec<(User, u64)> = self
+                let list: Vec<(&User, u64)> = self
                     .stores
                     .online_friends()
                     .into_iter()
                     .filter(|user| matches(user))
-                    .map(|user| (user.clone(), RELATIONSHIP_FRIEND))
+                    .map(|user| (user, RELATIONSHIP_FRIEND))
                     .collect();
                 (dc_intl::t!("BagU2U", online = list.len().to_string()), list)
             }
             FriendsTab::All => {
-                let list: Vec<(User, u64)> = self
+                let list: Vec<(&User, u64)> = self
                     .stores
                     .friends()
                     .into_iter()
                     .filter(|user| matches(user))
-                    .map(|user| (user.clone(), RELATIONSHIP_FRIEND))
+                    .map(|user| (user, RELATIONSHIP_FRIEND))
                     .collect();
                 (dc_intl::t!("rHRrhC", count = list.len().to_string()), list)
             }
@@ -768,7 +884,7 @@ impl Root {
                     .right(px(36.))
                     .top(px(0.))
                     .h(px(1.))
-                    .bg(color("--background-mod-subtle")),
+                    .bg(color("--border-subtle")),
             )
             .child(
                 div()
@@ -954,7 +1070,7 @@ impl Root {
             .flex_none()
             .h(px(49.))
             .border_b_1()
-            .border_color(color("--background-mod-subtle"))
+            .border_color(color("--border-subtle"))
             .pl(px(22.))
             .pr(px(8.))
             .flex()
@@ -1221,17 +1337,17 @@ impl Root {
                             .py(px(4.))
                             .flex()
                             .items_center()
-                            .child(div().w_full().child(form.name.clone())),
+                            .child(div().w_full().min_w(px(0.)).overflow_hidden().child(form.name.clone())),
                     )
                     .child(send),
             )
             .child(
                 div()
-                    .h(px(91.))
+                    .min_h(px(91.))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
                     .pt(px(12.))
-                    .child(div().h(px(41.)).child(form.note.clone()))
+                    .child(div().min_h(px(41.)).child(form.note.clone()))
                     .child(
                         div()
                             .mt(px(3.))
@@ -1346,11 +1462,15 @@ impl Root {
             .into_any_element()
     }
 
-    /// The part of a people list of `count` rows to build, or `None` to build all of it. Only the sections whose rows
-    /// are all alike are windowed: Pending puts a title between its rows.
-    fn near_people(&self, count: usize) -> Option<NearPeople> {
-        if self.friends_tab == FriendsTab::Pending || count <= PEOPLE_BUILT_UNMEASURED {
-            return None;
+    /// Always include the first row for measurement. A short list needs
+    /// neither a measurement nor a second layout pass.
+    fn near_people(&self, count: usize) -> NearPeople {
+        if count <= PEOPLE_BUILT_UNMEASURED {
+            return NearPeople {
+                rows: 0..count,
+                row: px(0.),
+                settled: true,
+            };
         }
         let scroll = people_scroll();
         let viewport = scroll.bounds().size.height;
@@ -1359,7 +1479,7 @@ impl Root {
             .bounds_for_item(0)
             .map(|bounds| bounds.size.height)
             .filter(|row| *row > px(0.) && viewport > px(1.));
-        Some(match row {
+        match row {
             Some(row) => NearPeople {
                 rows: near_people_rows(count, row, -scroll.offset().y, viewport),
                 row,
@@ -1371,7 +1491,7 @@ impl Root {
                 row: px(0.),
                 settled: false,
             },
-        })
+        }
     }
 
     pub(super) fn friends_people(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1380,11 +1500,8 @@ impl Root {
         }
         let field = self.people_search_field(cx);
         let search_focused = field.read(cx).focus_handle(cx).is_focused(window);
-        let (label, people) = self.people_rows();
-        let searching = self
-            .people_search
-            .as_ref()
-            .is_some_and(|search| !search.query.is_empty());
+        let (label, people) = self.people_rows(cx);
+        let searching = !field.read(cx).text().is_empty();
         // 596339 returns the empty state before the search/list when the unfiltered section is empty.
         if people.is_empty() && !searching {
             // `Al` of module 596339: each section's note, and All's Add Friend button 20px under it.
@@ -1425,6 +1542,13 @@ impl Root {
         }
         let no_results = searching && people.is_empty();
         let near = self.near_people(people.len());
+        let visible = near.rows.clone();
+        let (received, sent) = if self.friends_tab == FriendsTab::Pending {
+            pending_section_counts(&people)
+        } else {
+            (0, 0)
+        };
+        let split = (received > 0 && sent > 0).then_some(received);
         div()
             .flex()
             .flex_col()
@@ -1436,9 +1560,10 @@ impl Root {
                 div()
                     .parity_with_border("people-search", if search_focused { 2. } else { 1. })
                     .id("friends-search")
+                    .cursor_text()
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.notify()),
+                        Editor::focus_on_padding(&field, cx),
                     )
                     .flex_none()
                     .mt(px(12.))
@@ -1483,10 +1608,11 @@ impl Root {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(search) = this.people_search.as_mut() {
-                                        search.query.clear();
+                                        people_scroll().set_offset(Default::default());
                                         search.field.update(cx, |editor, cx| {
                                             editor.set_text("");
                                             window.focus(&editor.focus_handle(cx), cx);
+                                            cx.notify();
                                         });
                                     }
                                     cx.notify();
@@ -1540,21 +1666,20 @@ impl Root {
                                     .flex_col()
                                     .overflow_y_scroll()
                                     .track_scroll(&scroll)
-                                    .children(people.iter().enumerate().map(
-                                        |(index, (user, kind))| {
-                                            // The Sent section's title (`sectionTitle_wVFOQW`, `title_lBh9qJ`: 16px above
-                                            // and below, 24px in) before its first row when Received comes first.
-                                            let (received, sent) = pending_section_counts(&people);
-                                            let sent_title = self.friends_tab
-                                                == FriendsTab::Pending
-                                                && received > 0
-                                                && index == received;
-                                            if let Some(near) = &near
-                                                && index != 0
-                                                && !near.rows.contains(&index)
-                                            {
-                                                return far_person_row(near.row, near.settled);
-                                            }
+                                    .children(people_items(people.len(), visible, split).map(
+                                        |item| {
+                                            let index = match item {
+                                                PeopleItem::Row(index) => index,
+                                                PeopleItem::Spacer(count) => {
+                                                    return far_person_row(
+                                                        near.row * (count as f32),
+                                                        near.settled,
+                                                    );
+                                                }
+                                            };
+                                            let (user, kind) = people[index];
+                                            // The Sent heading stays with its first row, even on a jump past it.
+                                            let sent_title = split == Some(index);
                                             div()
                                                 .flex_none()
                                                 .when(sent_title, |rows| {
@@ -1573,7 +1698,7 @@ impl Root {
                                                             )),
                                                     )
                                                 })
-                                                .child(self.person_row(user, *kind, index == 0, cx))
+                                                .child(self.person_row(user, kind, index == 0, cx))
                                                 .into_any_element()
                                         },
                                     )),
@@ -1741,7 +1866,7 @@ pub(super) enum RemoveFriend {
 }
 
 /// The rows of a people list built before any of them has been measured.
-const PEOPLE_BUILT_UNMEASURED: usize = 64;
+const PEOPLE_BUILT_UNMEASURED: usize = 32;
 
 thread_local! {
     static PEOPLE_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
@@ -1776,6 +1901,49 @@ fn near_people_rows(
     first..last
 }
 
+/// Keep the first row for measuring and the first Sent row for its extra
+/// heading. All other offscreen rows collapse into at most three spacers.
+#[derive(Debug, PartialEq, Eq)]
+enum PeopleItem {
+    Row(usize),
+    Spacer(usize),
+}
+
+fn people_items(
+    count: usize,
+    mut rows: std::ops::Range<usize>,
+    sent: Option<usize>,
+) -> impl Iterator<Item = PeopleItem> {
+    // The Sent heading is shorter than one standard person row. Include
+    // an extra row above the range when its height shifts later entries.
+    if sent.is_some() {
+        rows.start = rows.start.saturating_sub(1);
+    }
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        if index >= count {
+            return None;
+        }
+        let at = index;
+        if at == 0 || rows.contains(&at) || sent == Some(at) {
+            index += 1;
+            Some(PeopleItem::Row(at))
+        } else {
+            index = if at < rows.start {
+                rows.start.min(count)
+            } else {
+                count
+            };
+            if let Some(split) = sent
+                && split > at
+            {
+                index = index.min(split);
+            }
+            Some(PeopleItem::Spacer(index - at))
+        }
+    })
+}
+
 /// An empty stand-in for a row of the people list far from view. Should it come into view before the list is drawn
 /// again (a jump that moves the list without drawing it), or stand for a row not measured yet, it asks for the list
 /// to be drawn again at once.
@@ -1795,19 +1963,31 @@ fn far_person_row(height: gpui::Pixels, settled: bool) -> AnyElement {
     .into_any_element()
 }
 
+/// Keep substring matching on the three visible names. Unicode lowercase
+/// expands İ to i plus a combining dot. Treat the dotted i the same when
+/// the query comes from a Turkish keyboard or is typed as plain ASCII.
+fn people_search_key(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains("i\u{307}") {
+        lower.replace("i\u{307}", "i")
+    } else {
+        lower
+    }
+}
+
 fn pending_people_rows(
     stores: &dc_state::Stores,
     matches: impl Fn(&User) -> bool,
-) -> Vec<(User, u64)> {
-    let mut list: Vec<(User, u64)> = stores
+) -> Vec<(&User, u64)> {
+    let mut list: Vec<(&User, u64)> = stores
         .relationships
         .iter()
         .filter(|(_, kind)| matches!(**kind, RELATIONSHIP_INCOMING | RELATIONSHIP_OUTGOING))
-        .filter_map(|(user, kind)| Some((stores.users.get(user)?.clone(), *kind)))
+        .filter_map(|(user, kind)| Some((stores.users.get(user)?, *kind)))
         .filter(|(user, _)| matches(user))
         .collect();
     // Received first, then Sent; by name within each.
-    list.sort_by_key(|(user, kind)| {
+    list.sort_by_cached_key(|(user, kind)| {
         (
             *kind != RELATIONSHIP_INCOMING,
             user.display_name().to_lowercase(),
@@ -1822,7 +2002,7 @@ fn pending_people_rows(
 }
 
 /// How many rows each Pending section holds: (Received, Sent).
-pub(super) fn pending_section_counts(list: &[(User, u64)]) -> (usize, usize) {
+fn pending_section_counts<T>(list: &[(T, u64)]) -> (usize, usize) {
     let received = list
         .iter()
         .filter(|(_, kind)| *kind == RELATIONSHIP_INCOMING)
@@ -1858,6 +2038,29 @@ mod action_tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn online_all_and_pending_keep_independent_queries() {
+        use super::FriendsTab::{Add, All, Online, Pending};
+        let mut queries = super::SectionQueries::default();
+        assert_eq!(queries.switch(Online, All, "Iris"), "");
+        assert_eq!(queries.switch(All, Pending, "Bright Sun"), "");
+        assert_eq!(queries.switch(Pending, Online, "Jade"), "Iris");
+        assert_eq!(queries.switch(Online, Add, ""), "");
+        assert_eq!(queries.switch(Add, All, ""), "Bright Sun");
+        assert_eq!(queries.switch(All, Pending, ""), "Jade");
+        assert_eq!(queries.switch(Pending, Online, ""), "");
+        assert!(queries.0.is_empty());
+    }
+
+    #[test]
+    fn dotted_i_matches_plain_i_without_splitting_the_name() {
+        let key = super::people_search_key;
+        assert_eq!(key("\u{130}pek"), key("ipek"));
+        assert_eq!(key("I\u{307}pek"), key("\u{130}PEK"));
+        assert!(key("Bright Sun").contains(&key("IGHT S")));
+        assert_ne!(key("Art"), key("Kart"));
+    }
 
     #[test]
     fn accept_and_deny_buttons_tint_on_hover_and_the_rest_whiten() {
@@ -1962,6 +2165,37 @@ mod pending_tests {
         assert_eq!(near_people_rows(328, px(62.), end, px(620.)), 308..328);
         // A list shorter than the window is built whole, and an offset past the top counts as the top.
         assert_eq!(near_people_rows(5, px(62.), px(-40.), px(620.)), 0..5);
+    }
+
+    #[test]
+    fn long_people_lists_keep_their_full_height_and_only_draw_nearby_rows() {
+        use super::{people_items, PeopleItem};
+        for n in [0usize, 1, 8, 65, 250, 950] {
+            for split in [None, Some(1), Some(n / 2), Some(n)] {
+                for range in [0..25, 100..130, n.saturating_sub(22)..n, n..n] {
+                    let (mut index, mut drawn, mut gaps) = (0, 0, 0);
+                    for part in people_items(n, range.clone(), split) {
+                        match part {
+                            PeopleItem::Row(i) => {
+                                assert_eq!(i, index);
+                                drawn += 1;
+                                index += 1;
+                            }
+                            PeopleItem::Spacer(size) => {
+                                assert!(size > 0);
+                                gaps += 1;
+                                for i in index..index + size {
+                                    assert!(i > 0 && !range.contains(&i) && Some(i) != split);
+                                }
+                                index += size;
+                            }
+                        }
+                    }
+                    assert_eq!(index, n);
+                    assert!(gaps <= 3 && drawn <= range.len() + 3);
+                }
+            }
+        }
     }
 
     #[test]

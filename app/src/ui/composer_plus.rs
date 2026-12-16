@@ -230,6 +230,7 @@ impl Root {
             let mut style = super::editor_style();
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder_message("Type your answer");
             editor
         });
@@ -845,7 +846,13 @@ impl Root {
                             )
                             .child(leading),
                     )
-                    .child(div().flex_1().min_w(px(0.)).child(editor.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(editor.clone()),
+                    )
                     .when(many, |this| {
                         this.child(
                             div()

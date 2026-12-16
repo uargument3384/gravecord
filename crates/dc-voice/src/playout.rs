@@ -9,6 +9,7 @@
 use crate::dave::MAX_PARTICIPANTS;
 use crate::mixer::{Mixer, Report, SpeakerStatsSnapshot};
 use crate::neteq::{NetEq, OUTPUT_SIZE};
+use crate::rtp::MAX_OPUS_PACKET;
 use crate::{Frame, Stereo};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -39,7 +40,7 @@ pub(crate) struct IngressPacket {
     pub sequence: u16,
     pub timestamp: u32,
     pub len: u16,
-    pub opus: [u8; 1275],
+    pub opus: [u8; MAX_OPUS_PACKET],
 }
 
 /// Control messages processed before mixing each 10 ms block. Constructed off-RT so RT never allocates.
@@ -105,14 +106,14 @@ impl PlayoutIngress {
         timestamp: u32,
         opus: &[u8],
     ) {
-        if opus.is_empty() || opus.len() > 1275 {
+        if opus.is_empty() || opus.len() > MAX_OPUS_PACKET {
             return;
         }
         if self.packets.len() >= INGRESS_PACKET_CAP {
             let _ = self.packets.pop_front();
             self.dropped_packets += 1;
         }
-        let mut buf = [0u8; 1275];
+        let mut buf = [0u8; MAX_OPUS_PACKET];
         buf[..opus.len()].copy_from_slice(opus);
         self.packets.push_back(IngressPacket {
             stream_owner,
@@ -979,6 +980,31 @@ mod tests {
                 out[..n].to_vec()
             })
             .collect()
+    }
+
+    /// A sender at Opus's top rate (patched clients send 512 kb/s stereo) fills a 20 ms packet with 1276 bytes: the
+    /// longest frame, 1275, and the byte that names its kind.
+    #[test]
+    fn a_speaker_at_the_top_opus_rate_is_heard() {
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio).unwrap();
+        encoder.set_bitrate(opus2::Bitrate::Max).unwrap();
+        encoder.set_vbr(false).unwrap();
+        let playout = CallPlayout::new(Arc::new(AtomicU32::new(0)));
+        playout.announce(1, 11).unwrap();
+        for k in 0..50usize {
+            let pcm: Stereo = std::array::from_fn(|i| {
+                ((k * 960 + i / 2) as f32 * 0.05).sin() * 0.3
+            });
+            let mut out = [0u8; 1500];
+            let n = encoder.encode_float(&pcm, &mut out).unwrap();
+            assert_eq!(n, 1276);
+            playout.push_packet(11, k as u16, (k * 960) as u32, &out[..n]);
+            let _ = playout.pull_20ms(true);
+        }
+        let report = playout.take_voice_report();
+        assert_eq!(report.since.packets_received, 50);
+        let level = report.mix.db();
+        assert!((-18.0..-10.0).contains(&level), "mix level {level}");
     }
 
     #[test]

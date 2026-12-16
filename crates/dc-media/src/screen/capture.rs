@@ -6,6 +6,7 @@
 
 use super::SourceId;
 use super::duplication::{self, Acquired, Duplicator, Method, Pointer};
+use super::worker::{ClosePolicy, SourceState, classify_source_state};
 use crate::picture::pack_plane;
 use crate::{Error, Layout, Picture, Result};
 use std::collections::VecDeque;
@@ -40,7 +41,7 @@ use windows::{
         },
         Foundation::{
             CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL, HANDLE, HMODULE,
-            HWND, LUID, RECT, S_OK,
+            HWND, LPARAM, LUID, RECT, S_OK,
         },
         Graphics::{
             Direct3D::{
@@ -64,13 +65,14 @@ use windows::{
                 CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter, IDXGIAdapter1,
                 IDXGIDevice, IDXGIDevice3, IDXGIFactory1, IDXGIResource1,
             },
-            Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
+            Gdi::{
+                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+            },
         },
         Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager},
         System::Com::CoIncrementMTAUsage,
-        System::Threading::{
-            CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
-        },
+        System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects},
         System::WinRT::{
             CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -83,7 +85,7 @@ use windows::{
             WM_QUIT,
         },
     },
-    core::{IInspectable, IUnknown, Interface, PCSTR, PCWSTR},
+    core::{BOOL, IInspectable, IUnknown, Interface, PCSTR, PCWSTR},
 };
 
 const FRAME_POOL_LIMIT: usize = 2;
@@ -296,7 +298,9 @@ impl StagingRingState {
     /// Waits until both slots are queued (`order.len() >= 2`) so a slot is never mapped on the same frame it was
     /// just submitted (1-frame pipeline delay, avoiding immediate `DXGI_ERROR_WAS_STILL_DRAWING` stalls).
     fn ready_candidate(&self) -> Option<usize> {
-        (self.order.len() >= 2).then(|| self.order.front().copied()).flatten()
+        (self.order.len() >= 2)
+            .then(|| self.order.front().copied())
+            .flatten()
     }
 
     /// Releases `slot` after `Unmap` (or on fatal map error).
@@ -437,7 +441,13 @@ impl WgcCloseQueue {
                         }
                     };
                     if !worker_cancel.load(Ordering::Acquire) {
-                        wait_for_close(&entry.wait, fence_event.as_ref(), worker_cancel_event.as_deref(), &worker_cancel, &waiter);
+                        wait_for_close(
+                            &entry.wait,
+                            fence_event.as_ref(),
+                            worker_cancel_event.as_deref(),
+                            &worker_cancel,
+                            &waiter,
+                        );
                     }
                     entry.frame.close_now();
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -871,12 +881,16 @@ impl EncodeBridge {
         let cap_dev5: ID3D11Device5 = match capture_device.cast() {
             Ok(dev) => dev,
             Err(err) => {
-                tracing::debug!("separate encode device skipped (capture ID3D11Device5 unavailable): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (capture ID3D11Device5 unavailable): {err}"
+                );
                 return None;
             }
         };
         if let Err(err) = capture_context.cast::<ID3D11DeviceContext4>() {
-            tracing::debug!("separate encode device skipped (capture ID3D11DeviceContext4 unavailable): {err}");
+            tracing::debug!(
+                "separate encode device skipped (capture ID3D11DeviceContext4 unavailable): {err}"
+            );
             return None;
         }
         let (encode_device, encode_context) = create_encode_device(adapter_luid)?;
@@ -888,7 +902,9 @@ impl EncodeBridge {
         unsafe {
             let mut cap_ready: Option<ID3D11Fence> = None;
             if let Err(err) = cap_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut cap_ready) {
-                tracing::debug!("separate encode device skipped (shared ready fence failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (shared ready fence failed): {err}"
+                );
                 return None;
             }
             let capture_ready_fence = cap_ready?;
@@ -899,7 +915,9 @@ impl EncodeBridge {
 
             let mut cap_release: Option<ID3D11Fence> = None;
             if let Err(err) = cap_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut cap_release) {
-                tracing::debug!("separate encode device skipped (shared release fence failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (shared release fence failed): {err}"
+                );
                 return None;
             }
             let capture_release_fence = cap_release?;
@@ -910,7 +928,9 @@ impl EncodeBridge {
 
             let mut enc_ready: Option<ID3D11Fence> = None;
             if let Err(err) = encode_device5.OpenSharedFence(ready_handle.raw(), &mut enc_ready) {
-                tracing::debug!("separate encode device skipped (OpenSharedFence ready failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (OpenSharedFence ready failed): {err}"
+                );
                 return None;
             }
             let ready_fence = enc_ready?;
@@ -918,14 +938,18 @@ impl EncodeBridge {
             let mut enc_release: Option<ID3D11Fence> = None;
             if let Err(err) = encode_device5.OpenSharedFence(release_handle.raw(), &mut enc_release)
             {
-                tracing::debug!("separate encode device skipped (OpenSharedFence release failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (OpenSharedFence release failed): {err}"
+                );
                 return None;
             }
             let release_fence = enc_release?;
 
             // Probe a tiny 16x16 shared NT NV12 surface before binding `IMFDXGIDeviceManager` to `encode_device`.
             if let Err(err) = create_shared_nv12_pair(capture_device, &encode_device1, 16, 16) {
-                tracing::debug!("separate encode device skipped (shared NT NV12 probe failed): {err}");
+                tracing::debug!(
+                    "separate encode device skipped (shared NT NV12 probe failed): {err}"
+                );
                 return None;
             }
 
@@ -971,7 +995,8 @@ impl EncodeBridge {
         for (idx, slot) in self.local_pool.iter().enumerate() {
             // SAFETY: queries public COM refcount on encode-device-local NV12 texture.
             let idle_ref = unsafe { com_refcount(&slot.texture) } <= slot.idle_refcount;
-            let gpu_done = slot.done_value == 0 || completed == u64::MAX || completed >= slot.done_value;
+            let gpu_done =
+                slot.done_value == 0 || completed == u64::MAX || completed >= slot.done_value;
             if idle_ref && gpu_done {
                 return Some(idx);
             }
@@ -1085,10 +1110,10 @@ impl EncodeBridge {
         });
         if still_held {
             slot.release_pending.store(true, Ordering::Release);
-            let already_tracked = self
-                .pending_releases
-                .iter()
-                .any(|weak| weak.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, slot)));
+            let already_tracked = self.pending_releases.iter().any(|weak| {
+                weak.upgrade()
+                    .is_some_and(|existing| Arc::ptr_eq(&existing, slot))
+            });
             if !already_tracked {
                 self.pending_releases.push(Arc::downgrade(slot));
             }
@@ -1244,7 +1269,8 @@ unsafe fn create_shared_nv12_pair(
         let resource: IDXGIResource1 = capture_tex.cast()?;
         let raw_handle = resource.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())?;
         let shared_handle = OwnedWinHandle::new(raw_handle).ok_or_else(e_fail)?;
-        let encode_tex: ID3D11Texture2D = encode_device1.OpenSharedResource1(shared_handle.raw())?;
+        let encode_tex: ID3D11Texture2D =
+            encode_device1.OpenSharedResource1(shared_handle.raw())?;
         Ok((capture_tex, encode_tex, shared_handle))
     }
 }
@@ -2524,7 +2550,10 @@ unsafe fn pack_mapped_nv12(
         return false;
     };
     let chroma_rows = h / 2;
-    let Some(total) = h.checked_add(chroma_rows).and_then(|r| stride.checked_mul(r)) else {
+    let Some(total) = h
+        .checked_add(chroma_rows)
+        .and_then(|r| stride.checked_mul(r))
+    else {
         return false;
     };
     // SAFETY: caller holds an active `D3D11_MAP_READ` mapping covering `total` bytes.
@@ -3005,11 +3034,7 @@ fn detect_hdr_for_source(source: SourceId) -> Option<f32> {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
         if unsafe {
-            GetDisplayConfigBufferSizes(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                &mut mode_count,
-            )
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         } != ERROR_SUCCESS
         {
             return None;
@@ -3121,7 +3146,41 @@ pub(crate) fn stale_step(since_fresh: Duration, taken: u32) -> Option<Stale> {
     })
 }
 
+/// Request an opening picture sooner than a keepalive on a still
+/// desktop. Never retry faster than the normal interval after that.
+pub(crate) fn opening_window_step(elapsed: Duration, taken: u32) -> Option<Stale> {
+    if taken == 0 {
+        return (elapsed >= Duration::from_millis(750)).then_some(Stale::Repaint);
+    }
+    let delay =
+        Duration::from_secs(2).saturating_add(GRAPHICS_CAPTURE_STALE.saturating_mul(taken - 1));
+    (elapsed >= delay).then_some(Stale::Reset)
+}
+
+/// Count reasons a frame could be missing. Read only on a stale source.
+/// No window handles, titles or image data go into the diagnostic.
+#[derive(Default)]
+struct ArrivalCounts {
+    callbacks: AtomicU64,
+    empty: AtomicU64,
+    skipped: AtomicU64,
+    busy: AtomicU64,
+    unavailable: AtomicU64,
+    errors: AtomicU64,
+    last_hresult: std::sync::atomic::AtomicI32,
+}
+
 type SharedReader = Arc<Mutex<Locked<(Reader, Box<dyn FnMut(Frame) + Send>)>>>;
+
+enum TrackedSource {
+    Window(u64),
+    Display {
+        monitor: u64,
+        /// `MONITORINFOEXW::szDevice` (NUL-trimmed UTF-16) recorded at capture start so a display whose `HMONITOR`
+        /// changes after a mode switch is still recognized as present.
+        device_name: Option<Vec<u16>>,
+    },
+}
 
 pub(crate) struct Capture {
     reader: SharedReader,
@@ -3135,9 +3194,12 @@ pub(crate) struct Capture {
     /// Owned on the worker thread and dropped before `_mf_runtime` (`MFShutdown`).
     dxgi_manager: Option<IMFDXGIDeviceManager>,
     _mf_runtime: Option<crate::mfrt::Runtime>,
-    window: Option<u64>,
+    source: TrackedSource,
     hdr_capable: bool,
     closed_flag: Arc<AtomicBool>,
+    /// When `closed_flag` was first observed on the worker thread, to give a closing window time to finish
+    /// `DestroyWindow` before treating `Closed` as an unexpected capture failure.
+    closed_since: Option<Instant>,
     dispatcher_queue: Option<DispatcherQueueController>,
     backend: Backend,
     /// `GraphicsCaptureSession::IsBorderRequired` read back after turning the border off; `None` where the session
@@ -3155,6 +3217,7 @@ enum Backend {
         item: GraphicsCaptureItem,
         arrived: i64,
         closed: i64,
+        counts: Arc<ArrivalCounts>,
     },
     /// A thread acquiring desktop duplication frames until `stop` is set.
     Duplication {
@@ -3169,6 +3232,7 @@ struct PreparedDuplication {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     monitor: HMONITOR,
+    device_name: Option<Vec<u16>>,
     duplicator: Duplicator,
 }
 
@@ -3192,20 +3256,37 @@ impl Capture {
         deliver: impl FnMut(Frame) + Send + 'static,
         on_closed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        let capture = Self::prepare(source, cursor, fps, cancel, want, deliver, on_closed)?;
+        capture.begin_frames()?;
+        Ok(capture)
+    }
+
+    /// Set up consent, the chosen item, the frame pool and its D3D device.
+    /// A still window may supply just one frame. Let the worker open its
+    /// encoder on that device before asking Windows to supply that frame.
+    pub(crate) fn prepare(
+        source: SourceId,
+        cursor: bool,
+        fps: u32,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
         let method = duplication::method(
             duplication::os_build(),
             source,
             GraphicsCaptureSession::IsSupported().unwrap_or(false),
         );
-        Self::start_with(
+        Self::prepare_with(
             method, source, cursor, fps, cancel, want, deliver, on_closed,
         )
     }
 
-    /// Starts capturing `source` with `method`. A display duplication DXGI refuses falls back to Windows Graphics
+    /// Prepare the selected source using the requested method. A display duplication DXGI refuses falls back to Windows Graphics
     /// Capture.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_with(
+    fn prepare_with(
         method: Method,
         source: SourceId,
         cursor: bool,
@@ -3243,6 +3324,15 @@ impl Capture {
         Self::start_graphics_capture(source, cursor, fps, cancel, want, deliver, on_closed)
     }
 
+    /// Start WGC only once the callback can accept the opening frame.
+    /// DXGI duplication starts its own acquisition loop during setup.
+    pub(crate) fn begin_frames(&self) -> Result<()> {
+        if let Backend::GraphicsCapture { session, .. } = &self.backend {
+            session.StartCapture().map_err(|e| refusal(&e))?;
+        }
+        Ok(())
+    }
+
     /// The method feeding this capture.
     pub(crate) fn method(&self) -> Method {
         match self.backend {
@@ -3268,6 +3358,7 @@ impl Capture {
             device,
             context,
             monitor,
+            device_name,
             duplicator,
         } = prepared;
         let dxgi: IDXGIDevice = device.cast().map_err(|e| failed("dxgi device", &e))?;
@@ -3306,6 +3397,7 @@ impl Capture {
             let stop = stop.clone();
             let duplicator = Locked(duplicator);
             let monitor = monitor.0 as usize;
+            let thread_device_name = device_name.clone();
             std::thread::Builder::new()
                 .name("screen-duplication".into())
                 .spawn(move || {
@@ -3313,7 +3405,7 @@ impl Capture {
                     run_duplication(
                         &reader,
                         duplicator,
-                        HMONITOR(monitor as _),
+                        (HMONITOR(monitor as _), thread_device_name),
                         cursor,
                         fps,
                         &want,
@@ -3335,9 +3427,13 @@ impl Capture {
             local_staging_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
-            window: None,
+            source: TrackedSource::Display {
+                monitor: monitor.0 as usize as u64,
+                device_name,
+            },
             hdr_capable: false,
             closed_flag,
+            closed_since: None,
             dispatcher_queue: None,
             backend: Backend::Duplication {
                 stop,
@@ -3417,10 +3513,7 @@ impl Capture {
                 ),
             ) {
                 (Ok(tm), Ok(hdr_pool)) => {
-                    tracing::info!(
-                        sdr_white,
-                        "enabled HDR scRGB capture with GPU tonemapping"
-                    );
+                    tracing::info!(sdr_white, "enabled HDR scRGB capture with GPU tonemapping");
                     pool_format = DirectXPixelFormat::R16G16B16A16Float;
                     sdr_white_scrgb = sdr_white;
                     tonemapper = Some(tm);
@@ -3451,7 +3544,8 @@ impl Capture {
         // Omit `SetMinUpdateInterval` at >= 60 fps so WGC delivers full VSync frames instead of quantizing 15.0 ms
         // against the 15.6 ms system timer / high-refresh VSync (which halved 60 fps captures to 31-39 fps).
         if let Some(interval) = min_update_interval_100ns(fps) {
-            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval });
+            let _ =
+                session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval });
         }
         // The official client asks for borderless access and then turns the border off (`IGraphicsCaptureSession3`);
         // a session without the property keeps the border.
@@ -3487,8 +3581,10 @@ impl Capture {
             },
             Box::new(deliver) as Box<dyn FnMut(Frame) + Send>,
         ))));
+        let counts = Arc::new(ArrivalCounts::default());
         let handler = {
             let reader = reader.clone();
+            let counts = Arc::clone(&counts);
             TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
                 // Keep WinRT's free-threaded frame-arrival thread-pool thread out of Windows EcoQoS throttling
                 // while the app is unfocused (e.g. Alt-Tabbed to a game/fullscreen window during screen share).
@@ -3499,24 +3595,35 @@ impl Capture {
                 let Some(pool) = pool.as_ref() else {
                     return Ok(());
                 };
+                counts.callbacks.fetch_add(1, Ordering::Relaxed);
                 let Some(frame) =
                     drain_latest(|| pool.TryGetNextFrame().ok().map(|f| ClosingFrame(Some(f))))
                 else {
+                    counts.empty.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 };
                 if !want() {
+                    counts.skipped.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
                 let at = Instant::now();
                 let Ok(mut guard) = reader.try_lock() else {
+                    counts.busy.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 };
                 let Locked((reader, deliver)) = &mut *guard;
                 if reader.stopped {
                     return Ok(());
                 }
-                if let Ok(Some(captured)) = read_frame(reader, pool, frame, at) {
-                    deliver(captured);
+                match read_frame(reader, pool, frame, at) {
+                    Ok(Some(captured)) => deliver(captured),
+                    Ok(None) => {
+                        counts.unavailable.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        counts.last_hresult.store(error.code().0, Ordering::Relaxed);
+                        counts.errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Ok(())
             })
@@ -3535,7 +3642,6 @@ impl Capture {
         let closed = item
             .Closed(&closed_handler)
             .map_err(|e| failed("close events", &e))?;
-        session.StartCapture().map_err(|e| refusal(&e))?;
         Ok(Self {
             reader,
             adapter_luid,
@@ -3544,12 +3650,16 @@ impl Capture {
             local_staging_active: AtomicBool::new(false),
             dxgi_manager: None,
             _mf_runtime: None,
-            window: match source {
-                SourceId::Window(handle) => Some(handle),
-                SourceId::Display(_) => None,
+            source: match source {
+                SourceId::Window(handle) => TrackedSource::Window(handle),
+                SourceId::Display(handle) => TrackedSource::Display {
+                    monitor: handle,
+                    device_name: monitor_device_name(HMONITOR(handle as usize as _)),
+                },
             },
             hdr_capable,
             closed_flag,
+            closed_since: None,
             dispatcher_queue,
             backend: Backend::GraphicsCapture {
                 pool,
@@ -3557,6 +3667,7 @@ impl Capture {
                 item,
                 arrived,
                 closed,
+                counts,
             },
             border_required,
             _unthrottled: crate::throttle::Guard::acquire(),
@@ -3743,12 +3854,15 @@ impl Capture {
             if reader.stopped {
                 return Err(Error::unavailable("screen capture has stopped"));
             }
-            let ring = Nv12StagingRing::ensure(&mut reader.nv12_staging, &reader.device, width, height)?;
+            let ring =
+                Nv12StagingRing::ensure(&mut reader.nv12_staging, &reader.device, width, height)?;
             self.local_staging_active.store(true, Ordering::Release);
             if let Some(write_idx) = ring.state.free_slot() {
                 // SAFETY: `gpu.texture()` and `ring.slots[write_idx]` belong to `reader.device`; serialized by `reader`.
                 unsafe {
-                    reader.context.CopyResource(&ring.slots[write_idx], gpu.texture());
+                    reader
+                        .context
+                        .CopyResource(&ring.slots[write_idx], gpu.texture());
                     reader.context.Flush();
                 }
                 ring.state.mark_queued(write_idx);
@@ -3848,7 +3962,10 @@ impl Capture {
         max_h: u32,
     ) -> Option<Picture> {
         let (pw, ph) = crate::convert::fit_size(src_w, src_h, max_w, max_h);
-        let vpe_step: std::result::Result<Option<(usize, ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)>, ()> = {
+        let vpe_step: std::result::Result<
+            Option<(usize, ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)>,
+            (),
+        > = {
             let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
             let Locked((reader, _)) = &mut *guard;
             if reader.stopped {
@@ -3957,16 +4074,64 @@ impl Capture {
         }
     }
 
-    /// Whether the captured window or display is still alive. Minimizing keeps `IsWindow` true, so minimizing does not
-    /// trigger closure.
+    fn window_handle(&self) -> Option<u64> {
+        match self.source {
+            TrackedSource::Window(handle) => Some(handle),
+            TrackedSource::Display { .. } => None,
+        }
+    }
+
+    /// Whether the capture session and underlying window are still active for refresh checks.
     pub(crate) fn is_source_alive(&self) -> bool {
         if self.closed_flag.load(Ordering::Acquire) {
             return false;
         }
-        if let Some(handle) = self.window {
+        if let Some(handle) = self.window_handle() {
             return window_handle_exists(handle);
         }
         true
+    }
+
+    /// Classifies whether capture is still running, waiting out teardown, closed normally, or ended unexpectedly
+    /// while the shared window or display still exists.
+    pub(crate) fn source_state(&mut self, stop_requested: bool) -> SourceState {
+        let closed_event = self.closed_flag.load(Ordering::Acquire);
+        let policy = match (&self.source, &self.backend) {
+            (TrackedSource::Window(_), _) => ClosePolicy {
+                close_confirms_gone: false,
+                poll_source_while_open: true,
+            },
+            (TrackedSource::Display { .. }, Backend::GraphicsCapture { .. }) => ClosePolicy {
+                close_confirms_gone: false,
+                poll_source_while_open: false,
+            },
+            (TrackedSource::Display { .. }, Backend::Duplication { .. }) => ClosePolicy {
+                close_confirms_gone: true,
+                poll_source_while_open: false,
+            },
+        };
+        if stop_requested {
+            return classify_source_state(true, closed_event, false, policy, None);
+        }
+        let closed_elapsed = if closed_event {
+            let since = *self.closed_since.get_or_insert_with(Instant::now);
+            Some(since.elapsed())
+        } else {
+            None
+        };
+        let source_exists = match (&self.source, policy.close_confirms_gone, closed_event) {
+            (TrackedSource::Window(handle), _, _) => window_handle_exists(*handle),
+            (
+                TrackedSource::Display {
+                    monitor,
+                    device_name,
+                },
+                false,
+                true,
+            ) => display_handle_exists(*monitor, device_name.as_deref()),
+            (TrackedSource::Display { .. }, _, _) => true,
+        };
+        classify_source_state(false, closed_event, source_exists, policy, closed_elapsed)
     }
 
     /// Acts on a stale source (see [`stale_step`]). Returns `false` if the captured source is no longer alive.
@@ -3974,10 +4139,31 @@ impl Capture {
         if !self.is_source_alive() {
             return false;
         }
+        if let Backend::GraphicsCapture { counts, .. } = &self.backend {
+            let hidden = self
+                .window_handle()
+                .is_some_and(|h| is_window_minimized_or_cloaked(HWND(h as usize as _)));
+            tracing::debug!(
+                callbacks = counts.callbacks.load(Ordering::Relaxed),
+                empty = counts.empty.load(Ordering::Relaxed),
+                skipped = counts.skipped.load(Ordering::Relaxed),
+                busy = counts.busy.load(Ordering::Relaxed),
+                unavailable = counts.unavailable.load(Ordering::Relaxed),
+                errors = counts.errors.load(Ordering::Relaxed),
+                last_hresult = counts.last_hresult.load(Ordering::Relaxed),
+                hidden,
+                "WGC frame delivery totals"
+            );
+            // A minimized or cloaked window cannot yield a live picture.
+            // Keep the original capture item and let Windows resume it.
+            if hidden {
+                return true;
+            }
+        }
         match step {
             Stale::Repaint => {
                 // A display has nothing to repaint: a still desktop is simply still.
-                let Some(handle) = self.window else {
+                let Some(handle) = self.window_handle() else {
                     return true;
                 };
                 // SAFETY: a stale handle makes the call fail; nothing is read back.
@@ -4017,7 +4203,7 @@ impl Capture {
                     reader.last_size = size;
                     true
                 } else {
-                    self.window.is_none() && self.is_source_alive()
+                    self.window_handle().is_none() && self.is_source_alive()
                 }
             }
         }
@@ -4031,6 +4217,83 @@ pub(crate) fn window_handle_exists(handle: u64) -> bool {
     }
     // SAFETY: `IsWindow` validates the HWND without dereferencing user memory.
     unsafe { IsWindow(Some(HWND(handle as usize as _))).as_bool() }
+}
+
+/// Checks whether a display is still among the active monitors. When the display's GDI device name (`\\.\DISPLAY1`)
+/// was recorded at capture start, matches by device name so a mode switch that replaces `HMONITOR` does not make a
+/// live display look gone.
+pub(crate) fn display_is_present(
+    original_handle: u64,
+    original_device: Option<&[u16]>,
+    active: &[(u64, &[u16])],
+) -> bool {
+    match original_device.filter(|name| !name.is_empty()) {
+        Some(expected) => active.iter().any(|(_, name)| *name == expected),
+        None => active.iter().any(|(handle, _)| *handle == original_handle),
+    }
+}
+
+fn monitor_device_name(monitor: HMONITOR) -> Option<Vec<u16>> {
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a sized `MONITORINFOEXW` whose first member is `MONITORINFO`.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO) }.as_bool() {
+        return None;
+    }
+    let name = duplication::utf16_zstr(&info.szDevice);
+    (!name.is_empty()).then(|| name.to_vec())
+}
+
+fn active_monitors() -> Option<Vec<(u64, Vec<u16>)>> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` points to the `Vec<HMONITOR>` alive for the duration of `EnumDisplayMonitors`.
+        let list = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        list.push(monitor);
+        BOOL(1)
+    }
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback pushes only into `monitors`.
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut _ as isize),
+        )
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let out = monitors
+        .into_iter()
+        .map(|monitor| {
+            let name = monitor_device_name(monitor).unwrap_or_default();
+            (monitor.0 as usize as u64, name)
+        })
+        .collect();
+    Some(out)
+}
+
+fn display_handle_exists(handle: u64, device_name: Option<&[u16]>) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    if let Some(active) = active_monitors() {
+        let borrowed: Vec<(u64, &[u16])> = active
+            .iter()
+            .map(|(h, name)| (*h, name.as_slice()))
+            .collect();
+        return display_is_present(handle, device_name, &borrowed);
+    }
+    monitor_device_name(HMONITOR(handle as usize as _)).is_some()
 }
 
 impl Drop for Capture {
@@ -4205,7 +4468,9 @@ fn create_device_on(
     let (device, context) =
         try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
             .or_else(|_| try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
-            .map_err(|_| Error::unavailable("The graphics driver could not start screen capture"))?;
+            .map_err(|_| {
+                Error::unavailable("The graphics driver could not start screen capture")
+            })?;
     match (device, context) {
         (Some(device), Some(context)) => {
             // Enable D3D11 multithread protection so capture and async Media Foundation encoders safely share the
@@ -4445,7 +4710,13 @@ fn read_frame(
                 let sdr_white_scrgb = reader.sdr_white_scrgb;
                 reader.tonemapper.as_mut().and_then(|tonemapper| {
                     tonemapper
-                        .tonemap_to_rt(&reader.device, &reader.context, &texture, crop, sdr_white_scrgb)
+                        .tonemap_to_rt(
+                            &reader.device,
+                            &reader.context,
+                            &texture,
+                            crop,
+                            sdr_white_scrgb,
+                        )
                         .ok()
                         .map(|rt| {
                             (
@@ -4466,8 +4737,13 @@ fn read_frame(
             if let Some((src_tex, src_size, src_crop)) = gpu_source
                 && let Some(pipeline) = reader.gpu_pipeline.as_mut()
             {
-                match pipeline.convert(&reader.device, &reader.context, &src_tex, src_size, src_crop)
-                {
+                match pipeline.convert(
+                    &reader.device,
+                    &reader.context,
+                    &src_tex,
+                    src_size,
+                    src_crop,
+                ) {
                     Ok(gpu_frame) => {
                         let close_wait = if let Some(ref gpu) = gpu_frame {
                             pipeline.signal_ready_for_encode(gpu);
@@ -4515,11 +4791,9 @@ fn read_frame(
         } else {
             desc.Format
         };
-        if reader
-            .staging
-            .as_ref()
-            .is_none_or(|(_, w, h, f)| *w != crop.width || *h != crop.height || *f != staging_format)
-        {
+        if reader.staging.as_ref().is_none_or(|(_, w, h, f)| {
+            *w != crop.width || *h != crop.height || *f != staging_format
+        }) {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: crop.width,
                 Height: crop.height,
@@ -4601,7 +4875,7 @@ fn prepare_duplication(source: SourceId) -> Result<PreparedDuplication> {
         return Err(Error::unavailable("only a display can be duplicated"));
     };
     let monitor = HMONITOR(handle as usize as _);
-    let (adapter, output, desktop) = duplication::find_output(monitor)
+    let (adapter, output, desktop, device_name) = duplication::find_output(monitor, None)
         .ok_or_else(|| Error::unavailable("Selected display is no longer available"))?;
     let (device, context) = create_device_on(Some(&adapter))?;
     let duplicator = Duplicator::new(&device, &output, desktop)
@@ -4610,6 +4884,7 @@ fn prepare_duplication(source: SourceId) -> Result<PreparedDuplication> {
         device,
         context,
         monitor,
+        device_name,
         duplicator,
     })
 }
@@ -4624,7 +4899,7 @@ fn prepare_duplication(source: SourceId) -> Result<PreparedDuplication> {
 fn run_duplication(
     reader: &SharedReader,
     duplicator: Duplicator,
-    monitor: HMONITOR,
+    target: (HMONITOR, Option<Vec<u16>>),
     cursor: bool,
     fps: u32,
     want: &(dyn Fn() -> bool + Send + Sync),
@@ -4632,6 +4907,7 @@ fn run_duplication(
     closed: &AtomicBool,
     on_closed: &(dyn Fn() + Send + Sync),
 ) {
+    let (monitor, device_name) = target;
     let _unthrottled = crate::throttle::Guard::acquire();
     let pace = min_update_interval_100ns(fps)
         .map(|interval| Duration::from_nanos(interval.unsigned_abs() * 100));
@@ -4642,7 +4918,9 @@ fn run_duplication(
     while !stop.load(Ordering::Acquire) {
         let Some(active) = duplicator.as_mut() else {
             std::thread::sleep(DUPLICATION_RETRY);
-            let Some((_, output, desktop)) = duplication::find_output(monitor) else {
+            let Some((_, output, desktop, _)) =
+                duplication::find_output(monitor, device_name.as_deref())
+            else {
                 if missing_since.get_or_insert_with(Instant::now).elapsed()
                     >= DUPLICATION_OUTPUT_GONE
                 {
@@ -5093,6 +5371,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_with_no_first_picture_retries_early_then_at_the_normal_interval() {
+        let step = |ms, n| opening_window_step(Duration::from_millis(ms), n);
+        assert_eq!(step(749, 0), None);
+        assert_eq!(step(750, 0), Some(Stale::Repaint));
+        assert_eq!(step(1_999, 1), None);
+        assert_eq!(step(2_000, 1), Some(Stale::Reset));
+        assert_eq!(step(6_999, 2), None);
+        assert_eq!(step(7_000, 2), Some(Stale::Reset));
+        assert_eq!(step(12_000, 3), Some(Stale::Reset));
+    }
+
+    #[test]
     fn a_stale_source_is_repainted_after_five_seconds_then_reset_every_five() {
         let s = Duration::from_secs;
         assert_eq!(GRAPHICS_CAPTURE_STALE, s(5));
@@ -5179,6 +5469,117 @@ mod tests {
         }
     }
 
+    /// Use an offscreen window on the composited desktop. Other desktops
+    /// cannot create WGC sessions. Paint exactly once before capture begins.
+    #[test]
+    #[ignore = "requires WGC and a desktop, captures only the test's own window"]
+    fn a_still_window_keeps_its_opening_picture_until_delivery_begins() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetSystemMetrics, LWA_ALPHA, SM_CXVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: this thread owns the window and destroys it only once.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        // Keep the synthetic window outside every connected display, on the
+        // compositor's desktop. Do not take focus or cover a running app.
+        // SAFETY: read-only queries of virtual desktop dimensions.
+        let right =
+            unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        // SAFETY: a system class with constant UTF-16 names. The owned
+        // window stays alive until the capture has been dropped.
+        let window = TestWindow(
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!("Gravecord capture test"),
+                    WS_POPUP | WS_VISIBLE,
+                    right + 128,
+                    16,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("test window"),
+        );
+        // DWM can skip ordinary GDI surfaces outside the virtual screen.
+        // A fully opaque layered window has a backing bitmap even there.
+        // Paint it once and leave it unchanged while the encoder starts.
+        use windows::Win32::Graphics::{
+            Dwm::DwmFlush,
+            Gdi::{GetDC, PatBlt, ReleaseDC, UpdateWindow, WHITENESS},
+        };
+        // SAFETY: only draw to our own window with its own device context,
+        // and release it here on the thread that acquired it.
+        unsafe {
+            SetLayeredWindowAttributes(window.0, Default::default(), 255, LWA_ALPHA)
+                .expect("opaque test bitmap");
+            let _ = UpdateWindow(window.0);
+            let dc = GetDC(Some(window.0));
+            assert!(!dc.0.is_null());
+            let painted = PatBlt(dc, 0, 0, 400, 300, WHITENESS);
+            let _ = ReleaseDC(Some(window.0), dc);
+            assert!(painted.as_bool());
+            DwmFlush().expect("present the synthetic window");
+        }
+        assert!(!is_window_minimized_or_cloaked(window.0));
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let capture = Capture::prepare_with(
+            Method::GraphicsCapture,
+            SourceId::Window(window.0.0 as usize as u64),
+            false,
+            30,
+            &AtomicBool::new(false),
+            || true,
+            move |frame| {
+                let light = frame
+                    .data
+                    .chunks_exact(4)
+                    .any(|px| px[0] > 128 && px[1] > 128 && px[2] > 128);
+                let _ = send.try_send((frame.width, frame.height, light));
+            },
+            || {},
+        )
+        .expect("prepare test window");
+        for _ in 0..15 {
+            capture.pump_events();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let Backend::GraphicsCapture { counts, .. } = &capture.backend else {
+            panic!("expected window capture")
+        };
+        assert_eq!(counts.callbacks.load(Ordering::Acquire), 0);
+        assert!(receive.try_recv().is_err());
+        capture.begin_frames().expect("start delivery");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            capture.pump_events();
+            if let Ok((w, h, light)) = receive.recv_timeout(Duration::from_millis(20)) {
+                assert!(w > 0 && h > 0 && w <= 400 && h <= 300 && light);
+                println!("window capture after warmup {w}x{h}");
+                return;
+            }
+        }
+        panic!(
+            "no opening picture, callbacks={}, unavailable={}, read errors={}",
+            counts.callbacks.load(Ordering::Relaxed),
+            counts.unavailable.load(Ordering::Relaxed),
+            counts.errors.load(Ordering::Relaxed)
+        );
+    }
+
     fn primary_display() -> SourceId {
         use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY;
         // SAFETY: read-only monitor handle query returning the primary display.
@@ -5190,7 +5591,7 @@ mod tests {
     fn first_frame(method: Method, cursor: bool) -> (Capture, Frame) {
         let (send, receive) = std::sync::mpsc::sync_channel::<Frame>(1);
         let cancel = AtomicBool::new(false);
-        let capture = Capture::start_with(
+        let capture = Capture::prepare_with(
             method,
             primary_display(),
             cursor,
@@ -5202,7 +5603,8 @@ mod tests {
             },
             || {},
         )
-        .expect("capture starts");
+        .expect("prepare capture");
+        capture.begin_frames().expect("capture starts");
         let frame = receive
             .recv_timeout(Duration::from_secs(3))
             .expect("a first frame");
@@ -5218,7 +5620,10 @@ mod tests {
         assert_eq!(capture.method(), Method::Duplication);
         assert_eq!(capture.border_required(), None);
         assert!(frame.width > 0 && frame.height > 0);
-        assert_eq!(frame.data.len(), frame.width as usize * frame.height as usize * 4);
+        assert_eq!(
+            frame.data.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
         println!(
             "DUPLICATION_OK {}x{} build={}",
             frame.width,
@@ -5233,7 +5638,7 @@ mod tests {
     fn a_duplicated_display_converts_to_nv12_on_the_gpu() {
         let (send, receive) = std::sync::mpsc::sync_channel::<Frame>(4);
         let cancel = AtomicBool::new(false);
-        let capture = Capture::start_with(
+        let capture = Capture::prepare_with(
             Method::Duplication,
             primary_display(),
             true,
@@ -5245,7 +5650,8 @@ mod tests {
             },
             || {},
         )
-        .expect("capture starts");
+        .expect("prepare capture");
+        capture.begin_frames().expect("capture starts");
         assert_eq!(capture.method(), Method::Duplication);
         assert!(capture.set_gpu_output(Some((1280, 720))));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5335,7 +5741,10 @@ mod tests {
 
         // SDR white at configured white level (2.5 scRGB = 200 nits) stays bright
         let sdr_white = tonemap_scrgb_pixel(2.5, 2.5, 2.5, 2.5);
-        assert!(sdr_white[0] >= 244 && sdr_white[0] < 255, "sdr_white={sdr_white:?}");
+        assert!(
+            sdr_white[0] >= 244 && sdr_white[0] < 255,
+            "sdr_white={sdr_white:?}"
+        );
 
         // Bright HDR highlights compress monotonically below/up to 255 without clipping below SDR white
         let hdr_4x = tonemap_scrgb_pixel(10.0, 10.0, 10.0, 2.5);
@@ -5487,7 +5896,11 @@ mod tests {
             let out = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 16).to_vec();
             context.Unmap(&staging, 0);
             // Output format is B8G8R8A8_UNORM.
-            assert_eq!(&out[0..4], &[255, 255, 255, 255], "+Inf should map to white");
+            assert_eq!(
+                &out[0..4],
+                &[255, 255, 255, 255],
+                "+Inf should map to white"
+            );
             assert_eq!(&out[4..8], &[0, 0, 0, 255], "NaN should map to black");
             assert_eq!(&out[8..12], &[0, 0, 0, 255], "-Inf should map to black");
             assert_eq!(
@@ -5697,13 +6110,22 @@ mod tests {
         };
         let mut packed_hd = Vec::new();
         unsafe {
-            read_nv12_texture(&device, &context, gpu_hd.texture(), 1280, 720, &mut packed_hd)
-                .expect("readback hd nv12");
+            read_nv12_texture(
+                &device,
+                &context,
+                gpu_hd.texture(),
+                1280,
+                720,
+                &mut packed_hd,
+            )
+            .expect("readback hd nv12");
         }
         let pic_hd = Picture::from_bytes(1280, 720, Layout::Nv12, packed_hd);
         let red_hd = sample_decoded_yuv(&pic_hd, 640, 360);
         assert!(
-            red_hd.0.abs_diff(63) <= 1 && red_hd.1.abs_diff(102) <= 1 && red_hd.2.abs_diff(240) <= 1,
+            red_hd.0.abs_diff(63) <= 1
+                && red_hd.1.abs_diff(102) <= 1
+                && red_hd.2.abs_diff(240) <= 1,
             "expected BT.709 studio red ~(63, 102, 240), got {red_hd:?}"
         );
     }
@@ -5842,14 +6264,19 @@ mod tests {
                 assert!(first.is_none(), "initial prime must not block");
                 let mut preview = None;
                 for _ in 0..40 {
-                    if let Some(pic) = unsafe { vpe.step_nonblocking(&context, &gpu) }.expect("poll preview") {
+                    if let Some(pic) =
+                        unsafe { vpe.step_nonblocking(&context, &gpu) }.expect("poll preview")
+                    {
                         preview = Some(pic);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 let preview = preview.expect("vpe preview");
-                assert_eq!((preview.width, preview.height, preview.layout), (320, 180, Layout::Rgba));
+                assert_eq!(
+                    (preview.width, preview.height, preview.layout),
+                    (320, 180, Layout::Rgba)
+                );
                 let pbytes = preview.cpu_bytes().expect("preview bytes");
                 let tl = (40 * 320 + 40) * 4;
                 assert!(
@@ -6575,7 +7002,9 @@ mod tests {
             size,
         )
         .expect("CreateFreeThreaded");
-        let session = pool.CreateCaptureSession(&item).expect("CreateCaptureSession");
+        let session = pool
+            .CreateCaptureSession(&item)
+            .expect("CreateCaptureSession");
         if session.SetIsBorderRequired(false).is_err() {
             println!("WGC_SKIP: SetIsBorderRequired(false) unsupported");
             let _ = session.Close();
@@ -6691,8 +7120,34 @@ mod tests {
             size.Height,
             unique_ptrs.len()
         );
-        assert!(recreate_res.is_ok(), "pool.Recreate failed: {recreate_res:?}");
+        assert!(
+            recreate_res.is_ok(),
+            "pool.Recreate failed: {recreate_res:?}"
+        );
         assert!(converted >= 1, "expected at least 1 WGC frame");
-        assert!(post_recreate >= 1, "expected at least 1 WGC frame after Recreate");
+        assert!(
+            post_recreate >= 1,
+            "expected at least 1 WGC frame after Recreate"
+        );
+    }
+
+    #[test]
+    fn display_presence_survives_monitor_handle_change_and_detects_unplug() {
+        let display1: Vec<u16> = r"\\.\DISPLAY1".encode_utf16().collect();
+        let display2: Vec<u16> = r"\\.\DISPLAY2".encode_utf16().collect();
+        let active = [(200, display1.as_slice()), (201, display2.as_slice())];
+
+        // Unchanged handle and device name: present.
+        assert!(display_is_present(200, Some(&display1), &active));
+        // Mode switch replaced HMONITOR 100 with 200 while \\.\DISPLAY1 stayed attached: present.
+        assert!(display_is_present(100, Some(&display1), &active));
+        // Display 2 unplugged (only display 1 left): absent.
+        let only_primary = [(200, display1.as_slice())];
+        assert!(!display_is_present(201, Some(&display2), &only_primary));
+        // Old handle reused by another display while our device name is gone: absent.
+        assert!(!display_is_present(200, Some(&display2), &only_primary));
+        // Without a recorded device name, fall back to matching the original HMONITOR.
+        assert!(display_is_present(200, None, &only_primary));
+        assert!(!display_is_present(100, None, &only_primary));
     }
 }

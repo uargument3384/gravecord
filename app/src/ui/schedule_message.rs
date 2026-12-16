@@ -261,7 +261,7 @@ impl Root {
             style.line_height = 20.;
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             // Enter applies the typed time and keeps the field's text.
             editor.set_keeps_text(true);
             editor.set_max_utf16(20);
@@ -326,7 +326,7 @@ impl Root {
             style.line_height = 20.;
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_keeps_text(true);
             editor.set_max_utf16(20);
             editor.set_reports_all_edits(true);
@@ -646,6 +646,7 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(0.))
+                            .overflow_hidden()
                             .pl(px(12.))
                             .text_size(px(16.))
                             .line_height(px(20.))

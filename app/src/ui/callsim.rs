@@ -183,7 +183,7 @@ fn shape(words: &[&str]) -> Option<Shape> {
 
 impl Root {
     /// The `callsim` steps:
-    /// `start dm|guild|group`, `join`, `leave`, `watch <peer>`, `watch-also <peer>`, `watch-joining <peer>`, `unwatch <peer>`,
+    /// `start dm|guild|group`, `mic-tone on|off` (before join), `join`, `leave`, `watch <peer>`, `watch-also <peer>`, `watch-joining <peer>`, `unwatch <peer>`,
     /// `golive <quality> motion|static|text`, `golive stop`, `camera`, `volume <peer> <percent>`,
     /// `peer add <name> [same-account]`, `peer <name> camera on|off`, `peer <name> stream start <quality> <content>`,
     /// `peer <name> stream stop`, `peer <name> watch me|<other>`, `peer <name> unwatch me|<other>`,
@@ -207,6 +207,14 @@ impl Root {
             }
         };
         let said = match words {
+            // Select a synthetic source before joining to exercise uplink loss without an input device.
+            ["mic-tone", mode @ ("on" | "off")] => {
+                let mut plan = dc_voice::sim::plan(&setup.my_session);
+                plan.tone_hz = (*mode == "on").then_some(660.);
+                plan.level = if plan.tone_hz.is_some() { 0.5 } else { 0. };
+                dc_voice::sim::set_plan(&setup.my_session, plan);
+                format!("local simulated tone {mode}")
+            }
             ["join"] => {
                 if setup.guild == 0 {
                     // The header's call button: start or join the DM's call, without ringing anyone.
@@ -564,7 +572,7 @@ impl Root {
         let sink: dc_callsim::Sink = Arc::new(move |name, data| {
             let _ = updates.send(Update::Dispatch { name, data });
         });
-        // Our microphone sends nothing; our speaker listens for every participant's voice and stream tone.
+        // By default our microphone sends nothing; our speaker listens for every participant's voice and stream tone.
         dc_voice::sim::set_plan(
             &my_session,
             dc_voice::sim::Plan {

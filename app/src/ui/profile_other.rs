@@ -806,7 +806,7 @@ impl Root {
                                             },
                                         )
                                         .child(message.editor.clone())
-                                        .child(super::caret_follow(
+                                        .child(crate::editor::caret_follow(
                                             message.editor.clone(),
                                             scroll.clone(),
                                             message.caret_seen.clone(),

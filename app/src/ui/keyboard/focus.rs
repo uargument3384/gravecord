@@ -452,6 +452,7 @@ impl Root {
                 self.menu.is_some(),
                 self.context.open.is_some(),
                 self.plus_menu,
+                self.profile_editor_banner_menu_open(),
                 self.too_long.is_some(),
                 self.confirm_delete.is_some(),
                 self.menu_extra.reactions_confirm.is_some(),
@@ -794,7 +795,10 @@ impl Root {
         // A click on a menu row focuses the row; when that click closed the menu (or replaced it with a dialog) the
         // row is no longer drawn, and a focus handle that is not drawn receives no keys, Escape included.
         if menu_row_focus_is_gone(
-            self.menu.is_some() || self.context.open.is_some() || self.plus_menu,
+            self.menu.is_some()
+                || self.context.open.is_some()
+                || self.plus_menu
+                || self.profile_editor_banner_menu_open(),
             self.keys.stops.menu_had_focus.get(),
         ) {
             window.focus(&self.focus, cx);
@@ -1360,6 +1364,9 @@ impl Root {
         };
         // Not in the pinned client: QuickReply (`plugin_hooks/quick_reply.rs`) and ChannelTabs.
         if self.channel_tabs_key(keystroke, facts.layers || facts.modal, cx) {
+            return true;
+        }
+        if !facts.layers && !facts.modal && self.desktop_tab_shortcut(keystroke, cx) {
             return true;
         }
         if self.quick_reply_key(keystroke, facts.layers || facts.modal, window, cx) {
@@ -2121,6 +2128,100 @@ mod root_tests {
         (root, queue, cx)
     }
 
+    #[test]
+    fn a_reply_survives_navigation_but_never_attaches_to_a_different_channel() {
+        with_window(|cx| {
+            let (root, mut queue, cx) = root(cx);
+            root.update(cx, |root, cx| {
+                root.select(GUILD, Some(CHAT));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let message = dc_state::Message::from_value(&json!({
+                "id": "91",
+                "channel_id": CHAT.to_string(),
+                "author": { "id": OTHER.to_string(), "username": "other" },
+                "timestamp": "2026-12-11T00:00:00.000Z",
+                "content": "hi", "embeds": []
+            }))
+            .unwrap();
+            root.update_in(cx, |root, window, cx| {
+                root.begin_reply(message, window, cx);
+                root.reply_ping = false;
+                root.select(GUILD, Some(OTHER_CHAT));
+                // No render between navigation and submit.
+                root.send_bypass_warning("separate message".into());
+                assert!(root.replying.is_none());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let send = std::iter::from_fn(|| queue.try_recv()).find_map(|request| match request {
+                Request::SendLocal { channel, reply, .. } => Some((channel, reply)),
+                _ => None,
+            });
+            assert_eq!(send, Some((OTHER_CHAT, None)));
+            root.update(cx, |root, cx| {
+                root.select_home(Some(DM));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update(cx, |root, cx| {
+                assert!(root.replying.is_none());
+                root.select(GUILD, Some(CHAT));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update(cx, |root, _| {
+                assert_eq!(root.replying.as_ref().unwrap().id, 91);
+                assert!(!root.reply_ping);
+                assert_eq!(root.take_channel_reply(OTHER_CHAT), None);
+                assert_eq!(
+                    root.take_channel_reply(CHAT),
+                    Some((Some(GUILD), 91, false))
+                );
+                assert_eq!(root.take_channel_reply(CHAT), None);
+            });
+        });
+    }
+
+    #[test]
+    fn the_profile_banner_menu_keeps_its_arrow_key_focus_across_frames() {
+        with_window(banner_menu_focus_across_frames);
+    }
+
+    fn banner_menu_focus_across_frames(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| root.open_profile_editor(cx));
+        cx.run_until_parked();
+        root.update_in(cx, |root, window, cx| {
+            window.focus(&root.focus, cx);
+            root.profile_editor_open_banner_actions(cx);
+        });
+        cx.run_until_parked();
+        for key in ["up", "down"] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            root.update_in(cx, |root, window, cx| {
+                assert!(root.profile_editor_banner_menu_open());
+                assert!(
+                    window
+                        .focused(cx)
+                        .is_some_and(|focus| root.keys.stops.in_group("menu", &focus)),
+                    "{}",
+                    root.focus_report(window, cx)
+                );
+            });
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        root.update(cx, |root, _| {
+            assert!(root.profile_editor.is_some());
+            assert!(!root.profile_editor_banner_menu_open());
+        });
+    }
+
     fn composer_focused(root: &Entity<Root>, cx: &mut VisualTestContext) -> bool {
         cx.update(|window, cx| {
             root.read(cx)
@@ -2227,7 +2328,7 @@ mod root_tests {
         cx.write_to_clipboard(ClipboardItem::new_string(copied.to_owned()));
         cx.simulate_keystrokes("ctrl-v");
         assert!(composer_focused(&root, cx), "{}", state(&root, cx));
-        assert_eq!(composer_text(&root, cx), copied);
+        assert_eq!(composer_text(&root, cx), copied.replace("\r\n", "\n"));
         cx.simulate_keystrokes("enter");
         (sent(&mut queue), composer_text(&root, cx))
     }
@@ -2238,14 +2339,10 @@ mod root_tests {
         assert_eq!(left, "");
     }
 
-    /// Text copied on Windows ends its lines with CR LF.
+    /// Text copied on Windows ends its lines with CR LF; the message box keeps LF (`insertText` of module 68059).
     fn enter_sends_pasted_lines_in(cx: &mut gpui::TestAppContext) {
         let (sent, left) = paste_then_enter("first line\r\nsecond line", cx);
-        let lines: Vec<(u64, Vec<&str>)> = sent
-            .iter()
-            .map(|(channel, content)| (*channel, content.lines().collect()))
-            .collect();
-        assert_eq!(lines, vec![(DM, vec!["first line", "second line"])]);
+        assert_eq!(sent, vec![(DM, "first line\nsecond line".to_owned())]);
         assert_eq!(left, "");
     }
 
@@ -2871,6 +2968,135 @@ mod root_tests {
             editor.submit(cx);
         });
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn a_message_tip_survives_repeated_reports_and_closes_once_the_pointer_left() {
+        use crate::ui::{emoji_popout::Kind, message_tips::emoji_tip};
+        use gpui::{Bounds, point, px, size};
+        with_window(|cx| {
+            let (root, _queue, cx) = root(cx);
+            let anchor = Bounds::new(point(px(10.), px(10.)), size(px(20.), px(20.)));
+            let (on, off) = (point(px(15.), px(15.)), point(px(90.), px(90.)));
+            root.update_in(cx, |root, window, cx| {
+                let window = window.window_handle().window_id();
+                let over = || Some((2, emoji_tip(Kind::Standard("\u{1f602}".into())), anchor));
+                root.message_tip("message-piece-5-1".into(), window, over(), on, cx);
+                let waiting = root.tip_pending.clone().unwrap();
+                root.message_tip("message-piece-5-1".into(), window, over(), on, cx);
+                root.message_tip("message-piece-5-1".into(), window, None, on, cx);
+                assert!(std::rc::Rc::ptr_eq(
+                    &waiting,
+                    root.tip_pending.as_ref().unwrap()
+                ));
+                root.message_tip("message-piece-5-12".into(), window, None, off, cx);
+                assert!(root.tip_pending.is_some());
+                root.message_tip("message-piece-5-1".into(), window, None, off, cx);
+                assert!(root.tip_pending.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn spotify_invite_from_dm_menu_uses_the_host_session_and_reports_failure() {
+        with_window(|cx| {
+            let (root, mut queue, cx) = root(cx);
+            root.update_in(cx, |root, window, cx| {
+                root.select(GUILD, Some(CHAT));
+                root.stores.session_id = Some("local".into());
+                root.stores.presence.set_own(
+                    "online",
+                    vec![json!({
+                        "type":2, "flags":16, "name":"Spotify", "party":{"id":"spotify:1"}
+                    })],
+                );
+                root.open_context_menu(
+                    crate::ui::context_menu::Target::Dm(DM),
+                    Default::default(),
+                    cx,
+                );
+                let result = root.script_context_run(dc_intl::t("5vvGpV"), window, cx);
+                assert!(result.starts_with("ran "), "{result}");
+            });
+            let (key, body) = take_listen_invite(&mut queue, DM).unwrap();
+            assert_eq!(
+                body["activity"],
+                json!({
+                    "type":3, "session_id":"local", "party_id":"spotify:1"
+                })
+            );
+            root.update(cx, |root, cx| {
+                root.update(
+                    crate::net::Update::Fetched {
+                        key,
+                        body: json!({"ok":false,"status":400}),
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    root.app_toast.as_ref().unwrap().message,
+                    dc_intl::t("jo5Vbl")
+                );
+                assert_eq!(root.channel, Some(CHAT));
+            });
+        });
+    }
+
+    fn take_listen_invite(
+        queue: &mut RequestQueue,
+        channel: u64,
+    ) -> Option<(String, serde_json::Value)> {
+        while let Some(request) = queue.try_recv() {
+            if let Request::Rest {
+                key,
+                method,
+                route,
+                body: Some(body),
+            } = request
+                && body.get("activity").is_some()
+            {
+                assert_eq!(method, reqwest::Method::POST);
+                assert_eq!(route, format!("/channels/{channel}/messages"));
+                return Some((key.unwrap(), body));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn spotify_invite_waits_for_the_matching_dm_and_sends_once() {
+        with_window(|cx| {
+            let (root, mut queue, cx) = root(cx);
+            root.update(cx, |root, cx| {
+                root.stores.session_id = Some("local".into());
+                root.send_listen_invite(21, Some("remote".into()), Some("spotify:1".into()), cx);
+                root.send_listen_invite(22, Some("remote".into()), Some("spotify:1".into()), cx);
+                root.select_home(Some(DM));
+            });
+            let first = pending_dm_request(&mut queue, 21);
+            let second = pending_dm_request(&mut queue, 22);
+            dm_response(&root, cx, second, 523, 23);
+            assert!(take_listen_invite(&mut queue, 523).is_none());
+            dm_response(&root, cx, first.clone(), 521, 21);
+            dm_response(&root, cx, first, 521, 21);
+            let (key, body) = take_listen_invite(&mut queue, 521).unwrap();
+            assert_eq!(body["activity"]["session_id"], "remote");
+            assert!(take_listen_invite(&mut queue, 521).is_none());
+            root.update(cx, |root, cx| {
+                root.update(
+                    crate::net::Update::Fetched {
+                        key,
+                        body: json!({"ok":true,"status":200}),
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    root.app_toast.as_ref().unwrap().message,
+                    dc_intl::t("PuLLzP")
+                );
+                assert_eq!(root.channel, Some(DM));
+            });
+        });
     }
 
     #[test]

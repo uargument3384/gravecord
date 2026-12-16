@@ -2111,6 +2111,7 @@ dependencies = [
  "gstreamer-video",
  "image",
  "libc",
+ "libopus_sys",
  "libpulse-sys",
  "openh264",
  "png 0.17.16",

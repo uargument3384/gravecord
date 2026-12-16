@@ -113,6 +113,7 @@ mod webrtc_vad;
 pub use stream_conn::{StreamEvent, StreamSource, ended_locally};
 pub use video::{RemoteFrame, VideoHub, VideoSink, VideoSource};
 
+pub use audio::clip_mic::{CLIP_MIC_RETRY_DELAY, ClipMic, ClipMicPipeline};
 pub use audio::{
     Prefs, Preview, default_input_device, default_output_device, input_devices, output_devices,
     prefs, preview,
@@ -494,7 +495,12 @@ pub enum Event {
     },
     /// What the server reports losing of what this client sends, in percent (`OutboundLossRate`).
     OutboundLoss {
-        percent: f32,
+        /// None when the server is no longer reporting delivery.
+        percent: Option<f32>,
+    },
+    /// Missing packets from incoming Opus sources over the last three seconds.
+    InboundAudioLoss {
+        percent: Option<f32>,
     },
     ClientConnected {
         user_id: u64,

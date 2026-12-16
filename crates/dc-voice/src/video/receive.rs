@@ -357,6 +357,9 @@ struct Stats {
     received: u32,
     expected_prior: u32,
     received_prior: u32,
+    /// Previous three one-second audio samples (expected, received). Independent of the
+    /// RR cursor, so late packets can fill a gap across report boundaries.
+    audio_window: [(u32, u32); 3],
     /// Where arrival times are counted from, and the last relative transit time in clock units.
     epoch: Option<Instant>,
     transit: Option<u32>,
@@ -380,6 +383,7 @@ impl Stats {
             received: 0,
             expected_prior: 0,
             received_prior: 0,
+            audio_window: [(0, 0); 3],
             epoch: None,
             transit: None,
             last_timestamp: None,
@@ -413,6 +417,7 @@ impl Stats {
                     self.received = 1;
                     self.expected_prior = 0;
                     self.received_prior = 0;
+                    self.audio_window.fill((0, 0));
                     self.transit = None;
                     self.last_timestamp = None;
                     true
@@ -451,6 +456,30 @@ impl Stats {
 
     fn jitter_ms(&self) -> f32 {
         (self.jitter >> 4) as f32 * 1000.0 / self.clock.max(1) as f32
+    }
+
+    fn audio_interval(&mut self, now: Instant) -> (u64, u64) {
+        let Some(highest) = self.highest else {
+            return (0, 0);
+        };
+        let total = highest.wrapping_sub(self.base).wrapping_add(1);
+        let sample = (total, self.received);
+        let (expected, received) = self.audio_window[0];
+        if self
+            .last_arrival
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
+        {
+            self.audio_window.fill(sample);
+            return (0, 0);
+        }
+        self.audio_window.rotate_left(1);
+        self.audio_window[2] = sample;
+        let expected = total.wrapping_sub(expected);
+        let received = self.received.wrapping_sub(received);
+        (
+            u64::from(expected),
+            u64::from(expected.saturating_sub(received)),
+        )
     }
 
     /// The block for the interval since the last one, or `None` before the first packet.
@@ -645,6 +674,22 @@ impl Receivers {
         wants
     }
 
+    /// The media wildcard also covers speech. Pause only advertised camera
+    /// SSRCs, including every simulcast layer, while the view is hidden.
+    pub(crate) fn offscreen_camera_wants(&self) -> super::camera_wants::Wants {
+        let mut wants = super::camera_wants::Wants {
+            any: 100,
+            ..Default::default()
+        };
+        for source in &self.sources {
+            wants.overrides.insert(source.ssrc, 0);
+            for layer in &source.layers {
+                wants.overrides.insert(layer.ssrc, 0);
+            }
+        }
+        wants
+    }
+
     /// One accepted source per user, excluding audio and RTX.
     pub(crate) fn camera_sources(&self) -> impl Iterator<Item = (u64, u32)> + Clone + '_ {
         self.sources.iter().map(|s| (s.user, s.ssrc))
@@ -796,6 +841,19 @@ impl Receivers {
                 }
             }
         }
+    }
+
+    /// Sample once per second. Weight speakers by packets, not by the number of
+    /// SSRCs. A duplicate in one source must never cancel a gap in another.
+    pub(crate) fn sample_inbound_audio_loss(&mut self, now: Instant) -> Option<f32> {
+        let mut expected = 0;
+        let mut lost = 0;
+        for (_, stats) in &mut self.audio {
+            let (count, gaps) = stats.audio_interval(now);
+            expected += count;
+            lost += gaps;
+        }
+        (expected > 0).then(|| 100.0 * lost as f32 / expected as f32)
     }
 
     /// One authenticated Opus packet, for the receiver report.
@@ -1661,6 +1719,45 @@ mod tests {
     }
 
     #[test]
+    fn hiding_a_call_keeps_voice_and_only_pauses_camera_layers() {
+        let mut receivers = Receivers::default();
+        let initial = receivers.offscreen_camera_wants();
+        assert_eq!(initial.any, 100);
+        assert!(initial.overrides.is_empty());
+        let announced = camera_announcement(42, &[(130, 134, 50, true), (150, 152, 100, true)]);
+        receivers
+            .announce_camera(&announced, |_| panic!("unexpected reset"))
+            .unwrap();
+        let hidden = receivers.offscreen_camera_wants();
+        assert_eq!(hidden.level(410), 100);
+        let wire = crate::signal::camera_sink_wants(&hidden);
+        let json: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(json["op"], 15);
+        assert_eq!(
+            json["d"],
+            serde_json::json!({"any": 100, "130": 0, "150": 0})
+        );
+        let mut resets = Vec::new();
+        receivers.apply_camera_wants(&hidden, |id| resets.push(id));
+        assert_eq!(resets, [42]);
+        // A second camera starts after the grace period.
+        receivers.announce(43, 180, 181).unwrap();
+        let hidden = receivers.offscreen_camera_wants();
+        assert_eq!(hidden.level(180), 0);
+        assert!(!hidden.overrides.contains_key(&181));
+        receivers.apply_camera_wants(&hidden, |id| resets.push(id));
+        receivers.apply_camera_wants(&hidden, |_| panic!("unchanged view"));
+        assert_eq!(resets, [42, 43]);
+        let mut prefs = super::super::camera_wants::Preferences::default();
+        prefs.disabled.insert(43);
+        let visible = receivers.camera_wants(&prefs);
+        assert_eq!(visible.level(180), 0);
+        assert_eq!(visible.level(150), 100);
+        receivers.apply_camera_wants(&visible, |_| panic!("same layer"));
+        assert!(receivers.accept(42, true));
+    }
+
+    #[test]
     fn a_camera_uses_one_matching_layer_and_can_move_between_grid_focus_and_hidden() {
         let mut receivers = Receivers::default();
         let announced = camera_announcement(42, &[(130, 134, 50, true), (150, 152, 100, true)]);
@@ -1816,6 +1913,43 @@ mod tests {
         assert!(!receivers.accept(5, false), "deltas wait for the keyframe");
         assert!(receivers.accept(5, true));
         assert!(receivers.accept(5, false));
+    }
+
+    #[test]
+    fn inbound_voice_loss_is_weighted_and_recovers_across_reports_and_sequence_wrap() {
+        let mut receivers = Receivers::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(receivers.sample_inbound_audio_loss(start), None);
+        // 4 received out of 5, plus a duplicate in the healthy source.
+        for (ssrc, seq) in [(100, 65_535), (100, 1), (101, 40), (101, 41), (101, 41)] {
+            receivers.observe_audio(ssrc, seq, u32::from(seq) * 960, at(700));
+        }
+        receivers.feedback(9, at(905));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(1000)), Some(20.0));
+        receivers.observe_audio(100, 0, 0, at(1120));
+        receivers.feedback(9, at(1950));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(2000)), Some(0.0));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(3000)), Some(0.0));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(4000)), None);
+        assert_eq!(receivers.sample_inbound_audio_loss(at(5000)), None);
+        receivers.observe_audio(101, 42, 42 * 960, at(5800));
+        assert_eq!(receivers.sample_inbound_audio_loss(at(6000)), Some(0.0));
+    }
+
+    #[test]
+    fn inbound_voice_loss_resets_on_a_source_restart() {
+        let mut receivers = Receivers::default();
+        let at = Instant::now();
+        receivers.observe_audio(77, 20_000, 1440, at);
+        receivers.observe_audio(77, 20_003, 4320, at);
+        assert_eq!(receivers.sample_inbound_audio_loss(at), Some(50.));
+        for sec in 1..=2 {
+            receivers.sample_inbound_audio_loss(at + Duration::from_secs(sec));
+        }
+        let resumed = at + Duration::from_millis(2700);
+        receivers.observe_audio(77, 1, 960, resumed);
+        assert_eq!(receivers.sample_inbound_audio_loss(resumed), Some(0.));
     }
 
     #[test]

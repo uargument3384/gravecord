@@ -106,8 +106,37 @@ pub(crate) fn border_property_present() -> bool {
     })
 }
 
-/// The adapter and output that show `monitor`, with the output's desktop rectangle.
-pub(crate) fn find_output(monitor: HMONITOR) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
+/// Trims a NUL-terminated UTF-16 buffer (such as `DXGI_OUTPUT_DESC::DeviceName` or `MONITORINFOEXW::szDevice`).
+pub(crate) fn utf16_zstr(buf: &[u16]) -> &[u16] {
+    let len = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+    &buf[..len]
+}
+
+/// Whether an enumerated DXGI output matches the shared display. Once `wanted_device` (e.g. `\\.\DISPLAY1`) is
+/// known, matching by device name follows the display even when a mode switch invalidates and replaces `HMONITOR`.
+pub(crate) fn output_matches(
+    output_monitor: u64,
+    output_device: &[u16],
+    attached: bool,
+    wanted_monitor: u64,
+    wanted_device: Option<&[u16]>,
+) -> bool {
+    if !attached {
+        return false;
+    }
+    match wanted_device.filter(|name| !name.is_empty()) {
+        Some(expected) => output_device == expected,
+        None => output_monitor == wanted_monitor,
+    }
+}
+
+/// The adapter, output, desktop rectangle and GDI device name that show `monitor` (or `device_name` if the display's
+/// `HMONITOR` changed after a mode switch).
+pub(crate) fn find_output(
+    monitor: HMONITOR,
+    device_name: Option<&[u16]>,
+) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT, Option<Vec<u16>>)> {
+    let wanted_monitor = monitor.0 as usize as u64;
     // SAFETY: read-only DXGI enumeration; every returned interface is reference counted.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -120,11 +149,19 @@ pub(crate) fn find_output(monitor: HMONITOR) -> Option<(IDXGIAdapter1, IDXGIOutp
                 let Ok(desc) = output.GetDesc() else {
                     continue;
                 };
-                if desc.Monitor != monitor || !desc.AttachedToDesktop.as_bool() {
+                let name = utf16_zstr(&desc.DeviceName);
+                if !output_matches(
+                    desc.Monitor.0 as usize as u64,
+                    name,
+                    desc.AttachedToDesktop.as_bool(),
+                    wanted_monitor,
+                    device_name,
+                ) {
                     continue;
                 }
                 let output: IDXGIOutput1 = output.cast().ok()?;
-                return Some((adapter, output, desc.DesktopCoordinates));
+                let found_name = (!name.is_empty()).then(|| name.to_vec());
+                return Some((adapter, output, desc.DesktopCoordinates, found_name));
             }
         }
         None
@@ -450,5 +487,21 @@ mod tests {
     #[test]
     fn this_machine_reports_a_build() {
         assert!(os_build() > 0);
+    }
+
+    #[test]
+    fn output_matching_follows_device_name_when_monitor_handle_changes() {
+        let display1: Vec<u16> = r"\\.\DISPLAY1".encode_utf16().collect();
+        let display2: Vec<u16> = r"\\.\DISPLAY2".encode_utf16().collect();
+        // Initial lookup without device name matches by HMONITOR when attached.
+        assert!(output_matches(100, &display1, true, 100, None));
+        assert!(!output_matches(100, &display1, false, 100, None));
+        assert!(!output_matches(200, &display1, true, 100, None));
+        // After a mode switch replaces HMONITOR 100 with 300, the same device name still matches.
+        assert!(output_matches(300, &display1, true, 100, Some(&display1)));
+        // A detached output never matches, even with the same device name.
+        assert!(!output_matches(300, &display1, false, 100, Some(&display1)));
+        // A different display does not match, even if Windows reused the old HMONITOR handle.
+        assert!(!output_matches(100, &display2, true, 100, Some(&display1)));
     }
 }

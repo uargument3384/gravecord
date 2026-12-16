@@ -247,6 +247,16 @@ fn toggle_switch(this: &mut Root, key: &'static str, on: bool, cx: &mut Context<
         this.toggle_focus_mode(cx);
         return;
     }
+    if key == super::clips::DECOUPLED {
+        this.set_clips_decoupled_enabled(!on, cx);
+        cx.notify();
+        return;
+    }
+    if key == super::clips::DECOUPLED_MIC {
+        this.set_clips_decoupled_mic_enabled(!on, cx);
+        cx.notify();
+        return;
+    }
     this.setting_choices.insert(key, Choice::On(!on));
     this.voice_setting_changed(key);
     #[cfg(windows)]

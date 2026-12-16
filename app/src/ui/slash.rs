@@ -1907,9 +1907,11 @@ impl Root {
         }
         self.request_command_index();
         self.request_launcher_home();
-        let search = cx.new(|cx| Editor::new(editor_style(), cx));
-        search.update(cx, |editor, _| {
-            editor.set_placeholder("Search Apps & Commands".to_owned())
+        let search = cx.new(|cx| {
+            let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
+            editor.set_placeholder("Search Apps & Commands".to_owned());
+            editor
         });
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&search, |this, _, event, cx| match event {
@@ -2452,7 +2454,13 @@ impl Root {
                         .items_center()
                         .gap(px(8.))
                         .child(icon("search", 16., "--interactive-text-default"))
-                        .child(div().flex_1().child(launcher.search.clone())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(launcher.search.clone()),
+                        ),
                 ),
             )
             .child(

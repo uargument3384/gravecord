@@ -395,7 +395,7 @@ impl Root {
         } else {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 editor
             });
