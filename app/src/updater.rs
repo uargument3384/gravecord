@@ -1955,7 +1955,7 @@ async fn refresh_with_notes(
                 &manifest,
                 source.dir,
                 source.public_key,
-                progress,
+                hooks.progress,
             )
             .await?
         }
