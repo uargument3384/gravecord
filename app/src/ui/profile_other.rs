@@ -37,9 +37,8 @@ pub(crate) struct PopoutMessage {
     _events: Subscription,
 }
 
-fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
-    let mut roles: Vec<_> = member
-        .roles
+fn ordered_role_ids(guild: &dc_state::Guild, ids: &[Id]) -> Vec<Id> {
+    let mut roles: Vec<_> = ids
         .iter()
         .copied()
         .filter(|id| *id != guild.id && guild.roles.contains_key(id))
@@ -51,6 +50,10 @@ fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) ->
     roles
 }
 
+fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
+    ordered_role_ids(guild, &member.roles)
+}
+
 impl Root {
     pub(super) fn profile_role_chips(
         &self,
@@ -58,7 +61,7 @@ impl Root {
         strong: Hsla,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(self.guild?, user, strong, Some(cx))
+        self.profile_role_chip_list(self.guild?, user, strong, None, Some(cx))
     }
 
     pub(super) fn profile_role_chips_for(
@@ -67,7 +70,17 @@ impl Root {
         user: Id,
         strong: Hsla,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(guild, user, strong, None)
+        self.profile_role_chip_list(guild, user, strong, None, None)
+    }
+
+    pub(super) fn profile_role_chips_with_palette(
+        &self,
+        guild: Id,
+        user: Id,
+        strong: Hsla,
+        palette: &super::dm_profile::Palette,
+    ) -> Option<AnyElement> {
+        self.profile_role_chip_list(guild, user, strong, Some(palette), None)
     }
 
     fn profile_role_chip_list(
@@ -75,11 +88,22 @@ impl Root {
         guild: Id,
         user: Id,
         strong: Hsla,
+        palette_override: Option<&super::dm_profile::Palette>,
         mut cx: Option<&mut Context<Self>>,
     ) -> Option<AnyElement> {
         let guild = self.stores.guilds.iter().find(|known| known.id == guild)?;
-        let member = self.stores.members.get(guild.id, user)?;
-        let roles = ordered_roles(guild, member);
+        let is_me = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == user);
+        let roles = if let Some(member) = self.stores.members.get(guild.id, user) {
+            ordered_roles(guild, member)
+        } else if is_me && !guild.my_roles.is_empty() {
+            ordered_role_ids(guild, &guild.my_roles)
+        } else {
+            return None;
+        };
         let none = roles.is_empty();
         // 403369 passes allowEditing for the profile popout, including a member with no roles.
         let can_add =
@@ -92,7 +116,14 @@ impl Root {
         if none && !can_add {
             return None;
         }
-        let palette = self.profile_palette(user, Some(guild.id), false);
+        let owned_palette;
+        let palette = match palette_override {
+            Some(palette) => palette,
+            None => {
+                owned_palette = self.profile_palette(user, Some(guild.id), false);
+                &owned_palette
+            }
+        };
         let border = palette.token(if palette.themed {
             "--user-profile-border"
         } else {
@@ -122,7 +153,7 @@ impl Root {
                             .mx(px(4.))
                             .size(px(12.))
                             .flex_none()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(6.)))
                             .bg(dot_halo)
                             .flex()
                             .items_center()
@@ -135,12 +166,17 @@ impl Root {
                             .mx(px(4.))
                             .size(px(12.))
                             .flex_none()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(6.)))
                             .bg(dot_halo)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().size(px(10.)).rounded_full().bg(tint)),
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .rounded(px(super::theme_radii().round_or(5.)))
+                                    .bg(tint),
+                            ),
                         // `roleCircle` (`m.R` of 545442): the gradient or solid tint on the 12px circle.
                         (false, Some(colors)) => div().mx(px(4.)).size(px(12.)).flex_none().child(
                             gpui::img(super::role_gradient::circle(&colors, 12, 1.)).size(px(12.)),
@@ -149,7 +185,7 @@ impl Root {
                             .mx(px(4.))
                             .size(px(12.))
                             .flex_none()
-                            .rounded_full()
+                            .rounded(px(super::theme_radii().round_or(6.)))
                             .bg(tint),
                     };
                     let role_icon = self.role_icon_art(guild, id, 12.).or_else(|| {
@@ -189,7 +225,7 @@ impl Root {
                         .pr(px(if removable { 0. } else { 8. }))
                         .border_1()
                         .border_color(border)
-                        .rounded(px(8.))
+                        .rounded(px(super::theme_radii().sm_or(8.)))
                         .flex()
                         .items_center()
                         .when(clickable, |this| {

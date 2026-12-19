@@ -1260,13 +1260,7 @@ impl Root {
             }]
         } else {
             vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
+                super::shadow_border_in(light),
                 BoxShadow {
                     color: hsla(0., 0., 0., 0.24),
                     offset: point(px(0.), px(12.)),
@@ -1352,7 +1346,7 @@ impl Root {
                         .map(|card| div().mt(px(12.)).child(card)),
                     )
                     .children(
-                        self.checkpoint_status_menu_card(cx)
+                        self.checkpoint_status_menu_card(&palette, themed, menu_bg, menu_border, cx)
                             .map(|card| div().mt(px(12.)).child(card)),
                     )
                     .child(div().mt(px(12.)).child(first))
@@ -1933,7 +1927,10 @@ impl Root {
                         .bg(banner)
                         .overflow_hidden()
                         .children(self.profile_banner_image(user.id).map(|picture| {
-                            img(picture).size_full().object_fit(gpui::ObjectFit::Cover)
+                            img(picture)
+                                .size_full()
+                                .rounded_t(px(7.))
+                                .object_fit(gpui::ObjectFit::Cover)
                         })),
                 )
                 .child(

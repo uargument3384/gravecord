@@ -14,7 +14,7 @@ use crate::encode::{Backend, Config, Content, Encoder, Profile};
 use crate::{EncodedFrame, Error, Picture, Result, rtp_ticks};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread::JoinHandle;
@@ -24,10 +24,12 @@ mod format;
 mod frame;
 #[cfg(target_os = "linux")]
 mod linux;
+mod stream;
 #[cfg(windows)]
 mod windows;
 
 pub use format::{Mode, PixelFormat, Target};
+pub use stream::{CapturedFrame, DeviceStreamSettings, StreamWorker};
 
 /// Default capture and encode dimensions (`eQ.videoCapture` / `eQ.videoBudget` of module 731854).
 pub const WIDTH: usize = 1280;
@@ -47,6 +49,13 @@ pub const MAX_ENCODED_BYTES: usize = 512 * 1024;
 /// The error of a start when there is no camera to open (none listed, or the chosen one is gone). The app shows the
 /// official "we can't detect any camera" text for it and the error's own words for every other failure.
 pub const NOT_FOUND: &str = "No camera was detected";
+/// Another app holds the capture device.
+pub const BUSY: &str =
+    "The camera is in use by another app. Close that app or turn its camera off, then try again.";
+/// System privacy settings refused camera access to desktop apps.
+pub const DENIED: &str = "Windows is blocking camera access. Allow desktop apps to use your camera in Windows Settings > Privacy & security > Camera.";
+/// The device opened but stopped delivering pictures.
+pub const TIMEOUT: &str = "Camera stopped delivering frames; check the device and try again";
 
 /// How long [`Camera::start`] waits for the device to open before giving up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -120,6 +129,8 @@ struct State {
     backend: AtomicU8,
     /// The rate the sender asks for, or 0 for [`BITRATE`].
     bitrate: AtomicU32,
+    /// Cumulative microseconds spent converting and encoding camera frames on the capture thread.
+    encode_busy_us: AtomicU64,
     max_bitrate: u32,
     may_encode: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -133,6 +144,7 @@ impl State {
             error: Mutex::new(None),
             backend: AtomicU8::new(0),
             bitrate: AtomicU32::new(0),
+            encode_busy_us: AtomicU64::new(0),
             max_bitrate: max_bitrate.max(MIN_BITRATE),
             may_encode: Box::new(|| true),
         }
@@ -331,6 +343,11 @@ impl Camera {
         }
     }
 
+    /// Cumulative microseconds spent converting and encoding camera pictures on the capture thread.
+    pub fn encode_busy_us(&self) -> u64 {
+        self.state.encode_busy_us.load(Ordering::Acquire)
+    }
+
     /// The capture thread has ended, by error or because it was stopped.
     pub fn finished(&self) -> bool {
         self.state.finished.load(Ordering::Acquire)
@@ -404,6 +421,7 @@ impl Pipeline {
                 encoded: None,
             });
         }
+        let encoding = Instant::now();
         let chroma = self.encoder.chroma();
         let preview_bytes = preview
             .cpu_bytes()
@@ -427,6 +445,9 @@ impl Pipeline {
         }
         let force = state.keyframe.swap(false, Ordering::AcqRel);
         let output = self.encoder.encode(&self.yuv, chroma, force)?;
+        state
+            .encode_busy_us
+            .fetch_add(encoding.elapsed().as_micros() as u64, Ordering::AcqRel);
         state.backend.store(
             match self.encoder.backend() {
                 Backend::Hardware => 1,
@@ -462,10 +483,11 @@ fn run(
         &state.stop,
         device,
         target,
-        &mut || {
+        frame::FrameSizing::Letterbox,
+        &mut |_, _| {
             let _ = opened.try_send(Ok(()));
         },
-        &mut |rgba| {
+        &mut |_, _, rgba| {
             if state.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -496,10 +518,11 @@ fn run(
         &state.stop,
         path,
         target,
-        &mut || {
+        frame::FrameSizing::Letterbox,
+        &mut |_, _| {
             let _ = opened.try_send(Ok(()));
         },
-        &mut |rgba| {
+        &mut |_, _, rgba| {
             if state.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -589,6 +612,7 @@ mod tests {
         assert!(skipped.encoded.is_none());
         assert_eq!(skipped.preview.width, WIDTH as u32);
         assert!(state.keyframe.load(Ordering::Acquire));
+        assert_eq!(state.encode_busy_us.load(Ordering::Acquire), 0);
         state.may_encode = Box::new(|| true);
         let first = pipeline.process(picture(40), &state).unwrap();
         assert_eq!(
@@ -599,6 +623,7 @@ mod tests {
         assert!(encoded.keyframe && crate::h264::has_parameter_sets(&encoded.data));
         assert!(encoded.data.len() <= MAX_ENCODED_BYTES);
         assert!(!state.keyframe.load(Ordering::Acquire));
+        assert!(state.encode_busy_us.load(Ordering::Acquire) > 0);
         // Timestamps advance in 90 kHz ticks.
         std::thread::sleep(Duration::from_millis(20));
         let later = loop {

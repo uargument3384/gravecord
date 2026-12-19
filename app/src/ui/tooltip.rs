@@ -1142,7 +1142,7 @@ impl Root {
                             .line_height(px(12.))
                             .font_weight(FontWeight(500.))
                             .when_some(picture.clone(), |this, picture| {
-                                this.child(img(picture).size(px(24.)))
+                                this.child(img(picture).size(px(24.)).rounded(px(8.)))
                             })
                             .when(picture.is_none(), |this| this.child(acronym)),
                     )

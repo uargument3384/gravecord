@@ -714,6 +714,9 @@ impl Root {
                 cx,
             ))
             .children(self.profile_voice_card(user.id, &palette, false, cx))
+            // Module 395377 (`ex` CheckpointUserProfilePopoutCard): only in the own popout (`I=i.id===l.id`),
+            // after the activity cards and before the roles.
+            .children(self.checkpoint_user_profile_popout_card(&palette, cx))
             .children(
                 self.guild
                     .and_then(|guild| self.popout_roles(guild, user.id, cx)),

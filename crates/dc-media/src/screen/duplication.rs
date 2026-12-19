@@ -50,19 +50,23 @@ pub(crate) enum Method {
     GraphicsCapture,
     /// DXGI Desktop Duplication of the display's output.
     Duplication,
+    /// Win32 GDI `BitBlt` of a display.
+    GdiDisplay,
+    /// Window fallback capturing the target window directly via GDI `PrintWindow` / `BitBlt`.
+    WindowFallback,
 }
 
-/// Picks the capture method for `source` on Windows build `build`. `graphics_capture` says whether
+/// Picks the initial capture method for `source` on Windows build `build`. `graphics_capture` says whether
 /// `GraphicsCaptureSession::IsSupported` holds.
 ///
-/// A display follows the official build gate: Windows Graphics Capture from build 22000 on, duplication below it (and
-/// wherever Windows Graphics Capture is missing). A window keeps Windows Graphics Capture on every build: below 22000
-/// the official client mixes a cropped display duplication with GDI `PrintWindow` / `BitBlt` fallbacks
-/// (`dxgi_window_source`, `hybridGdi*Frames`), and a cropped duplication alone would stream whatever covers the
-/// window.
+/// Both displays and windows follow the official build gate (`yg`, `>= 10.0.22000`): Windows Graphics Capture from
+/// build 22000 on, and the non-WGC path below it (avoiding the Windows 10 yellow capture border).
 pub(crate) fn method(build: u32, source: SourceId, graphics_capture: bool) -> Method {
     match source {
-        SourceId::Window(_) => Method::GraphicsCapture,
+        SourceId::Window(_) if graphics_capture && build >= GRAPHICS_CAPTURE_MIN_BUILD => {
+            Method::GraphicsCapture
+        }
+        SourceId::Window(_) => Method::WindowFallback,
         SourceId::Display(_) if graphics_capture && build >= GRAPHICS_CAPTURE_MIN_BUILD => {
             Method::GraphicsCapture
         }
@@ -188,8 +192,11 @@ impl std::fmt::Display for Refused {
 
 /// One acquisition attempt.
 pub(crate) enum Acquired {
-    /// A desktop picture, held until [`Duplicator::release`].
-    Frame(ID3D11Texture2D),
+    /// A desktop picture, held until [`Duplicator::release`], with its DXGI `LastPresentTime` QPC stamp.
+    Frame {
+        texture: ID3D11Texture2D,
+        last_present_time: i64,
+    },
     /// Nothing changed within the timeout: a still desktop.
     Timeout,
     /// The duplication is gone (mode change, desktop switch, secure desktop); make a new one.
@@ -249,7 +256,10 @@ impl Duplicator {
             Ok(()) => {
                 self.held = true;
                 match resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok()) {
-                    Some(texture) => Acquired::Frame(texture),
+                    Some(texture) => Acquired::Frame {
+                        texture,
+                        last_present_time: info.LastPresentTime,
+                    },
                     None => Acquired::Lost,
                 }
             }
@@ -333,27 +343,49 @@ pub(crate) enum Pointer {
     Failed,
 }
 
-/// Paints the visible system pointer onto `texture` (made by [`composed_texture`]), placed for an output whose
-/// top-left is `origin`.
-///
-/// # Safety
-/// `texture` must not be bound to the pipeline, and the caller must serialize use of its device's immediate context.
-pub(crate) unsafe fn draw_pointer(texture: &ID3D11Texture2D, origin: (i32, i32)) -> Pointer {
+/// Snapshot of the visible system pointer from a single `GetCursorInfo` call, so checking occlusion and painting
+/// the pointer use the same position and cursor handle.
+#[derive(Clone, Copy)]
+pub(crate) struct CapturedCursor {
+    pub position: (i32, i32),
+    pub icon: HICON,
+}
+
+/// Queries the current visible system pointer once.
+pub(crate) fn current_cursor() -> Option<CapturedCursor> {
     let mut info = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: `info` is a sized out-structure; icon bitmaps returned by `GetIconInfo` are deleted below.
+    // SAFETY: `info` is a sized out-structure.
     unsafe {
         if GetCursorInfo(&mut info).is_err()
             || info.flags.0 & CURSOR_SHOWING.0 == 0
             || info.hCursor.is_invalid()
         {
-            return Pointer::Hidden;
+            return None;
         }
-        let icon = HICON(info.hCursor.0);
+    }
+    Some(CapturedCursor {
+        position: (info.ptScreenPos.x, info.ptScreenPos.y),
+        icon: HICON(info.hCursor.0),
+    })
+}
+
+/// Paints a previously captured pointer onto `texture` (made by [`composed_texture`]), placed for an output whose
+/// top-left is `origin`.
+///
+/// # Safety
+/// `texture` must not be bound to the pipeline, and the caller must serialize use of its device's immediate context.
+pub(crate) unsafe fn draw_captured_pointer(
+    texture: &ID3D11Texture2D,
+    cursor: CapturedCursor,
+    origin: (i32, i32),
+) -> Pointer {
+    // SAFETY: icon bitmaps returned by `GetIconInfo` are deleted before returning.
+    unsafe {
         let mut icon_info = ICONINFO::default();
-        let hotspot = if GetIconInfo(icon, &mut icon_info).is_ok() {
+        let hotspot = if GetIconInfo(cursor.icon, &mut icon_info).is_ok() {
             if !icon_info.hbmMask.is_invalid() {
                 let _ = DeleteObject(icon_info.hbmMask.into());
             }
@@ -364,14 +396,14 @@ pub(crate) unsafe fn draw_pointer(texture: &ID3D11Texture2D, origin: (i32, i32))
         } else {
             (0, 0)
         };
-        let (x, y) = pointer_origin((info.ptScreenPos.x, info.ptScreenPos.y), hotspot, origin);
+        let (x, y) = pointer_origin(cursor.position, hotspot, origin);
         let Ok(surface) = texture.cast::<IDXGISurface1>() else {
             return Pointer::Failed;
         };
         let Ok(dc) = surface.GetDC(false) else {
             return Pointer::Failed;
         };
-        let drawn = DrawIconEx(dc, x, y, icon, 0, 0, 0, None, DI_NORMAL);
+        let drawn = DrawIconEx(dc, x, y, cursor.icon, 0, 0, 0, None, DI_NORMAL);
         let released = surface.ReleaseDC(None);
         if drawn.is_ok() && released.is_ok() {
             Pointer::Painted
@@ -379,6 +411,19 @@ pub(crate) unsafe fn draw_pointer(texture: &ID3D11Texture2D, origin: (i32, i32))
             Pointer::Failed
         }
     }
+}
+
+/// Paints the visible system pointer onto `texture` (made by [`composed_texture`]), placed for an output whose
+/// top-left is `origin`.
+///
+/// # Safety
+/// `texture` must not be bound to the pipeline, and the caller must serialize use of its device's immediate context.
+pub(crate) unsafe fn draw_pointer(texture: &ID3D11Texture2D, origin: (i32, i32)) -> Pointer {
+    let Some(cursor) = current_cursor() else {
+        return Pointer::Hidden;
+    };
+    // SAFETY: caller upholds `texture` binding and context serialization invariants.
+    unsafe { draw_captured_pointer(texture, cursor, origin) }
 }
 
 #[cfg(test)]
@@ -415,12 +460,24 @@ mod tests {
     }
 
     #[test]
-    fn windows_use_graphics_capture_on_every_build() {
-        for build in [17_763, 19_045, 20_348, 22_000, 26_100] {
+    fn windows_11_windows_use_graphics_capture_and_below_22000_use_window_fallback() {
+        for build in [22_000, 22_621, 26_100, 26_200] {
+            assert_eq!(
+                method(build, WINDOW, true),
+                Method::GraphicsCapture,
+                "{build}"
+            );
+            assert_eq!(
+                method(build, WINDOW, false),
+                Method::WindowFallback,
+                "{build} unsupported"
+            );
+        }
+        for build in [17_763, 19_041, 19_045, 20_348, 21_999] {
             for supported in [true, false] {
                 assert_eq!(
                     method(build, WINDOW, supported),
-                    Method::GraphicsCapture,
+                    Method::WindowFallback,
                     "{build} {supported}"
                 );
             }

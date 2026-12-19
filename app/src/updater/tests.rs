@@ -250,6 +250,19 @@ fn a_good_feed_parses_and_a_relative_setup_address_resolves_against_the_feed() {
 }
 
 #[test]
+fn manifest_parse_preserves_release_body() {
+    let data = b"setup bytes";
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&feed_json("0.3.0", "gravecord-setup.exe", data)).unwrap();
+    doc["body"] = serde_json::json!("### Changes in this build\n- Fixed video.\n");
+    let manifest = Manifest::parse(doc.to_string().as_bytes(), &feed(), Policy::STRICT).unwrap();
+    assert_eq!(
+        manifest.body.as_deref(),
+        Some("### Changes in this build\n- Fixed video.\n")
+    );
+}
+
+#[test]
 fn bad_feeds_are_rejected() {
     let good_hash = hex(&digest(b"x"));
     let parse = |json: &str| Manifest::parse(json.as_bytes(), &feed(), Policy::STRICT);
@@ -387,6 +400,7 @@ fn ready_in(dir: &Path, data: &[u8]) -> Ready {
             sha256: digest(data),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     }
@@ -1269,6 +1283,7 @@ fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Read
             sha256: digest(&setup),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     }
@@ -1550,6 +1565,7 @@ fn the_linux_apply_writes_its_helper_and_runs_it_with_the_install_folder() {
             sha256: digest(data),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     };
@@ -1739,6 +1755,7 @@ fn the_appimage_is_replaced_whole_and_started_again_but_never_from_a_capture_run
             sha256: digest(b"new image"),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path: staged.clone(),
     };
@@ -2483,6 +2500,7 @@ mod at_launch {
                 sha256: Sha256::digest(&old_setup).into(),
                 prerelease: true,
                 appimage: None,
+                body: None,
             },
             path: old_path,
         };

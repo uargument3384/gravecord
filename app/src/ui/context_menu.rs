@@ -1629,17 +1629,19 @@ impl Row {
     }
 
     /// Row heights measured in the captures: 34, 36 with an icon, caret or checkbox, 52 with a second line,
-    /// 58 for the menu volume slider.
+    /// 58 for the menu volume slider; Compact removes 8px of vertical padding (`labelContainer_M3qk4j`, min 32px).
     pub fn height(&self) -> f32 {
         if matches!(self.act, Act::Volume | Act::InputVolume | Act::OutputVolume) {
-            58.
-        } else if self.sub.is_some() {
+            return 58.;
+        }
+        let base = if self.sub.is_some() {
             52.
         } else if self.icon.is_some() || self.caret || self.check.is_some() {
             36.
         } else {
             34.
-        }
+        };
+        super::current_density().menu_item_height(base)
     }
 }
 
@@ -7037,8 +7039,14 @@ impl Root {
             return;
         }
         let latest = self.ack_target_id(channel);
+        // Module 334738 `hS`: a channel's Mark As Read is a `CHANNEL_ACK` without a message, which is not local and
+        // leaves the NEW line where the unread messages started (module 218461); a forum's passes one and rebuilds.
         if self.channel == Some(channel) {
-            self.unread_from = None;
+            if self.current_channel().is_some_and(dc_state::Channel::is_forum) {
+                self.unread_from = None;
+            } else {
+                self.remember_unread_start(channel);
+            }
         }
         if let Some(state) = self.stores.read_states.states.get_mut(&channel) {
             state.manual = false;
@@ -10865,7 +10873,8 @@ impl Root {
         // `labelContainer_M3qk4j` has a min-height: a wrapped second line grows the row.
         .min_h(px(row.height()))
         .flex_none()
-        .p(px(8.))
+        .px(px(8.))
+        .py(px(self.ui_density().menu_item_padding_y()))
         .rounded(px(2.))
         .flex()
         .items_center()

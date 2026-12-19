@@ -1260,7 +1260,7 @@ impl Root {
                         if super::horizontal_rail().is_some() {
                             row.w(px(40. * pose.height)).h(px(40.))
                         } else {
-                            row.w(px(72.)).h(px(40. * pose.height))
+                            row.w(px(self.rail_width())).h(px(40. * pose.height))
                         }
                     })
                     .opacity(pose.opacity)
@@ -1287,7 +1287,7 @@ impl Root {
                             .left(px(if super::horizontal_rail().is_some() {
                                 22.
                             } else {
-                                38.
+                                self.ui_density().rail_padding() + 22.
                             }))
                             .top(px(-2.))
                             .size(px(20.))

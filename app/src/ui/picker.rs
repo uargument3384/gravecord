@@ -1231,6 +1231,8 @@ impl Root {
             cx.notify();
             return;
         }
+        // Module 31498 `shouldShow`: opening the expression picker hides autocomplete.
+        self.clear_autocomplete_state();
         self.ensure_emoji_sheet();
         // Module 347209 asks when the pointer enters the emoji button; the picker opening is the moment this client
         // knows of for every target.
@@ -1742,7 +1744,9 @@ impl Root {
             .rounded(px(4.))
             .overflow_hidden();
         if let Some(picture) = picture {
-            return base.child(img(picture).size(px(size))).into_any_element();
+            return base
+                .child(img(picture).size(px(size)).rounded(px(4.)))
+                .into_any_element();
         }
         let acronym: String = dc_state::Guild::acronym_of(name).chars().take(3).collect();
         let font = super::channel_guild_icon::acronym_size(acronym.chars().count()) * size / 24.;
@@ -2119,7 +2123,9 @@ impl Root {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .children(picture.map(|picture| img(picture).size(px(24.))))
+                        .children(
+                            picture.map(|picture| img(picture).size(px(24.)).rounded(px(4.))),
+                        )
                         .when(representative_emoji_id.is_none(), |this| {
                             this.child(
                                 svg()
@@ -2225,6 +2231,10 @@ impl Root {
             .h_full()
             .rounded_bl(px(7.))
             .bg(bg)
+            // `174554`: `.high-contrast-mode .wrapper_6AvvhR { border-inline-end: 1px solid var(--border-subtle) }`.
+            .when(super::settings::client_theme::high_contrast_enabled(), |rail| {
+                rail.border_r_1().border_color(color("--border-subtle"))
+            })
             .overflow_hidden()
             .child(
                 div()
@@ -2763,6 +2773,15 @@ impl Root {
                 .when(!selected, |this| {
                     this.hover(|style| style.bg(color("--background-mod-subtle")))
                 })
+                // `678906`: `.high-contrast-mode .navButton_58b0l2` (`--border-subtle`) and
+                // `.navButtonActive_58b0l2` (`--border-normal`).
+                .when(super::settings::client_theme::high_contrast_enabled(), |this| {
+                    this.border_1().border_color(color(if selected {
+                        "--border-normal"
+                    } else {
+                        "--border-subtle"
+                    }))
+                })
                 .child(label)
         };
         let mut tabs = vec![
@@ -3145,7 +3164,15 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .when(inventory_reply, |d| d.border_0())
-                    .border_color(color("--border-subtle"))
+                    // `148326`: `.high-contrast-mode .wrapper_-sZhZn:not(.emojiPickerHasTabWrapper_-sZhZn)`
+                    // uses `--border-normal`.
+                    .border_color(color(
+                        if tabless && super::settings::client_theme::high_contrast_enabled() {
+                            "--border-normal"
+                        } else {
+                            "--border-subtle"
+                        },
+                    ))
                     .bg(super::settings::client_theme::solid(
                         "--background-surface-high",
                     ))

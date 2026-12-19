@@ -255,7 +255,10 @@ impl Root {
                         })
                     }),
             );
-        let left = px(if back { 9. } else { 37. });
+        // `.backForwardButtons_nS9Yqn` (`599618.css`): `min-width: var(--custom-guild-list-width)` with two 26px
+        // arrows and a 2px gap centred inside it (5/9/13px left at 64/72/80px rail width).
+        let left_base = (self.rail_width() - 54.) / 2.;
+        let left = px(if back { left_base } else { left_base + 28. });
         if enabled {
             let tip = Tip::shortcut(
                 dc_intl::tr(if back { "Go back" } else { "Go forward" }),

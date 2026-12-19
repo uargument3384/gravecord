@@ -723,6 +723,13 @@ pub async fn run(
                 };
                 let _ = writeln!(output, "{note}");
             }
+            // Capture only: `messages-failed` fails the open channel's message request (`LOAD_MESSAGES_FAILURE`).
+            ["messages-failed"] => {
+                cx.update(|cx| {
+                    root.update(cx, |root, cx| root.script_messages_failed(cx))
+                });
+                let _ = writeln!(output, "messages-failed: delivered");
+            }
             ["gw", name, json @ ..] => {
                 // `{dm_user}` stands for the open DM's recipient (local fixtures for someone else's presence).
                 let recipient = root.read_with(cx, |root, _| root.script_dm_user());
@@ -1090,6 +1097,10 @@ pub async fn run(
                     let selection = editor.selected_text_range(false, window, cx);
                     let _ = writeln!(output, "editor {}: {selection:?}", label.join(" "));
                 });
+            }
+            ["autocomplete", "state"] => {
+                let state = cx.update(|cx| root.read(cx).autocomplete_debug_state());
+                let _ = writeln!(output, "{state}");
             }
             // Pastes a picture file as if it were on the clipboard (the system clipboard is never touched).
             ["paste-image", path] => {
@@ -1594,6 +1605,38 @@ pub async fn run(
                     line
                 });
                 let _ = writeln!(output, "client-theme: {line}");
+            }
+            // Capture only: an in-memory QuickCSS file for this run only (never reads or writes storage).
+            ["quick-css", path] => {
+                let line = if *path == "off" {
+                    crate::themes::script_quick_css(None);
+                    "off".to_owned()
+                } else {
+                    match std::fs::read_to_string(path) {
+                        Ok(body) => {
+                            crate::themes::script_quick_css(Some(body));
+                            "applied".to_owned()
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                };
+                root.update(cx, |_, cx| {
+                    cx.refresh_windows();
+                    cx.notify();
+                });
+                let _ = writeln!(output, "quick-css: {line}");
+            }
+            // Capture only: a markdown file as the running version's release notes (Settings > Gravecord).
+            ["release-notes", path] => {
+                let line = match std::fs::read_to_string(path) {
+                    Ok(body) => {
+                        crate::updater::script_release_notes(body);
+                        "shown".to_owned()
+                    }
+                    Err(error) => error.to_string(),
+                };
+                root.update(cx, |_, cx| cx.notify());
+                let _ = writeln!(output, "release-notes: {line}");
             }
             // A preference of the proto settings, read as the account holds it, or changed as its row would.
             ["pref", rest @ ..] => {
@@ -2947,6 +2990,15 @@ pub async fn run(
             ["family-center", which] => {
                 let line = root.update(cx, |root, cx| root.script_family_center(which, cx));
                 let _ = writeln!(output, "{line}");
+            }
+            ["profile-editor", "hover-avatar"] => {
+                let target = root.read_with(cx, |root, _| root.profile_editor_avatar_center());
+                if let Some(position) = target {
+                    cx.update(|cx| dispatch(cx, window, moved(position, None)));
+                    let _ = writeln!(output, "profile-editor: hover-avatar");
+                } else {
+                    let _ = writeln!(output, "profile-editor: avatar anchor not ready");
+                }
             }
             ["profile-editor", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_profile_editor(rest, cx));

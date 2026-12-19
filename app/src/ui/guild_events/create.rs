@@ -1582,7 +1582,7 @@ impl Root {
                                         .rounded(px(8.))
                                         .overflow_hidden()
                                         .cursor_pointer()
-                                        .child(gpui::img(image).size_full())
+                                        .child(gpui::img(image).size_full().rounded(px(8.)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.event_pick_image(cx);
                                         })),

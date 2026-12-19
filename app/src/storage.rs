@@ -89,8 +89,12 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files.
+/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files. A test keeps its files in a
+/// folder of its own under the system temp folder, so it never reads the install's caches or rotates its logs.
 pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("gravecord-test"));
+    }
     local_app_data().map(|dir| dir.join(folder(is_capture_run(), dc_auth::credentials::profile())))
 }
 
@@ -401,6 +405,16 @@ pub fn flush() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test run keeps its files out of the install's folder: voice logs, sound files and caches go to the temp folder.
+    #[test]
+    fn a_test_run_keeps_its_files_out_of_the_install_folder() {
+        let dir = data_dir().expect("a data folder");
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        if let Some(install) = local_app_data() {
+            assert!(!dir.starts_with(install.join("gravecord")), "{}", dir.display());
+        }
+    }
 
     #[test]
     fn a_harness_run_keeps_its_changes_in_memory_unless_it_asks() {

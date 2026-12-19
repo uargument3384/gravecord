@@ -769,11 +769,11 @@ impl Root {
     pub(in crate::ui) fn clips_stream_starting(
         &mut self,
         source_name: &str,
-        source_id: dc_media::screen::SourceId,
+        source_id: Option<dc_media::screen::SourceId>,
     ) {
         self.clips_sync_engine();
         let application_id = match source_id {
-            dc_media::screen::SourceId::Window(hwnd) => {
+            Some(dc_media::screen::SourceId::Window(hwnd)) => {
                 #[cfg(windows)]
                 {
                     self.clips
@@ -815,7 +815,7 @@ impl Root {
                         .and_then(|game| game.id.clone())
                 }
             }
-            dc_media::screen::SourceId::Display(_) => None,
+            Some(dc_media::screen::SourceId::Display(_)) | None => None,
         };
         dc_clips::recorder().announce_source(SourceInfo {
             name: source_name.to_owned(),
