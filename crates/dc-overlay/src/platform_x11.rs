@@ -575,6 +575,14 @@ pub fn hide(window: isize) {
     let _ = connection.flush();
 }
 
+/// Whether the cursor is the user's to point with. X11 has no equivalent of
+/// Windows' GetCursorInfo/GetClipCursor query for a hidden or pinned cursor,
+/// so the cursor is treated as free and the click zones alone decide
+/// click-through, as they did before the Windows check existed.
+pub fn cursor_free() -> bool {
+    true
+}
+
 /// The cursor in the window's client area with the area's size, both in device pixels.
 pub fn cursor(window: isize) -> Option<((f32, f32), (f32, f32))> {
     let window = window as u32;
