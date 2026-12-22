@@ -10,9 +10,9 @@ name: sync-upstream
 # and only then pushes a merge commit (parents: fork main + upstream head)
 # to main. Any mismatch or unexpected conflict fails the run without pushing.
 #
-# .github/workflows/comment-guard.yml is excluded from the pushed tree
-# because GITHUB_TOKEN may not create workflow files; it is uploaded
-# separately through the web UI when needed.
+# .github/workflows/comment-guard.yml and build-upstream.yml are excluded
+# from the pushed tree because GITHUB_TOKEN may not create workflow files;
+# they are uploaded separately through the web UI after the sync.
 
 on:
   workflow_dispatch:
@@ -20,11 +20,11 @@ on:
       upstream_sha:
         description: "Upstream head commit to merge"
         required: true
-        default: "9743ebbc52c768aae16a1d71cc7e39d2c4170d71"
+        default: "0a096f152196b3b75e97efd340d7f92dc00259ef"
       base_sha:
         description: "Last synced upstream commit (merge base)"
         required: true
-        default: "5a32c99763f83a32159ce8cf1944695dff213e55"
+        default: "9743ebbc52c768aae16a1d71cc7e39d2c4170d71"
       expected_tree:
         description: "Expected tree hash of the merge result (minus comment-guard.yml, plus this workflow)"
         required: true
@@ -62,56 +62,175 @@ jobs:
           git checkout -q -B sync-work "$SYNTH"
           if ! git merge --no-commit --no-ff "$UPSTREAM_SHA"; then
             echo "merge reported conflicts; resolving known conflicts"
-            for f in app/src/ui/voice_video.rs crates/dc-media/src/screen/enumerate_linux.rs; do
-              if git diff --name-only --diff-filter=U | grep -qx "$f"; then
-                git checkout --theirs -- "$f"
-                git add -- "$f"
-              fi
-            done
-            # 0.6.1 sync: overlay.rs keeps both the upstream wave release and the
-            # Linux cfg; updater.rs takes the upstream fetch_release split (the
-            # fork Tarball asset support lives in parse_for, outside the hunks).
+            # 2026-12-23 sync (176 commits, still v0.6.1): build.yml is add/add
+            # (fork build-linux vs upstream unsigned build, kept as
+            # build-upstream.yml), updater.rs keeps the fork tarball verify
+            # plus upstream not_uploading, package_linux.rs keeps the signed
+            # tarball manifest unless upstream's new --unsigned is given.
             python3 - <<'PY'
-          import re, pathlib
-          p = pathlib.Path('app/src/ui/overlay.rs')
-          if '<<<<<<<' in p.read_text():
-              t = p.read_text()
-              # conflict marker label is the merged ref name; match loosely
-              t2, n = re.subn(r'<<<<<<< HEAD\n                    #\[cfg\(any\(windows, target_os = "linux"\)\)\]\n=======\n                    super::lottie_icon::release_overlay_wave\(cx\);\n                    #\[cfg\(windows\)\]\n>>>>>>> .*\n',
-                              '                    super::lottie_icon::release_overlay_wave(cx);\n                    #[cfg(any(windows, target_os = "linux"))]\n', t)
-              assert n == 1, n
-              p.write_text(t2)
-          p = pathlib.Path('app/src/updater.rs')
-          if '<<<<<<<' in p.read_text():
-              t = p.read_text()
-              t2, n = re.subn(r'<<<<<<< HEAD\n.*?=======\n(.*?)>>>>>>> [^\n]*\n', lambda m: m.group(1), t, flags=re.S)
-              assert n == 2, n
-              p.write_text(t2)
+          import pathlib, re, subprocess
+
+          # build.yml: add/add. Ours is the fork's build-linux release workflow, theirs is
+          # upstream's unsigned build workflow. Keep ours as build.yml, keep theirs as
+          # build-upstream.yml, and point the README's local link at the renamed file.
+          ours = subprocess.check_output(["git", "show", ":2:.github/workflows/build.yml"])
+          theirs = subprocess.check_output(["git", "show", ":3:.github/workflows/build.yml"])
+          pathlib.Path(".github/workflows/build.yml").write_bytes(ours)
+          pathlib.Path(".github/workflows/build-upstream.yml").write_bytes(theirs)
+          p = pathlib.Path("README.md")
+          s = p.read_text()
+          old = "the [build workflow](.github/workflows/build.yml) builds"
+          assert old in s
+          p.write_text(s.replace(old, "the [build workflow](.github/workflows/build-upstream.yml) builds", 1))
+
+          # updater.rs: keep the fork's Linux tarball verification and upstream's
+          # not_uploading check, and apply not_uploading to the tarball path too.
+          p = pathlib.Path("app/src/updater.rs")
+          s = p.read_text()
+          s = s.replace("<<<<<<< HEAD\n/// The signature check", "/// The signature check", 1)
+          old = '''    if !status.success() {
+                  bail!("tar could not unpack the update");
+          =======
+          /// Fails when a signed file is newer than the release that offers it: its version is going up and the release is not
+          /// renamed yet. The file is not installed under the other name; the next check finds both the same.
+          fn not_uploading(file: &Version, release: &Version) -> Result<()> {
+              if file > release {
+                  bail!("{file} is being uploaded right now, try again in a few minutes");
+          >>>>>>> origin/main
+              }
+              Ok(())
+          }
+          '''
+          # In the Actions merge the incoming ref label is the upstream SHA, not origin/main.
+          if old not in s:
+              s2, n = re.subn(
+                  r'    if !status\.success\(\) \{\n        bail!\("tar could not unpack the update"\);\n=======\n'
+                  r'(/// Fails when a signed file is newer[^\n]*\n/// renamed yet[^\n]*\nfn not_uploading[^\n]*\n'
+                  r'    if file > release \{\n        bail!\("[^"]*"\);\n)>>>>>>> [^\n]*\n    \}\n    Ok\(\(\)\)\n\}\n',
+                  lambda m: '    if !status.success() {\n        bail!("tar could not unpack the update");\n    }\n    Ok(())\n}\n\n'
+                  + m.group(1) + '    }\n    Ok(())\n}\n',
+                  s, count=1)
+              assert n == 1, "updater first hunk"
+              s = s2
+          else:
+              new = '''    if !status.success() {
+                  bail!("tar could not unpack the update");
+              }
+              Ok(())
+          }
+
+          /// Fails when a signed file is newer than the release that offers it: its version is going up and the release is not
+          /// renamed yet. The file is not installed under the other name; the next check finds both the same.
+          fn not_uploading(file: &Version, release: &Version) -> Result<()> {
+              if file > release {
+                  bail!("{file} is being uploaded right now, try again in a few minutes");
+              }
+              Ok(())
+          }
+          '''
+              s = s.replace(old, new, 1)
+          s = s.replace("<<<<<<< HEAD\n/// The one folder", "/// The one folder", 1)
+          s, n = re.subn(r"\n=======\n>>>>>>> [^\n]*\n/// Checks the update manifest a setup",
+                         "\n/// Checks the update manifest a setup", s, count=1)
+          assert n == 1, "updater second hunk"
+          old2 = '''    if &named != version {
+                  bail!("the update is version {named}, not the {version} the release names");'''
+          new2 = '''    not_uploading(&named, version)?;
+              if &named != version {
+                  bail!("the update is version {named}, not the {version} the release names");'''
+          assert old2 in s
+          s = s.replace(old2, new2, 1)
+          assert "<<<<<<<" not in s and ">>>>>>>" not in s
+          p.write_text(s)
+
+          # package_linux.rs: upstream added --unsigned (no key, no AppImage manifest);
+          # the fork signs the tarball's update manifest. Both: the key is required
+          # unless --unsigned, and an unsigned run signs neither manifest.
+          p = pathlib.Path("xtask/src/package_linux.rs")
+          s = p.read_text()
+          m = re.search(r"<<<<<<< HEAD\n.*?\n=======\n.*?\n>>>>>>> [^\n]*\n", s, re.S)
+          assert m, "package_linux doc hunk"
+          doc = """//! `gravecord-dist/nightly/linux`. The release key (`GRAVECORD_RELEASE_KEYS`, else `~/gravecord-release-keys`)
+          //! must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`: the staged folder is an install
+          //! the Linux updater can apply to, carrying an `install.manifest` in the Windows record's format and an update
+          //! manifest signed with that key as `update.manifest` with its detached signature `update.manifest.sig`, naming
+          //! the size and SHA-256 of the binary. `--unsigned` makes the tarball and the AppImage without a key and without
+          //! their update manifests, so no copy updates to them.
+          """
+          s = s[:m.start()] + doc + s[m.end():]
+          m = re.search(r"<<<<<<< HEAD\n.*?=======\n.*?>>>>>>> [^\n]*\n", s, re.S)
+          assert m, "package_linux key hunk"
+          key = '''    // The release key, before the build: the tarball's update manifest is signed with it (and the AppImage's,
+              // when one is made), and the app is compiled with the public half. `--unsigned` reads no key and signs
+              // neither, so no installed copy takes the result as an update.
+              let keys = if unsigned {
+                  None
+              } else {
+                  Some(package::keys_dir()?)
+              };
+              let (key, key_source_written) = package::release_key(repo, keys.as_deref(), allow_dirty)?;
+              dirty |= key_source_written;
+          '''
+          s = s[:m.start()] + key + s[m.end():]
+          m = re.search(r"<<<<<<< HEAD\n.*?=======\n.*?>>>>>>> [^\n]*\n", s, re.S)
+          assert m, "package_linux appimage hunk"
+          app = '''        files.extend(appimage(
+                      repo,
+                      &dist,
+                      &staged,
+                      &version,
+                      nightly,
+                      key.as_ref(),
+                  )?);
+          '''
+          s = s[:m.start()] + app + s[m.end():]
+          assert "<<<<<<<" not in s
+          s = s.replace(
+              "fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path, version: &str) -> Result<()> {",
+              "fn stage(\n    dir: &Path,\n    binary: &Path,\n    assets: &Path,\n    icon: &Path,\n    license: &Path,\n    version: &str,\n    signed: bool,\n) -> Result<()> {", 1)
+          s = s.replace('''    files.push("install.manifest".into());
+              files.push("update.manifest".into());
+              files.push("update.manifest.sig".into());''',
+          '''    files.push("install.manifest".into());
+              if signed {
+                  files.push("update.manifest".into());
+                  files.push("update.manifest.sig".into());
+              }''', 1)
+          s = s.replace("stage(&staged, &binary, &assets, &icon, &license, &version)?;\n    sign_update_manifest(&staged, &version, &key)?;",
+          """stage(
+                  &staged,
+                  &binary,
+                  &assets,
+                  &icon,
+                  &license,
+                  &version,
+                  key.is_some(),
+              )?;
+              if let Some(key) = &key {
+                  sign_update_manifest(&staged, &version, key)?;
+              } else {
+                  println!("{}", package::UNSIGNED);
+              }""", 1)
+          s = s.replace('''            &input.join("LICENSE"),
+                      "9.9.9",
+                  )''', '''            &input.join("LICENSE"),
+                      "9.9.9",
+                      true,
+                  )''', 1)
+          p.write_text(s)
+          print("resolved")
           PY
-            git add -- app/src/ui/overlay.rs app/src/updater.rs
+            git add -- .github/workflows/build.yml .github/workflows/build-upstream.yml README.md app/src/updater.rs xtask/src/package_linux.rs
             if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
               echo "unexpected conflicts remain:"
               git diff --name-only --diff-filter=U
               exit 1
             fi
           fi
-          # 0.6.1 sync: Manifest gained a body field upstream; the fork-only
-          # test literals need it too.
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path('app/src/updater/tests.rs')
-          t = p.read_text()
-          for tail in ('        path,\n    };\n    let install = dir.0.join("install");', '        path: staged.clone(),'):
-              old = '            prerelease: false,\n            appimage: None,\n        },\n' + tail
-              new = '            prerelease: false,\n            appimage: None,\n            body: None,\n        },\n' + tail
-              assert old in t, tail
-              t = t.replace(old, new)
-          p.write_text(t)
-          PY
-          git add -- app/src/updater/tests.rs
-          # GITHUB_TOKEN cannot push workflow files; drop the upstream one.
-          git rm -q --cached --ignore-unmatch .github/workflows/comment-guard.yml
-          rm -f .github/workflows/comment-guard.yml
+          # GITHUB_TOKEN cannot push workflow files; drop the ones that are
+          # new or restored by web upload after the sync.
+          git rm -q --cached --ignore-unmatch .github/workflows/comment-guard.yml .github/workflows/build-upstream.yml
+          rm -f .github/workflows/comment-guard.yml .github/workflows/build-upstream.yml
           ACTUAL_TREE="$(git write-tree)"
           echo "actual tree:   $ACTUAL_TREE"
           echo "expected tree: $EXPECTED_TREE"
