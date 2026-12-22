@@ -69,6 +69,9 @@ pub(super) struct PendingDm {
 enum DmRoute {
     Chat,
     Call { video: bool },
+    /// The overlay's Chat widget (`D$` with a `DM_USER` target, module 145567), for a click on the Now Playing
+    /// notification `notice`, which ends once the DM is open or could not be had.
+    OverlayChat { notice: u64 },
 }
 
 impl PendingDm {
@@ -433,16 +436,22 @@ impl Root {
                 if let Some(as_popout) = pending.sidebar_popout {
                     self.open_sidebar_dm(channel, as_popout, cx);
                 }
-            } else if !pending.messages.is_empty() {
-                let mut had_other = false;
-                for message in pending.messages {
-                    match message {
-                        DmMessage::VoiceInvite { user, .. } => self.voice_invite_send_failed(user),
-                        DmMessage::Text(_) | DmMessage::Listen(_) => had_other = true,
-                    }
+            } else {
+                // `D$` (module 145567) gives null for a DM it could not get, and the overlay click goes on.
+                if let Some(DmRoute::OverlayChat { notice }) = pending.main {
+                    self.overlay_dm_click_done(notice, cx);
                 }
-                if had_other {
-                    self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+                if !pending.messages.is_empty() {
+                    let mut had_other = false;
+                    for message in pending.messages {
+                        match message {
+                            DmMessage::VoiceInvite { user, .. } => self.voice_invite_send_failed(user),
+                            DmMessage::Text(_) | DmMessage::Listen(_) => had_other = true,
+                        }
+                    }
+                    if had_other {
+                        self.put_critical_toast(dc_intl::t("jo5Vbl").to_owned(), cx);
+                    }
                 }
             }
             cx.notify();
@@ -495,6 +504,18 @@ impl Root {
     /// The DM with `user`, opened; created first when there is none.
     pub(super) fn open_dm_with(&mut self, user: Id, cx: &mut Context<Self>) {
         self.open_person_dm(user, DmRoute::Chat, cx);
+    }
+
+    /// The DM with `user` in the overlay's Chat widget (`D$` with a `DM_USER` target, module 145567), created first
+    /// when there is none, for a click on the Now Playing notification `notice`. The click ends when the DM is open
+    /// or could not be had (`D$` gives null then; module 847181 awaits it either way). This account has no DM with
+    /// itself: nothing opens.
+    pub(super) fn open_dm_in_overlay_chat(&mut self, user: Id, notice: u64, cx: &mut Context<Self>) {
+        if self.stores.current_user.as_ref().is_some_and(|me| me.id == user) {
+            self.overlay_dm_click_done(notice, cx);
+            return;
+        }
+        self.open_person_dm(user, DmRoute::OverlayChat { notice }, cx);
     }
 
     /// A route change only cancels the jump or the call. Text the user
@@ -633,11 +654,18 @@ impl Root {
             self.enter_person_dm(channel, route, cx);
         } else if let Some(pending) = self.request_person_dm(user) {
             pending.main = Some(route);
+        } else if let DmRoute::OverlayChat { notice } = route {
+            self.overlay_dm_click_done(notice, cx);
         }
         cx.notify();
     }
 
     fn enter_person_dm(&mut self, channel: Id, route: DmRoute, cx: &mut Context<Self>) {
+        if let DmRoute::OverlayChat { notice } = route {
+            self.overlay_chat_select(channel, cx);
+            self.overlay_dm_click_done(notice, cx);
+            return;
+        }
         self.select_home(Some(channel));
         if let DmRoute::Call { video } = route {
             let active = self.stores.calls.is_call_active(channel, None);
@@ -767,6 +795,7 @@ impl Root {
         let group = SharedString::from(format!("friend-{}", user.id));
         let menu_open = self.friend_menu.is_some_and(|menu| menu.user == id);
         // `actionButton_5GqXgh`: base-lower, the lowest base while the row is hovered or its menu is open.
+        let action_tint = super::theme_icon_tint(dc_themes::IconBox::FriendsAction);
         let action = |name: &'static str, key: String, tint: &'static str| {
             div()
                 .id(SharedString::from(key))
@@ -800,7 +829,8 @@ impl Root {
                     gpui::svg()
                         .path(format!("icons/{name}.svg"))
                         .size(px(20.))
-                        .flex_none(),
+                        .flex_none()
+                        .when_some(action_tint, |icon, tint| icon.text_color(tint)),
                 )
         };
         let subtitle = match kind {
@@ -1095,10 +1125,11 @@ impl Root {
                 })
         };
         let adding = current == FriendsTab::Add;
+        let header_tint = super::theme_icon_tint(dc_themes::IconBox::HeaderBar);
         div()
             .parity_below("chat-header", 1.)
             .flex_none()
-            .h(px(49.))
+            .h(px(super::channel_header_height()))
             .overflow_hidden()
             .when(super::theme_layout().is_none(), |header| {
                 header
@@ -1110,7 +1141,11 @@ impl Root {
             .pr(px(8.))
             .flex()
             .items_center()
-            .child(icon("friends_header", 20., "--channels-default").flex_none())
+            .child(
+                icon("friends_header", 20., "--channels-default")
+                    .flex_none()
+                    .when_some(header_tint, |icon, tint| icon.text_color(tint)),
+            )
             .child(
                 div()
                     .flex_none()
@@ -1207,14 +1242,14 @@ impl Root {
                                     this.tip = None;
                                     this.open_group_dm_picker(window, cx);
                                 }))
-                                .child(
-                                    icon("new_group", 20., "--text-muted").group_hover(
-                                        "new-group-dm",
-                                        |style| {
+                                .child(icon("new_group", 20., "--text-muted").map(|icon| {
+                                    match header_tint {
+                                        Some(tint) => icon.text_color(tint),
+                                        None => icon.group_hover("new-group-dm", |style| {
                                             style.text_color(color("--interactive-text-default"))
-                                        },
-                                    ),
-                                ),
+                                        }),
+                                    }
+                                })),
                             cx,
                         ),
                     )
@@ -1343,7 +1378,7 @@ impl Root {
             .text_size(px(14.))
             .line_height(px(18.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .on_click(cx.listener(|this, _, _, cx| this.send_friend_request(cx)))
             .child(dc_intl::tr("Send Friend Request"));
         let wrapper = div()

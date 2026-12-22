@@ -382,7 +382,7 @@ impl Root {
             let slash_query = trigger
                 .as_ref()
                 .filter(|trigger| trigger.kind == Kind::Command)
-                .map(|trigger| trigger.query.clone());
+                .map(|_| text[1..].to_lowercase());
             self.refresh_slash(slash_query.as_deref(), cx);
             trigger.filter(|trigger| trigger.kind != Kind::Command)
         } else {
@@ -1696,7 +1696,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(dc_intl::t("VdzwlA"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.setting_choices.insert(

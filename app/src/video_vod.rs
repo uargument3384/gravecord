@@ -1976,8 +1976,10 @@ impl Drop for CloseOnExit {
     }
 }
 
-/// Ends the load with `reason`, letting go of the part of the file that arrived.
+/// Ends the load with `reason`, letting go of the part of the file that arrived. The reason goes to the log: the
+/// player only shows its kind. It names no address (`download::Failure` leaves the query out).
 fn fail(sync: &SyncState, reason: String) {
+    warn!("video load failed: {reason}");
     if let Ok(mut shared) = sync.shared.lock() {
         shared.status = LoadStatus::Failed(reason);
         shared.source = None;
@@ -2545,6 +2547,10 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
     let mut decoder = match opened {
         Ok(decoder) => decoder,
         Err(error) => {
+            warn!(
+                "video decoder did not open ({}, gpu {use_gpu_nv12}): {error}",
+                track.codec().label()
+            );
             if let Ok(mut shared) = sync.shared.lock() {
                 shared.status = LoadStatus::Failed(format!(
                     "unsupported codec ({}): {error}",
@@ -3004,6 +3010,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     && let Ok(mut shared) = sync.shared.lock()
                     && shared.decoded_frames == 0
                 {
+                    warn!("video decode failed ({}): {error}", track.codec().label());
                     shared.status = LoadStatus::Failed(format!(
                         "decoder error ({}): {error}",
                         track.codec().label()
@@ -3068,6 +3075,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             if decode_idx > samples.len() {
                 shared.eof_decoded = true;
                 if shared.decoded_frames == 0 {
+                    warn!("video decode found no frames ({})", track.codec().label());
                     shared.status = LoadStatus::Failed(format!(
                         "decoder error ({}): no decodable video frames",
                         track.codec().label()

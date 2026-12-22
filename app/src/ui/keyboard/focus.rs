@@ -547,6 +547,8 @@ impl Root {
                 // Not in the pinned client: MessageLoggerEnhanced's log view
                 // (`plugin_hooks/message_logger_enhanced.rs`).
                 super::super::plugin_hooks::message_logger_enhanced_view_open(),
+                // PasscodeLock's dialog has no field: its digits must not reach the composer behind it.
+                self.passcode_dialog_open(),
             ]
             .into_iter()
             .filter(|open| *open)
@@ -1221,6 +1223,8 @@ impl Root {
     /// events. Only the first negative sample gets a second look, and only in
     /// the live chat that was on screen when the message arrived.
     pub(in crate::ui) fn sample_message_focus(&mut self, focused: bool, here: bool) {
+        // What PasscodeLock's screen covers is not read.
+        let focused = focused && !crate::plugins::passcode_lock::locked();
         if focused {
             self.keys.recheck_live_chat = None;
         } else if self.notification_focused
@@ -1358,7 +1362,9 @@ impl Root {
                 return;
             }
             let Some(root) = weak.upgrade() else { return };
-            if root.read(cx).focus.contains_focused(window, cx) {
+            if crate::plugins::passcode_lock::locked()
+                || root.read(cx).focus.contains_focused(window, cx)
+            {
                 return;
             }
             root.update(cx, |this, cx| {

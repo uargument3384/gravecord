@@ -1644,7 +1644,7 @@ impl LoginView {
                     .object_fit(ObjectFit::Fill)
             }))
             .children(
-                (if crate::branding::selected() == crate::branding::IconSet::Gravecord {
+                (if crate::branding::selected() != crate::branding::IconSet::Original {
                     Some(crate::branding::login_logo())
                 } else {
                     self.art.logo.clone()
@@ -2137,7 +2137,7 @@ impl LoginView {
                             )
                             .children(
                                 (if crate::branding::selected()
-                                    == crate::branding::IconSet::Gravecord
+                                    != crate::branding::IconSet::Original
                                 {
                                     Some(crate::branding::qr_logo())
                                 } else {

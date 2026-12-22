@@ -1700,7 +1700,7 @@ impl Root {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.custom_theme_apply(cx)))
-                    .child(label("--white", dc_intl::tr("Apply"))),
+                    .child(label("--control-primary-text-default", dc_intl::tr("Apply"))),
             )
             .into_any_element()
     }

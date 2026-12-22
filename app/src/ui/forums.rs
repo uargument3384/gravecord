@@ -3927,6 +3927,7 @@ impl Root {
                                     .overflow_hidden()
                                     .child(div().max_h(px(220.)).overflow_hidden().child(
                                         self.markup_lines(
+                                            id,
                                             &topic,
                                             super::hsla("--text-default"),
                                             cx,

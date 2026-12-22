@@ -3674,6 +3674,18 @@ mod tests {
         );
         assert!(unicode_matches("zzzz_nothing").next().is_none());
     }
+
+    #[test]
+    fn unicode_17_emoji_are_found_by_search() {
+        let names = |query| {
+            unicode_matches(query)
+                .map(|(_, index)| EMOJIS[usize::from(index)].names[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("distorted"), ["distorted_face"]);
+        assert_eq!(names("hairy_cr"), ["hairy_creature"]);
+        assert_eq!(names("treasure"), ["treasure_chest"]);
+    }
 }
 
 /// The width the composer's button strip (gift, GIF, sticker, emoji, apps: five 32px buttons) takes at its right end.

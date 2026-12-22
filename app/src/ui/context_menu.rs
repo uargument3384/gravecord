@@ -122,7 +122,8 @@ pub(super) enum Target {
     /// A soundboard sound of the picker or of a server's Soundboard page (`sound-button-context`, module 923819);
     /// the sound is kept in `State::picker_sound`.
     PickerSound,
-    /// The Widget Actions button of a Board widget on someone else's profile (module 40989 `Y`): Report Widget.
+    /// The Widget Actions button of a Board widget on someone else's profile (module 40989 `Y`): View Game Profile for
+    /// an application widget with a game, then Report Widget.
     ProfileWidget {
         user: Id,
         widget: Id,
@@ -155,6 +156,12 @@ pub(super) enum Target {
     DmListMore,
     /// The Sort trigger of Clean Up Inactive Group DMs (`clean-up-gdms-sort`, module 877760).
     GdmCleanupSort,
+    /// The "+" of Mod View's Roles section (`guild-moderation-roles`, module 414506): every role of module 180798 as
+    /// its own check box.
+    ModerationRoles {
+        guild: Id,
+        user: Id,
+    },
     /// Raid / Safety Alert Moderation User menu (`GuildModerationUserContextMenu`, module 485304).
     ModerationUser {
         user: Id,
@@ -648,13 +655,15 @@ pub(super) enum Act {
     FooterAcknowledgements,
     FooterSupport,
     SortEmoji(super::picker::PickerSort),
+    /// A role's check box of `guild-moderation-roles` (module 180798): gives the member the role or takes it away.
+    MemberRole(Id),
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 269] = [
+    pub(super) const ALL: [Act; 270] = [
         Act::InventoryAbout,
         Act::CopyApplicationId,
         Act::InventoryHide,
@@ -924,6 +933,7 @@ impl Act {
         Act::SortEmoji(super::picker::PickerSort::Default),
         Act::CloseOtherChannelTabs,
         Act::CloseChannelTabsRight,
+        Act::MemberRole(0),
     ];
 
     #[cfg(test)]
@@ -1198,6 +1208,7 @@ impl Act {
             Act::SortEmoji(_) => 266,
             Act::CloseOtherChannelTabs => 267,
             Act::CloseChannelTabsRight => 268,
+            Act::MemberRole(_) => 269,
         }
     }
 }
@@ -1420,6 +1431,7 @@ pub(super) fn status(act: Act) -> Status {
         | Act::ClearStatus
         | Act::Verify
         | Act::Roles
+        | Act::MemberRole(_)
         | Act::MoveMember
         | Act::ChangeNickname
         | Act::RemoveTimeout
@@ -1939,13 +1951,22 @@ pub(super) struct ComposerMenu {
 /// have.
 /// `m` in module 586193: Report App (danger, a flag), then Copy Application ID in its own group when developer mode is on
 /// (`devmode-copy-id`, module 50268). The page's Copy Link button covers the wide layout, so the menu has no such row.
-/// `Y` of module 40989 (`user-profile-widget-context-menu`): Report Widget, danger, with a flag.
-pub(super) fn profile_widget_items() -> Vec<Entry> {
-    vec![Entry::Row(
+/// `Y` of module 40989 (`user-profile-widget-context-menu`): the widget's own rows, for an application widget whose
+/// app has a game View Game Profile (`view-game-profile` of module 591410, a game controller), then Report Widget,
+/// danger, with a flag.
+pub(super) fn profile_widget_items(game: bool) -> Vec<Entry> {
+    let mut out = Vec::new();
+    if game {
+        out.push(Entry::Row(
+            Row::new(Act::ViewGameProfile, dc_intl::t!("ajHoOr")).icon("bot_game_controller"),
+        ));
+    }
+    out.push(Entry::Row(
         Row::new(Act::ReportWidget, dc_intl::t!("D4GvHE"))
             .icon("menu_flag")
             .danger(),
-    )]
+    ));
+    out
 }
 
 /// The activity popout's "..." menu (`content-inventory-context`, module 315246): Profile and, for a game with a
@@ -2586,6 +2607,7 @@ pub(super) fn menu_aria_label(target: Target) -> Option<&'static str> {
         }
         Target::OverlayVoiceChannel(_) | Target::OverlayChannel(_) => Some(dc_intl::t("Xm41aV")),
         Target::MemberApplication { .. } => Some(dc_intl::t("liqwPJ")),
+        Target::ModerationRoles { .. } => Some(dc_intl::t("liqwPJ")),
         Target::ChannelTab(_) => Some(dc_intl::t("dd5Eyn")),
         Target::OverlayUser { .. } => Some(dc_intl::t("ogxXGq")),
         Target::GameMention(_) => Some(dc_intl::t("Hf9fuS")),
@@ -4830,7 +4852,7 @@ impl Root {
         })
     }
 
-    fn member_is_admin(&self, guild: Id, user: Id) -> bool {
+    pub(super) fn member_is_admin(&self, guild: Id, user: Id) -> bool {
         let Some(known) = self.stores.guild(guild) else {
             return false;
         };
@@ -4894,6 +4916,75 @@ impl Root {
                 })
             })
             .collect()
+    }
+
+    /// `guild-moderation-roles` (module 414506 over module 180798 with `flat`): the Roles submenu's rows, each a check
+    /// box of its own; without Manage Roles, plain rows of the roles the member holds.
+    fn moderation_role_items(&self, guild: Id, user: Id) -> Vec<Entry> {
+        self.role_sub_rows(guild, user)
+            .into_iter()
+            .map(|row| {
+                let item = if row.plain {
+                    Row::new(Act::Noop, row.label)
+                } else {
+                    Row::new(Act::MemberRole(row.id), row.label)
+                        .check(row.on)
+                        .disabled(row.disabled)
+                };
+                Entry::Row(item.role_dot(row.dot.unwrap_or(0)))
+            })
+            .collect()
+    }
+
+    /// A role row's action in module 180798: the member's whole role list goes back with the role taken out when the
+    /// store has it, else added. A row we may not act on (missing, plain or disabled) sends nothing.
+    fn toggle_member_role(&mut self, guild: Id, user: Id, role: Id) {
+        let Some(row) = self
+            .role_sub_rows(guild, user)
+            .into_iter()
+            .find(|row| row.id == role)
+        else {
+            return;
+        };
+        if row.plain || row.disabled {
+            return;
+        }
+        let mut roles: Vec<Id> = self
+            .stores
+            .members
+            .get(guild, user)
+            .map(|member| member.roles.clone())
+            .unwrap_or_default();
+        if roles.contains(&role) {
+            roles.retain(|id| *id != role);
+        } else {
+            roles.push(role);
+        }
+        let list: Vec<String> = roles.iter().map(ToString::to_string).collect();
+        let _ = self.requests.send(super::member_actions::member_patch_keyed(
+            guild,
+            user,
+            "roles",
+            json!(list),
+            super::member_actions::role_key(guild, user),
+        ));
+    }
+
+    /// The open `guild-moderation-roles` menu follows the member store, as module 180798's rows do (`checked:
+    /// M.includes(t.id)`, drawn again from the store): a box shows what the server gave the member, and another
+    /// moderator's change shows at once.
+    pub(super) fn refresh_moderation_role_menu(&mut self) {
+        let Some(Target::ModerationRoles { guild, user }) =
+            self.context.open.as_ref().map(|open| open.target)
+        else {
+            return;
+        };
+        let items = self.moderation_role_items(guild, user);
+        if let Some(open) = self.context.open.as_mut()
+            && !items.is_empty()
+        {
+            open.items = items;
+        }
     }
 
     /// Module 252726: the voice channels a person can be moved to: not the one they are in, where we may move
@@ -5578,7 +5669,9 @@ impl Root {
             Target::LauncherApp(_) => launcher_app_items(developer),
             Target::GameProfile(_) => game_profile_items(developer),
             Target::GameAddToProfile(game) => self.game_widget_items(game),
-            Target::ProfileWidget { .. } => profile_widget_items(),
+            Target::ProfileWidget { user, widget } => {
+                profile_widget_items(self.profile_widget_game(user, widget).is_some())
+            }
             Target::RtcChannel { guild, channel } => self.rtc_channel_items(guild, channel),
             Target::Favorites => favorites_items(),
             Target::ChannelMention(_) => channel_mention_items(developer),
@@ -5764,6 +5857,14 @@ impl Root {
                 .iter()
                 .map(|(name, color)| Entry::Row(Row::new(Act::Noop, name.clone()).role_dot(*color)))
                 .collect(),
+            // Module 414506: one group of module 180798's rows, nothing when there are none.
+            Target::ModerationRoles { guild, user } => {
+                let items = self.moderation_role_items(guild, user);
+                if items.is_empty() {
+                    return;
+                }
+                items
+            }
             Target::PickerSticker(sticker) => {
                 let mut rows = picker_sticker_items(self.sticker_favorited(sticker), developer);
                 if super::plugin_hooks::sticker_blocker::is_enabled() {
@@ -6943,7 +7044,6 @@ impl Root {
     }
 
     /// Module 945896 (`image-context` for `<a href>`): open standalone link-only native context menu.
-    #[allow(dead_code)]
     pub(super) fn open_link_context_menu(
         &mut self,
         href: String,
@@ -6970,7 +7070,6 @@ impl Root {
     }
 
     /// Module 898811 (`text-context`): open standalone text-selection context menu.
-    #[allow(dead_code)]
     pub(super) fn open_text_selection_menu(
         &mut self,
         text: String,
@@ -7595,6 +7694,9 @@ impl Root {
             (Act::SortEmoji(order), Target::PickerSort) => {
                 self.set_picker_sort(order, window, cx);
             }
+            (Act::MemberRole(role), Target::ModerationRoles { guild, user }) => {
+                self.toggle_member_role(guild, user, role);
+            }
             (Act::FavoriteExpression, Target::PickerEmoji) => {
                 if let Some(item) = self.context.picker_emoji.take() {
                     self.toggle_favorite_emoji(&super::picker::item_favorite_key(&item));
@@ -7947,6 +8049,11 @@ impl Root {
             }
             (Act::ReportWidget, Target::ProfileWidget { user, widget }) => {
                 self.open_report_widget(user, widget, cx);
+            }
+            (Act::ViewGameProfile, Target::ProfileWidget { user, widget }) => {
+                if let Some(game) = self.profile_widget_game(user, widget) {
+                    self.open_app_widget_game(game, cx);
+                }
             }
             (Act::InventoryAbout, Target::InventoryFeed | Target::InventoryFeedAtPointer) => {
                 self.inventory.about = true
@@ -8345,7 +8452,8 @@ impl Root {
                     | Target::ChannelChatPanelOverflow(_)
                     | Target::PickerGifCollection
                     | Target::PickerCollectionGif
-                    | Target::InviteRoles => {
+                    | Target::InviteRoles
+                    | Target::ModerationRoles { .. } => {
                         return;
                     }
                 };
@@ -10078,28 +10186,7 @@ impl Root {
                 else {
                     return;
                 };
-                if row.plain || row.disabled {
-                    return;
-                }
-                // Module 180798: the whole list goes back, with the role added or taken out.
-                let mut roles: Vec<Id> = self
-                    .stores
-                    .members
-                    .get(guild, user)
-                    .map(|member| member.roles.clone())
-                    .unwrap_or_default();
-                if row.on {
-                    roles.retain(|id| *id != row.id);
-                } else {
-                    roles.push(row.id);
-                }
-                let list: Vec<String> = roles.iter().map(ToString::to_string).collect();
-                let _ = self.requests.send(super::member_actions::member_patch(
-                    guild,
-                    user,
-                    "roles",
-                    json!(list),
-                ));
+                self.toggle_member_role(guild, user, row.id);
                 return;
             }
             Act::MoveMember => {
@@ -10948,10 +11035,12 @@ impl Root {
                         }
                     }
                 }
-            } else if let Some(open) = this.context.open.as_mut()
+            } else if !matches!(act, Act::MemberRole(_))
+                && let Some(open) = this.context.open.as_mut()
                 && let Some(Entry::Row(entry)) = open.items.get_mut(index)
                 && let Some(checked) = entry.check.as_mut()
             {
+                // A role's box is not flipped here: it follows the member store (`refresh_moderation_role_menu`).
                 *checked = !*checked;
             }
             this.run_context(act, target, window, cx);

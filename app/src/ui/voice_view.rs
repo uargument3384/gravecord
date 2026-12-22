@@ -672,7 +672,8 @@ fn quality_pill_sized(text: String, size: BadgeSize) -> gpui::Div {
 pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
     let size = BadgeSize::Large;
     let (font, line) = size.text();
-    let quality_pill = |text: String| quality_pill_sized(text, size).rounded_l(px(16.));
+    let quality_pill =
+        |text: String| quality_pill_sized(text, size).rounded_l(px(crate::ui::theme_radius(16.)));
     let pill = |text: String, fill: &'static str| {
         div()
             .h(px(16.))
@@ -690,14 +691,16 @@ pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
         dc_intl::t("dI3q4h").to_uppercase(),
         "--badge-critical-background",
     )
-    .rounded_r(px(16.));
+    .rounded_r(px(crate::ui::theme_radius(16.)));
     div()
         .flex()
         .flex_none()
         .items_center()
         .child(match quality {
             Some(text) => div().flex().child(quality_pill(text)).child(live),
-            None => div().flex().child(live.rounded_l(px(16.))),
+            None => div()
+                .flex()
+                .child(live.rounded_l(px(crate::ui::theme_radius(16.)))),
         })
         .into_any_element()
 }
@@ -724,7 +727,7 @@ fn viewer_pile(viewers: &[Option<std::sync::Arc<gpui::Image>>]) -> AnyElement {
                         div()
                             .ml(px(-4.))
                             .size(px(25.))
-                            .rounded(px(15.))
+                            .rounded(px(crate::ui::theme_radius(15.)))
                             .bg(mid("--primary-600"))
                             .flex()
                             .items_center()
@@ -816,6 +819,13 @@ pub(super) fn grid_layout(count: usize, width: f32, height: f32) -> GridLayout {
         pad_top: GRID_PAD + centre,
         pad_bottom: GRID_PAD + centre - TILE_GAP,
     }
+}
+
+/// The rows of `layout` that reach into a grid `height` high, and one more in case the view is a few pixels taller.
+fn grid_rows_in_view(layout: GridLayout, height: f32) -> usize {
+    let pitch = layout.tile_height + TILE_GAP;
+    let reaching = ((height - layout.pad_top) / pitch).ceil().max(0.) as usize;
+    (reaching + 1).min(layout.rows)
 }
 
 /// What a tile shows behind its name.
@@ -2273,14 +2283,34 @@ impl Root {
             if card {
                 self.request_image(ART_URL.to_owned(), ART_URL.to_owned());
             }
+            // The grid does not scroll: the rows that start below the view are clipped whole, so their tiles are not
+            // built (nor their pictures asked for).
+            let shown = layout.columns * grid_rows_in_view(layout, height);
             let mut tiles: Vec<AnyElement> = people
                 .iter()
+                .take(shown)
                 .map(|person| self.tile(person, layout, false, false, cx))
                 .collect();
-            for inst in &channel_activities {
+            // As in a list that unmounts them, the camera tiles not drawn stop waiting for a picture. A camera that went
+            // off also drops an error it reached, drawn or not (module 803301 on RTC_CONNECTION_VIDEO).
+            let now = std::time::Instant::now();
+            for person in people.iter().skip(shown) {
+                if person.tile.kind == TileKind::User {
+                    let mut ready = self.video_ready.borrow_mut();
+                    if video_tiles::shows_video(&person.tile) {
+                        ready.unseen(person.user.id);
+                    } else {
+                        ready.observe(person.user.id, false, now);
+                    }
+                }
+            }
+            for inst in channel_activities
+                .iter()
+                .take(shown.saturating_sub(tiles.len()))
+            {
                 tiles.push(self.activity_grid_tile(inst, guild, channel, layout, cx));
             }
-            if card {
+            if card && tiles.len() < shown {
                 tiles.push(self.voice_invite_card(layout, cx));
             }
             let mut rows = Vec::new();
@@ -2463,7 +2493,7 @@ impl Root {
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(linear_gradient(
                 135.,
@@ -2516,7 +2546,7 @@ impl Root {
                                 )))
                                 .h(px(btn_h))
                                 .px(px(16.))
-                                .rounded(px(8.))
+                                .rounded(px(crate::ui::theme_radius(8.)))
                                 .bg(rgba(0xffffffff))
                                 .hover(|s| s.bg(rgba(0xe3e5e8ff)))
                                 .cursor_pointer()
@@ -2546,7 +2576,7 @@ impl Root {
             .right(px(72.))
             .h(px(32.))
             .px(px(12.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(mid("--control-critical-primary-background-default"))
             .flex()
             .items_center()
@@ -2594,7 +2624,7 @@ impl Root {
                             .id("voice-show-all")
                             .h(px(40.))
                             .px(px(15.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .border_1()
                             .border_color(mid("--control-secondary-border-default"))
                             .bg(mid("--control-secondary-background-default"))
@@ -2665,7 +2695,7 @@ impl Root {
                     .h(px(if compact { 30. } else { 32. }))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .bg(mid("--control-overlay-secondary-background-default"))
                     .flex()
                     .items_center()
@@ -2697,7 +2727,7 @@ impl Root {
         let options = div()
             .id(SharedString::from(format!("{tag}-options-{user_id}")))
             .size(px(32.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(mid("--control-overlay-secondary-background-default"))
             .flex()
             .items_center()
@@ -2843,7 +2873,7 @@ impl Root {
                 dc_intl::t("dI3q4h").to_uppercase(),
                 "--badge-critical-background",
             )
-            .rounded_r(px(16.));
+            .rounded_r(px(crate::ui::theme_radius(16.)));
             div()
                 .absolute()
                 .top(px(8.))
@@ -2852,10 +2882,10 @@ impl Root {
                 .items_center()
                 .children(warning.take())
                 .when_some(quality, |this, text| {
-                    this.child(quality_pill(text).rounded_l(px(16.)))
+                    this.child(quality_pill(text).rounded_l(px(crate::ui::theme_radius(16.))))
                 })
                 .child(if stream.label.is_none() {
-                    live.rounded_l(px(16.))
+                    live.rounded_l(px(crate::ui::theme_radius(16.)))
                 } else {
                     live
                 })
@@ -2881,7 +2911,7 @@ impl Root {
                     .left(px(8.))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(crate::ui::theme_radius(6.)))
                     .border_1()
                     .border_color(rgba(0xffffff1f))
                     .bg(rgba(0x000000b8))
@@ -2901,12 +2931,15 @@ impl Root {
         .flatten();
         div()
             .id(SharedString::from(format!("{tag}-{user_id}")))
+            .debug_selector(move || format!("{tag}-{user_id}"))
             .group(group)
             .relative()
             .flex_none()
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
-            .when(!no_border, |this| this.rounded(px(8.)))
+            .when(!no_border, |this| {
+                this.rounded(px(crate::ui::theme_radius(8.)))
+            })
             .overflow_hidden()
             .bg(background)
             .when_some(theme_gradient, |this, gradient| this.bg(gradient))
@@ -3180,13 +3213,13 @@ impl Root {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .border_2()
                             .border_color(ring)
                             .child(
                                 div()
                                     .size_full()
-                                    .rounded(px(6.))
+                                    .rounded(px(crate::ui::theme_radius(6.)))
                                     .border_2()
                                     .border_color(mid("--background-base-lower")),
                             ),
@@ -3508,7 +3541,7 @@ impl Root {
             div()
                 .id(id)
                 .h(px(height))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
                 .border_color(mid("--control-secondary-border-default"))
                 .bg(mid("--control-secondary-background-default"))
@@ -3671,7 +3704,7 @@ impl Root {
                     .id("ended-stream-close")
                     .h(px(if small { 32. } else { 40. }))
                     .px(px(if small { 12. } else { 16. }))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(onyx("--control-secondary-border-default"))
                     .bg(onyx("--control-secondary-background-default"))
@@ -3711,7 +3744,7 @@ impl Root {
                     .id(SharedString::from(format!("vstream-watch-{owner}")))
                     .h(px(height))
                     .px(px(if small { 12. } else { 16. }))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .border_1()
                     .border_color(mid("--control-secondary-border-default"))
                     .bg(mid("--control-secondary-background-default"))
@@ -3744,7 +3777,7 @@ impl Root {
                                 "vstream-watch-multiple-{owner}"
                             )))
                             .size(px(height))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .border_1()
                             .border_color(mid("--control-secondary-border-default"))
                             .bg(mid("--control-secondary-background-default"))
@@ -3777,7 +3810,7 @@ impl Root {
                 .id(id)
                 .h(px(40.))
                 .px(px(15.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
                 .border_color(mid("--control-secondary-border-default"))
                 .bg(mid("--control-secondary-background-default"))
@@ -3797,12 +3830,12 @@ impl Root {
             .relative()
             .w(px(layout.tile_width))
             .h(px(layout.tile_height))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .bg(mid("--background-base-lower"))
             .child(
                 img(self.empty_card_background())
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme_radius(8.)))
                     .absolute()
                     .inset_0()
                     .size_full()
@@ -4239,7 +4272,7 @@ impl Root {
                                     .occlude()
                                     .w(px(240.))
                                     .max_h(px(260.))
-                                    .rounded(px(4.))
+                                    .rounded(px(crate::ui::theme_radius(4.)))
                                     .bg(color("--background-surface-high"))
                                     .flex()
                                     .flex_col()
@@ -4322,7 +4355,7 @@ impl Root {
                 .id(id)
                 .w(px(button_width))
                 .h(px(40.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4370,7 +4403,7 @@ impl Root {
                 .id(id)
                 .w(px(20.))
                 .h(px(40.))
-                .rounded_r(px(8.))
+                .rounded_r(px(crate::ui::theme_radius(8.)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4381,7 +4414,7 @@ impl Root {
             .id("call-mic")
             .w(px(button_width))
             .h(px(40.))
-            .rounded_l(px(8.))
+            .rounded_l(px(crate::ui::theme_radius(8.)))
             .flex()
             .items_center()
             .justify_center()
@@ -4468,7 +4501,9 @@ impl Root {
             .on_hover(lottie_hover(camera_id.clone(), cx))
         };
         let camera_button = if camera_on {
-            camera_button.rounded_l(px(8.)).bg(active_fill)
+            camera_button
+                .rounded_l(px(crate::ui::theme_radius(8.)))
+                .bg(active_fill)
         } else {
             camera_button
         };
@@ -4522,7 +4557,7 @@ impl Root {
                 .gap(px(if narrow { 4. } else { 8. }))
                 .h(px(50.))
                 .p(px(4.))
-                .rounded(px(12.))
+                .rounded(px(crate::ui::theme_radius(12.)))
                 .border_1()
                 .border_color(mid("--border-muted"))
                 .bg(mid("--background-surface-high"))
@@ -4604,7 +4639,7 @@ impl Root {
                                         "--green-300",
                                     )
                                     .on_hover(lottie_hover(screen_id.clone(), cx))
-                                    .rounded_l(px(8.))
+                                    .rounded_l(px(crate::ui::theme_radius(8.)))
                                     .bg(active_fill)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx)),
@@ -4780,7 +4815,9 @@ impl Root {
                     .w(px(66. * scale))
                     .h(px(50. * scale))
                     .rounded(px(12. * scale))
-                    .when(nub_shown, |this| this.rounded_r(px(0.)))
+                    .when(nub_shown, |this| {
+                        this.rounded_r(px(crate::ui::theme_radius(0.)))
+                    })
                     .opacity(0.2 + 0.8 * t)
                     .bg(mid("--control-critical-primary-background-default"))
                     .hover(|style| style.bg(mid("--control-critical-primary-background-hover")))
@@ -4860,7 +4897,7 @@ impl Root {
                             )
                             .w(px(20.))
                             .h(px(50.))
-                            .rounded_r(px(12.))
+                            .rounded_r(px(crate::ui::theme_radius(12.)))
                             .bg(mid("--control-critical-primary-background-default"))
                             .hover(|style| {
                                 style.bg(mid("--control-critical-primary-background-hover"))
@@ -5159,7 +5196,7 @@ impl Root {
             .occlude()
             .w(px(width))
             .p(px(8.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.24),
@@ -5245,11 +5282,11 @@ impl Root {
             .id(id)
             .h(px(36.))
             .p(px(8.))
-            .rounded(px(2.))
+            .rounded(px(crate::ui::theme_radius(2.)))
             .cursor_pointer()
             .flex()
             .items_center()
-            .hover(move |style| style.bg(hover).rounded(px(4.)))
+            .hover(move |style| style.bg(hover).rounded(px(crate::ui::theme_radius(4.))))
             .on_click(cx.listener(move |this, _, window, cx| {
                 run(this, window, cx);
                 cx.notify();
@@ -5270,7 +5307,7 @@ impl Root {
             .children(checked.map(|on| {
                 div()
                     .size(px(20.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .border_1()
                     .border_color(if on {
                         color("--checkbox-border-selected-default")
@@ -5680,7 +5717,7 @@ impl Root {
                             .mt(px(24.))
                             .h(px(40.))
                             .px(px(16.))
-                            .rounded(px(8.))
+                            .rounded(px(crate::ui::theme_radius(8.)))
                             .flex()
                             .items_center()
                             .text_size(px(16.))
@@ -5803,7 +5840,7 @@ impl Root {
             .flex()
             .flex_col()
             .occlude()
-            .rounded_tl(px(12.))
+            .rounded_tl(px(crate::ui::theme_radius(12.)))
             .border_l_1()
             .border_t_1()
             .border_color(color("--background-mod-subtle"))
@@ -5830,7 +5867,7 @@ impl Root {
                             div()
                                 .id("voice-chat-overflow")
                                 .size(px(32.))
-                                .rounded(px(4.))
+                                .rounded(px(crate::ui::theme_radius(4.)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -5956,7 +5993,7 @@ impl Root {
                                         .id("voice-edit-channel")
                                         .h(px(32.))
                                         .px(px(11.))
-                                        .rounded(px(8.))
+                                        .rounded(px(crate::ui::theme_radius(8.)))
                                         .bg(rgba(0x97979f1f))
                                         .hover(|style| style.bg(color("--background-mod-normal")))
                                         .flex()
@@ -6161,7 +6198,7 @@ impl Root {
                 .id(SharedString::from(format!("stream-share-hd-{streamer_id}")))
                 .h(px(32.))
                 .px(px(10.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme_radius(8.)))
                 .bg(rgba(0xffffffff))
                 .hover(|s| s.opacity(0.92))
                 .when(idle, |d| d.opacity(0.))
@@ -6449,6 +6486,25 @@ mod tests {
         }
         // A bigger window never makes the tiles smaller.
         assert!(grid_layout(4, 1225., 868.).tile_width >= grid_layout(4, 905., 688.).tile_width);
+    }
+
+    #[test]
+    fn the_grid_builds_the_rows_that_reach_into_the_view() {
+        let (width, height) = (1225., 868.);
+        let layout = grid_layout(300, width, height);
+        let built = grid_rows_in_view(layout, height);
+        let top = |row: usize| layout.pad_top + row as f32 * (layout.tile_height + TILE_GAP);
+        for row in 0..layout.rows {
+            assert!(top(row) >= height || row < built, "row {row} is in view");
+        }
+        assert!(
+            built * layout.columns < 60,
+            "{built} rows of {}",
+            layout.columns
+        );
+        // A grid that fits builds every row.
+        let fits = grid_layout(9, width, height);
+        assert_eq!(grid_rows_in_view(fits, height), fits.rows);
     }
 
     #[test]

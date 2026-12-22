@@ -1149,7 +1149,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(mask_icon("sb_discord", 18., "--white"))
+                            .child(mask_icon("sb_discord", 18., "--control-primary-text-default"))
                             .into_any_element()
                     }),
                 )

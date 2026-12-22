@@ -1592,6 +1592,8 @@ impl Root {
         // The Log Out entry (`item_xyJHva destructive_xyJHva`) carries an inline `color: var(--text-feedback-critical)`
         // and `var(--icon-feedback-critical)` on its icon, so hover leaves its colours alone.
         .text_color(nav_fg)
+        .when(active, |this| this.parity("settings-item-active"))
+        .when(!active && !destructive, |this| this.parity("settings-item"))
         // `.item_xyJHva.active_xyJHva`: `transition: background-color .3s ease`. A row that is not the open one has
         // no transition (`:hover:not(.active) { transition: none }`), so the fill only fades in.
         .map(|this| {
@@ -3647,9 +3649,10 @@ fn panel_margin_block(viewport_width: f32) -> f32 {
     }
 }
 
-/// `--custom-viewport-padding` of `modal__F9ieB`: 40, and the 32px top bar more above 1600 CSS pixels.
+/// `--custom-viewport-padding` of `modal__F9ieB`: 40, and the 32px top bar more above 1600 CSS pixels, unless a CSS
+/// theme sets it.
 fn modal_padding(viewport_width: f32) -> f32 {
-    if viewport_width > 1600. { 72. } else { 40. }
+    super::theme_viewport_padding().unwrap_or(if viewport_width > 1600. { 72. } else { 40. })
 }
 
 /// The width of the content column: the modal less its border and the sidebar; the whole window less the sidebar
@@ -3700,9 +3703,22 @@ fn mask_phone(phone: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        age_gated_article, devices, mask_email, mask_phone, panel_margin_block, run_ranges,
-        scroll_thumb,
+        age_gated_article, devices, mask_email, mask_phone, modal_padding, panel_margin_block,
+        run_ranges, scroll_thumb,
     };
+
+    #[test]
+    fn a_theme_sets_the_space_round_the_settings_window() {
+        {
+            let _stock = crate::themes::TestQuickCssGuard::install(":root { --gap: 12px; }");
+            assert_eq!([modal_padding(1280.), modal_padding(1920.)], [40., 72.]);
+        }
+        // midnight's `top-bar.css` with system24's border.
+        let _theme = crate::themes::TestQuickCssGuard::install(
+            "#app-mount, .modal__F9ieB { --custom-viewport-padding: calc(40px + 12px + 2px); }",
+        );
+        assert_eq!([modal_padding(1280.), modal_padding(1920.)], [54., 54.]);
+    }
 
     /// `.panel_nNq2Vb` keeps 64px above and below, 80px from a 1080px wide window down.
     #[test]
@@ -3915,6 +3931,37 @@ mod scroll_tests {
 #[cfg(all(test, feature = "capture"))]
 mod gravecord_gpui_tests {
     use super::*;
+
+    #[test]
+    fn the_new_badge_draws_the_colour_a_theme_derives_from_the_blurple_ramp() {
+        struct Badge;
+        impl Render for Badge {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().p(px(10.)).child(new_badge())
+            }
+        }
+        // Dark Matter recolours the ramp; `--badge-primary-background` reads `--blurple-50` (module 952007).
+        let _guard = crate::themes::TestQuickCssGuard::install(
+            ":root { --accentcolor: 37, 172, 232; --blurple-50: rgba(var(--accentcolor), 0.5); }",
+        );
+        let mut app = gpui::TestAppContext::single();
+        let (_view, cx) = app.add_window_view(|_, _| Badge);
+        cx.run_until_parked();
+        let (quads, scale) = cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
+        app.update(|cx| cx.quit());
+        app.run_until_parked();
+        let fill = quads
+            .iter()
+            .filter(|quad| (quad.bounds.size.height.as_f32() - 16. * scale).abs() < 1.)
+            .find_map(|quad| quad.background.as_solid())
+            .map(gpui::Rgba::from)
+            .expect("the badge is painted");
+        let near = |channel: f32, byte: f32| (channel - byte / 255.).abs() < 0.01;
+        assert!(
+            near(fill.r, 37.) && near(fill.g, 172.) && near(fill.b, 232.) && (fill.a - 0.5).abs() < 0.01,
+            "{fill:?}"
+        );
+    }
 
     #[gpui::test]
     fn gravecord_memory_refresh_stops_when_page_closes_or_hides(cx: &mut gpui::TestAppContext) {

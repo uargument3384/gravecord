@@ -468,13 +468,14 @@ fn parse_blocks(source: &str, fix_codeblock_gap: bool, quotes_and_code: bool) ->
 type Apply = fn(&mut Style);
 
 /// Delimiters in match order: `**` before `*`, `__` before `_`.
-const MARKS: [(&str, Apply); 7] = [
+const MARKS: [(&str, Apply); 8] = [
     ("**", |style| style.bold = true),
     ("__", |style| style.underline = true),
     ("~~", |style| style.strike = true),
     ("||", |style| style.spoiler = true),
     ("*", |style| style.italic = true),
     ("_", |style| style.italic = true),
+    ("``", |style| style.code = true),
     ("`", |style| style.code = true),
 ];
 
@@ -1286,6 +1287,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn double_backticks_delimit_inline_code_and_keep_inner_single_ticks() {
+        assert_eq!(inline("``hello``"), inline("`hello`"));
+        let spans = inline("``a `b` **c**`` and `hello2`");
+        assert_eq!(spans[0].text, "a `b` **c**");
+        assert!(spans[0].style.code);
+        assert_eq!(spans[2].text, "hello2");
+        assert!(spans[2].style.code);
+    }
+
+    #[test]
     fn unicode_emoji_become_their_own_spans() {
         let spans = inline("hi \u{1f600} there");
         assert_eq!(spans[1].kind, Kind::Unicode);
@@ -1311,6 +1322,37 @@ mod tests {
             .map(|span| span.kind)
             .collect();
         assert_eq!(kinds, vec![Kind::Text, Kind::Unicode, Kind::Text]);
+    }
+
+    /// Unicode 17 emoji between joined and toned sequences split into the runs `findInlineEmojisFromSurrogates` of
+    /// module 7584 makes of the same text with module 13474 of build 685495.
+    #[test]
+    fn unicode_17_emoji_split_like_module_7584() {
+        let bunny = "\u{1f9d1}\u{1f3fb}\u{200d}\u{1f430}\u{200d}\u{1f9d1}\u{1f3fc}";
+        let ballet = "\u{1f9d1}\u{1f3fd}\u{200d}\u{1fa70}";
+        let wrestling = "\u{1f468}\u{1f3ff}\u{200d}\u{1faef}\u{200d}\u{1f468}\u{1f3fb}";
+        let text = format!("hi \u{1faea}{bunny} x {ballet}{wrestling}\u{1facd}!");
+        let spans: Vec<(Kind, String)> = inline(&text)
+            .into_iter()
+            .map(|span| (span.kind, span.text))
+            .collect();
+        let expected: Vec<(Kind, String)> = [
+            (Kind::Text, "hi "),
+            (Kind::Unicode, "\u{1faea}"),
+            (Kind::Unicode, bunny),
+            (Kind::Text, " x "),
+            (Kind::Unicode, ballet),
+            (Kind::Unicode, wrestling),
+            (Kind::Unicode, "\u{1facd}"),
+            (Kind::Text, "!"),
+        ]
+        .into_iter()
+        .map(|(kind, text)| (kind, text.to_owned()))
+        .collect();
+        assert_eq!(spans, expected);
+        assert!(is_jumbo(&inline(&format!(
+            "\u{1faea}\u{1fac8}\u{1facd}\u{1fa8a}\u{1fa8e}{ballet}"
+        ))));
     }
 
     #[test]

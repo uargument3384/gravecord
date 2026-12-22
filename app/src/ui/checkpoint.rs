@@ -5934,7 +5934,7 @@ impl Root {
                     .cursor_pointer()
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(0xffffffff))
+                    .text_color(color("--control-primary-text-default"))
                     .child(cp_str("e3fPDg"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_checkpoint_2026(false, false, true, cx);

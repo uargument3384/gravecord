@@ -365,7 +365,14 @@ impl Root {
                 ),
             };
         let rail_icon_radius = super::theme_radii().rail_icon_or(12.);
-        let glyph: AnyElement = match self.rail_app_icon() {
+        // Not in the pinned client: the picture chosen under Icon Set (`branding.rs`).
+        let custom = crate::branding::home_picture();
+        let glyph: AnyElement = match custom.clone().or_else(|| self.rail_app_icon()) {
+            Some(picture) if custom.is_some() => img(picture)
+                .size(px(40.))
+                .rounded(px(rail_icon_radius))
+                .flex_none()
+                .into_any_element(),
             Some(picture) => {
                 let source = RailIconSource(picture);
                 img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
@@ -498,6 +505,16 @@ impl Root {
             surfaces.dm_item_color.map(gpui::rgba)
         }
         .unwrap_or_else(|| color(tint));
+        // `.interactive_zln_tS{color:var(--text-muted)}` and, selected, `color:var(--text-default)` (834050): what the
+        // row's own text and anything inside it without a colour of its own inherit.
+        let row_color = if selected {
+            surfaces
+                .dm_item_selected_color
+                .map(gpui::rgba)
+                .unwrap_or_else(|| color("--text-default"))
+        } else {
+            tint_color
+        };
         let badge = if id == "friends" {
             super::unread_badges::animated_number(
                 super::motion::key("friends-request-badge"),
@@ -543,6 +560,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(12.))
+                    .text_color(row_color)
                     .when(selected, |this| {
                         this.parity(match id {
                             "nitro" => "nitro-link",
@@ -551,12 +569,26 @@ impl Root {
                             "message-requests" => "message-requests-link",
                             _ => "friends-link",
                         })
-                        .bg(color("--interactive-background-selected"))
+                        .bg(surfaces
+                            .dm_item_selected_bg
+                            .map(gpui::rgba)
+                            .unwrap_or_else(|| color("--interactive-background-selected")))
                     })
+                    .when(!selected, |this| this.parity("dm-item"))
                     // `.interactive_zln_tS:hover` and `:active` (834050) override `.interactiveSelected_zln_tS`.
                     .hover(|style| style.bg(color("--interactive-background-hover")))
                     .active(|style| style.bg(color("--interactive-background-selected")))
-                    .child(icon(name, 20., tint).text_color(tint_color).flex_none())
+                    // `.linkButtonIcon_zln_tS`: the icon takes the row's colour unless the theme colours it.
+                    .child(
+                        div()
+                            .parity("home-link-icon")
+                            .size(px(20.))
+                            .flex_none()
+                            .text_color(
+                                super::theme_icon_tint(dc_themes::IconBox::HomeLink).unwrap_or(tint_color),
+                            )
+                            .child(gpui::svg().path(format!("icons/{name}.svg")).size(px(20.))),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -743,7 +775,10 @@ impl Root {
                         // `.interactive_zln_tS:hover`, `:active` and `.interactiveSelected_zln_tS` (834050; `s || eo` in
                         // 181254): hover overrides the selected fill and active restores it.
                         .when(row_selected, |this| {
-                            this.bg(color("--interactive-background-selected"))
+                            this.bg(super::theme_surfaces()
+                                .dm_item_selected_bg
+                                .map(gpui::rgba)
+                                .unwrap_or_else(|| color("--interactive-background-selected")))
                         })
                         .when(hovered && !row_selected, |this| {
                             this.bg(color("--interactive-background-hover"))
@@ -1061,21 +1096,22 @@ impl Root {
         self.close_dm_with(channel, false, cx);
     }
 
-    /// `closePrivateChannel(id, _, silent)`: the channel goes at once, then the service is told (`silent` leaves a group
-    /// without a system message).
+    /// `closePrivateChannel(id, _, silent)` (module 308528): a local `CHANNEL_DELETE` makes every store forget the
+    /// channel at once (the DM in view gives way to Friends, a call in it ends), then the service is told (`silent`
+    /// leaves a group without a system message).
     pub(super) fn close_dm_with(&mut self, channel: Id, silent: bool, cx: &mut Context<Self>) {
         // Not in the pinned client: RelationshipNotifier keeps quiet about a group you leave.
         super::plugin_hooks::relationship_removed_by_you(None, None, Some(channel));
         if self.hovered_dm == Some(channel) {
             self.hovered_dm = None;
         }
-        self.stores
-            .private_channels
-            .retain(|known| known.id != channel);
-        super::last_channel::forget_dm(channel);
-        if self.channel == Some(channel) && self.guild.is_none() {
-            self.select_home(None);
-        }
+        self.update(
+            crate::net::Update::Dispatch {
+                name: "CHANNEL_DELETE".to_owned(),
+                data: serde_json::json!({"id": channel.to_string()}),
+            },
+            cx,
+        );
         let _ = self.requests.send(crate::net::Request::Rest {
             key: None,
             method: reqwest::Method::DELETE,
@@ -1172,21 +1208,13 @@ impl Root {
             .flex_col()
             // A floating-panel theme draws the list's border round its panel (`crate::ui::theme_panel`).
             .when(super::theme_layout().is_none(), |sidebar| {
-                sidebar.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_l_1()
-                        .border_t_1()
-                        .rounded_tl(px(12.))
-                        .border_color(color("--app-frame-border")),
-                )
+                sidebar.child(super::sidebar_list_edge(true, "--app-frame-border"))
             })
             .child(div().flex_none().h(px(1.)))
             .child(
                 div()
                     .flex_none()
-                    .h(px(49.))
+                    .h(px(super::channel_header_height()))
                     .border_b_1()
                     .border_color(color("--border-subtle"))
                     .pl(px(1. + self.ui_density().space_xs()))
@@ -1811,7 +1839,7 @@ fn no_private_channels_art() -> impl IntoElement {
                         .top(px(6.))
                         .w(px(144.))
                         .h(px(20.))
-                        .rounded(px(10.))
+                        .rounded(px(crate::ui::theme_radius(10.)))
                         .bg(fill),
                 )
         }))

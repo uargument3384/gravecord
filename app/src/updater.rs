@@ -2032,6 +2032,15 @@ fn unpack(archive: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fails when a signed file is newer than the release that offers it: its version is going up and the release is not
+/// renamed yet. The file is not installed under the other name; the next check finds both the same.
+fn not_uploading(file: &Version, release: &Version) -> Result<()> {
+    if file > release {
+        bail!("{file} is being uploaded right now, try again in a few minutes");
+    }
+    Ok(())
+}
+
 /// The one folder an unpacked tarball holds (`gravecord-<version>-x86_64-linux`).
 #[cfg(target_os = "linux")]
 fn single_folder(dir: &Path) -> Result<PathBuf> {
@@ -2073,6 +2082,7 @@ pub fn verify_linux_tree(root: &Path, version: &Version, public_key: &[u8; 32]) 
         .as_str()
         .and_then(|text| Version::parse(text).ok())
         .context("the signed update manifest names no version")?;
+    not_uploading(&named, version)?;
     if &named != version {
         bail!("the update is version {named}, not the {version} the release names");
     }
@@ -2111,6 +2121,7 @@ pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> R
         .as_str()
         .and_then(|text| Version::parse(text).ok())
         .context("the signed update manifest names no version")?;
+    not_uploading(&named, version)?;
     if &named != version {
         bail!("the setup is version {named}, not the {version} the release names");
     }
@@ -2185,6 +2196,7 @@ pub fn verify_appimage_manifest(
         .as_str()
         .and_then(|text| Version::parse(text).ok())
         .context("the signed update manifest names no version")?;
+    not_uploading(&named, &release.version)?;
     if named != release.version {
         bail!("the AppImage is version {named}, not the {} the release names", release.version);
     }

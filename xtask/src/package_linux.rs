@@ -1,5 +1,5 @@
-//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage] [--release]`, run on Linux: builds the
-//! release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
+//! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage] [--release] [--unsigned]`, run on
+//! Linux: builds the release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
 //! `gravecord` binary, `app/assets` beside it (where the app looks for them), the icon, the desktop entry, the licence
 //! and an install script for the user's own menu.
 //!
@@ -22,7 +22,8 @@
 //! must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`: the staged folder is an install
 //! the Linux updater can apply to, carrying an `install.manifest` in the Windows record's format and an update
 //! manifest signed with that key as `update.manifest` with its detached signature `update.manifest.sig`, naming
-//! the size and SHA-256 of the binary.
+//! the size and SHA-256 of the binary. `--unsigned` makes the tarball and the AppImage without a key and without
+//! their update manifests, so no copy updates to them.
 //! `GRAVECORD_DIST_DIR`, `GRAVECORD_PACKAGE_SKIP_BUILD` and `GRAVECORD_UPDATE_REPOSITORY` work as they do there.
 
 use crate::package;
@@ -56,6 +57,16 @@ command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
 echo "installed $apps/gravecord.desktop"
 "#;
 
+/// The binary is position independent and holds about half a million addresses the loader adjusts at start. The
+/// linker's packed form keeps that list at a few hundred kilobytes, where the plain one is 12 MB that every start
+/// reads into memory. glibc 2.36 and later load it, and the build already needs a newer one.
+fn build_args() -> Vec<&'static str> {
+    let mut args = vec!["rustc", "--release", "-j", "4", "--target-dir", TARGET_DIR];
+    args.extend(["-p", "gravecord", "--bin", "gravecord"]);
+    args.extend(["--", "-C", "link-arg=-Wl,-z,pack-relative-relocs"]);
+    args
+}
+
 fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Result<()> {
     let mut command = Command::new("cargo");
     match nightly {
@@ -71,8 +82,7 @@ fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Resul
         .env("GRAVECORD_BUILD_COMMIT", commit)
         .env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" })
         .env("CARGO_BUILD_JOBS", "4")
-        .args(["build", "--release", "-j", "4", "--target-dir", TARGET_DIR])
-        .args(["-p", "gravecord"])
+        .args(build_args())
         .status()
         .context("could not run cargo")?;
     if !status.success() {
@@ -96,7 +106,15 @@ fn make_executable(_: &Path) -> Result<()> {
 /// Lays out the archive's folder: `<dir>/gravecord`, `<dir>/app/assets`, the icon, the desktop entry, the licence and
 /// the script, and the install record (`install.manifest`, the Windows record's format: a `version` line, then a
 /// `file` line per file, the update manifest and its signature included — they are written right after staging).
-fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path, version: &str) -> Result<()> {
+fn stage(
+    dir: &Path,
+    binary: &Path,
+    assets: &Path,
+    icon: &Path,
+    license: &Path,
+    version: &str,
+    signed: bool,
+) -> Result<()> {
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
     }
@@ -112,8 +130,10 @@ fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path, 
     let mut files: Vec<String> = Vec::new();
     collect_files(dir, dir, &mut files)?;
     files.push("install.manifest".into());
-    files.push("update.manifest".into());
-    files.push("update.manifest.sig".into());
+    if signed {
+        files.push("update.manifest".into());
+        files.push("update.manifest.sig".into());
+    }
     files.sort();
     let mut record = format!("version {version}\n");
     for file in files {
@@ -282,7 +302,7 @@ fn appimage(
     staged: &Path,
     version: &str,
     nightly: bool,
-    key: &ed25519_dalek::SigningKey,
+    key: Option<&ed25519_dalek::SigningKey>,
 ) -> Result<Vec<PathBuf>> {
     let name = format!("gravecord-{version}-x86_64.AppImage");
     // quick-sharun takes the output folder's AppImage as the one it made: an older one there would be taken instead.
@@ -359,13 +379,19 @@ fn appimage(
         bail!("making the AppImage failed");
     }
     let image = std::fs::read(dist.join(&name)).context("the AppImage was not made")?;
-    let channel = if nightly { "nightly" } else { "stable" };
-    std::fs::write(
-        dist.join(format!("{name}.manifest")),
-        signed_manifest(version, channel, &name, &image, key),
-    )?;
     println!("appimage: {}", dist.join(&name).display());
-    let mut made = vec![dist.join(&name), dist.join(format!("{name}.manifest"))];
+    let mut made = vec![dist.join(&name)];
+    if let Some(key) = key {
+        let channel = if nightly { "nightly" } else { "stable" };
+        let manifest = dist.join(format!("{name}.manifest"));
+        std::fs::write(
+            &manifest,
+            signed_manifest(version, channel, &name, &image, key),
+        )?;
+        made.push(manifest);
+    } else {
+        println!("{}", package::UNSIGNED);
+    }
     let zsync = dist.join(format!("{name}.zsync"));
     if zsync.is_file() {
         made.push(zsync);
@@ -401,12 +427,14 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     let mut nightly = false;
     let mut arch = false;
     let mut make_appimage = false;
+    let mut unsigned = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match *arg {
             "--allow-dirty" => allow_dirty = true,
             "--arch" => arch = true,
             "--appimage" => make_appimage = true,
+            "--unsigned" => unsigned = true,
             "--release" => {
                 arch = true;
                 make_appimage = true;
@@ -417,7 +445,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
             },
             other => bail!(
                 "unknown argument {other}: cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] \
-                 [--appimage] [--release]"
+                 [--appimage] [--release] [--unsigned]"
             ),
         }
     }
@@ -430,19 +458,16 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
         bail!("GRAVECORD_PACKAGE_SKIP_BUILD needs --allow-dirty");
     }
     let mut dirty = package::verdict(&source, allow_dirty)? || skip_build;
-    // The release key, before the build: the tarball's update manifest is signed with it, and the app is
-    // compiled with the public half (`ensure_key_source` rewrites `app/src/release_key.rs` when the key is new —
-    // commit it with this build).
-    let key = package::signing_key(&package::keys_dir()?)?;
-    if package::ensure_key_source(repo, &key)? {
-        if !allow_dirty {
-            bail!(
-                "{} was written: commit it, then package again",
-                package::KEY_SOURCE
-            );
-        }
-        dirty = true;
-    }
+    // The release key, before the build: the tarball's update manifest is signed with it (and the AppImage's,
+    // when one is made), and the app is compiled with the public half. `--unsigned` reads no key and signs
+    // neither, so no installed copy takes the result as an update.
+    let keys = if unsigned {
+        None
+    } else {
+        Some(package::keys_dir()?)
+    };
+    let (key, key_source_written) = package::release_key(repo, keys.as_deref(), allow_dirty)?;
+    dirty |= key_source_written;
     if skip_build && nightly {
         // A nightly's version is stamped into the binary when it is built: a reused one names another, and the
         // AppImage it went into would offer itself as an update forever.
@@ -479,8 +504,20 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
 
     let folder = format!("gravecord-{version}-x86_64-linux");
     let staged = dist.join(&folder);
-    stage(&staged, &binary, &assets, &icon, &license, &version)?;
-    sign_update_manifest(&staged, &version, &key)?;
+    stage(
+        &staged,
+        &binary,
+        &assets,
+        &icon,
+        &license,
+        &version,
+        key.is_some(),
+    )?;
+    if let Some(key) = &key {
+        sign_update_manifest(&staged, &version, key)?;
+    } else {
+        println!("{}", package::UNSIGNED);
+    }
     let archive: PathBuf = dist.join(format!("{folder}.tar.gz"));
     let status = Command::new("tar")
         .current_dir(&dist)
@@ -503,7 +540,14 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
         files.extend(arch_package(repo, &dist, &staged, &version)?);
     }
     if make_appimage {
-        files.extend(appimage(repo, &dist, &staged, &version, nightly, &key)?);
+        files.extend(appimage(
+            repo,
+            &dist,
+            &staged,
+            &version,
+            nightly,
+            key.as_ref(),
+        )?);
     }
     write_checksums(&dist, &files)?;
     Ok(())
@@ -526,6 +570,19 @@ mod tests {
     }
 
     #[test]
+    fn the_build_packs_the_relocations_of_the_binary_only() {
+        let args = build_args();
+        let split = args.iter().position(|arg| *arg == "--").unwrap();
+        // `cargo rustc` hands what follows `--` to the named target alone, so no dependency is built again.
+        assert_eq!(args[0], "rustc");
+        assert!(args[..split].ends_with(&["-p", "gravecord", "--bin", "gravecord"]));
+        assert_eq!(
+            args[split + 1..],
+            ["-C", "link-arg=-Wl,-z,pack-relative-relocs"]
+        );
+    }
+
+    #[test]
     fn the_staged_folder_has_the_binary_its_assets_and_the_menu_files() {
         let root =
             std::env::temp_dir().join(format!("gravecord-stage-test-{}", std::process::id()));
@@ -544,6 +601,7 @@ mod tests {
             &input.join("icon.png"),
             &input.join("LICENSE"),
             "9.9.9",
+            true,
         )
         .unwrap();
         assert!(out.join("gravecord").is_file());
