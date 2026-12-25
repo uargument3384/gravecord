@@ -20,11 +20,11 @@ on:
       upstream_sha:
         description: "Upstream head commit to merge"
         required: true
-        default: "0a096f152196b3b75e97efd340d7f92dc00259ef"
+        default: "2107f5e823d94f335bc5e74c4d5417455176c7fe"
       base_sha:
         description: "Last synced upstream commit (merge base)"
         required: true
-        default: "9743ebbc52c768aae16a1d71cc7e39d2c4170d71"
+        default: "0a096f152196b3b75e97efd340d7f92dc00259ef"
       expected_tree:
         description: "Expected tree hash of the merge result (minus comment-guard.yml, plus this workflow)"
         required: true
@@ -62,165 +62,125 @@ jobs:
           git checkout -q -B sync-work "$SYNTH"
           if ! git merge --no-commit --no-ff "$UPSTREAM_SHA"; then
             echo "merge reported conflicts; resolving known conflicts"
-            # 2026-12-23 sync (176 commits, still v0.6.1): build.yml is add/add
-            # (fork build-linux vs upstream unsigned build, kept as
-            # build-upstream.yml), updater.rs keeps the fork tarball verify
-            # plus upstream not_uploading, package_linux.rs keeps the signed
-            # tarball manifest unless upstream's new --unsigned is given.
+            # 2026-12-26 sync (252 commits, v0.7.0): overlay.rs keeps Linux
+            # focus plus upstream's Limited Interaction skip, clips/engine.rs
+            # takes upstream's ungated Update import (voice command), and
+            # updater.rs keeps the fork tarball partial name / Linux
+            # quit_and_install alongside upstream's partial_name refactor.
             python3 - <<'PY'
-          import pathlib, re, subprocess
+          #!/usr/bin/env python3
+          """Resolve the 2026-12-26 upstream sync conflicts (252 commits, v0.7.0).
 
-          # build.yml: add/add. Ours is the fork's build-linux release workflow, theirs is
-          # upstream's unsigned build workflow. Keep ours as build.yml, keep theirs as
-          # build-upstream.yml, and point the README's local link at the renamed file.
-          ours = subprocess.check_output(["git", "show", ":2:.github/workflows/build.yml"])
-          theirs = subprocess.check_output(["git", "show", ":3:.github/workflows/build.yml"])
-          pathlib.Path(".github/workflows/build.yml").write_bytes(ours)
-          pathlib.Path(".github/workflows/build-upstream.yml").write_bytes(theirs)
-          p = pathlib.Path("README.md")
-          s = p.read_text()
-          old = "the [build workflow](.github/workflows/build.yml) builds"
-          assert old in s
-          p.write_text(s.replace(old, "the [build workflow](.github/workflows/build-upstream.yml) builds", 1))
-
-          # updater.rs: keep the fork's Linux tarball verification and upstream's
-          # not_uploading check, and apply not_uploading to the tarball path too.
-          p = pathlib.Path("app/src/updater.rs")
-          s = p.read_text()
-          s = s.replace("<<<<<<< HEAD\n/// The signature check", "/// The signature check", 1)
-          old = '''    if !status.success() {
-                  bail!("tar could not unpack the update");
-          =======
-          /// Fails when a signed file is newer than the release that offers it: its version is going up and the release is not
-          /// renamed yet. The file is not installed under the other name; the next check finds both the same.
-          fn not_uploading(file: &Version, release: &Version) -> Result<()> {
-              if file > release {
-                  bail!("{file} is being uploaded right now, try again in a few minutes");
-          >>>>>>> origin/main
-              }
-              Ok(())
-          }
-          '''
-          # In the Actions merge the incoming ref label is the upstream SHA, not origin/main.
-          if old not in s:
-              s2, n = re.subn(
-                  r'    if !status\.success\(\) \{\n        bail!\("tar could not unpack the update"\);\n=======\n'
-                  r'(/// Fails when a signed file is newer[^\n]*\n/// renamed yet[^\n]*\nfn not_uploading[^\n]*\n'
-                  r'    if file > release \{\n        bail!\("[^"]*"\);\n)>>>>>>> [^\n]*\n    \}\n    Ok\(\(\)\)\n\}\n',
-                  lambda m: '    if !status.success() {\n        bail!("tar could not unpack the update");\n    }\n    Ok(())\n}\n\n'
-                  + m.group(1) + '    }\n    Ok(())\n}\n',
-                  s, count=1)
-              assert n == 1, "updater first hunk"
-              s = s2
-          else:
-              new = '''    if !status.success() {
-                  bail!("tar could not unpack the update");
-              }
-              Ok(())
-          }
-
-          /// Fails when a signed file is newer than the release that offers it: its version is going up and the release is not
-          /// renamed yet. The file is not installed under the other name; the next check finds both the same.
-          fn not_uploading(file: &Version, release: &Version) -> Result<()> {
-              if file > release {
-                  bail!("{file} is being uploaded right now, try again in a few minutes");
-              }
-              Ok(())
-          }
-          '''
-              s = s.replace(old, new, 1)
-          s = s.replace("<<<<<<< HEAD\n/// The one folder", "/// The one folder", 1)
-          s, n = re.subn(r"\n=======\n>>>>>>> [^\n]*\n/// Checks the update manifest a setup",
-                         "\n/// Checks the update manifest a setup", s, count=1)
-          assert n == 1, "updater second hunk"
-          old2 = '''    if &named != version {
-                  bail!("the update is version {named}, not the {version} the release names");'''
-          new2 = '''    not_uploading(&named, version)?;
-              if &named != version {
-                  bail!("the update is version {named}, not the {version} the release names");'''
-          assert old2 in s
-          s = s.replace(old2, new2, 1)
-          assert "<<<<<<<" not in s and ">>>>>>>" not in s
-          p.write_text(s)
-
-          # package_linux.rs: upstream added --unsigned (no key, no AppImage manifest);
-          # the fork signs the tarball's update manifest. Both: the key is required
-          # unless --unsigned, and an unsigned run signs neither manifest.
-          p = pathlib.Path("xtask/src/package_linux.rs")
-          s = p.read_text()
-          m = re.search(r"<<<<<<< HEAD\n.*?\n=======\n.*?\n>>>>>>> [^\n]*\n", s, re.S)
-          assert m, "package_linux doc hunk"
-          doc = """//! `gravecord-dist/nightly/linux`. The release key (`GRAVECORD_RELEASE_KEYS`, else `~/gravecord-release-keys`)
-          //! must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`: the staged folder is an install
-          //! the Linux updater can apply to, carrying an `install.manifest` in the Windows record's format and an update
-          //! manifest signed with that key as `update.manifest` with its detached signature `update.manifest.sig`, naming
-          //! the size and SHA-256 of the binary. `--unsigned` makes the tarball and the AppImage without a key and without
-          //! their update manifests, so no copy updates to them.
+          Run from the repo root during the merge. Label-agnostic: the incoming ref
+          is origin/main locally and the upstream SHA in the sync-upstream workflow.
+          Both sides are kept in every hunk: upstream changes plus the fork's Linux
+          features (overlay focus on Linux, tarball updater).
           """
-          s = s[:m.start()] + doc + s[m.end():]
-          m = re.search(r"<<<<<<< HEAD\n.*?=======\n.*?>>>>>>> [^\n]*\n", s, re.S)
-          assert m, "package_linux key hunk"
-          key = '''    // The release key, before the build: the tarball's update manifest is signed with it (and the AppImage's,
-              // when one is made), and the app is compiled with the public half. `--unsigned` reads no key and signs
-              // neither, so no installed copy takes the result as an update.
-              let keys = if unsigned {
-                  None
-              } else {
-                  Some(package::keys_dir()?)
-              };
-              let (key, key_source_written) = package::release_key(repo, keys.as_deref(), allow_dirty)?;
-              dirty |= key_source_written;
-          '''
-          s = s[:m.start()] + key + s[m.end():]
-          m = re.search(r"<<<<<<< HEAD\n.*?=======\n.*?>>>>>>> [^\n]*\n", s, re.S)
-          assert m, "package_linux appimage hunk"
-          app = '''        files.extend(appimage(
-                      repo,
-                      &dist,
-                      &staged,
-                      &version,
-                      nightly,
-                      key.as_ref(),
-                  )?);
-          '''
-          s = s[:m.start()] + app + s[m.end():]
-          assert "<<<<<<<" not in s
-          s = s.replace(
-              "fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path, version: &str) -> Result<()> {",
-              "fn stage(\n    dir: &Path,\n    binary: &Path,\n    assets: &Path,\n    icon: &Path,\n    license: &Path,\n    version: &str,\n    signed: bool,\n) -> Result<()> {", 1)
-          s = s.replace('''    files.push("install.manifest".into());
-              files.push("update.manifest".into());
-              files.push("update.manifest.sig".into());''',
-          '''    files.push("install.manifest".into());
-              if signed {
-                  files.push("update.manifest".into());
-                  files.push("update.manifest.sig".into());
-              }''', 1)
-          s = s.replace("stage(&staged, &binary, &assets, &icon, &license, &version)?;\n    sign_update_manifest(&staged, &version, &key)?;",
-          """stage(
-                  &staged,
-                  &binary,
-                  &assets,
-                  &icon,
-                  &license,
-                  &version,
-                  key.is_some(),
-              )?;
-              if let Some(key) = &key {
-                  sign_update_manifest(&staged, &version, key)?;
-              } else {
-                  println!("{}", package::UNSIGNED);
-              }""", 1)
-          s = s.replace('''            &input.join("LICENSE"),
-                      "9.9.9",
-                  )''', '''            &input.join("LICENSE"),
-                      "9.9.9",
-                      true,
-                  )''', 1)
-          p.write_text(s)
-          print("resolved")
+          import pathlib
+          import re
+          import sys
+
+          CONFLICT = re.compile(r"<<<<<<<[^\n]*\n.*?>>>>>>>[^\n]*\n", re.S)
+
+
+          def resolve(path, hunks):
+              """hunks: list of (marker substring that must be in the block, replacement)."""
+              p = pathlib.Path(path)
+              s = p.read_text()
+              if "<<<<<<<" not in s:
+                  # Already resolved (local re-run); the expected-tree check in the
+                  # workflow still catches any difference from the intended result.
+                  print(f"already resolved {path}")
+                  return
+              for marker, replacement in hunks:
+                  blocks = [m for m in CONFLICT.finditer(s) if marker in m.group(0)]
+                  assert len(blocks) == 1, f"{path}: marker {marker!r} matched {len(blocks)} blocks"
+                  m = blocks[0]
+                  s = s[: m.start()] + replacement + s[m.end() :]
+              assert "<<<<<<<" not in s and ">>>>>>>" not in s, f"{path}: markers remain"
+              p.write_text(s)
+              print(f"resolved {path}")
+
+
+          # overlay.rs: upstream skips the focus grab in Limited Interaction and gates
+          # it to Windows; the fork also focuses the overlay window on Linux. Keep both.
+          resolve(
+              "app/src/ui/overlay.rs",
+              [
+                  (
+                      "OutOfProcessLimitedInteraction",
+                      """        // Unlocked, the overlay takes the keyboard; locked, the game gets it back. In Limited Interaction the game
+                  // keeps it all along.
+                  #[cfg(any(windows, target_os = "linux"))]
+                  if !crate::storage::is_capture_run()
+                      && self.overlay_current_method() != Some(OverlayMethod::OutOfProcessLimitedInteraction)
+                  {
+          """,
+                  ),
+              ],
+          )
+
+          # clips/engine.rs: upstream's voice command uses save_signal (and so
+          # crate::net::Update) on every platform now; the fork's cfg gate on the
+          # import goes away.
+          resolve(
+              "app/src/ui/settings/clips/engine.rs",
+              [
+                  ('#[cfg(any(windows, target_os = "linux"))]', ""),
+              ],
+          )
+
+          # updater.rs: upstream factored the partial-download name into partial_name()
+          # with a fixed exe.part; the fork's Linux tarball partial is xz.part. Keep
+          # the function, driven by the fork's PART_SUFFIX (the tests use it too).
+          # quit_and_install: upstream rewrote the setup doc; the fork has a separate
+          # Linux version below, so the setup version keeps its not-linux cfg.
+          # updatable doc: keep the fork's, it names the tarball asset upstream lacks.
+          resolve(
+              "app/src/updater.rs",
+              [
+                  (
+                      "const PART_SUFFIX",
+                      """/// The partial download's extension, after the staged name's own: `…exe.part`, or `…xz.part` on Linux.
+          const PART_SUFFIX: &str = if cfg!(target_os = "linux") {
+              "xz.part"
+          } else {
+              "exe.part"
+          };
+
+          /// Where the bytes of `done` are kept while it downloads.
+          fn partial_name(done: &Path) -> PathBuf {
+              done.with_extension(PART_SUFFIX)
+          }
+          """,
+                  ),
+                  (
+                      "let part =",
+                      "    let part = partial_name(&done);\n",
+                  ),
+                  (
+                      "An AppImage is replaced here",
+                      """/// The title bar button was clicked while "Update Ready!" showed: starts the verified setup file, which closes the app
+          /// when it is ready to replace it and starts the new one (`--launch`).
+          #[cfg(not(target_os = "linux"))]
+          """,
+                  ),
+                  (
+                      "What this copy updates from",
+                      """/// What this copy updates from, and for an AppImage the running file: a Windows install takes the setup, a Linux
+          /// AppImage the release's AppImage, a Linux tarball install the release's tarball. Anything else is not updated here.
+          """,
+                  ),
+                  (
+                      "partial_name(&wanted)",
+                      "        partial_name(&wanted),\n",
+                  ),
+              ],
+          )
+
+          print("all resolved")
           PY
-            git add -- .github/workflows/build.yml .github/workflows/build-upstream.yml README.md app/src/updater.rs xtask/src/package_linux.rs
+            git add -- app/src/ui/overlay.rs app/src/ui/settings/clips/engine.rs app/src/updater.rs
             if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
               echo "unexpected conflicts remain:"
               git diff --name-only --diff-filter=U
