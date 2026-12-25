@@ -996,7 +996,7 @@ impl Root {
                     shelf
                         .rounded(px(crate::ui::theme_radius(16.)))
                         .overflow_hidden()
-                        .bg(color("--background-base-lowest"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
                         .p(px(24.))
                         .gap(px(24.))
                 })
@@ -1344,7 +1344,7 @@ impl Root {
             .h(px(141.))
             .rounded(px(crate::ui::theme_radius(16.)))
             .overflow_hidden()
-            .bg(color("--background-base-lowest"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lowest"))
             .children(art)
             .child(
                 div()
@@ -1783,6 +1783,7 @@ fn overlay_button(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful
 fn secondary_button(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .letter_spacing(px(0.))
         .flex_none()
         .h(px(40.))
         .px(px(16.))

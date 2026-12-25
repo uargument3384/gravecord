@@ -101,7 +101,7 @@ enum BadgeTone {
     Warning,
 }
 
-fn failure_toast_message(reason: FailureReason) -> String {
+pub(super) fn failure_toast_message(reason: FailureReason) -> String {
     match reason {
         FailureReason::NoActiveDevice => {
             "No active Spotify device found — open Spotify and try again.".to_owned()
@@ -545,8 +545,8 @@ impl Root {
         cx.notify();
     }
 
-    /// A background sync play or seek failed. Only the session's current command changes its phase; a rate
-    /// limit retries once its wait is over, a missing device once one is active again (`spotify_devices_changed`).
+    /// A background sync play or seek failed. Only the session's current command changes its phase; it is sent again
+    /// after a moment, once a rate limit is over, or once a missing device is back (`spotify_devices_changed`).
     pub(super) fn spotify_sync_failed(
         &mut self,
         generation: u64,
@@ -585,11 +585,11 @@ impl Root {
         if !self
             .stores
             .spotify
-            .sync_command_failed(generation, issue, retry_at)
+            .sync_command_failed(generation, issue, retry_at, now)
         {
             return;
         }
-        if let Some(at) = retry_at {
+        if let Some(at) = self.stores.spotify.sync_retry_ms() {
             let wait = Duration::from_millis(u64::try_from(at.saturating_sub(now)).unwrap_or(0));
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
@@ -1514,6 +1514,9 @@ impl Root {
             // device refreshes, player controls). Their replies never move the Listen Along session: a failed sync
             // command arrives separately with its generation (`spotify_sync_failed`).
             cx.notify();
+            return;
+        }
+        if self.spotify_whole_answered(request, &reply, cx) {
             return;
         }
         if !self.spotify_actions.pending.contains_key(&request) {

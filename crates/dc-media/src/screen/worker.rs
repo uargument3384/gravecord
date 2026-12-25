@@ -231,7 +231,10 @@ impl Worker {
         audio: impl FnMut(AudioChunk) + Send + 'static,
     ) -> Result<Self> {
         #[cfg(windows)]
-        let policy = super::capture::CapturePolicy::from_env();
+        let policy = super::capture::CapturePolicy {
+            recording: settings.overrides.clips_preset,
+            ..super::capture::CapturePolicy::from_env()
+        };
         #[cfg(not(windows))]
         let policy = ();
         Self::start_inner(settings, bitrate, stop, policy, video, audio)
@@ -1225,10 +1228,13 @@ fn run(
                     exclusive.record_sample(class);
                 }
             }
+            if fresh.is_none() && !state.held.load(Ordering::Acquire) {
+                exclusive.record_silence(now, last_fresh.elapsed());
+            }
             if let Some(switch) = exclusive.poll(
                 now,
                 capture.method(),
-                || capture.exclusive_gate(),
+                || capture.exclusive_gate(policy.recording),
                 capture.exclusive_ended(),
             ) {
                 drop(fresh);

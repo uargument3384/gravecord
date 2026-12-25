@@ -418,6 +418,7 @@ impl Root {
                 favorites: false,
                 nitro: false,
                 guild_guide: false,
+                guild_space: false,
                 channel_browser: false,
                 discover: None,
                 quests: false,
@@ -437,6 +438,7 @@ impl Root {
         self.channel = None;
         self.nitro_open = false;
         self.guild_guide_open = false;
+        self.guild_space_open = false;
         self.channel_browser_open = false;
         self.discover.open = false;
         self.quests.open = false;
@@ -1192,7 +1194,6 @@ impl Root {
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::tr("Search the Shop").into());
-            editor.set_reports_all_edits(true);
             editor
         });
         let events = cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
@@ -2348,7 +2349,7 @@ impl Root {
                         .right(px(-1. - 2.))
                         .size(px(8. + 4.))
                         .rounded_full()
-                        .bg(color("--background-base-lower"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2391,9 +2392,10 @@ impl Root {
         // The promotion's tab: its icon (`size: "sm"`, 18px) 4px from the `body-md/medium` title.
         if let Some(promotion) = deals::nav_tab(&self.shop.promotions) {
             let icon = nav_icon(promotion.icon.as_deref()).map_or(0., |_| 18. + 4.);
-            let mut font = gpui::font(super::SANS);
+            let mut font = gpui::font(super::ui_font());
             font.features = super::kerning();
             font.weight = gpui::FontWeight(500.);
+            font.letter_spacing = super::ui_letter_spacing();
             let run = gpui::TextRun {
                 len: promotion.title.len(),
                 font,
