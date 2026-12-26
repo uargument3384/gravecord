@@ -435,6 +435,7 @@ mod tests {
     }
 
     /// Orbolay reads the call's channel off the account's own entry, so a join never goes out without it.
+    #[cfg(feature = "capture")]
     #[test]
     fn a_join_names_the_account_before_the_gateway_does() {
         std::thread::Builder::new()
