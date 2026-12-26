@@ -1479,6 +1479,8 @@ fn signed_small_update(version: &str, exe: &[u8], key: &ed25519_dalek::SigningKe
 }
 
 #[tokio::test]
+// Windows-only: small updates are setup deltas; Linux takes the tarball.
+#[cfg(not(target_os = "linux"))]
 async fn a_small_update_for_this_build_is_taken_and_any_other_falls_back_to_the_whole_setup() {
     let key = test_key();
     let whole = signed_setup(b"the whole setup 0.6.0", "0.6.0", &key);
@@ -1735,6 +1737,7 @@ fn the_linux_apply_writes_its_helper_and_runs_it_with_the_install_folder() {
             sha256: digest(data),
             prerelease: false,
             appimage: None,
+            updates: Vec::new(),
             body: None,
         },
         path,
