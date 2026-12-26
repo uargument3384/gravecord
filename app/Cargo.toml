@@ -119,4 +119,7 @@ raw-window-handle = "0.6"
 embed-resource = "3"
 
 [dev-dependencies]
+# The window tests that are not capture-gated use gpui's TestAppContext; test support stays out of normal builds.
+gpui = { path = "../vendor/zed/crates/gpui", default-features = false, features = ["test-support"] }
+gpui_platform = { path = "../vendor/zed/crates/gpui_platform", features = ["test-support"] }
 qrcode = { version = "0.14", default-features = false }
