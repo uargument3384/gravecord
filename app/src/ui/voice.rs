@@ -469,7 +469,7 @@ impl Root {
         self.sync_dm_call_idle_timer(cx);
     }
 
-    #[cfg(feature = "capture")]
+    #[cfg(any(feature = "capture", test))]
     fn fake_call_rtc_users(&self, guild: Id, channel: Id) -> Vec<u64> {
         let mut rtc_users = Vec::new();
         for state in self.stores.voice_members(guild, channel) {
@@ -487,7 +487,7 @@ impl Root {
 
     /// Harness only: this account "in" the call of a DM without any voice state sent anywhere or any media opened,
     /// for frames of the in-call screens. Nothing leaves the process.
-    #[cfg(feature = "capture")]
+    #[cfg(any(feature = "capture", test))]
     pub(super) fn fake_dm_call(&mut self, channel: Id, cx: &mut Context<Self>) {
         self.clips_stop_mic();
         let rtc_users = self.fake_call_rtc_users(0, channel);

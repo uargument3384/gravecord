@@ -5016,7 +5016,6 @@ mod tests {
         assert_eq!(max_forum_reactions(Some(884.)), 10);
     }
 
-    #[cfg(feature = "capture")]
     pub(super) mod strip_window_tests {
         use super::*;
         use crate::net::request_channel;
