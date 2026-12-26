@@ -3478,6 +3478,7 @@ mod tests {
         assert!(!bypasses(Profile::Custom, false));
     }
 
+    #[cfg(feature = "capture")]
     #[test]
     fn the_preview_dialog_keeps_its_picture_and_picker_until_it_closes() {
         std::thread::Builder::new()
