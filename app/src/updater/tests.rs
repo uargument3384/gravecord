@@ -2436,6 +2436,8 @@ mod at_launch {
         assert!(!dir.join(RELAUNCH_RECORD).exists());
     }
 
+    // Windows-only: small updates are setup deltas; Linux stages the tarball.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_staged_small_update_for_another_version_is_deleted() {
         let folder = Folder::new("small-staged");
