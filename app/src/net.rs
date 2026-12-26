@@ -1662,7 +1662,7 @@ pub fn request_channel() -> (Requests, RequestQueue) {
     )
 }
 
-#[cfg(all(test, feature = "capture"))]
+#[cfg(test)]
 impl RequestQueue {
     /// The next request sent, if one is waiting.
     pub fn try_recv(&mut self) -> Option<Request> {
