@@ -686,12 +686,33 @@ pub(in crate::ui) fn role_dot(guild: &Guild, role: Id) -> gpui::Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::forums::tests::strip_window_tests::make_channel;
     use dc_state::permissions::Overwrite;
+
+    fn make_channel(id: Id, kind: dc_state::ChannelKind, name: &str) -> Channel {
+        Channel {
+            id,
+            name: name.to_owned(),
+            kind,
+            position: 0,
+            parent_id: None,
+            last_message_id: None,
+            overwrites: Vec::new(),
+            user_limit: 0,
+            bitrate: 0,
+            video_quality_mode: 0,
+            extras: dc_state::ChannelExtras::default().into(),
+            topic: None,
+            rate_limit_per_user: 0,
+            flags: 0,
+            nsfw: false,
+            default_auto_archive_duration: None,
+            application_id: None,
+        }
+    }
 
     fn forum(overwrites: Vec<Overwrite>) -> Channel {
         let kind = dc_state::ChannelKind::Other(15);
-        let mut forum = make_channel(20, kind, "help", None);
+        let mut forum = make_channel(20, kind, "help");
         forum.overwrites = overwrites;
         forum
     }
