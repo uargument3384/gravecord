@@ -4074,7 +4074,14 @@ mod tests {
             (165, "RIGHT ALT"),
             (91, "META"),
             (92, "RIGHT META"),
-            (93, "RIGHT META"),
+            (
+                93,
+                if cfg!(target_os = "linux") {
+                    "MENU"
+                } else {
+                    "RIGHT META"
+                },
+            ),
         ] {
             assert_eq!(shortcut_text(&[[KEYBOARD_KEY, code, WINDOWS]]), label);
         }
