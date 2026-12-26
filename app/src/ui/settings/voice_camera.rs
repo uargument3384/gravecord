@@ -114,7 +114,7 @@ impl Root {
 
 impl Root {
     /// Capture only: a Test with the synthetic pattern as its picture, standing for a camera.
-    #[cfg(feature = "capture")]
+    #[cfg(any(feature = "capture", test))]
     pub(in crate::ui) fn camera_test_synthetic(&mut self, cx: &mut Context<Self>) {
         self.camera_test_stop(cx);
         let picture = Picture::from_bytes(
