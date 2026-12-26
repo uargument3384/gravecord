@@ -571,7 +571,7 @@ impl Manifest {
         };
         let updates = match kind {
             Asset::Setup => assets().filter_map(update).collect(),
-            Asset::AppImage => Vec::new(),
+            Asset::AppImage | Asset::Tarball => Vec::new(),
         };
         Ok(Self {
             version,
@@ -1359,6 +1359,12 @@ fn spawn_detached_launch(path: &Path, args: &[OsString], _: SetupWindow) -> std:
         .args(args)
         .spawn()
         .map(drop)
+}
+
+/// Starts `path` detached with `args`: the Linux tarball apply helper.
+#[cfg(target_os = "linux")]
+fn spawn_detached(path: &Path, args: &[OsString]) -> std::io::Result<()> {
+    spawn_detached_launch(path, args, SetupWindow::default())
 }
 
 /// Tells a setup that waits for it that this copy's window is on screen (`dc_release::app_drawn_event_name`).
