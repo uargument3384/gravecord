@@ -288,13 +288,13 @@ impl Drop for Watcher {
 }
 
 /// There are no extended style bits to compute on X11; [`style`] applies the EWMH properties directly.
-pub fn overlay_styles(current: isize, _locked: bool) -> isize {
+pub fn overlay_styles(current: isize, _locked: bool, _limited: bool) -> isize {
     current
 }
 
 /// Gives the window the overlay's properties for the lock state: a utility window above the others, out of
-/// the taskbar, and (while locked) asking the window manager not to focus it.
-pub fn style(window: isize, locked: bool) {
+/// the taskbar, and (while locked, or in Limited Interaction) asking the window manager not to focus it.
+pub fn style(window: isize, locked: bool, limited: bool) {
     let window = window as u32;
     let Some(connection) = connect() else {
         return;
@@ -326,7 +326,7 @@ pub fn style(window: isize, locked: bool) {
     // The ICCCM input hint: false asks the window manager never to give this window the keyboard focus.
     if let Ok(cookie) = x11rb::properties::WmHints::get(&connection, window) {
         let mut hints = cookie.reply().ok().flatten().unwrap_or_default();
-        hints.input = Some(!locked);
+        hints.input = Some(!locked && !limited);
         let _ = hints.set(&connection, window);
     }
     let _ = connection.flush();
