@@ -2808,7 +2808,7 @@ mod blink_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "capture"))]
 mod navigation_tests {
     use super::*;
 

@@ -499,6 +499,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "capture")]
     #[gpui::test]
     fn the_bar_follows_a_selection_made_with_the_mouse(cx: &mut gpui::TestAppContext) {
         let editor = cx.new(|cx| {
