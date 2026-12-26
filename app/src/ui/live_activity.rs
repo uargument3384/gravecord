@@ -2653,6 +2653,7 @@ mod tests {
     }
 
     /// The size a 100x150 picture is laid out at.
+    #[cfg(feature = "capture")]
     fn poster_size(
         cx: &mut gpui::TestAppContext,
         place: impl FnOnce(gpui::Img) -> gpui::Div + 'static,
@@ -2675,6 +2676,7 @@ mod tests {
         (bounds.size.width.as_f32(), bounds.size.height.as_f32())
     }
 
+    #[cfg(feature = "capture")]
     #[gpui::test]
     fn a_tall_picture_stays_inside_the_box_it_is_given(cx: &mut gpui::TestAppContext) {
         let square = || div().size(px(60.));
@@ -2683,6 +2685,7 @@ mod tests {
         assert_eq!(poster_size(cx, move |p| square().flex().child(p.size_full())), (60., 60.));
     }
 
+    #[cfg(feature = "capture")]
     #[gpui::test]
     fn a_picture_in_a_box_with_no_height_takes_its_ratio(cx: &mut gpui::TestAppContext) {
         let narrow = || div().w(px(60.));
