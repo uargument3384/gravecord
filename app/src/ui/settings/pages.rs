@@ -2766,6 +2766,17 @@ const ACTIVITYPRIVACY: &[Node] = &[
                 )],
                 on: true,
             },
+            // Not in the pinned client (`game_time.rs`).
+            Node::Switch {
+                key: "gravecord_report_game_time",
+                label: "Report game time to Discord",
+                badge: false,
+                description: &[(
+                    "gravecord sends no analytics. Turn this on to tell Discord which detected game you play and for how long, so that recent activity and game streaks can count it.",
+                    false,
+                )],
+                on: false,
+            },
         ],
     },
     Node::Divider,

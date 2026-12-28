@@ -814,6 +814,36 @@ impl Detectables {
         best
     }
 
+    /// `findGame` (module 760751) for a game without an id: the game of that name (or alias) with that executable, else
+    /// the one an executable of the path belongs to, else the last one of that name.
+    pub fn find_game(&self, name: Option<&str>, exe_path: &str) -> Option<&DetectableGame> {
+        let mut parts = exe_path.rsplit('/').filter(|part| !part.is_empty());
+        let file = parts.next();
+        let folder = parts.next();
+        let runs = |game: &DetectableGame, exe: &str| {
+            game.executables.iter().any(|known| *known.name == *exe)
+        };
+        let wanted = name.map(|name| name.trim().to_lowercase());
+        let mut named = None;
+        if let Some(wanted) = &wanted {
+            for game in &self.games {
+                let is = |text: &str| text.trim().to_lowercase() == *wanted;
+                if !is(&game.name) && !game.aliases.iter().any(|alias| is(alias)) {
+                    continue;
+                }
+                if file.is_some_and(|file| runs(game, file)) {
+                    return Some(game);
+                }
+                named = Some(game);
+            }
+        }
+        // The official map keeps the last game that lists an executable.
+        let owner = |exe: &str| self.games.iter().rev().find(|game| runs(game, exe));
+        file.and_then(owner)
+            .or_else(|| owner(&format!("{}/{}", folder?, file?)))
+            .or(named)
+    }
+
     /// Sorts the process list using a prebuilt [`Index`] (the hot path for repeated scans).
     pub fn scan_with_index(&self, processes: &[Process], os: &str, index: &Index) -> Scan {
         let mut scan = Scan::default();
@@ -1432,5 +1462,29 @@ mod tests {
         let matched = list.scan(&[right_cmd], WINDOWS);
         assert_eq!(matched.games.len(), 1);
         assert_eq!(matched.games[0].id.as_deref(), Some("cs2_arg"));
+    }
+
+    #[test]
+    fn a_game_without_an_id_is_found_by_its_name_or_its_executable() {
+        let list = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {"id": "1", "name": "Hades", "aliases": ["Hades I"],
+                 "executables": [{"os": "win32", "name": "hades.exe"}]},
+                {"id": "2", "name": "Hades", "executables": [{"os": "win32", "name": "x64/other.exe"}]},
+                {"id": "3", "name": "Celeste", "executables": [{"os": "win32", "name": "celeste.exe"}]},
+            ])),
+            ..Detectables::default()
+        };
+        let find =
+            |name: &str, path: &str| list.find_game(Some(name), path).map(|game| &*game.id);
+        // The name with its executable, before the later game of that name.
+        assert_eq!(find("HADES ", "d:/hades.exe"), Some("1"));
+        assert_eq!(find("Hades I", "d:/mine.exe"), Some("1"));
+        // An executable says more than a name alone.
+        assert_eq!(find("Hades", "d:/celeste.exe"), Some("3"));
+        assert_eq!(find("Mine", "d:/games/x64/other.exe"), Some("2"));
+        assert_eq!(find("Hades", "d:/mine.exe"), Some("2"));
+        assert_eq!(find("Mine", "d:/mine.exe"), None);
+        assert_eq!(list.find_game(None, ""), None);
     }
 }

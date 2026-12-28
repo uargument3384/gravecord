@@ -2127,6 +2127,7 @@ name = "dc-media"
 version = "0.0.0"
 dependencies = [
  "async-io",
+ "dc-winaudio",
  "futures-lite",
  "futures-util",
  "gstreamer",
@@ -3877,7 +3878,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.7.0"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7586,6 +7587,8 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 name = "rasterlottie"
 version = "0.2.2"
 dependencies = [
+ "base64 0.23.1",
+ "image",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",

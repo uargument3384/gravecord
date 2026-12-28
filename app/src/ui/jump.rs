@@ -1105,6 +1105,14 @@ impl Root {
             })
     }
 
+    /// Builds the rows again and stays where the reader is. For a change that leaves the channel's messages as they
+    /// are, or only adds newer ones.
+    pub(super) fn rebuild_rows_in_place(&mut self) {
+        let anchor = self.scroll_anchor();
+        self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
+    }
+
     /// Scrolls the rows back to `anchor` after a rebuild.
     pub(super) fn restore_scroll_anchor(&mut self, anchor: Option<(Id, f32)>) {
         if self.jump.pending.is_some() {

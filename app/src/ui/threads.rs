@@ -473,7 +473,8 @@ impl Root {
                     .w(px(row_width))
                     .h(px(row_h))
                     .children(slide.probe())
-                    .when(unread && !selected, |this| this.child(slide.unread_dot()))
+                    // A thread is always `modeUnreadImportant` (module 338965), whatever its channel counts.
+                    .when(unread && !selected, |this| this.child(slide.unread_dot(true)))
                     // `spineBorder_reDhww`: one 2px rule down the whole list, ending 24px above the last row's bottom, in
                     // `--spine-default` like the branch (`spine_reDhww`). The token is opaque, so the two can overlap.
                     .child(
@@ -1267,10 +1268,7 @@ impl Root {
             .bg(color("--background-surface-higher"))
             .cursor_pointer()
             .flex()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(Self::keep_input_for_background_tab),
-            )
+            .map(|row| Self::middle_click_tab(row, self.guild_of_channel(id), Some(id), cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform)

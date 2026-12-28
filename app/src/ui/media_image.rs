@@ -67,7 +67,11 @@ pub(super) fn wanted(
     media.extend(super::files::wanted(message));
     media.extend(super::stickers::wanted(message));
     media.extend(super::poll::wanted(message));
-    media.extend(super::components::wanted(message, checkpoint_cards_enabled));
+    media.extend(super::components::wanted(
+        message,
+        animate_emoji,
+        checkpoint_cards_enabled,
+    ));
     for attachment in &message.attachments {
         let Some(url) = attachment_preview_url(attachment) else {
             continue;
@@ -267,6 +271,19 @@ pub(super) fn attachment_obscure_kind(
     None
 }
 
+/// Whether the renderer blurs what is under an element: only the Windows one does. Elsewhere [`cover_color`] hides it.
+pub(super) const BLURS: bool = cfg!(target_os = "windows");
+
+/// The background of a cover whose blur hides what is under it: `tint`, or a solid one where nothing is blurred.
+pub(super) fn cover_color(tint: gpui::Rgba, blurs: bool) -> gpui::Rgba {
+    if blurs {
+        return tint;
+    }
+    let mut solid = color("--spoiler-hidden-background");
+    solid.a = 1.;
+    solid
+}
+
 /// The hidden spoiler of an `ObscureWrapper` of type `attachment` (module 302031 `S`, `880150.css`): a cover over the
 /// whole box (`spoilerContainer` with `--radius-sm` corners) holding the centred "SPOILER" warning, `padding: 8px 12px`,
 /// 20px corners, 15px semibold upper case on `--opacity-black-60` in `--primary-200`; under the pointer
@@ -292,7 +309,7 @@ pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
         if tint.a > 0.65 {
             tint.a = 0.45;
         }
-        cover.backdrop_blur(px(44.)).bg(tint)
+        cover.backdrop_blur(px(44.)).bg(cover_color(tint, BLURS))
     } else {
         cover
             .bg(color("--spoiler-hidden-background"))
@@ -470,10 +487,31 @@ fn wants_lossless_webp(url: &reqwest::Url) -> bool {
     path.ends_with(".png") || path.ends_with(".avif")
 }
 
+/// Whether an ISO media file names AVIF among its brands. An MP4 begins with the same box.
+fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let end = bytes
+        .first_chunk()
+        .map_or(0, |size| u32::from_be_bytes(*size) as usize)
+        .min(bytes.len());
+    // The major brand, its version (no brand reads like that), then the compatible ones.
+    bytes
+        .get(8..end)
+        .is_some_and(|brands| brands.as_chunks::<4>().0.iter().any(|brand| matches!(brand, b"avif" | b"avis")))
+}
+
+/// Whether a kept copy of `key` is a still picture where a silent clip belongs: some builds asked the proxy for clips as
+/// WebP and kept what came.
+pub(crate) fn still_of_clip(key: &str, bytes: &[u8]) -> bool {
+    key.starts_with(super::inline_video::PREFIX) && bytes.get(8..12) == Some(b"WEBP")
+}
+
 /// Where to ask for a picture again whose file `bytes` is an AVIF: one uploaded as `.gif` or `.png` comes from the media
 /// proxy as it is, which a browser shows and `image` cannot read. The proxy converts it as it does one named `.avif`.
 pub(crate) fn webp_of_avif(url: &str, bytes: &[u8]) -> Option<String> {
-    if bytes.get(4..8) != Some(b"ftyp") {
+    if !is_avif(bytes) {
         return None;
     }
     let mut url = reqwest::Url::parse(url).ok()?;
@@ -542,6 +580,41 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
             .append_pair("height", &height.to_string());
     }
     url.into()
+}
+
+/// Module 803316 `XW`: the picture as it was uploaded, for the address of a copy of it the media proxy made for the
+/// screen. `None` when `shown` does not come from the proxy: it is the picture itself then.
+pub(super) fn original_url(shown: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(shown).ok()?;
+    if !is_media_proxy_host(&url) {
+        return None;
+    }
+    let retained: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "" | "width" | "height" | "size" | "quality" | "format" | "animated"
+            )
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    if url.host_str() == Some("media.discordapp.net") {
+        url.set_host(Some("cdn.discordapp.com")).ok()?;
+    }
+    let named = url
+        .path()
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| (1..=5).contains(&extension.len()));
+    url.set_query(None);
+    if !named || !retained.is_empty() {
+        let mut query = url.query_pairs_mut();
+        query.extend_pairs(retained);
+        if !named {
+            query.append_pair("format", "png");
+        }
+    }
+    Some(url.into())
 }
 
 impl Root {
@@ -847,7 +920,7 @@ impl Root {
                     .inset_0()
                     .rounded(px(crate::ui::theme_radius(8.)))
                     .backdrop_blur(px(44.))
-                    .bg(color("--spoiler-hidden-background"))
+                    .bg(cover_color(color("--spoiler-hidden-background"), BLURS))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -1703,6 +1776,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shown_copy_leads_back_to_the_uploaded_picture() {
+        let proxy = "https://media.discordapp.net/attachments/1/2/image.png?ex=6a&is=6b&hm=6c&";
+        let uploaded = "https://cdn.discordapp.com/attachments/1/2/image.png?ex=6a&is=6b&hm=6c";
+        assert_eq!(original_url(&image_url(proxy, false, 550, 223)).as_deref(), Some(uploaded));
+        let outside = "https://images-ext-1.discordapp.net/external/abc/https/example.test/picture";
+        assert_eq!(
+            original_url(&image_url(&format!("{outside}.webp"), true, 400, 300)),
+            Some(format!("{outside}.webp"))
+        );
+        assert_eq!(
+            original_url(&image_url(outside, false, 400, 300)),
+            Some(format!("{outside}?format=png"))
+        );
+        assert_eq!(original_url(uploaded), None);
+        assert_eq!(original_url("https://example.test/image.png?width=5"), None);
+    }
+
+    #[test]
     fn unloaded_message_assets_include_files_embeds_and_forwarded_pictures() {
         let message = Message::from_value(&serde_json::json!({
             "id": "101", "channel_id": "102",
@@ -1860,7 +1951,7 @@ mod tests {
 
     #[test]
     fn an_avif_under_another_name_is_asked_for_as_webp() {
-        let avif = b"\0\0\0\x20ftypavis\0\0\0\0";
+        let avif = b"\0\0\0\x10ftypavis\0\0\0\0";
         let gif = "https://media.discordapp.net/attachments/1/2/dance.gif?ex=a&is=b&hm=c&width=400&height=300";
         assert_eq!(
             webp_of_avif(gif, avif).as_deref(),
@@ -1870,6 +1961,28 @@ mod tests {
         // Asked for as WebP already, or from a host that does not convert.
         assert_eq!(webp_of_avif(&format!("{gif}&format=webp"), avif), None);
         assert_eq!(webp_of_avif("https://example.com/dance.gif", avif), None);
+        let named_later = b"\0\0\0\x1cftypmif1\0\0\0\0mif1avifmiaf";
+        assert!(webp_of_avif(gif, named_later).is_some());
+    }
+
+    /// Linux draws no blur: a spoiler there was only tinted, and the picture could be seen.
+    #[test]
+    fn a_cover_is_solid_where_nothing_is_blurred() {
+        let tint = gpui::rgba(0x00000040);
+        assert_eq!(cover_color(tint, true), tint);
+        assert_eq!(cover_color(tint, false).a, 1.);
+    }
+
+    /// A GIFV clip is an MP4 from the same proxy, which would answer with a still picture.
+    #[test]
+    fn a_clip_is_not_asked_for_as_a_picture() {
+        let clip = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41\0\0\x05\xd9moov";
+        let url = "https://images-ext-1.discordapp.net/external/a/https/static.klipy.com/a.mp4";
+        assert_eq!(webp_of_avif(url, clip), None);
+        let still = b"RIFF\xec\0\0\0WEBPVP8 ";
+        assert!(still_of_clip("gifv:1:0:ab", still));
+        assert!(!still_of_clip("gifv:1:0:ab", clip));
+        assert!(!still_of_clip("embed:1:0:thumbnail", still));
     }
 
     #[test]

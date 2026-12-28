@@ -360,7 +360,7 @@ impl Root {
         if hidden && let Some(landing) = landing_channel(known, me) {
             self.select(guild, Some(landing));
         } else {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
         }
     }
 
@@ -403,7 +403,7 @@ impl Root {
         self.view_as_role.on_onboarding_channel = false;
         if self.stores.stop_impersonating(guild) {
             self.data_revision += 1;
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
             // `IMPERSONATE_STOP`, the same check.
             self.sync_vad_permission();
         }
@@ -411,6 +411,11 @@ impl Root {
             self.open_server_settings_at(guild, return_section.settings_page(), cx);
         }
         cx.notify();
+    }
+
+    /// `isFullServerPreview`: the server is viewed as a new member.
+    pub(super) fn viewing_as_new_member(&self) -> bool {
+        self.view_as_role.mode == ImpersonateMode::NewMember
     }
 
     /// The sidebar filter while viewing as roles.

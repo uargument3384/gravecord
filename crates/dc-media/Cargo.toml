@@ -23,6 +23,7 @@ tracing.workspace = true
 zune-jpeg = "0.5"
 
 [target.'cfg(windows)'.dependencies]
+dc-winaudio.workspace = true
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Foundation",

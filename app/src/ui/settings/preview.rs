@@ -458,7 +458,7 @@ impl Root {
             user.tag
                 .as_ref()
                 .filter(|_| !crate::ui::plugin_hooks::declutter::hides_clan_tag())
-                .map(|tag| self.author_tag_chip(tag))
+                .map(|tag| self.author_tag_chip(tag, 14.))
         };
         let first_top = PADDING + 2.;
         let content = if compact {

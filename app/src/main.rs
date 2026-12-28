@@ -24,6 +24,7 @@ mod inert;
 mod inline;
 mod instance;
 mod intl;
+mod keep_awake;
 mod latency;
 mod logging;
 mod login_art;

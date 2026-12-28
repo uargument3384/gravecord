@@ -691,11 +691,14 @@ impl Root {
     ) -> AnyElement {
         let base = hsla("--text-default");
         let blocks = parse(text);
+        let bars = super::quote_bars(&blocks);
         div()
             .flex()
             .flex_col()
             .children(blocks.into_iter().enumerate().map(|(index, block)| {
                 let block_key = (key.0, key.1 + index as u32);
+                let quote_top = if index == 0 || !bars[index].0 { 0. } else { 4. };
+                let quote_bar = || super::quote_bar(super::theme_radius(4.), bars[index]);
                 match block {
                     Block::Paragraph(spans) => div()
                         .min_h(px(line))
@@ -777,17 +780,10 @@ impl Root {
                             .into_any_element()
                     }
                     Block::Quote(spans) => {
-                        let mt = if index == 0 { 0. } else { 4. };
                         div()
-                            .mt(px(mt))
+                            .mt(px(quote_top))
                             .flex()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(4.))
-                                    .rounded(px(crate::ui::theme_radius(4.)))
-                                    .bg(color("--spine-default")),
-                            )
+                            .child(quote_bar())
                             .child(
                                 div()
                                     .min_w(px(0.))
@@ -805,14 +801,39 @@ impl Root {
                             )
                             .into_any_element()
                     }
-                    Block::Code { language, text } => {
+                    Block::Code {
+                        language,
+                        text,
+                        quoted,
+                    } => {
                         let gap = if index == 0 { 2. } else { 6. };
                         let text = if crate::plugin_on!("Unindent") {
                             crate::plugins::outgoing_text::unindent(&text)
                         } else {
                             text
                         };
-                        self.code_block(block_key, gap, language.as_deref(), &text)
+                        if !quoted {
+                            return self.code_block(block_key, gap, language.as_deref(), &text);
+                        }
+                        div()
+                            .mt(px(quote_top))
+                            .flex()
+                            .child(quote_bar())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .max_w(gpui::relative(0.95))
+                                    .pl(px(10.))
+                                    .pr(px(4.))
+                                    .child(self.code_block(
+                                        block_key,
+                                        gap,
+                                        language.as_deref(),
+                                        &text,
+                                    )),
+                            )
+                            .into_any_element()
                     }
                 }
             }))
@@ -1189,6 +1210,7 @@ impl Root {
             .inset_0()
             .rounded(px(radius))
             .backdrop_blur(px(44.))
+            .bg(super::media_image::cover_color(rgba(0), super::media_image::BLURS))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -1230,7 +1252,10 @@ impl Root {
             .inset_0()
             .rounded(px(radius))
             .backdrop_blur(px(44.))
-            .bg(rgba(0x000000eb))
+            .bg(super::media_image::cover_color(
+                rgba(0x000000eb),
+                super::media_image::BLURS,
+            ))
             .flex()
             .flex_col()
             .items_center()
@@ -2438,8 +2463,8 @@ impl Root {
     ) -> Option<AnyElement> {
         let time = embed.timestamp.map(|time| {
             super::timestamps::calendar_time(
-                time.with_timezone(&chrono::Local),
-                chrono::Local::now(),
+                dc_state::local_time::local(time),
+                dc_state::local_time::local_now(),
                 false,
             )
         });

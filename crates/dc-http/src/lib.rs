@@ -19,6 +19,7 @@ mod mfa;
 pub mod plain;
 pub mod redact;
 pub mod spotify;
+pub mod traffic;
 mod upload;
 mod webhook;
 
@@ -162,6 +163,12 @@ fn single_shot(method: &Method, route: &str) -> bool {
     }
     let path = route.split('?').next().unwrap_or(route);
     path.starts_with("/quests/") && (path.ends_with("/claim-reward") || path.ends_with("/enroll"))
+}
+
+/// `POST /science`, the tracking events (module 613412). An event is worth neither a wait nor a second copy, and its
+/// answer says nothing about the login.
+fn tracks(method: &Method, route: &str) -> bool {
+    *method == Method::POST && route == "/science"
 }
 
 /// A friend request or an accept (`sendRequest` / `addRelationship` of module 49229): the pinned client answers a 429
@@ -915,7 +922,9 @@ async fn read_body<E: Into<Error>>(
     loop {
         match tokio::time::timeout(LOOK_EVERY, body.next()).await {
             Ok(Some(piece)) => {
-                bytes.extend_from_slice(&piece.map_err(Into::into)?);
+                let piece = piece.map_err(Into::into)?;
+                traffic::add(traffic::Kind::Picture, piece.len());
+                bytes.extend_from_slice(&piece);
                 last = tokio::time::Instant::now();
                 arrived();
             }
@@ -2180,9 +2189,13 @@ impl Client {
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let body: Value = response.json().await.unwrap_or(Value::Null);
-                if single_shot(&method, route) || extras.captcha.is_some() || relationship_write(&method, route) {
-                    // A purchase, quest claim/enroll, solved CAPTCHA token or friend request is never sent a second
-                    // time.
+                if single_shot(&method, route)
+                    || extras.captcha.is_some()
+                    || relationship_write(&method, route)
+                    || tracks(&method, route)
+                {
+                    // A purchase, quest claim/enroll, solved CAPTCHA token, friend request or tracking event is never
+                    // sent a second time.
                     return Err(Error::RateLimited {
                         route: diagnostic.to_owned(),
                         retry_after: body["retry_after"].as_f64(),
@@ -2244,7 +2257,9 @@ impl Client {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(diagnostic.to_owned(), super_props);
             }
-            self.note_status(status, &value);
+            if !tracks(&method, route) {
+                self.note_status(status, &value);
+            }
             return Err(Error::Status {
                 route: diagnostic.to_owned(),
                 status,
@@ -2269,6 +2284,7 @@ impl Client {
         let status = response.status();
         debug!("GET {} as bearer: {status}", log_path(route));
         let text = response.text().await?;
+        traffic::add(traffic::Kind::Api, text.len());
         let value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status.is_success() {
             Ok(value)
@@ -2346,6 +2362,7 @@ impl Client {
                 continue;
             }
             let text = response.text().await?;
+            traffic::add(traffic::Kind::Api, text.len());
             let value = if text.is_empty() {
                 Value::Null
             } else {
@@ -2390,6 +2407,7 @@ impl Client {
         let status = response.status();
         debug!("POST {}: {status}", log_path(route));
         let text = response.text().await?;
+        traffic::add(traffic::Kind::Api, text.len());
         let value = if text.is_empty() {
             Value::Null
         } else {
@@ -2673,6 +2691,7 @@ impl Client {
                 let chunk = chunk.inspect_err(|_| {
                     self.reset_slot_if_gen(&slot, CDN_POOL, generation);
                 })?;
+                traffic::add(traffic::Kind::Picture, chunk.len());
                 bytes.extend_from_slice(&chunk);
                 if bytes.len() > limit {
                     return Ok(LimitedGet::TooLarge);
@@ -2684,6 +2703,7 @@ impl Client {
                 return Ok(end);
             }
             while let Some(chunk) = response.chunk().await? {
+                traffic::add(traffic::Kind::Picture, chunk.len());
                 bytes.extend_from_slice(&chunk);
                 if bytes.len() > limit {
                     return Ok(LimitedGet::TooLarge);
@@ -2717,6 +2737,7 @@ impl Client {
                 let content_type = content_type(response.headers());
                 let response = response.error_for_status()?;
                 let bytes = response.bytes().await?.to_vec();
+                traffic::add(traffic::Kind::Picture, bytes.len());
                 dc_proto::replay::record_http(
                     "GET",
                     url,
@@ -3799,6 +3820,72 @@ mod tests {
             server.abort();
         })
         .await
+    }
+
+    /// A tracking event that is refused is dropped: it is sent once, waits out no limit and ends no login.
+    #[tokio::test]
+    async fn a_refused_tracking_event_is_dropped() {
+        crate::test_bound(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = answered.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                    }
+                    let (status, body) = [
+                        (
+                            "429 Too Many Requests",
+                            r#"{"message":"You are being rate limited.","retry_after":30.0,"global":false}"#,
+                        ),
+                        (
+                            "401 Unauthorized",
+                            r#"{"message":"401: Unauthorized","code":0}"#,
+                        ),
+                    ][count.load(std::sync::atomic::Ordering::SeqCst).min(1)];
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook = ended.clone();
+            let client = Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(format!("http://{address}"))
+                .on_unauthorized(move || {
+                    hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            let body = json!({"events": []});
+            let limited = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.request(Method::POST, "/science", Some(&body)),
+            )
+            .await
+            .expect("no wait for the limit");
+            assert!(
+                matches!(limited, Err(Error::RateLimited { .. })),
+                "{limited:?}"
+            );
+            let refused = client.request(Method::POST, "/science", Some(&body)).await;
+            assert!(matches!(refused, Err(Error::Status { .. })), "{refused:?}");
+            assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(!ended.load(std::sync::atomic::Ordering::SeqCst));
+            server.abort();
+        })
+        .await;
     }
 
     #[tokio::test]

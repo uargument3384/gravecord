@@ -518,6 +518,8 @@ pub(super) enum Act {
     PluginReplaceGoogleSearch,
     /// Not in the pinned client: SilenceUsers' "Silence User"/"Unsilence User" (`plugin_hooks/silence_users.rs`).
     PluginSilenceUser,
+    /// Local toggle for the selected user or direct message.
+    PluginHideUserPresence,
     /// Not in the pinned client: StickerBlocker's "Block Sticker"/"Unblock Sticker" (`plugin_hooks/sticker_blocker.rs`).
     PluginBlockSticker,
     /// Not in the pinned client: FriendTags' "Tag" submenu (`plugin_hooks/friend_tags.rs`).
@@ -663,7 +665,7 @@ impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 270] = [
+    pub(super) const ALL: [Act; 271] = [
         Act::InventoryAbout,
         Act::CopyApplicationId,
         Act::InventoryHide,
@@ -934,6 +936,7 @@ impl Act {
         Act::CloseOtherChannelTabs,
         Act::CloseChannelTabsRight,
         Act::MemberRole(0),
+        Act::PluginHideUserPresence,
     ];
 
     #[cfg(test)]
@@ -1209,6 +1212,7 @@ impl Act {
             Act::CloseOtherChannelTabs => 267,
             Act::CloseChannelTabsRight => 268,
             Act::MemberRole(_) => 269,
+            Act::PluginHideUserPresence => 270,
         }
     }
 }
@@ -1323,6 +1327,7 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginDuplicateCategory
         | Act::PluginReplaceGoogleSearch
         | Act::PluginSilenceUser
+        | Act::PluginHideUserPresence
         | Act::PluginBlockSticker
         | Act::PluginFriendTags
         | Act::PluginJumpToFirst
@@ -5500,6 +5505,17 @@ impl Root {
         tidy(out)
     }
 
+    /// Where the row named `label` is in the open menu.
+    #[cfg(all(test, feature = "capture"))]
+    pub(super) fn context_row_index(&self, label: &str) -> Option<usize> {
+        self.context
+            .open
+            .as_ref()?
+            .items
+            .iter()
+            .position(|entry| matches!(entry, Entry::Row(row) if row.label == label))
+    }
+
     /// Marks the next `open_context_menu` as opened from a person's row in a voice channel's list.
     pub(super) fn context_voice_row(&mut self) {
         self.context.voice_row = true;
@@ -6014,6 +6030,20 @@ impl Root {
                         level,
                         self.list_opt_in_for(guild, &known),
                     );
+                    let all_collapsed = self.stores.guild(guild).is_some_and(|known| {
+                        known
+                            .channels
+                            .iter()
+                            .filter(|channel| channel.kind == ChannelKind::Category)
+                            .all(|channel| {
+                                self.stores.guild_settings.channel(guild, channel.id).collapsed
+                            })
+                    });
+                    if all_collapsed {
+                        rows.retain(
+                            |entry| !matches!(entry, Entry::Row(row) if row.act == Act::CollapseAll),
+                        );
+                    }
                     if can_manage && super::plugin_hooks::duplicate_category::is_enabled() {
                         let pos = rows
                             .iter()
@@ -6894,6 +6924,7 @@ impl Root {
         let items = self.with_hide_server_row(items, target);
         // Not in the pinned client: ClientSideBlock's row (`plugin_hooks/client_side_block.rs`).
         let items = self.with_client_side_block_row(items, target);
+        let items = self.with_hide_user_presence_row(items, target);
         // Not in the pinned client: CleanChannelName's row (`plugin_hooks/clean_channel_name.rs`).
         let items = self.with_clean_channel_name_row(items, target);
         // Not in the pinned client: CopyProfileColors' rows (`plugin_hooks/copy_profile_colors.rs`).
@@ -7150,7 +7181,7 @@ impl Root {
         super::plugin_hooks::unread_count_badge::on_local_ack(channel, latest);
         self.data_revision += 1;
         if self.channel == Some(channel) {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
         }
         let _ = self.requests.send(Request::Ack {
             channel,
@@ -7435,6 +7466,9 @@ impl Root {
             (Act::PluginHideServer, Target::Guild(guild)) => {
                 self.hide_server_action(guild, cx);
             }
+            (Act::PluginHideUserPresence, target) => {
+                self.toggle_hidden_presence(target, cx);
+            }
             // Not in the pinned client: ClientSideBlock (`plugin_hooks/client_side_block.rs`).
             (Act::PluginClientSideBlock, target) => {
                 self.client_side_block_toggle_target(target, cx);
@@ -7500,13 +7534,13 @@ impl Root {
             }
             (Act::PluginSilenceUser, Target::User { user, .. }) => {
                 super::plugin_hooks::silence_users::toggle_silenced(user);
-                self.rebuild_rows();
+                self.rebuild_rows_in_place();
                 cx.notify();
             }
             (Act::PluginSilenceUser, Target::Dm(channel)) => {
                 if let Some(user) = self.dm_user(channel) {
                     super::plugin_hooks::silence_users::toggle_silenced(user);
-                    self.rebuild_rows();
+                    self.rebuild_rows_in_place();
                     cx.notify();
                 }
             }
@@ -8144,8 +8178,7 @@ impl Root {
                 Target::OverlayVoiceChannel(channel) | Target::OverlayChannel(channel),
             ) => {
                 if let Some(guild) = self.guild_of_channel(channel) {
-                    self.select(guild, Some(channel));
-                    self.open_invite(cx);
+                    self.open_invite_in(guild, Some(channel), cx);
                 }
             }
             (Act::OpenModView, Target::MemberApplication { user, .. }) => {
@@ -8181,8 +8214,8 @@ impl Root {
                 }
             }
             (Act::Invite, Target::Guild(guild)) => {
-                self.select(guild, None);
-                self.open_invite(cx);
+                let open = self.channel.filter(|_| self.guild == Some(guild));
+                self.open_invite_in(guild, open, cx);
             }
             (
                 act @ (Act::Invite
@@ -8195,8 +8228,7 @@ impl Root {
             ) => self.run_rtc_channel(act, channel, window, cx),
             (Act::Invite, Target::Channel(channel)) => {
                 if let Some(guild) = self.guild_of_channel(channel) {
-                    self.select(guild, Some(channel));
-                    self.open_invite(cx);
+                    self.open_invite_in(guild, Some(channel), cx);
                 }
             }
             (Act::HideMuted, Target::Guild(guild)) => {
@@ -8525,7 +8557,7 @@ impl Root {
             }
             (Act::CollapseCategory, Target::Category(category)) => {
                 if let Some(guild) = self.guild_of_channel(category) {
-                    self.toggle_category(guild, category);
+                    self.toggle_category(guild, category, cx);
                 }
             }
             (Act::CollapseAll, Target::Category(category)) => {
@@ -8544,7 +8576,7 @@ impl Root {
                         .unwrap_or_default();
                     for known in categories {
                         if !self.stores.guild_settings.channel(guild, known).collapsed {
-                            self.toggle_category(guild, known);
+                            self.toggle_category(guild, known, cx);
                         }
                     }
                 }
@@ -9773,6 +9805,7 @@ impl Root {
                 let channel = matches!(
                     target,
                     Target::Channel(_)
+                        | Target::Category(_)
                         | Target::ModReportChannel(_)
                         | Target::Thread(_)
                         | Target::OverlayModReportChannel(_)
@@ -9781,6 +9814,7 @@ impl Root {
                 );
                 let current = match target {
                     Target::Channel(id)
+                    | Target::Category(id)
                     | Target::ModReportChannel(id)
                     | Target::Thread(id)
                     | Target::OverlayModReportChannel(id)
@@ -9817,19 +9851,34 @@ impl Root {
                 }
                 let radio_start = rows.len();
                 if channel {
-                    // What "Use Category Default" would give: the category's level, else the server's.
-                    let inherited = match target {
+                    // What the default would give: the category's level, else the server's. Only a channel in a
+                    // category has a category's default (module 288104).
+                    let (inherited, in_category) = match target {
                         Target::Channel(id)
+                        | Target::Category(id)
                         | Target::ModReportChannel(id)
                         | Target::Thread(id)
                         | Target::OverlayModReportChannel(id)
                         | Target::OverlayVoiceChannel(id)
-                        | Target::OverlayChannel(id) => self.inherited_level_label(id),
-                        _ => dc_intl::t!("n/bTaY"),
+                        | Target::OverlayChannel(id) => (
+                            self.inherited_level_label(id),
+                            self.guild_of_channel(id)
+                                .and_then(|guild| self.stores.guild(guild))
+                                .and_then(|guild| {
+                                    guild.channels.iter().find(|known| known.id == id)
+                                })
+                                .is_none_or(|known| known.parent_id.is_some()),
+                        ),
+                        _ => (dc_intl::t!("n/bTaY"), true),
+                    };
+                    let default = if in_category {
+                        dc_intl::tr("Use Category Default")
+                    } else {
+                        dc_intl::tr("Use Server Default")
                     };
                     rows.push(SubRow {
                         sub: Some(inherited.to_owned()),
-                        ..plain(dc_intl::tr("Use Category Default"), current == INHERIT)
+                        ..plain(default, current == INHERIT)
                     });
                 }
                 rows.extend(
@@ -10314,6 +10363,7 @@ impl Root {
                     let channel = matches!(
                         target,
                         Target::Channel(_)
+                            | Target::Category(_)
                             | Target::ModReportChannel(_)
                             | Target::OverlayModReportChannel(_)
                             | Target::OverlayVoiceChannel(_)
@@ -11003,6 +11053,14 @@ impl Root {
                 if matches!(act, Act::ServerSettings) && matches!(target, Target::Guild(_)) {
                     this.close_context_menu(cx);
                     this.run_context(act, target, window, cx);
+                    cx.notify();
+                    return;
+                }
+                // The row itself mutes until turned back on (`action` of `mute-guild`, module 507238, and `mute-channel`,
+                // 57907 and 995102); its submenu has the durations.
+                if act == Act::Mute {
+                    this.close_context_menu(cx);
+                    this.run_context_sub(act, target, MUTE_FOR.len() - 1, cx);
                     cx.notify();
                     return;
                 }

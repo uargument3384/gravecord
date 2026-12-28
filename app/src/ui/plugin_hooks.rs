@@ -4,6 +4,7 @@ mod account_panel;
 pub(in crate::ui) mod add_attachments;
 mod alt_krisp_switch;
 pub(in crate::ui) use alt_krisp_switch::noise_popout_off;
+pub(in crate::ui) use super_reaction_tweaks::super_reaction_limit;
 pub(in crate::ui) mod always_animate;
 pub(in crate::ui) mod animalese;
 pub(in crate::ui) mod at_someone;
@@ -70,6 +71,7 @@ pub(in crate::ui) mod hide_chat_buttons;
 pub(in crate::ui) mod hide_media;
 pub(in crate::ui) mod hide_messages;
 pub(in crate::ui) mod hide_servers;
+pub(in crate::ui) mod hide_user_presence;
 pub(in crate::ui) mod hop_on;
 pub(in crate::ui) mod husk;
 pub(in crate::ui) mod i_remember_you;
@@ -192,9 +194,7 @@ pub(in crate::ui) use better_plus_reacts::{better_plus_reacts_rule, better_plus_
 mod better_role_context;
 mod better_search;
 pub(in crate::ui) use better_role_context::role_icon_format_setting;
-pub(in crate::ui) use better_search::{
-    better_search_filter, better_search_key, better_search_keys,
-};
+pub(in crate::ui) use better_search::{better_search_filter, better_search_keys};
 mod better_role_dot;
 mod bigger_stream_preview;
 mod block_keywords;
@@ -241,7 +241,7 @@ pub(in crate::ui) use gif_provider_switcher::{
 mod global_badges;
 mod greet_sticker_picker;
 pub(in crate::ui) mod home_typing;
-mod ignore_activities;
+pub(in crate::ui) mod ignore_activities;
 mod image_filename;
 pub(in crate::ui) mod jump_to;
 pub(in crate::ui) use image_filename::image_filename_tip;
@@ -386,6 +386,7 @@ pub(in crate::ui) use unlocked_avatar_zoom::crop_max_zoom;
 mod valid_reply;
 mod valid_user;
 mod view_icons;
+pub(in crate::ui) use view_icons::{over_banner, view_icons_group, view_icons_on};
 mod voice_message_transcriber;
 pub(in crate::ui) use voice_message_transcriber::{transcriber_button, transcriber_embed};
 mod voice_chat_double_click;
@@ -1323,12 +1324,26 @@ pub(in crate::ui) fn list_row_error(
     row: &serde_json::Value,
 ) -> Option<String> {
     match (id, key) {
+        ("HideUserPresence", "hiddenUsers") => hide_user_presence::id_error(row),
         ("TextReplace", "regexRules") => text_replace::regex_rule_error(row),
         _ => None,
     }
 }
 
 impl super::Root {
+    pub(in crate::ui) fn plugin_list_row_title(
+        &self,
+        id: &str,
+        key: &str,
+        row: &serde_json::Value,
+        empty: bool,
+    ) -> Option<String> {
+        match (id, key) {
+            ("HideUserPresence", "hiddenUsers") => Some(self.hidden_presence_title(row, empty)),
+            _ => None,
+        }
+    }
+
     /// A loaded page of a channel's messages before the stores see it (`LOAD_MESSAGES_SUCCESS`): KeywordNotify marks
     /// its matches, MessageLoggerEnhanced puts its logged deleted messages back. `start`: the page reaches the
     /// channel's newest message; `end`: its first.

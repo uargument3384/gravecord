@@ -12,10 +12,13 @@ mod app_audio;
 pub mod audio;
 #[cfg(target_os = "linux")]
 mod audio_linux;
+mod heard;
 mod settings;
 #[cfg(windows)]
 mod soundshare;
 mod sources;
+
+mod eyedropper;
 
 #[cfg(windows)]
 mod black_frame;
@@ -52,6 +55,7 @@ pub use audio::{
     AudioApplication, AudioCapture, AudioChunk, AudioMode, AudioSelection, CHOOSES_APPLICATIONS,
     audio_applications, describe_application, set_audio_selection,
 };
+pub use eyedropper::pick_colour;
 pub use settings::{
     BITRATE_HIGH, BITRATE_MIN, BITRATE_OVERRIDE_MAX, BITRATE_OVERRIDE_MIN, BITRATE_STANDARD,
     FRAME_RATES, MAX_FPS, MAX_HEIGHT, MAX_WIDTH, Overrides, Resolution, Settings, SourceId,

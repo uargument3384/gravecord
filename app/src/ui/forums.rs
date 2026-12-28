@@ -1745,7 +1745,7 @@ impl Root {
             .relative()
             .children(super::settings::client_theme::high_cover(11.))
             .cursor_pointer()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::keep_input_for_background_tab))
+            .map(|row| Self::middle_click_tab(row, guild, Some(id), cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
@@ -2255,10 +2255,7 @@ impl Root {
             .children(super::settings::client_theme::high_cover(11.))
             .overflow_hidden()
             .cursor_pointer()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(Self::keep_input_for_background_tab),
-            )
+            .map(|row| Self::middle_click_tab(row, guild, Some(id), cx))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let mods = event.modifiers();
                 if (mods.control || mods.platform) && this.background_tab(guild, Some(id), cx) {
@@ -3322,20 +3319,24 @@ impl Root {
                         self.with_tip(
                             "forum-col-members",
                             super::tooltip::Tip::text(
-                                if self.show_members {
+                                if self.show_members && !self.search_results_open() {
                                     dc_intl::t("Axvx8c")
                                 } else {
                                     dc_intl::t("gxChDx")
                                 },
                                 super::tooltip::Side::Bottom,
                             ),
-                            glyph("forum-col-members-btn", "members", self.show_members),
+                            glyph(
+                                "forum-col-members-btn",
+                                "members",
+                                self.show_members && !self.search_results_open(),
+                            ),
                             cx,
                         )
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.tip = None;
-                            this.show_members = !this.show_members;
+                            this.show_members = this.toggled_beside_search(this.show_members, cx);
                             this.sections_toggled();
                             cx.notify();
                         })),

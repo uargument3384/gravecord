@@ -508,6 +508,13 @@ impl Runtime {
         notify_wake(&self.wake);
     }
 
+    /// The id of the game in the list that a game without one is (`findGame`, module 760751).
+    pub fn find_game_id(&self, game: &dc_state::running_games::Game) -> Option<String> {
+        let lists = Arc::clone(&self.shared.lock().ok()?.lists);
+        let found = lists.find_game(game.name.as_deref(), &game.exe_path)?;
+        Some(found.id.to_string())
+    }
+
     /// Starts the scan thread, once. A harness run never scans.
     pub fn start(&mut self) {
         if self.started || (crate::storage::is_capture_run() && !live_presence_allowed()) {

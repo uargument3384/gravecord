@@ -222,17 +222,19 @@ impl Root {
         {
             known.flags |= FLAG_EPHEMERAL;
         }
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
     }
 
     fn command_done(&mut self, nonce: &str) {
         let Some(local) = self.interaction_ui.locals.remove(nonce) else {
             return;
         };
+        let anchor = self.scroll_anchor();
         if let Some(list) = self.stores.messages.get_mut(&local.channel) {
             list.retain(|known| known.id != local.message);
         }
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
     }
 
     /// Whether the status line takes the place of the message text (module 88484).
@@ -518,7 +520,7 @@ impl Root {
         if status != 0 {
             self.stores.automod_edit_ended(response);
         }
-        self.rebuild_rows();
+        self.rebuild_rows_in_place();
         cx.notify();
     }
 
@@ -528,16 +530,18 @@ impl Root {
         let blocked_edit = self.automod_blocked_edit(id);
         self.stores.automod_notice_removed(&id.to_string());
         if blocked_edit {
-            self.rebuild_rows();
+            self.rebuild_rows_in_place();
             cx.notify();
             return;
         }
+        let anchor = self.scroll_anchor();
         self.delete_failed(id, cx);
         // A blocked message that is not a failed send of this run is only local.
         if let Some(list) = self.stores.messages.get_mut(&channel) {
             list.retain(|known| known.id != id);
         }
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
         cx.notify();
     }
 
@@ -546,12 +550,14 @@ impl Root {
         self.interaction_ui
             .locals
             .retain(|_, local| local.message != id);
+        let anchor = self.scroll_anchor();
         if let Some(list) = self.stores.messages.get_mut(&channel) {
             list.retain(|known| known.id != id);
         }
         self.stores.interactions.message_changed(id);
         self.send_ui.forget_notice(id);
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
         cx.notify();
     }
 }

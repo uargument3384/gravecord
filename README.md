@@ -142,7 +142,9 @@ analytics service, so there is nothing of yours that I receive, keep or could se
 - **What Discord receives:**
   - What it needs to work: your messages, actions and presence.
   - The same client-information header the official app sends: Windows version, system language, client version.
-  - gravecord does not send the official app's background analytics: tracking events, metrics, crash reports.
+  - gravecord does not send the official app's background analytics: tracking events, metrics, crash reports. The one
+    exception is a switch that is off by default, Report game time to Discord (Settings > Activity Privacy): while it
+    is on, Discord is told which detected game you play and for how long.
   - Two buttons send diagnostics to Discord, and only when you use them: the Game Overlay's Report a Problem form and
     Upload Logs.
   - What the official app's protocol also sends: the experiments request before login, gateway heartbeats that say
@@ -603,8 +605,9 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 - **ForceOwnerCrown:** the owner crown shows at any server size.
 - **NoOnboardingDelay:** the server onboarding questionnaire enables Next immediately without a 3-second wait.
 - **NormalizeMessageLinks:** Copy Message Link writes plain `discord.com` links.
-- **NoTrack:** gravecord sends none of Discord's background analytics, metrics or crash reports. The one analytics
-  event it sends is the Game Overlay's Report a Problem form, when you submit it.
+- **NoTrack:** gravecord sends none of Discord's background analytics, metrics or crash reports. The only analytics
+  events it can send are the Game Overlay's Report a Problem form, when you submit it, and your game time, while you
+  have Report game time to Discord on (it is off by default).
 - **ShowResourceChannels:** the channel list and state never hide server resource channels.
 
 ## Status

@@ -38,6 +38,8 @@ pub(super) const LOCAL: &[(&str, bool)] = &[
     ("sync_reduced_motion", false),
     // Not in the pinned client: whether a turn of the wheel glides or lands at once (`smooth_scroll.rs`).
     (crate::ui::smooth_scroll::SETTING, false),
+    // Not in the pinned client: "Report game time to Discord" (`game_time.rs`).
+    (crate::ui::game_time::SETTING, false),
     ("role_style", true),
     ("official_message_style", true),
     ("enable_send_button_outside_experiment", false),
@@ -68,6 +70,10 @@ pub(in crate::ui) fn restore() -> HashMap<&'static str, Choice> {
     let mut choices = local_choices(&saved);
     let generic = storage::get(GENERIC_KEY).unwrap_or(Value::Null);
     choices.extend(generic_choices(&generic));
+    if storage::is_capture_run() {
+        // A capture reports no play time unless it turns the switch on itself.
+        choices.remove(crate::ui::game_time::SETTING);
+    }
     choices
 }
 
@@ -287,6 +293,12 @@ impl Root {
         self.pref_changed(key, on, 0);
     }
 
+    /// Picks one option of a radio preference from outside the settings pages, the way its row does.
+    pub(in crate::ui) fn choose_pref(&mut self, key: &'static str, index: usize) {
+        self.setting_choices.insert(key, Choice::Index(index));
+        self.pref_changed(key, false, index);
+    }
+
     /// A generated row of one of these preferences changed (`setting_choices` already holds the new value). True when
     /// the key is one of them.
     pub(super) fn pref_changed(&mut self, key: &'static str, on: bool, index: usize) -> bool {
@@ -333,6 +345,9 @@ impl Root {
             save_local(key, if radio { json!(index) } else { json!(on) });
             if key == crate::window_frame::SYSTEM_TITLE_BAR {
                 crate::window_frame::set_system_title_bar(on);
+            }
+            if key == crate::ui::game_time::SETTING {
+                self.sync_game_time();
             }
             return true;
         }
@@ -500,6 +515,18 @@ mod tests {
         assert_eq!(choices.get("os_minimize_to_tray"), Some(&Choice::On(false)));
         assert_eq!(choices.len(), 3);
         assert!(local_choices(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn the_game_time_switch_comes_back_after_a_restart_but_not_in_a_capture() {
+        let key = crate::ui::game_time::SETTING;
+        let choices = local_choices(&json!({key: true}));
+        assert_eq!(choices.get(key), Some(&Choice::On(true)));
+        assert!(!local_choices(&json!({})).contains_key(key));
+        if storage::is_capture_run() {
+            save_local(key, json!(true));
+            assert!(!restore().contains_key(key));
+        }
     }
 
     #[test]

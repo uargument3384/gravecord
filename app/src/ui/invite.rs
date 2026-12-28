@@ -342,14 +342,21 @@ fn invite_channel(
 
 impl Root {
     pub(super) fn open_invite(&mut self, cx: &mut Context<Self>) {
-        let Some(channel) = self.current_guild().and_then(|guild| {
-            invite_channel(guild, self.channel, |channel, bit| {
+        if let Some(guild) = self.guild {
+            self.open_invite_in(guild, self.channel, cx);
+        }
+    }
+
+    /// The invite window of `guild`, for `channel` when an invite can be made there. The view behind it stays.
+    pub(super) fn open_invite_in(&mut self, guild: Id, channel: Option<Id>, cx: &mut Context<Self>) {
+        let channel = self.stores.guild(guild).and_then(|guild| {
+            invite_channel(guild, channel, |channel, bit| {
                 self.my_permission(guild.id, Some(channel), bit)
             })
-        }) else {
-            return;
-        };
-        self.open_invite_for(channel, InviteTarget::Server, cx);
+        });
+        if let Some(channel) = channel {
+            self.open_invite_for(channel, InviteTarget::Server, cx);
+        }
     }
 
     /// Opens the instant invite modal for a specific channel & target (module 520006 / 137811).
@@ -735,7 +742,7 @@ impl Root {
                     ..Default::default()
                 };
                 let root = cx.entity().downgrade();
-                let guild = self.guild;
+                let guild = self.invite_guild().map(|guild| guild.id).or(self.guild);
                 line.child(
                     gpui::InteractiveText::new(
                         "invite-error",
@@ -1479,7 +1486,7 @@ impl Root {
         let body = if !has_suggestions {
             // No-suggestions variant of module 137811 (`HFbByJ`/`ueBhA9`, `QKJru/` never-expire checkbox, `Yx4IiC` gear).
             let is_owner = self
-                .current_guild()
+                .invite_guild()
                 .zip(self.stores.current_user.as_ref())
                 .is_some_and(|(g, me)| g.owner_id == Some(me.id));
             let intro = if is_owner {
@@ -1632,7 +1639,7 @@ impl Root {
                         .child(copy_bar)
                         .children({
                             // Module 312556 (`isApplicationBypassToggleEnabled`): Bypass Join Applications switch.
-                            let bypass_enabled = self.current_guild().is_some_and(|g| {
+                            let bypass_enabled = self.invite_guild().is_some_and(|g| {
                                 g.features
                                     .iter()
                                     .any(|f| f == "MEMBER_VERIFICATION_GATE_ENABLED")

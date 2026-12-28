@@ -75,6 +75,20 @@ impl Root {
         left: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.mention_trigger(key, user, target, left, None, cx)
+    }
+
+    /// A profile trigger whose Shift+click mentions the person in the composer of `mention` instead (`S` of module
+    /// 21299 for the names in messages, the rows of module 408593 for the member list).
+    pub(super) fn mention_trigger(
+        &self,
+        key: String,
+        user: Id,
+        target: impl IntoElement,
+        left: bool,
+        mention: Option<Id>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let anchors = self.tip_anchors.clone();
         let stored = SharedString::from(key.clone());
         let lookup = stored.clone();
@@ -130,8 +144,14 @@ impl Root {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, _| this.press_profile(user)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if event.modifiers().shift
+                    && let Some(channel) = mention
+                {
+                    this.mention_in(channel, user, window, cx);
+                    return;
+                }
                 let anchor = this.tip_anchors.borrow().get(&lookup).copied();
                 if let Some(anchor) = anchor {
                     this.open_profile(user, anchor, left, cx);
@@ -502,7 +522,14 @@ impl Root {
                             .rounded_t(px((crate::ui::theme_radius(8.) - 2.).max(0.)))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(live_banner),
+                    .children(live_banner)
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner(
+                        "self-popout-banner",
+                        user.id,
+                        self.guild,
+                        cx,
+                    )),
             )
             // `avatar_WRLIGC`: 80px, ringed by 6px of the card, its status dot at the lower right.
             .child(
@@ -529,6 +556,7 @@ impl Root {
                                 ),
                                 div()
                                     .id("self-popout-avatar")
+                                    .map(super::plugin_hooks::over_banner)
                                     .group("self-popout-avatar")
                                     .relative()
                                     .size(px(80.))
@@ -561,6 +589,7 @@ impl Root {
             });
         // The button on the banner is on the top layer, above the profile effect, so it is drawn after it.
         let more = div()
+            .map(super::plugin_hooks::over_banner)
             .absolute()
             .top(px(8.))
             .right(px(12.))
@@ -775,7 +804,7 @@ impl Root {
             .children(self.checkpoint_user_profile_popout_card(&palette, cx))
             .children(
                 self.guild
-                    .and_then(|guild| self.popout_roles(guild, user.id, cx)),
+                    .and_then(|guild| self.profile_role_chips_for(guild, user.id, palette.text, cx)),
             )
             .children(self.song_spotlight_profile_section(user.id, false, cx));
         let primary_fg = palette.token("--control-primary-text-default");

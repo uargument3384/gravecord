@@ -318,6 +318,11 @@ impl Root {
         for component in &modal.components {
             field_of(component, None, None, &mut fields, &mut make);
         }
+        for field in &mut fields {
+            if let Input::Choose { select, chosen, .. } = &mut field.input {
+                *chosen = self.preselected(select);
+            }
+        }
         self.interaction_ui.form = Some(Form {
             fields,
             errors: HashMap::new(),
@@ -1166,7 +1171,7 @@ impl Root {
 }
 
 /// The body of `POST /interactions` for a submitted form (type 5): the form's `custom_id` and each field's value,
-/// laid out as the form was (rows and labels around the inputs).
+/// laid out as the form was (rows and labels around the inputs, texts between them; module 969508).
 pub(super) fn modal_body(
     nonce: &str,
     guild: Option<Id>,
@@ -1194,6 +1199,8 @@ pub(super) fn modal_body(
                 "type": 18,
                 "component": answer(component, values),
             })),
+            // Text between the fields is answered too: a form that comes back without it is refused.
+            Component::TextDisplay { .. } => Some(json!({"type": 10})),
             _ => None,
         }
     }
@@ -1356,10 +1363,13 @@ mod tests {
             title: "T".to_owned(),
             components: dc_state::components::parse(&json!([
                 {"type": 18, "component": {"type": 4, "custom_id": "name", "style": 1}},
-                {"type": 1, "components": [{"type": 4, "custom_id": "more", "style": 2}]}
+                {"type": 1, "components": [{"type": 4, "custom_id": "more", "style": 2}]},
+                {"type": 10, "content": "a note"},
+                {"type": 18, "label": "Who", "component": {"type": 7, "custom_id": "who"}}
             ])),
         };
         let mut values = HashMap::new();
+        values.insert("3,0".to_owned(), json!(["12"]));
         values.insert("0".to_owned(), json!("Ada"));
         values.insert("1,0".to_owned(), json!("hi"));
         let body = modal_body("n1", Some(5), &modal, "sess", &values);
@@ -1376,6 +1386,11 @@ mod tests {
         assert_eq!(
             body["data"]["components"][1]["components"][0]["value"],
             "hi"
+        );
+        assert_eq!(body["data"]["components"][2], json!({"type": 10}));
+        assert_eq!(
+            body["data"]["components"][3],
+            json!({"type": 18, "component": {"type": 7, "custom_id": "who", "values": ["12"]}})
         );
     }
 
@@ -1625,6 +1640,38 @@ mod focus_tests {
 
     fn text(editor: &Entity<Editor>, cx: &gpui::VisualTestContext) -> String {
         editor.read_with(cx, |editor, _| editor.text().to_owned())
+    }
+
+    #[test]
+    fn people_and_roles_a_form_preselects_are_chosen_when_it_opens() {
+        super::super::jump::first_page_tests::with_window(|cx| {
+            let (root, _queue, cx) = super::super::jump::first_page_tests::root(cx);
+            root.update(cx, |root, cx| {
+                root.stores.interactions.modal = Some(dc_state::interactions::Modal {
+                    interaction_id: 7,
+                    nonce: None,
+                    channel_id: 3,
+                    custom_id: "allowed".to_owned(),
+                    application: dc_state::interactions::Application {
+                        id: 9,
+                        name: "Helper".to_owned(),
+                        icon: None,
+                        bot_name: None,
+                        bot_id: None,
+                    },
+                    title: "Allowed".to_owned(),
+                    components: dc_state::components::parse(&json!([
+                        {"type": 18, "label": "Who", "component": {"type": 7, "custom_id": "who", "max_values": 5,
+                            "default_values": [{"id": "77", "type": "user"}, {"id": "88", "type": "role"}]}}
+                    ])),
+                });
+                root.open_interaction_modal(cx);
+                let fields = &root.interaction_ui.form.as_ref().unwrap().fields;
+                let (values, errors) = form_values(fields, cx);
+                assert!(errors.is_empty());
+                assert_eq!(values["0,0"], json!(["77", "88"]));
+            });
+        });
     }
 
     /// The form of issue #224: one short field and a paragraph. Typing and Enter submit the typed value under the

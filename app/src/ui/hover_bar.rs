@@ -842,6 +842,18 @@ pub(super) fn label_icon(button: Button, caps: Caps) -> (&'static str, &'static 
     }
 }
 
+/// The name a button goes by in the bar: its element id, hover state and tooltip. The official buttons go by their
+/// icon; a plugin's button that borrows one of those icons has its own, or the two would share the state of a click and
+/// the later one would never get it.
+pub(super) fn key(button: Button, caps: Caps) -> &'static str {
+    match button {
+        Button::FindReply => "plugin_find_reply",
+        Button::UnitConverter => "plugin_unit_converter",
+        Button::Husk => "plugin_husk",
+        _ => label_icon(button, caps).1,
+    }
+}
+
 /// The second line of a quick reaction's tooltip (`wunKKA`, `XVx5BN`).
 pub(super) fn quick_hint(reacted: bool) -> &'static str {
     if reacted {
@@ -1124,6 +1136,20 @@ mod tests {
         assert_eq!(scroll_offset(56, layout.max_scroll), 85.);
         // When the window widens enough that everything fits, scroll resets to 0.
         assert_eq!(scroll_offset(56, 0.), 0.);
+    }
+
+    /// With every button of every plugin in the bar, no two answer to one name.
+    #[test]
+    fn no_two_buttons_share_a_name() {
+        use Button::*;
+        let all = [
+            CopyId, CopyLink, MarkUnread, Bookmark, Pin, Thread, AddReaction, Reply, Edit, Forward, Publish, Delete,
+            More, QuickMention, DownloadAll, Translate, DecryptInvisible, ClearHistory, HideMedia, HideMessage,
+            DecodeBase64, RepeatMessage, ViewRaw, FindReply, UnitConverter, Husk, AddAttachments,
+        ];
+        let names: std::collections::HashSet<_> =
+            all.iter().map(|button| key(*button, plain())).collect();
+        assert_eq!(names.len(), all.len());
     }
 
     #[test]

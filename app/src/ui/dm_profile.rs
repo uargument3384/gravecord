@@ -973,7 +973,7 @@ impl Root {
     /// Whether `user`'s profile is open on `surface` (`crate::inline::PROFILE_MODAL` and the rest).
     pub(super) fn profile_surface_shown(&self, user: Id, surface: u32) -> bool {
         match surface {
-            crate::inline::PROFILE_MODAL | crate::inline::PROFILE_BOT => {
+            crate::inline::PROFILE_MODAL => {
                 self.full_profile.as_ref().is_some_and(|open| open.user == user)
             }
             crate::inline::PROFILE_POPOUT => {
@@ -1422,8 +1422,8 @@ impl Root {
 
     /// `displayNameRow` and `usernameAndPronounsRow` of module 465829, with the note button (module 243166) after the
     /// name in the sidebar and the bot popout (`note_visible`: shown while hovering; `None`: no note button). `large`
-    /// is `displayNameSize: "lg"` (`heading-xl/semibold`, the bot profile modal of module 148540, whose names open
-    /// nothing). With a guild the name is the member's (`getName(guild, channel, user)`).
+    /// is `displayNameSize: "lg"` (`heading-xl/semibold`, a bot's full profile, whose names open nothing). With a
+    /// guild the name is the member's (`getName(guild, channel, user)`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn profile_names(
         &self,
@@ -1519,7 +1519,7 @@ impl Root {
         let select = (
             user_id,
             match place {
-                "bot-modal" => crate::inline::PROFILE_BOT,
+                "full-profile" => crate::inline::PROFILE_MODAL,
                 "bot-popout" => crate::inline::PROFILE_POPOUT,
                 _ => crate::inline::PROFILE_DM,
             },
@@ -2528,6 +2528,7 @@ impl Root {
             .child(div().size_full().rounded_full().bg(palette.overlay));
         let avatar = div()
             .id("dm-profile-avatar")
+            .map(super::plugin_hooks::over_banner)
             .parity("dm-profile-avatar")
             .absolute()
             .left(px(left))
@@ -2638,7 +2639,11 @@ impl Root {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Option<f32> {
-        if viewport_width < 1132. || !self.show_dm_profile || self.dm_call_shown() {
+        if viewport_width < 1132.
+            || !self.show_dm_profile
+            || self.dm_call_shown()
+            || self.search_results_open()
+        {
             return None;
         }
         let channel = self.current_dm()?;
@@ -2921,12 +2926,15 @@ impl Root {
                             .rounded_t(px(6.))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(self.live_banner(user_id, 300., 105., cx)),
+                    .children(self.live_banner(user_id, 300., 105., cx))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("dm-profile-banner", user_id, self.guild, cx)),
             )
             .child(self.sidebar_avatar(user, &palette, left, top, cx))
             .children(self.sidebar_status_bubble(user, &palette, 105., window, cx));
         // `wrapper_xpwejc`: 8px from the top and the end, above the profile effect.
         let banner_buttons = div()
+            .map(super::plugin_hooks::over_banner)
             .absolute()
             .top(px(8.))
             .right(px(8.))
@@ -3177,11 +3185,14 @@ impl Root {
                             .rounded_t(px(6.))
                             .object_fit(gpui::ObjectFit::Cover)
                     }))
-                    .children(self.live_banner(user_id, 340., 120., cx)),
+                    .children(self.live_banner(user_id, 340., 120., cx))
+                    // Not in the pinned client: ViewIcons opens the picture (`plugin_hooks/view_icons.rs`).
+                    .children(self.view_icons_banner("dm-profile-banner", user_id, self.guild, cx)),
             )
             .child(self.sidebar_avatar(user, &palette, 16., 72., cx))
             .children(self.sidebar_status_bubble(user, &palette, 120., window, cx));
         let banner_buttons = div()
+            .map(super::plugin_hooks::over_banner)
             .absolute()
             .top(px(8.))
             .right(px(8.))

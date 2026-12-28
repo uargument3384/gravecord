@@ -685,7 +685,7 @@ impl Root {
         self.vv.members_hidden = false;
         self.vv.invite_suggestions.clear();
         self.call_controls_moved();
-        self.vv.focus.tile = None;
+        self.vv.focus = Default::default();
         // The popped-out window and what was dragged belong to the call, whether or not the main window draws.
         self.call_popout_frame(cx);
         self.close_rtc_debug(cx);
@@ -1656,17 +1656,12 @@ impl Root {
                             .child(super::icon("voice_member_camera", 14., "--text-strong")),
                     );
                 let icon_cell = self.whos_watching_icon(Some(&info.viewer_ids), icon_box, cx);
-                div()
-                    .ml(px(-1.))
-                    .h(px(57.))
-                    .px(px(12.))
-                    .py(px(12.))
+                let whos_watching = self.whos_watching_panel(&info.viewer_ids, cx);
+                let row = div()
+                    .h(px(32.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .bg(color("--background-surface-high"))
-                    .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
                     .child(icon_cell)
                     .child(
                         // `info_8eCwJY`: a column, the title then `perksDemoContainer_8eCwJY` (1px down, the 12px
@@ -1707,12 +1702,16 @@ impl Root {
                                     )
                             })),
                     )
-                    .child(stop)
+                    .child(stop);
+                div()
+                    .ml(px(-1.))
+                    .p(px(12.))
+                    .bg(color("--background-surface-high"))
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+                    .child(row)
+                    .children(whos_watching)
             });
-        // A detected game replaces the source card, not the spectators.
-        let whos_watching = own_stream
-            .as_ref()
-            .and_then(|info| self.whos_watching_panel(&info.viewer_ids, cx));
         // Not in the pinned client: CallTimer (`plugin_hooks/call_timer.rs`). Keep the official
         // 32px connection row height (`.connection_9U6LUN` in 593586) unless the plugin adds its line.
         let call_timer = self.call_timer_connection();
@@ -1722,7 +1721,6 @@ impl Root {
                 .flex()
                 .flex_col()
                 .children(stream_row)
-                .children(whos_watching)
                 .child(
                     div()
                         // `wrapper_9U6LUN`: a pixel into the panel's border on the left.
@@ -1874,6 +1872,7 @@ impl Root {
     /// the member rows' 32px and type (DOM.md has none for activities).
     pub(super) fn voice_activity_rows(
         &self,
+        guild: Id,
         channel: Id,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1958,7 +1957,7 @@ impl Root {
                                     if mine {
                                         this.leave_activity_by_hand(cx);
                                     } else {
-                                        this.launch_activity(&app, cx);
+                                        this.launch_activity_at(guild, channel, &app, cx);
                                     }
                                 })),
                         )
