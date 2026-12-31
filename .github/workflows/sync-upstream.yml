@@ -10,9 +10,9 @@ name: sync-upstream
 # and only then pushes a merge commit (parents: fork main + upstream head)
 # to main. Any mismatch or unexpected conflict fails the run without pushing.
 #
-# .github/workflows/comment-guard.yml and build-upstream.yml are excluded
-# from the pushed tree because GITHUB_TOKEN may not create workflow files;
-# they are uploaded separately through the web UI after the sync.
+# .github/workflows/comment-guard.yml, build-upstream.yml and test.yml are
+# excluded from the pushed tree because GITHUB_TOKEN may not create workflow
+# files; they are uploaded separately through the web UI after the sync.
 
 on:
   workflow_dispatch:
@@ -20,11 +20,11 @@ on:
       upstream_sha:
         description: "Upstream head commit to merge"
         required: true
-        default: "2107f5e823d94f335bc5e74c4d5417455176c7fe"
+        default: "5e060df7b0e252afe9165a510fb3f5298bc2e4a8"
       base_sha:
         description: "Last synced upstream commit (merge base)"
         required: true
-        default: "0a096f152196b3b75e97efd340d7f92dc00259ef"
+        default: "2fec178886b092af0fda548266c0f284331ddd3e"
       expected_tree:
         description: "Expected tree hash of the merge result (minus comment-guard.yml, plus this workflow)"
         required: true
@@ -62,125 +62,70 @@ jobs:
           git checkout -q -B sync-work "$SYNTH"
           if ! git merge --no-commit --no-ff "$UPSTREAM_SHA"; then
             echo "merge reported conflicts; resolving known conflicts"
-            # 2026-12-26 sync (252 commits, v0.7.0): overlay.rs keeps Linux
-            # focus plus upstream's Limited Interaction skip, clips/engine.rs
-            # takes upstream's ungated Update import (voice command), and
-            # updater.rs keeps the fork tarball partial name / Linux
-            # quit_and_install alongside upstream's partial_name refactor.
+            # 2027-01-01 sync (421 commits, still v0.7.2): build.yml keeps the
+            # fork build-linux workflow, intl.rs takes upstream's scan module
+            # (fork guard entries obsolete), ui.rs keeps the Linux window
+            # control click plus upstream's tint hover.
             python3 - <<'PY'
           #!/usr/bin/env python3
-          """Resolve the 2026-12-26 upstream sync conflicts (252 commits, v0.7.0).
+          """Resolve the 2027-01-01 upstream sync conflicts (421 commits, still v0.7.2).
 
           Run from the repo root during the merge. Label-agnostic: the incoming ref
           is origin/main locally and the upstream SHA in the sync-upstream workflow.
-          Both sides are kept in every hunk: upstream changes plus the fork's Linux
-          features (overlay focus on Linux, tarball updater).
+          - .github/workflows/build.yml: the fork's build-linux workflow wins whole;
+            upstream's build.yml lives on the fork as build-upstream.yml (uploaded
+            separately, since GITHUB_TOKEN cannot push workflow files).
+          - app/src/intl.rs: upstream replaced the guard module with intl/scan.rs and
+            tests/intl/*.txt; the fork's guard ALLOWED entries (menu labels) are
+            obsolete because upstream now passes those labels through tr directly.
+            The fork's Japanese font stack is outside the conflict and stays.
+          - app/src/ui.rs: keep the fork's Linux window-control click handler and
+            take upstream's tint() hover.
           """
           import pathlib
           import re
-          import sys
 
-          CONFLICT = re.compile(r"<<<<<<<[^\n]*\n.*?>>>>>>>[^\n]*\n", re.S)
-
-
-          def resolve(path, hunks):
-              """hunks: list of (marker substring that must be in the block, replacement)."""
-              p = pathlib.Path(path)
-              s = p.read_text()
-              if "<<<<<<<" not in s:
-                  # Already resolved (local re-run); the expected-tree check in the
-                  # workflow still catches any difference from the intended result.
-                  print(f"already resolved {path}")
-                  return
-              for marker, replacement in hunks:
-                  blocks = [m for m in CONFLICT.finditer(s) if marker in m.group(0)]
-                  assert len(blocks) == 1, f"{path}: marker {marker!r} matched {len(blocks)} blocks"
-                  m = blocks[0]
-                  s = s[: m.start()] + replacement + s[m.end() :]
-              assert "<<<<<<<" not in s and ">>>>>>>" not in s, f"{path}: markers remain"
-              p.write_text(s)
-              print(f"resolved {path}")
+          CONFLICT = re.compile(r"<<<<<<<[^\n]*\n(.*?)=======\n(.*?)>>>>>>>[^\n]*\n", re.S)
 
 
-          # overlay.rs: upstream skips the focus grab in Limited Interaction and gates
-          # it to Windows; the fork also focuses the overlay window on Linux. Keep both.
-          resolve(
-              "app/src/ui/overlay.rs",
-              [
-                  (
-                      "OutOfProcessLimitedInteraction",
-                      """        // Unlocked, the overlay takes the keyboard; locked, the game gets it back. In Limited Interaction the game
-                  // keeps it all along.
-                  #[cfg(any(windows, target_os = "linux"))]
-                  if !crate::storage::is_capture_run()
-                      && self.overlay_current_method() != Some(OverlayMethod::OutOfProcessLimitedInteraction)
-                  {
-          """,
-                  ),
-              ],
-          )
+          def blocks(path):
+              s = pathlib.Path(path).read_text()
+              return s, list(CONFLICT.finditer(s))
 
-          # clips/engine.rs: upstream's voice command uses save_signal (and so
-          # crate::net::Update) on every platform now; the fork's cfg gate on the
-          # import goes away.
-          resolve(
-              "app/src/ui/settings/clips/engine.rs",
-              [
-                  ('#[cfg(any(windows, target_os = "linux"))]', ""),
-              ],
-          )
 
-          # updater.rs: upstream factored the partial-download name into partial_name()
-          # with a fixed exe.part; the fork's Linux tarball partial is xz.part. Keep
-          # the function, driven by the fork's PART_SUFFIX (the tests use it too).
-          # quit_and_install: upstream rewrote the setup doc; the fork has a separate
-          # Linux version below, so the setup version keeps its not-linux cfg.
-          # updatable doc: keep the fork's, it names the tarball asset upstream lacks.
-          resolve(
-              "app/src/updater.rs",
-              [
-                  (
-                      "const PART_SUFFIX",
-                      """/// The partial download's extension, after the staged name's own: `…exe.part`, or `…xz.part` on Linux.
-          const PART_SUFFIX: &str = if cfg!(target_os = "linux") {
-              "xz.part"
-          } else {
-              "exe.part"
-          };
+          # build.yml: ours (fork build-linux) for every hunk.
+          s, ms = blocks(".github/workflows/build.yml")
+          if ms:
+              s = CONFLICT.sub(lambda m: m.group(1), s)
+              assert "<<<<<<<" not in s
+              pathlib.Path(".github/workflows/build.yml").write_text(s)
+              print("resolved .github/workflows/build.yml (fork side)")
 
-          /// Where the bytes of `done` are kept while it downloads.
-          fn partial_name(done: &Path) -> PathBuf {
-              done.with_extension(PART_SUFFIX)
-          }
-          """,
-                  ),
-                  (
-                      "let part =",
-                      "    let part = partial_name(&done);\n",
-                  ),
-                  (
-                      "An AppImage is replaced here",
-                      """/// The title bar button was clicked while "Update Ready!" showed: starts the verified setup file, which closes the app
-          /// when it is ready to replace it and starts the new one (`--launch`).
-          #[cfg(not(target_os = "linux"))]
-          """,
-                  ),
-                  (
-                      "What this copy updates from",
-                      """/// What this copy updates from, and for an AppImage the running file: a Windows install takes the setup, a Linux
-          /// AppImage the release's AppImage, a Linux tarball install the release's tarball. Anything else is not updated here.
-          """,
-                  ),
-                  (
-                      "partial_name(&wanted)",
-                      "        partial_name(&wanted),\n",
-                  ),
-              ],
-          )
+          # intl.rs: theirs (upstream scan) — the single hunk's upstream side is empty.
+          s, ms = blocks("app/src/intl.rs")
+          if ms:
+              assert len(ms) == 1 and "mod guard" in ms[0].group(1), "intl.rs hunk shape changed"
+              s = CONFLICT.sub(lambda m: m.group(2), s)
+              assert "<<<<<<<" not in s and "mod guard" not in s
+              assert "Noto Sans CJK JP" in s, "fork font stack lost"
+              pathlib.Path("app/src/intl.rs").write_text(s)
+              print("resolved app/src/intl.rs (upstream side)")
+
+          # ui.rs: Linux click handler from ours, tint hover from theirs.
+          s, ms = blocks("app/src/ui.rs")
+          if ms:
+              assert len(ms) == 1 and "minimize_window" in ms[0].group(1), "ui.rs hunk shape changed"
+              ours = ms[0].group(1)
+              click = ours[: ours.index("            .hover(")]
+              replacement = click + "            .hover(|style| style.bg(tint(hover_background)))\n"
+              s = s[: ms[0].start()] + replacement + s[ms[0].end():]
+              assert "<<<<<<<" not in s
+              pathlib.Path("app/src/ui.rs").write_text(s)
+              print("resolved app/src/ui.rs (both sides)")
 
           print("all resolved")
           PY
-            git add -- app/src/ui/overlay.rs app/src/ui/settings/clips/engine.rs app/src/updater.rs
+            git add -- .github/workflows/build.yml app/src/intl.rs app/src/ui.rs
             if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
               echo "unexpected conflicts remain:"
               git diff --name-only --diff-filter=U
@@ -189,8 +134,8 @@ jobs:
           fi
           # GITHUB_TOKEN cannot push workflow files; drop the ones that are
           # new or restored by web upload after the sync.
-          git rm -q --cached --ignore-unmatch .github/workflows/comment-guard.yml .github/workflows/build-upstream.yml
-          rm -f .github/workflows/comment-guard.yml .github/workflows/build-upstream.yml
+          git rm -q --cached --ignore-unmatch .github/workflows/comment-guard.yml .github/workflows/build-upstream.yml .github/workflows/test.yml
+          rm -f .github/workflows/comment-guard.yml .github/workflows/build-upstream.yml .github/workflows/test.yml
           ACTUAL_TREE="$(git write-tree)"
           echo "actual tree:   $ACTUAL_TREE"
           echo "expected tree: $EXPECTED_TREE"
