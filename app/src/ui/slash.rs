@@ -218,7 +218,7 @@ pub(in crate::ui) fn built_in(
         name: name.to_owned(),
         description: description.to_owned(),
         app_id: BUILT_IN_APP.to_owned(),
-        app_name: "Built-In".to_owned(),
+        app_name: dc_intl::tr("Built-In").to_owned(),
         app_description: String::new(),
         icon: None,
         built_in: Some(which),
@@ -239,31 +239,31 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
     let mut ban_days = Opt::new(
         "delete_messages",
         INTEGER,
-        "How much of their recent message history to delete",
+        dc_intl::tr("How much of their recent message history to delete"),
         true,
     );
     ban_days.choices = vec![
-        hours("Don't Delete Any", 0),
-        hours("Previous Hour", 3600),
-        hours("Previous 6 Hours", 6 * 3600),
-        hours("Previous 12 Hours", 12 * 3600),
-        hours("Previous 24 Hours", 86400),
-        hours("Previous 3 Days", 3 * 86400),
-        hours("Previous 7 Days", 7 * 86400),
+        hours(dc_intl::tr("Don't Delete Any"), 0),
+        hours(dc_intl::tr("Previous Hour"), 3600),
+        hours(dc_intl::tr("Previous 6 Hours"), 6 * 3600),
+        hours(dc_intl::tr("Previous 12 Hours"), 12 * 3600),
+        hours(dc_intl::tr("Previous 24 Hours"), 86400),
+        hours(dc_intl::tr("Previous 3 Days"), 3 * 86400),
+        hours(dc_intl::tr("Previous 7 Days"), 7 * 86400),
     ];
     let mut duration = Opt::new(
         "duration",
         INTEGER,
-        "How long they should be timed out for",
+        dc_intl::tr("How long they should be timed out for"),
         true,
     );
     duration.choices = vec![
-        hours("60 secs", 60),
-        hours("5 mins", 300),
-        hours("10 mins", 600),
-        hours("1 hour", 3600),
-        hours("1 day", 86400),
-        hours("1 week", 604800),
+        hours(&super::message_text::filled("60 secs"), 60),
+        hours(&super::message_text::filled("5 mins"), 300),
+        hours(&super::message_text::filled("10 mins"), 600),
+        hours(dc_intl::tr("1 hour"), 3600),
+        hours(&super::message_text::filled("1 day"), 86400),
+        hours(dc_intl::tr("1 week"), 604800),
     ];
     let mut out = Vec::new();
     let mut add = |command: Cmd| out.push(command);
@@ -272,11 +272,11 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
             -12,
             "ban",
             Builtin::Ban,
-            "Ban user",
+            dc_intl::tr("Ban user"),
             vec![
-                Opt::new("user", USER, "The user to ban", true),
+                Opt::new("user", USER, dc_intl::tr("The user to ban"), true),
                 ban_days,
-                Opt::new("reason", STRING, "The reason for banning, if any", false),
+                Opt::new("reason", STRING, dc_intl::tr("The reason for banning, if any"), false),
             ],
         ));
     }
@@ -284,18 +284,18 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -16,
         "gif",
         Builtin::Gif,
-        "Search Animated GIFs on the Web",
-        vec![Opt::new("query", STRING, "Search for a GIF", true)],
+        dc_intl::tr("Search Animated GIFs on the Web"),
+        vec![Opt::new("query", STRING, dc_intl::tr("Search for a GIF"), true)],
     ));
     if ctx.in_guild && ctx.can_kick {
         add(built_in(
             -11,
             "kick",
             Builtin::Kick,
-            "Kick user",
+            dc_intl::tr("Kick user"),
             vec![
-                Opt::new("user", USER, "The user to kick", true),
-                Opt::new("reason", STRING, "The reason for kicking, if any", false),
+                Opt::new("user", USER, dc_intl::tr("The user to kick"), true),
+                Opt::new("reason", STRING, dc_intl::tr("The reason for kicking, if any"), false),
             ],
         ));
     }
@@ -304,11 +304,11 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
             -15,
             "leave",
             Builtin::Leave,
-            "Leave group",
+            dc_intl::tr("Leave group"),
             vec![Opt::new(
                 "silent",
                 BOOLEAN,
-                "Leave without notifying other members",
+                dc_intl::tr("Leave without notifying other members"),
                 false,
             )],
         ));
@@ -317,27 +317,27 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -5,
         "me",
         Builtin::Me,
-        "Displays text with emphasis.",
-        vec![message_option("Your message", true)],
+        dc_intl::tr("Displays text with emphasis."),
+        vec![message_option(dc_intl::tr("Your message"), true)],
     ));
     add(built_in(
         -14,
         "msg",
         Builtin::Msg,
-        "Message user",
+        dc_intl::tr("Message user"),
         vec![
-            Opt::new("user", USER, "The user to message", true),
-            message_option("Message to send", true),
+            Opt::new("user", USER, dc_intl::tr("The user to message"), true),
+            message_option(dc_intl::tr("Message to send"), true),
         ],
     ));
     if ctx.in_guild && ctx.can_nick {
-        let mut nick = Opt::new("new_nick", STRING, "New nickname", false);
+        let mut nick = Opt::new("new_nick", STRING, dc_intl::tr("New nickname"), false);
         nick.max_length = Some(32);
         add(built_in(
             -7,
             "nick",
             Builtin::Nick,
-            "Change nickname on this server.",
+            dc_intl::tr("Change nickname on this server."),
             vec![nick],
         ));
     }
@@ -345,34 +345,34 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -1,
         "shrug",
         Builtin::Shrug,
-        "Appends ¯\\_(ツ)_/¯ to your message.",
-        vec![message_option("Your message", false)],
+        dc_intl::tr("Appends ¯\\_(ツ)_/¯ to your message."),
+        vec![message_option(dc_intl::tr("Your message"), false)],
     ));
     add(built_in(
         -6,
         "spoiler",
         Builtin::Spoiler,
-        "Marks your message as a spoiler.",
-        vec![message_option("Your message", true)],
+        dc_intl::tr("Marks your message as a spoiler."),
+        vec![message_option(dc_intl::tr("Your message"), true)],
     ));
     add(built_in(
         -2,
         "tableflip",
         Builtin::Tableflip,
-        "Appends (╯°□°)╯︵ ┻━┻ to your message.",
-        vec![message_option("Your message", false)],
+        dc_intl::tr("Appends (╯°□°)╯︵ ┻━┻ to your message."),
+        vec![message_option(dc_intl::tr("Your message"), false)],
     ));
     if ctx.in_guild && ctx.can_thread {
-        let mut name = Opt::new("name", STRING, "Type a name for your thread", true);
+        let mut name = Opt::new("name", STRING, dc_intl::tr("Type a name for your thread"), true);
         name.max_length = Some(100);
         add(built_in(
             -10,
             "thread",
             Builtin::Thread,
-            "Start new thread",
+            dc_intl::tr("Start new thread"),
             vec![
                 name,
-                message_option("Type the first message in your thread", true),
+                message_option(dc_intl::tr("Type the first message in your thread"), true),
             ],
         ));
     }
@@ -381,14 +381,14 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
             -13,
             "timeout",
             Builtin::Timeout,
-            "Timeout user",
+            dc_intl::tr("Timeout user"),
             vec![
-                Opt::new("user", USER, "The user to timeout", true),
+                Opt::new("user", USER, dc_intl::tr("The user to timeout"), true),
                 duration,
                 Opt::new(
                     "reason",
                     STRING,
-                    "The reason for timing them out, if any",
+                    dc_intl::tr("The reason for timing them out, if any"),
                     false,
                 ),
             ],
@@ -398,8 +398,8 @@ pub(super) fn built_in_commands(ctx: CommandScope) -> Vec<Cmd> {
         -3,
         "unflip",
         Builtin::Unflip,
-        "Appends ┬─┬ ノ( ゜-゜ノ) to your message.",
-        vec![message_option("Your message", false)],
+        dc_intl::tr("Appends ┬─┬ ノ( ゜-゜ノ) to your message."),
+        vec![message_option(dc_intl::tr("Your message"), false)],
     ));
     out
 }
@@ -1022,27 +1022,27 @@ pub(super) fn text_content(which: Builtin, message: &str) -> Option<String> {
 pub(super) fn parse_value(opt: &Opt, text: &str) -> Result<(Value, String), &'static str> {
     let text = text.trim();
     if text.is_empty() && opt.required {
-        return Err("This field is required");
+        return Err(dc_intl::tr("This field is required"));
     }
     match opt.kind {
         STRING => {
             if let Some(max) = opt.max_length
                 && text.chars().count() > max
             {
-                return Err("Too long");
+                return Err(dc_intl::tr("Too long"));
             }
             Ok((json!(text), text.to_owned()))
         }
         INTEGER => text
             .parse::<i64>()
             .map(|n| (json!(n), n.to_string()))
-            .map_err(|_| "Enter a whole number"),
+            .map_err(|_| dc_intl::tr("Enter a whole number")),
         NUMBER => text
             .parse::<f64>()
             .map(|n| (json!(n), n.to_string()))
-            .map_err(|_| "Enter a number"),
+            .map_err(|_| dc_intl::tr("Enter a number")),
         ATTACHMENT => Err(dc_intl::t("GRdFni")),
-        _ => Err("Choose one from the list"),
+        _ => Err(dc_intl::tr("Choose one from the list")),
     }
 }
 
@@ -1225,6 +1225,8 @@ pub(super) struct State {
     /// This client's command uses by key (module 26909's `pendingUsages`, added up), for the account in `uses_for`.
     pub uses: Vec<(String, dc_state::frecency::Usage)>,
     pub uses_for: Option<Id>,
+    /// The uses the open launcher's app page orders its Recents by ([`Root::count_launcher_uses`]).
+    pub launcher_uses: Option<slash_rank::Frecency>,
     /// A reason the last Enter did not run the command.
     pub notice: Option<String>,
     /// `/gif` ran: the key handler opens the picker on its GIF tab, which needs the window.
@@ -1234,6 +1236,18 @@ pub(super) struct State {
     pub autocomplete_choices: Vec<Choice>,
     /// How many commands were opened, for [`Pending::serial`].
     opened: u64,
+}
+
+impl State {
+    /// Exchanges what belongs to one composer (`Root::in_view`). The commands used, their counts and the numbering of
+    /// the opened ones are the client's.
+    pub(super) fn swap_view(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.recents, &mut other.recents);
+        std::mem::swap(&mut self.uses, &mut other.uses);
+        std::mem::swap(&mut self.uses_for, &mut other.uses_for);
+        std::mem::swap(&mut self.opened, &mut other.opened);
+    }
 }
 
 /// Whether leaving an empty composer should skip `opt` (true only for non-required options).
@@ -1428,6 +1442,12 @@ impl Root {
             &[]
         };
         slash_rank::Frecency::new(synced, own, super::elapsed::now_ms())
+    }
+
+    /// Counts the command uses for the launcher's app page: as it opens, and when the synced ones arrive.
+    pub(super) fn count_launcher_uses(&mut self) {
+        self.load_command_uses();
+        self.slash.launcher_uses = Some(self.command_frecency());
     }
 
     /// Rebuilds the `/` list for what is typed. Called by the autocomplete refresh with the text after the slash.
@@ -1895,7 +1915,7 @@ impl Root {
                 let (value, shown) = (choice.value.clone(), choice.label.clone());
                 self.fill_option(value, shown, run, cx);
             } else {
-                self.slash.notice = Some("No match".to_owned());
+                self.slash.notice = Some(dc_intl::tr("No match").to_owned());
                 cx.notify();
             }
             return;
@@ -2155,22 +2175,22 @@ impl Root {
         let (what, extra) = rest.split_once(':').unwrap_or((rest, ""));
         match (what, ok) {
             ("kick", true) => {
-                self.show_success_toast("User was kicked from the server.".to_owned(), cx)
+                self.show_success_toast(dc_intl::msg!("9wzHDV", user = dc_intl::t("KD6OJJ")), cx)
             }
             ("kick", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to kick that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to kick that user."),
                 cx,
             ),
             ("ban", true) => {
-                self.show_success_toast("User was banned from the server.".to_owned(), cx)
+                self.show_success_toast(dc_intl::msg!("YflWdM", user = dc_intl::t("KD6OJJ")), cx)
             }
             ("ban", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to ban that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to ban that user."),
                 cx,
             ),
-            ("timeout", true) => self.show_success_toast("User timed out.".to_owned(), cx),
+            ("timeout", true) => self.show_success_toast(dc_intl::tr("User timed out.").to_owned(), cx),
             ("timeout", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to timeout that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to timeout that user."),
                 cx,
             ),
             ("thread", true) => {
@@ -2188,7 +2208,7 @@ impl Root {
                 }
             }
             ("thread", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to start that thread.",
+                dc_intl::tr("Oops! We encountered an error when trying to start that thread."),
                 cx,
             ),
             ("msg", true) => {
@@ -2207,7 +2227,7 @@ impl Root {
                 }
             }
             ("msg", false) => self.show_app_toast(
-                "Oops! We encountered an error when trying to message that user.",
+                dc_intl::tr("Oops! We encountered an error when trying to message that user."),
                 cx,
             ),
             _ => {}
@@ -2282,7 +2302,11 @@ impl Root {
             "enter" if !keys.modifiers.shift => {
                 self.submit_pending(cx);
                 if std::mem::take(&mut self.slash.open_gif) {
-                    let anchor = self.tip_anchors.borrow().get("composer-box").copied();
+                    let anchor = self
+                        .tip_anchors
+                        .borrow()
+                        .get(self.view_key("composer-box"))
+                        .copied();
                     if let Some(bounds) = anchor {
                         self.open_picker_tab(
                             super::picker::Tab::Gifs,
@@ -2460,29 +2484,33 @@ impl Root {
         }
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_scrolling_single_line();
-            editor.set_placeholder("Search Apps & Commands".to_owned());
+            editor.set_placeholder_message("Search Apps & Commands");
             editor
         });
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&search, |this, _, event, cx| match event {
-            EditorEvent::Submit(_) => {
-                let query = this
-                    .slash
-                    .launcher
-                    .as_ref()
-                    .map(|launcher| launcher.search.read(cx).text().to_owned())
-                    .unwrap_or_default();
-                if let Some(first) = matching(&this.all_commands(), &query).into_iter().next() {
-                    this.slash.launcher = None;
-                    this.begin_command(first, "", cx);
+        let view = self.view();
+        cx.subscribe(&search, move |this, _, event, cx| {
+            this.in_view(view, |this| match event {
+                EditorEvent::Submit(_) => {
+                    let query = this
+                        .slash
+                        .launcher
+                        .as_ref()
+                        .map(|launcher| launcher.search.read(cx).text().to_owned())
+                        .unwrap_or_default();
+                    if let Some(first) = matching(&this.all_commands(), &query).into_iter().next() {
+                        this.slash.launcher = None;
+                        this.begin_command(first, "", cx);
+                    }
                 }
-            }
-            EditorEvent::Cancel => {
-                this.slash.launcher = None;
-                cx.notify();
-            }
-            EditorEvent::Edited => {}
+                EditorEvent::Cancel => {
+                    this.slash.launcher = None;
+                    cx.notify();
+                }
+                EditorEvent::Edited => {}
+            });
         })
         .detach();
         window.focus(&search.read(cx).focus_handle(cx), cx);
@@ -2499,13 +2527,15 @@ impl Root {
     pub(super) fn command_index_fetched(&mut self, cx: &mut Context<Self>) {
         self.command_mentions.get_mut().clear();
         cx.notify();
-        self.refresh_autocomplete(true, cx);
-        if self.slash.launcher.is_some() {
-            for command in &self.all_commands() {
-                self.request_command_icon(command);
+        self.each_chat(|this| {
+            this.refresh_autocomplete(true, cx);
+            if this.slash.launcher.is_some() {
+                for command in &this.all_commands() {
+                    this.request_command_icon(command);
+                }
+                cx.notify();
             }
-            cx.notify();
-        }
+        });
     }
 }
 
@@ -2615,7 +2645,7 @@ impl Root {
     /// A section's name: the Frequently Used section's (`+cGVV6`), else its application's.
     fn section_name(section: &str, command: &Cmd) -> String {
         if section == FREQUENT {
-            FREQUENT_NAME.to_owned()
+            dc_intl::tr(FREQUENT_NAME).to_owned()
         } else {
             command.app_name.clone()
         }
@@ -2745,7 +2775,7 @@ impl Root {
                         })
                         .child(self.rail_icon(section, command, marked, group)),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(self.on_view(cx, move |this, _, _, cx| {
                     this.press_rail_section(&app, cx);
                 }));
             // The section's name, to the right (`X.m` with `text: i.name, position: "right"`).
@@ -2788,6 +2818,7 @@ impl Root {
                         .child(self.header_icon(section, command))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(600.))
@@ -2849,7 +2880,7 @@ impl Root {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        self.on_view(cx, move |this, _, window, cx| {
                             this.accept_command(index, window, cx);
                             cx.stop_propagation();
                         }),
@@ -2927,7 +2958,7 @@ impl Root {
     /// (module 927659's `NewCommand` with `showImage`): its application's picture, its name and description, its
     /// application to the right. The pointer moves the highlight, as in the other lists.
     fn query_popup(&self, list: &List, cx: &mut Context<Self>) -> AnyElement {
-        let title = format!("Commands matching /{}", slash_rank::query(&list.query).text);
+        let title = dc_intl::msg!("HFRoZR", prefix = format!("/{}", slash_rank::query(&list.query).text));
         let mut children: Vec<AnyElement> = vec![
             div()
                 .debug_selector(|| "slash-title".to_owned())
@@ -3005,7 +3036,7 @@ impl Root {
                             })
                             .child(content),
                     )
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    .on_mouse_move(self.on_view(cx, move |this, _, _, cx| {
                         if let Some(list) = this.slash.list.as_mut()
                             && list.selected != index
                         {
@@ -3015,7 +3046,7 @@ impl Root {
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        self.on_view(cx, move |this, _, window, cx| {
                             this.accept_command(index, window, cx);
                             cx.stop_propagation();
                         }),
@@ -3088,7 +3119,7 @@ impl Root {
                     chip.bg(color("--background-mod-subtle"))
                         .text_color(color("--text-default"))
                 })
-                .child(text)
+                .child(div().min_w_0().truncate().child(text))
         };
         let mut chips =
             vec![chip(format!("/{}", pending.cmd.display_name()), true).into_any_element()];
@@ -3106,6 +3137,7 @@ impl Root {
                     .items_center()
                     .child(
                         div()
+                            .min_w_0()
                             .mr(px(4.))
                             .text_size(px(14.))
                             .text_color(color("--text-muted"))
@@ -3176,10 +3208,10 @@ impl Root {
                     .text_color(color("--text-default"))
                     .when(selected, |row| row.bg(color("--background-mod-subtle")))
                     .hover(|row| row.bg(color("--background-mod-subtle")))
-                    .child(choice.label)
+                    .child(div().min_w_0().truncate().child(choice.label))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        self.on_view(cx, move |this, _, _, cx| {
                             this.fill_option(value.clone(), shown.clone(), false, cx);
                             cx.stop_propagation();
                         }),
@@ -3209,7 +3241,7 @@ impl Root {
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child(opt.name.clone()),
+                        .child(div().min_w_0().truncate().child(opt.name.clone())),
                 )
                 .children(hint.map(|hint| {
                     div()
@@ -3260,7 +3292,7 @@ impl Root {
                 .launcher_recent_activities(8usize.saturating_sub(self.slash.recents.len()), cx);
             if !self.slash.recents.is_empty() || !recent_activities.is_empty() {
                 // `frecentList_OfZRPz`: 48px icons 12px apart, under the section header like every collection.
-                body.push(self.launcher_header("Recents".to_owned(), None, cx));
+                body.push(self.launcher_header(dc_intl::tr("Recents").to_owned(), None, cx));
                 body.push(
                     div()
                         .mt(px(8.))
@@ -3333,13 +3365,10 @@ impl Root {
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-muted"))
-                                        .child(format!(
-                                            "{count} command{}",
-                                            if count == 1 { "" } else { "s" }
-                                        )),
+                                        .child(dc_intl::msg!("slash.commands", count = count)),
                                 ),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(self.on_view(cx, move |this, _, window, cx| {
                             this.slash.launcher = None;
                             this.composer
                                 .update(cx, |composer, _| composer.set_text("/"));
@@ -3351,7 +3380,7 @@ impl Root {
                 );
             }
             if !apps.is_empty() {
-                body.push(heading("Apps").into_any_element());
+                body.push(heading(dc_intl::t("PHjkRE")).into_any_element());
                 body.push(
                     div()
                         .flex()
@@ -3389,7 +3418,7 @@ impl Root {
                                 .text_color(color("--text-muted"))
                                 .child(format!("{} - {}", command.app_name, command.description)),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(self.on_view(cx, move |this, _, window, cx| {
                             this.slash.launcher = None;
                             this.begin_command(target.clone(), "", cx);
                             window.focus(&this.composer.read(cx).focus_handle(cx), cx);
@@ -3403,7 +3432,7 @@ impl Root {
                         .pt(px(24.))
                         .text_size(px(14.))
                         .text_color(color("--text-muted"))
-                        .child("No results")
+                        .child(dc_intl::tr("No results"))
                         .into_any_element(),
                 );
             }
@@ -3466,7 +3495,7 @@ impl Root {
                 .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 // `contentWrapper_Z0Mo0M`: a 1px ring outside the box (a shadow, no border), over `--shadow-high`.
                 .shadow(vec![super::shadow_border(), super::shadow_high()])
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                .on_mouse_down_out(self.on_view(cx, |this, _, _, cx| {
                     this.slash.launcher = None;
                     cx.notify();
                 }))
@@ -4517,10 +4546,14 @@ mod window_tests {
         run_on_big_stack(|cx| {
             let (root, _rx, cx) = setup(cx);
             open_slash(&root, rail_index(), cx);
-            // The frames the opening asked for run first, so the one after the press is the frame it asked for.
-            let settled = (0..10).any(|_| {
+            // The frames the opening asked for run first, so the one after the press is the frame it asked for. Its
+            // entrance takes every frame of the display for as long as it lasts.
+            let settled = (0..200).any(|_| {
                 let ran = cx.update(|window, cx| window.simulate_next_frame(cx));
                 cx.run_until_parked();
+                if ran > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 ran == 0
             });
             assert!(settled, "the opening's frames come to an end");
@@ -5018,6 +5051,81 @@ mod window_tests {
             root.refresh_autocomplete(true, cx);
         });
         cx.run_until_parked();
+    }
+
+    /// Module 621377 `eA`: an app's page lists its commands used last, then all of them, by popularity while any has a
+    /// rank and by name when asked to.
+    #[test]
+    fn an_apps_page_has_its_recents_and_an_order_to_choose() {
+        fn order(cx: &mut VisualTestContext, names: [&'static str; 3]) -> Vec<&'static str> {
+            let mut at: Vec<(f32, &str)> = names
+                .into_iter()
+                .filter_map(|name| {
+                    let id: &'static str =
+                        Box::leak(format!("launcher-app-commands-{name}").into_boxed_str());
+                    Some((f32::from(cx.debug_bounds(id)?.top()), name))
+                })
+                .collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            at.into_iter().map(|(_, name)| name).collect()
+        }
+        run_on_big_stack(|cx| {
+            let (root, _rx, cx) = setup(cx);
+            let names = ["lockdown", "slowmode", "unlockdown"];
+            let mut index = down_index();
+            for (command, rank) in [(3, 2), (4, 1)] {
+                index["application_commands"][command]["global_popularity_rank"] = json!(rank);
+            }
+            root.update_in(cx, |root, window, cx| {
+                root.fetched
+                    .insert(format!("command-index:guild:{GUILD}"), index);
+                root.fetched.insert(
+                    super::super::launcher_home::COLLECTIONS_KEY.to_owned(),
+                    json!([{"application_directory_collection_items": [
+                        {"application": {"id": "702", "name": "Sentinel"}},
+                    ]}]),
+                );
+                root.open_launcher(window, cx);
+                root.open_launcher_app("702".to_owned(), cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(order(cx, names), ["slowmode", "unlockdown", "lockdown"]);
+            assert!(cx.debug_bounds("launcher-app-recents-lockdown").is_none());
+
+            // The other app's command is not this page's.
+            deliver_frecency(&root, &[("803", 5), ("805", 2), ("801", 9)], cx);
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let top = |cx: &mut VisualTestContext, id: &'static str| {
+                f32::from(cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}")).top())
+            };
+            let recent = top(cx, "launcher-app-recents-lockdown");
+            assert!(recent < top(cx, "launcher-app-recents-slowmode"));
+            assert!(top(cx, "launcher-app-recents-slowmode") < top(cx, "launcher-app-sort"));
+            assert!(cx.debug_bounds("launcher-app-recents-unlockdown").is_none());
+
+            let sort = cx.debug_bounds("launcher-app-sort").unwrap().center();
+            cx.simulate_click(sort, gpui::Modifiers::none());
+            cx.run_until_parked();
+            root.update_in(cx, |root, window, cx| {
+                use super::super::context_menu::{Act, Target};
+                assert_eq!(
+                    root.context.open.as_ref().map(|menu| menu.target),
+                    Some(Target::LauncherSort(None))
+                );
+                assert!(root.slash.launcher.is_some());
+                root.close_context_menu(cx);
+                root.run_context(
+                    Act::SortLauncher { alphabetical: true },
+                    Target::LauncherSort(None),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(order(cx, names), names);
+        });
     }
 
     /// #302 and module 131057: `/down` lists the command named by the prefix first, then the names that hold it, as one

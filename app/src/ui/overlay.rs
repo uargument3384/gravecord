@@ -232,6 +232,7 @@ impl Render for OverlayView {
                             root.overlay.report = None;
                             cx.notify();
                         } else {
+                            tracing::info!("overlay: Escape");
                             root.overlay_toggle_lock(cx);
                         }
                     }
@@ -471,6 +472,10 @@ pub(super) struct Overlay {
     clock: Instant,
     /// When the lock last changed (ms on the clock).
     lock_changed: f64,
+    /// The lock change whose first frame was reported in the log.
+    lock_drawn: f64,
+    /// Frames drawn and speaking changes heard since the overlay came up, for the log.
+    pub(super) tally: (u32, u32),
     /// The window's size at its last draw (logical px) and its scale.
     pub(super) size: (f32, f32),
     scale: f32,
@@ -594,6 +599,8 @@ impl Default for Overlay {
             demo_rows: None,
             clock: Instant::now(),
             lock_changed: f64::NEG_INFINITY,
+            lock_drawn: f64::NEG_INFINITY,
+            tally: (0, 0),
             size: (decision::MIN_WIDTH as f32, decision::MIN_HEIGHT as f32),
             scale: 1.,
             drag: None,
@@ -1074,6 +1081,7 @@ impl Root {
             self.overlay.capture_excluded = None;
             if self.overlay.shown.take().is_some() {
                 self.kb_sync_hooks();
+                self.overlay_draws_ahead(false, cx);
             }
             self.overlay.video_keys.borrow_mut().clear();
             return None;
@@ -1345,6 +1353,7 @@ impl Root {
             tracing::info!("overlay switched off: its window is closed");
             if was_shown {
                 self.kb_sync_hooks();
+                self.overlay_draws_ahead(false, cx);
             }
         }
     }
@@ -1453,8 +1462,10 @@ impl Root {
                     rect.y
                 );
                 if first {
+                    self.overlay.tally = (0, 0);
                     self.overlay_mounted(cx);
                     self.kb_sync_hooks();
+                    self.overlay_draws_ahead(true, cx);
                 }
                 cx.notify();
             }
@@ -1476,14 +1487,24 @@ impl Root {
                     if let Some(handle) = self.overlay.window {
                         self.drop_tips_of(handle.window_id());
                     }
-                    self.overlay.video_keys.borrow_mut().clear();
+                    // Pictures put into the hidden window's last frame would count as drawn and go on being converted.
+                    let mut shown = self.video.shown.borrow_mut();
+                    for key in self.overlay.video_keys.borrow_mut().drain(..) {
+                        shown.overlay_hidden(&key);
+                    }
+                    drop(shown);
                     super::lottie_icon::release_overlay_wave(cx);
                     #[cfg(any(windows, target_os = "linux"))]
                     if let Some(hwnd) = self.overlay.hwnd {
                         Self::overlay_window_op(cx, move || dc_overlay::platform::hide(hwnd));
                     }
-                    tracing::info!("overlay hidden: {}", self.overlay_hidden_reason());
+                    let (frames, speaking) = self.overlay.tally;
+                    tracing::info!(
+                        "overlay hidden: {} (drew {frames} frames, heard {speaking} speaking changes)",
+                        self.overlay_hidden_reason()
+                    );
                     self.kb_sync_hooks();
+                    self.overlay_draws_ahead(false, cx);
                     self.overlay_schedule_tick(cx);
                     cx.notify();
                 }
@@ -1492,6 +1513,18 @@ impl Root {
                 }
             }
         }
+    }
+
+    /// While the overlay is on screen the client is neither slowed down as a background program nor kept waiting for
+    /// the graphics card behind the game: a press that opens or closes the overlay, and who is speaking, show at once.
+    fn overlay_draws_ahead(&self, ahead: bool, cx: &gpui::App) {
+        self.update_power_mode(cx);
+        #[cfg(windows)]
+        if !crate::storage::is_capture_run() && !dc_overlay::platform::draw_ahead(ahead) {
+            tracing::info!("overlay: Windows kept the graphics priority (ahead={ahead})");
+        }
+        #[cfg(not(windows))]
+        let _ = ahead;
     }
 
     /// The overlay came up over a game (module 427830 `tf`): the layout exists at version 4 (module 237984), the
@@ -3236,17 +3269,20 @@ impl Root {
     }
 
     /// `tx.H` (module 46282) from the overlay: nothing outside a voice channel (`canStream` needs one); in one, the
-    /// overlay unlocks and the Go Live modal opens over the game. The one-click start of the game's own window
-    /// (module 474834) is not ported: the modal opens instead.
-    fn overlay_go_live(&mut self, cx: &mut Context<Self>) {
+    /// overlay unlocks and the game starts to stream, or the Go Live modal opens over it.
+    pub(super) fn overlay_go_live(&mut self, cx: &mut Context<Self>) {
         if self.call.is_none() || self.own_stream_active() {
             return;
         }
         if self.overlay.locked {
             self.overlay_toggle_lock(cx);
         }
-        self.overlay.modals = true;
-        self.open_go_live(cx);
+        self.go_live_from_overlay(cx);
+    }
+
+    /// Whether the overlay draws the Go Live and invite modals itself while it is unlocked.
+    pub(super) fn overlay_show_modals(&mut self, on: bool) {
+        self.overlay.modals = on;
     }
 
     /// The lock keybind as the overlay writes it (`dI(shortcut, true)`), `???` without one.
@@ -3328,7 +3364,7 @@ impl Root {
                         if !this.overlay.locked {
                             this.overlay_toggle_lock(cx);
                         }
-                        this.open_settings_section(dc_intl::tr("Game Overlay"), cx);
+                        this.open_settings_section("Game Overlay", cx);
                     }))
             })
             .child(text);
@@ -3633,7 +3669,7 @@ fn voice_row(
         .line_height(px(16.))
         .font_weight(FontWeight(500.))
         .text_color(onyx("--text-default"))
-        .child(row.name.clone());
+        .child(crate::emoji_font::name(row.name.clone()));
     // The joined pill covers this one. The row's opacity reaches every element on its own here, not the row as one
     // picture, so a covered name would show through.
     let uncovered = 1. - joined.map_or(0., |joined| joined.opacity);
@@ -3793,7 +3829,7 @@ fn others_pill(
         .line_height(px(16.))
         .font_weight(FontWeight(500.))
         .text_color(onyx("--text-default"))
-        .child(format!("+{count} others in voice"));
+        .child(format!("+{}", dc_intl::msg!("d90MfZ", count = count)));
     div()
         .flex()
         .items_center()
@@ -3883,7 +3919,7 @@ pub(super) fn widget_header(title: String, pinned: bool) -> AnyElement {
                 .font_weight(FontWeight(600.))
                 .text_color(onyx("--text-strong"))
                 .whitespace_nowrap()
-                .child(title),
+                .child(div().min_w_0().truncate().child(title)),
         )
         .child(
             div()
@@ -3971,7 +4007,7 @@ impl Root {
                 .stores
                 .members
                 .get(guild, state.user_id)
-                .and_then(|member| member.nick.clone());
+                .and_then(|member| member.shown_nick().map(str::to_owned));
             let name = nick.unwrap_or_else(|| user.display_name().to_owned());
             self.overlay
                 .connected
@@ -4185,6 +4221,7 @@ impl Root {
         self.overlay.size = (width, height);
         self.overlay.animating = false;
         self.overlay.joined_active = false;
+        self.overlay.tally.0 = self.overlay.tally.0.saturating_add(1);
         self.overlay.zone_bounds.borrow_mut().clear();
         self.overlay.video_keys.borrow_mut().clear();
         self.overlay_sync_reply(window, cx);
@@ -4200,6 +4237,14 @@ impl Root {
         }
         let locked = self.overlay.locked;
         let now = self.overlay_now();
+        if self.overlay.lock_drawn != self.overlay.lock_changed {
+            self.overlay.lock_drawn = self.overlay.lock_changed;
+            tracing::debug!(
+                "overlay: first frame {:.0} ms after it was {}",
+                now - self.overlay.lock_changed,
+                if locked { "locked" } else { "unlocked" }
+            );
+        }
         let since = ((now - self.overlay.lock_changed) / super::overlay_widgets::SCRIM.duration_ms)
             .clamp(0., 1.);
         let eased = super::overlay_widgets::SCRIM.ease.apply(since) as f32;
@@ -4344,6 +4389,7 @@ impl Root {
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 if !this.overlay.locked && this.overlay.drag.is_none() {
+                                    tracing::info!("overlay: a press beside the widgets");
                                     this.overlay_toggle_lock(cx);
                                 }
                             }),

@@ -15,13 +15,36 @@ use crate::ui::{set_theme, theme};
 use dc_tokens::Theme;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, MouseButton, ParentElement, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, div, img, prelude::*, px, rgba,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, img, prelude::*, px, rgba,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// The colour theme drawn now: an index into `SWATCHES` plus one, 0 for none.
+#[cfg(not(test))]
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static ACTIVE: ThreadActive = ThreadActive;
+
+/// In a test the colour theme is its thread's own, as the palette is: the windows of other tests keep the plain look.
+#[cfg(test)]
+struct ThreadActive;
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl ThreadActive {
+    fn load(&self, _: Ordering) -> usize {
+        THREAD_ACTIVE.get()
+    }
+
+    fn store(&self, active: usize, _: Ordering) {
+        THREAD_ACTIVE.set(active);
+    }
+}
 /// Preview Theme mode is on (a free account trying a colour theme; nothing is saved).
 static PREVIEW: AtomicBool = AtomicBool::new(false);
 /// The Custom Theme editor is open (a preview mode of its own: the panel on the right is the editor).
@@ -140,6 +163,12 @@ pub(in crate::ui) fn generation() -> usize {
     GENERATION.load(Ordering::Relaxed)
 }
 
+/// Counts a change of the custom theme, as a test on another thread does while it shows one.
+#[cfg(all(test, feature = "capture"))]
+pub(in crate::ui) fn count_change_for_test() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 /// What [`overlay`] reads besides the name: changes with the colour theme and with every edit of the custom one.
 pub(in crate::ui) fn look() -> (usize, usize) {
     (ACTIVE.load(Ordering::Relaxed), generation())
@@ -230,21 +259,31 @@ pub(in crate::ui) fn base_of(swatch: &Swatch) -> Theme {
 /// mix amount 1 (`419070`). The surfaces that read `--background-gradient-high` (sidebar), `chat` (chat, member list)
 /// and `highest` (chat input, user panel) use the token each is built from here.
 fn level(name: &str, light: bool) -> Option<f32> {
+    level_for(name, light, custom_mix_amount())
+}
+
+/// [`level`] for the mix amount `custom` of the user's own colours, or `None` for a preset.
+fn level_for(name: &str, light: bool, custom: Option<f32>) -> Option<f32> {
     // (dark, light)
     // (dark offset, dark factor, light offset, light factor): opacity = offset + mix amount * 0.4 * factor; a preset's
     // mix amount is 1, a custom theme's comes from its intensity.
     let (dark, light_opacity) = match name {
         // `lowest` is the frame behind everything and the sidebars (`high`: 0.45 + 0.4 * 0.75, light 0.42 + 0.4 * 0.7).
         "--background-base-lowest" => ((0.45, 0.75), (0.42, 0.70)),
-        // `chat`: 0.48 + 0.4 * 0.8, light 0.85 * (0.6 + 0.4).
-        "--background-base-lower" | "--channel-background-default" => ((0.48, 0.80), (0.51, 0.85)),
-        // `highest`: 0.39 + 0.4 * 0.65, light 0.95 * (0.8 + amount * 0.2) = 0.76 + 0.4 * 0.475.
-        "--background-base-low" | "--chat-background-default" | "--chat-background" => {
-            ((0.39, 0.65), (0.76, 0.475))
-        }
+        // `chat`: 0.48 + 0.4 * 0.8, light 0.85 * (0.6 + 0.4). `highest`: 0.39 + 0.4 * 0.65, light
+        // 0.95 * (0.8 + amount * 0.2) = 0.76 + 0.4 * 0.475. Under the user's own colours module 162772 (`dY`) raises
+        // the two light factors to 0.95 and 1.
+        "--background-base-lower" | "--channel-background-default" => (
+            (0.48, 0.80),
+            if custom.is_some() { (0.57, 0.95) } else { (0.51, 0.85) },
+        ),
+        "--background-base-low" | "--chat-background-default" | "--chat-background" => (
+            (0.39, 0.65),
+            if custom.is_some() { (0.80, 0.50) } else { (0.76, 0.475) },
+        ),
         _ => return None,
     };
-    let amount = custom_mix_amount().unwrap_or(1.);
+    let amount = custom.unwrap_or(1.);
     let (offset, factor) = if light { light_opacity } else { dark };
     Some(offset + amount * 0.4 * factor)
 }
@@ -359,9 +398,11 @@ fn mid_surface(swatch: &Swatch, light: bool) -> Rgba {
 
 /// `--custom-background-gradient-highest-opacity` of `.custom-theme-background.custom-client-theme` (`419070`): dark
 /// `0.39 + amount * 0.4 * 0.65`, light `0.95 * (0.8 + amount * 0.2)`, `amount` being the mix amount (1 for a preset).
-fn highest_opacity(light: bool, amount: f32) -> f32 {
+/// The user's own colours (`custom`: their mix amount) have 1 for the light 0.95 (module 162772, `dY`).
+fn highest_opacity(light: bool, custom: Option<f32>) -> f32 {
+    let amount = custom.unwrap_or(1.);
     if light {
-        0.95 * (0.8 + amount * 0.2)
+        (if custom.is_some() { 1. } else { 0.95 }) * (0.8 + amount * 0.2)
     } else {
         0.39 + amount * 0.4 * 0.65
     }
@@ -371,12 +412,12 @@ fn highest_opacity(light: bool, amount: f32) -> f32 {
 /// (`--background-gradient-highest`: the window's gradient under the highest layer). It fills its parent out to the
 /// outer edge of its `border`, so the parent has to be positioned, and it is drawn first.
 pub(in crate::ui) fn cover(radius: f32, border: f32) -> Option<AnyElement> {
-    let amount = custom_mix_amount().unwrap_or(1.);
+    let custom = custom_mix_amount();
     cover_with(
         radius,
         border,
-        highest_opacity(true, amount),
-        highest_opacity(false, amount),
+        highest_opacity(true, custom),
+        highest_opacity(false, custom),
     )
 }
 
@@ -386,12 +427,12 @@ pub(in crate::ui) fn cover(radius: f32, border: f32) -> Option<AnyElement> {
 /// background under the border) with the 8px corners. Nothing of the channel list or the guild rail running behind
 /// it shows through, and the sidebar's own layer does not add to it.
 pub(in crate::ui) fn panels_cover() -> Option<AnyElement> {
-    let amount = custom_mix_amount().unwrap_or(1.);
+    let custom = custom_mix_amount();
     cover_with(
         8.,
         1.,
-        highest_opacity(true, amount),
-        highest_opacity(false, amount),
+        highest_opacity(true, custom),
+        highest_opacity(false, custom),
     )
 }
 
@@ -427,7 +468,15 @@ pub(in crate::ui) fn over_chat_fill() -> Option<Rgba> {
 /// theme is on.
 pub(in crate::ui) fn header_bar_cover() -> Option<AnyElement> {
     active()?;
-    let opacity = header_bar_opacity(custom_mix_amount().unwrap_or(1.));
+    bar_cover(header_bar_opacity(custom_mix_amount().unwrap_or(1.)))
+}
+
+/// [`header_bar_cover`] for a channel's own header (`.title_z_gUBg`), see [`chat_header_bar_background`].
+pub(in crate::ui) fn chat_header_bar_cover() -> Option<AnyElement> {
+    bar_cover(chat_header_opacity(is_light(active()?), custom_mix_amount()))
+}
+
+fn bar_cover(opacity: f32) -> Option<AnyElement> {
     let cover = cover_with(0., 0., opacity, opacity)?;
     Some(
         div()
@@ -480,20 +529,92 @@ pub(in crate::ui) fn app_frame_layer() -> Option<Rgba> {
     ))
 }
 
+/// Which top corner of a surface is rounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Side {
+    Left,
+    Right,
+}
+
+/// What shows outside a rounded top corner of a surface beside the app's frame: the frame, over whatever the surface or
+/// the window painted in that corner. The gradient changes too little over the corner's few pixels to be drawn there, so
+/// it is one colour. `None` while no colour theme is on.
+pub(in crate::ui) fn frame_corner(radius: f32, side: Side) -> Option<AnyElement> {
+    let swatch = active()?;
+    let frame = app_frame_layer()?;
+    let corner = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let size = window.viewport_size();
+            let at = match side {
+                Side::Left => bounds.origin,
+                Side::Right => bounds.top_right(),
+            };
+            let behind = gradient_at(
+                swatch,
+                (f32::from(at.x), f32::from(at.y)),
+                (f32::from(size.width), f32::from(size.height)),
+            );
+            let sign = if side == Side::Left { 1. } else { -1. };
+            crate::ui::clips::paint_corner_cut(
+                window,
+                (f32::from(at.x), f32::from(at.y)),
+                (sign, 1.),
+                radius,
+                under_layer(behind, frame),
+            );
+        },
+    )
+    .absolute()
+    .top_0()
+    .size(px(radius));
+    Some(match side {
+        Side::Left => corner.left_0().into_any_element(),
+        Side::Right => corner.right_0().into_any_element(),
+    })
+}
+
+/// `behind` as it comes out under the translucent `layer`, opaque.
+fn under_layer(behind: [u8; 3], layer: Rgba) -> Rgba {
+    let mix = |behind: u8, over: f32| f32::from(behind) / 255. * (1. - layer.a) + over * layer.a;
+    Rgba {
+        r: mix(behind[0], layer.r),
+        g: mix(behind[1], layer.g),
+        b: mix(behind[2], layer.b),
+        a: 1.,
+    }
+}
+
 /// A header bar's background, `.themed_ybUK7Z` (436803): `--background-gradient-lower` in a dark theme,
-/// `--background-gradient-lowest` in a light one (a chat's own header points that at `--background-gradient-chat`,
-/// 264141, the same value under a client theme). Under `.custom-client-theme` (419070) both are the window's gradient
+/// `--background-gradient-lowest` in a light one. Under `.custom-client-theme` (419070) both are the window's gradient
 /// under `0.51 + amount * 0.4 * 0.85`, darker than the chat surface below the header in a dark theme. Without a colour
 /// theme, the fill a CSS theme gives the bar, else `--__header-bar-background`: `--background-base-lower`.
 pub(in crate::ui) fn header_bar_background() -> Rgba {
+    header_background(|_, custom| header_bar_opacity(custom.unwrap_or(1.)))
+}
+
+/// The header of a channel (`title_z_gUBg`, module 408593): [`header_bar_background`], but in a light theme its
+/// `--background-gradient-lowest` is `--background-gradient-chat` (264141), so it is the chat's surface.
+pub(in crate::ui) fn chat_header_bar_background() -> Rgba {
+    header_background(chat_header_opacity)
+}
+
+/// The opacity of a channel header's layer over the gradient, `custom` as in [`level_for`].
+fn chat_header_opacity(light: bool, custom: Option<f32>) -> f32 {
+    level_for("--background-base-lower", true, custom)
+        .filter(|_| light)
+        .unwrap_or_else(|| header_bar_opacity(custom.unwrap_or(1.)))
+}
+
+fn header_background(opacity: impl FnOnce(bool, Option<f32>) -> f32) -> Rgba {
     crate::ui::theme_header_bar_bg()
         .filter(|fill| fill.a > 0. || active().is_none())
         .or_else(|| crate::ui::theme_chat_card().and_then(|_| crate::ui::theme_chat_bg()))
         .unwrap_or_else(|| match active() {
-            Some(swatch) => layer(
-                header_bar_opacity(custom_mix_amount().unwrap_or(1.)),
-                is_light(swatch),
-            ),
+            Some(swatch) => {
+                let light = is_light(swatch);
+                layer(opacity(light, custom_mix_amount()), light)
+            }
             None => color("--background-base-lower"),
         })
 }
@@ -556,6 +677,189 @@ fn menu_border_for(themed: bool) -> &'static str {
         "--border-strong"
     } else {
         "--border-subtle"
+    }
+}
+
+/// The fill of the cards of a message: the translucent `--background-mod-subtle` while a colour theme is on
+/// (`.custom-theme-background` with `.embedFull_XyW1ZT`, `.file_-9z-XO` and `.container_rc97-L`),
+/// `--background-surface-high` otherwise.
+pub(in crate::ui) fn card_fill() -> &'static str {
+    if active().is_some() {
+        "--background-mod-subtle"
+    } else {
+        "--background-surface-high"
+    }
+}
+
+/// The fill of a box of the user panel (`.custom-theme-background .panel_8eCwJY`, `.panel_JnchWv`, `.panel_UQqFnR` and
+/// `.quickBar_y2dW7E`: `background: unset`): none while a colour theme is on, so the panel's own surface shows.
+pub(in crate::ui) fn panel_fill() -> Option<Rgba> {
+    active()
+        .is_none()
+        .then(|| color("--background-surface-high"))
+}
+
+/// The surface of the user panel again, over something drawn on it, with only the top left corner rounded: what a cut
+/// out corner of a picture shows. `None` while no colour theme is on.
+pub(in crate::ui) fn panel_corner_cover(top_left: f32) -> Option<AnyElement> {
+    let custom = custom_mix_amount();
+    cover_corners(
+        gpui::Corners {
+            top_left: px(top_left),
+            ..gpui::Corners::default()
+        },
+        0.,
+        highest_opacity(true, custom),
+        highest_opacity(false, custom),
+    )
+}
+
+/// The wide buttons of the voice panel (`.custom-theme-background .button_9U6LUN .buttonColor_9U6LUN`): the window's
+/// gradient under its `low` layer, and under the `high` one while the pointer is over the `group` they are in. They
+/// go first in a positioned box with a 1px border. `None` while no colour theme is on.
+pub(in crate::ui) fn wide_button_covers(radius: f32, group: &'static str) -> Option<[AnyElement; 2]> {
+    active()?;
+    let amount = custom_mix_amount().unwrap_or(1.);
+    let low = cover_with(radius, 1., 0.45 + amount * 0.3, 0.48 + amount * 0.32)?;
+    let high = cover_with(radius, 1., 0.42 + amount * 0.28, 0.45 + amount * 0.3)?;
+    let hovered = div()
+        .absolute()
+        .inset_0()
+        .invisible()
+        .group_hover(group, |style| style.visible())
+        .child(high);
+    Some([low, hovered.into_any_element()])
+}
+
+/// Whether the CSS theme sets the variable `name` itself, which then wins over the rule of the colour theme. Messages
+/// ask while they are drawn, so the answers are kept until the stylesheet or the palette changes.
+fn css_sets(name: &str) -> bool {
+    /// The variables asked for.
+    const CSS_OWN: [&str; 5] = [
+        "--reaction-background-default",
+        "--reaction-background-reacted-default",
+        "--reaction-text-reacted-default",
+        "--channel-text-area-placeholder",
+        "--spoiler-hidden-background",
+    ];
+    type Known = ((u64, bool), Theme, [bool; CSS_OWN.len()]);
+    thread_local! {
+        static KNOWN: std::cell::Cell<Option<Known>> = const { std::cell::Cell::new(None) };
+    }
+    let sets = |name: &str| crate::ui::theme_declared(name).is_some();
+    let (Some(css), Some(at)) = (
+        crate::themes::look(),
+        CSS_OWN.iter().position(|own| *own == name),
+    ) else {
+        return sets(name);
+    };
+    // No CSS theme is on.
+    if !css.1 {
+        return false;
+    }
+    let palette = theme();
+    if let Some((of, on, known)) = KNOWN.get()
+        && of == css
+        && on == palette
+    {
+        return known[at];
+    }
+    let known = CSS_OWN.map(sets);
+    KNOWN.set(Some((css, palette, known)));
+    known[at]
+}
+
+/// Fill and border of a reaction (`mine`: the user's own) while a colour theme is on, with the pointer over it or not:
+/// `.custom-theme-background .reaction_MmKct8`, `.reactionMe_MmKct8` and `.reactionBtn_MmKct8` (17256). `None`
+/// without a colour theme, or when the CSS theme sets the reaction's own colour.
+pub(in crate::ui) fn reaction_look(mine: bool) -> Option<(Rgba, Rgba)> {
+    active()?;
+    let own = if mine {
+        "--reaction-background-reacted-default"
+    } else {
+        "--reaction-background-default"
+    };
+    if css_sets(own) {
+        return None;
+    }
+    Some(if mine {
+        let brand = color("--brand-500");
+        (Rgba { a: 0.15, ..brand }, brand)
+    } else {
+        (color("--background-mod-subtle"), color("--border-strong"))
+    })
+}
+
+/// The count of the user's own reaction: `.custom-theme-background .reactionMe_MmKct8 .reactionCount_MmKct8` (17256).
+pub(in crate::ui) fn own_reaction_count() -> Rgba {
+    const OWN: &str = "--reaction-text-reacted-default";
+    let themed = active().is_some() && !css_sets(OWN);
+    color(if themed { "--text-brand" } else { OWN })
+}
+
+/// The fill of code in a message: `.custom-theme-background .markup_ku1OHH code` (`color-mix(in oklab,
+/// var(--background-code) 95%, var(--white))`), or `--background-code` without a colour theme.
+pub(in crate::ui) fn code_fill() -> Rgba {
+    thread_local! {
+        /// The two colours last mixed and what they made.
+        static MIX: std::cell::Cell<Option<[Rgba; 3]>> = const { std::cell::Cell::new(None) };
+    }
+    let own = color("--background-code");
+    if active().is_none() {
+        return own;
+    }
+    let white = color("--white");
+    if let Some([code, with, mixed]) = MIX.get()
+        && code == own
+        && with == white
+    {
+        return mixed;
+    }
+    let mixed = crate::ui::profile_theme::mix_oklab_fraction(own, white, 0.95);
+    MIX.set(Some([own, white, mixed]));
+    mixed
+}
+
+/// The user's own colours are on over a dark palette: `.theme-dark.custom-theme-background.custom-client-theme`. A
+/// preset has only the first two classes (modules 590703 and 162772).
+fn dark_custom() -> bool {
+    ACTIVE.load(Ordering::Relaxed) == CUSTOM_ACTIVE && theme() != Theme::Light
+}
+
+/// `color-mix(in oklab, <colour> 40%, transparent)`.
+fn faint(colour: Rgba) -> Rgba {
+    Rgba {
+        a: colour.a * 0.4,
+        ..colour
+    }
+}
+
+/// The icon and name of a muted channel under the user's own colours in dark
+/// (`.custom-client-theme .modeMuted_TNyK-N .name_TNyK-N`, f4b2f93f); under the pointer they are
+/// `--interactive-text-hover`. `None` otherwise.
+pub(in crate::ui) fn muted_channel_color() -> Option<Rgba> {
+    dark_custom().then(|| faint(color("--text-muted")))
+}
+
+/// The hint of a message box (`.placeholder_SHcSVi`): fainter text under the user's own colours in dark,
+/// `--channel-text-area-placeholder` otherwise and when the CSS theme sets that.
+pub(crate) fn message_placeholder() -> Rgba {
+    const OWN: &str = "--channel-text-area-placeholder";
+    if dark_custom() && !css_sets(OWN) {
+        faint(color("--text-default"))
+    } else {
+        color(OWN)
+    }
+}
+
+/// The colour a hidden spoiler in the text of an embed takes: `.theme-dark.custom-theme-background .embedFull_XyW1ZT`
+/// sets `--__spoiler-background-color--hidden` to `--primary-760`.
+pub(in crate::ui) fn embed_spoiler() -> &'static str {
+    const OWN: &str = "--spoiler-hidden-background";
+    if active().is_some() && theme() != Theme::Light && !css_sets(OWN) {
+        "--primary-760"
+    } else {
+        OWN
     }
 }
 
@@ -842,17 +1146,30 @@ pub(in crate::ui) fn gradient_pixels(swatch: &Swatch, width: u32, height: u32) -
     let Some(layer) = swatch.layers.last() else {
         return picture;
     };
-    let radians = layer.angle.to_radians();
-    let (dx, dy) = (radians.sin(), -radians.cos());
-    let (w, h) = (width as f32, height as f32);
-    let length = (w * dx).abs() + (h * dy).abs();
+    let along = along_gradient(layer.angle, width as f32, height as f32);
     for (x, y, pixel) in picture.enumerate_pixels_mut() {
-        let along =
-            ((x as f32 + 0.5 - w / 2.) * dx + (y as f32 + 0.5 - h / 2.) * dy) / length + 0.5;
-        let [r, g, b] = colour_at(layer.stops, along);
+        let [r, g, b] = colour_at(layer.stops, along(x as f32 + 0.5, y as f32 + 0.5));
         *pixel = image::Rgba([r, g, b, 255]);
     }
     picture
+}
+
+/// Where a point of a `w` by `h` box lies on the line of a CSS gradient of `angle` degrees, from 0 to 1.
+fn along_gradient(angle: f32, w: f32, h: f32) -> impl Fn(f32, f32) -> f32 {
+    let radians = angle.to_radians();
+    let (dx, dy) = (radians.sin(), -radians.cos());
+    let length = (w * dx).abs() + (h * dy).abs();
+    move |x, y| ((x - w / 2.) * dx + (y - h / 2.) * dy) / length + 0.5
+}
+
+/// The colour of the window's gradient at `at`.
+fn gradient_at(swatch: &Swatch, at: (f32, f32), window: (f32, f32)) -> [u8; 3] {
+    swatch.layers.last().map_or([0; 3], |layer| {
+        colour_at(
+            layer.stops,
+            along_gradient(layer.angle, window.0, window.1)(at.0, at.1),
+        )
+    })
 }
 
 fn colour_at(stops: &[(u32, f32)], at: f32) -> [u8; 3] {
@@ -1315,8 +1632,14 @@ impl Root {
     }
 
     /// The gradient or CSS theme wallpaper behind the app, painted first in the window.
-    pub(in crate::ui) fn theme_backdrop(&self, width: f32, height: f32) -> Option<AnyElement> {
-        if let Some(bg) = crate::themes::backdrop_image(theme()) {
+    pub(in crate::ui) fn theme_backdrop(
+        &mut self,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if let Some(bg) = self.playing_backdrop(window, cx) {
             let mut backdrop = div()
                 .absolute()
                 .top_0()
@@ -1601,7 +1924,7 @@ impl Root {
                         .child(
                             text(14., 400., "--text-default")
                                 .pt(px(8.))
-                                .child("Get Nitro and make Discord yours with unique colors."),
+                                .child(dc_intl::t("G8yQXi")),
                         ),
                 )
                 .child(
@@ -1878,17 +2201,99 @@ mod tests {
     #[test]
     fn the_highest_level_follows_the_intensity_in_both_bases() {
         // A preset (amount 1): 0.65 black, 0.95 white.
-        assert!((highest_opacity(false, 1.) - 0.65).abs() < 1e-6);
-        assert!((highest_opacity(true, 1.) - 0.95).abs() < 1e-6);
+        assert!((highest_opacity(false, None) - 0.65).abs() < 1e-6);
+        assert!((highest_opacity(true, None) - 0.95).abs() < 1e-6);
         // The custom editor's default (74%: amount 0.482): the user panel over #5865F2 is (43, 49, 117) on
         // `custom-theme-editor-nonnitro-darker-cozy@1.png` at (200, 680).
-        let opacity = highest_opacity(false, (30. + 0.7 * 26.) / 100.);
+        let opacity = highest_opacity(false, Some((30. + 0.7 * 26.) / 100.));
         let panel = [88., 101., 242.].map(|channel: f32| (channel * (1. - opacity)).round());
         assert_eq!(panel, [43., 49., 117.]);
-        // Light: 0.95 * (0.8 + 0.2 * amount), lower than 0.95 below 100% intensity.
-        assert!((highest_opacity(true, 0.3) - 0.95 * 0.86).abs() < 1e-6);
+        // Light: 0.8 + 0.2 * amount, all white at 100% intensity.
+        assert!((highest_opacity(true, Some(0.3)) - 0.86).abs() < 1e-6);
+        assert!((highest_opacity(true, Some(1.)) - 1.).abs() < 1e-6);
         // The token layer of `--background-base-low` is the same number.
         assert!((overlay_opacity("--background-base-low", true).unwrap() - 0.95).abs() < 1e-6);
+    }
+
+    /// Module 162772 `dY` sets `--custom-background-gradient-chat-opacity-base-light: 0.95` and
+    /// `--custom-background-gradient-highest-opacity-base-light: 1.0` for the user's own colours.
+    #[test]
+    fn ones_own_light_colours_have_a_whiter_chat_than_a_preset() {
+        let at = |name: &str, custom| level_for(name, true, custom).unwrap();
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} {b}");
+        for amount in [0.3, 0.482, 1.] {
+            close(at("--background-base-lower", Some(amount)), 0.95 * (0.6 + amount * 0.4));
+            close(at("--background-base-low", Some(amount)), 0.8 + amount * 0.2);
+            close(at("--background-base-low", Some(amount)), highest_opacity(true, Some(amount)));
+            // A channel's header is the chat's surface; the other pages keep the `lowest` layer.
+            close(chat_header_opacity(true, Some(amount)), at("--background-base-lower", Some(amount)));
+            close(chat_header_opacity(false, Some(amount)), header_bar_opacity(amount));
+        }
+        close(at("--background-base-lower", None), 0.85);
+        close(at("--background-base-low", None), 0.95);
+        close(chat_header_opacity(true, None), 0.85);
+        close(chat_header_opacity(false, None), header_bar_opacity(1.));
+    }
+
+    #[test]
+    fn code_is_mixed_with_a_twentieth_of_white() {
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        let _themes = crate::themes::test_theme_lock();
+        crate::ui::leave_login_theme();
+        let plain = color("--background-code");
+        assert_eq!(code_fill(), plain);
+        show_preset(Some(8));
+        let themed = color("--background-code");
+        let fill = code_fill();
+        assert!((fill.a - (themed.a * 0.95 + 0.05)).abs() < 0.003, "{fill:?} over {themed:?}");
+        assert!(luminance(fill) > luminance(themed));
+        // The kept mix goes with the theme.
+        show_preset(None);
+        assert_eq!(code_fill(), plain);
+    }
+
+    #[test]
+    fn a_css_theme_that_sets_the_colour_itself_keeps_it_under_a_colour_theme() {
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        crate::ui::set_theme(Theme::Darker);
+        let sheet = |css: &str| {
+            let sheet = crate::themes::TestQuickCssGuard::install(css);
+            crate::ui::leave_login_theme();
+            sheet
+        };
+        {
+            // A sheet that sets something else leaves the rules of the colour theme.
+            let _css = sheet(".theme-dark { --background-code: #101010; }");
+            show_preset(Some(8));
+            assert!(reaction_look(true).is_some() && reaction_look(false).is_some());
+            assert_eq!(own_reaction_count(), color("--text-brand"));
+            assert_eq!(embed_spoiler(), "--primary-760");
+        }
+        let _css = sheet(
+            ".theme-dark { --reaction-background-default: #010203; --reaction-text-reacted-default: #040506; \
+             --spoiler-hidden-background: #070809; }",
+        );
+        assert!(reaction_look(false).is_none());
+        assert_eq!(own_reaction_count(), rgba(0x040506ff));
+        assert_eq!(embed_spoiler(), "--spoiler-hidden-background");
+        // One it does not set stays with the colour theme.
+        assert!(reaction_look(true).is_some());
+        show_preset(None);
+    }
+
+    #[test]
+    fn a_box_of_the_user_panel_has_no_fill_of_its_own_under_a_colour_theme() {
+        let _guard = HIGH_CONTRAST_TEST_LOCK.lock().unwrap();
+        let _themes = crate::themes::test_theme_lock();
+        crate::ui::leave_login_theme();
+        assert_eq!(panel_fill(), Some(color("--background-surface-high")));
+        assert_eq!(card_fill(), "--background-surface-high");
+        assert!(panel_corner_cover(4.).is_none() && wide_button_covers(8., "x").is_none());
+        show_preset(Some(8));
+        assert_eq!(panel_fill(), None);
+        assert_eq!(card_fill(), "--background-mod-subtle");
+        assert!(panel_corner_cover(4.).is_some() && wide_button_covers(8., "x").is_some());
+        show_preset(None);
     }
 
     #[test]
@@ -1965,6 +2370,19 @@ mod tests {
         // The title bar is 0.70 (`higher`): (22, 12, 42).
         let frame = start.map(|channel| (channel as f32 * (1. - 0.70)).round() as u8);
         assert_eq!(frame, [22, 12, 42]);
+    }
+
+    #[test]
+    fn a_corner_takes_the_colour_the_window_has_there() {
+        let sunset = swatch("Sunset");
+        let picture = gradient_pixels(sunset, 400, 200);
+        for (x, y) in [(0, 0), (399, 0), (210, 37), (12, 199)] {
+            let [r, g, b] =
+                gradient_at(sunset, (x as f32 + 0.5, y as f32 + 0.5), (400., 200.));
+            assert_eq!(picture.get_pixel(x, y).0, [r, g, b, 255]);
+        }
+        let half = under_layer([200, 100, 0], layer(0.5, false));
+        assert!((half.r - 100. / 255.).abs() < 0.01 && half.a == 1.);
     }
 
     #[test]

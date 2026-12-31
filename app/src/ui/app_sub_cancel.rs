@@ -154,6 +154,7 @@ impl Root {
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(40.))
                                             .rounded(px(10.))
                                             .bg(rgba(0x00000033))
@@ -164,6 +165,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(16.))
                                             .font_weight(FontWeight(700.))
                                             .text_color(color("--control-primary-text-default"))
@@ -550,7 +552,7 @@ impl Root {
         let other_input = cx.new(|cx| {
             let mut ed = Editor::new(editor_style(), cx);
             ed.set_scrolling_single_line();
-            ed.set_placeholder(dc_intl::t("s6tM8c").to_owned());
+            ed.set_placeholder_key("s6tM8c");
             ed
         });
         let sub = cx.subscribe_in(&other_input, window, |_, _, _: &EditorEvent, _, cx| {

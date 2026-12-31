@@ -1,6 +1,7 @@
 //! The message menu (`message-actions`, module 761304) and the delete modal. Rows, icons, sizes and colors are from
 //! `design/dom/menus/message-more-darker-cozy.json` (opened from the hover bar's More) and the right-click capture.
 
+use super::thread_side::SideKind;
 use super::{Root, color, parse_block_text};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -49,6 +50,8 @@ fn message_row_label(label: &'static str, run: Action) -> &'static str {
     if matches!(
         run,
         Action::PluginCloneSticker
+            | Action::PluginCloneEmoji
+            | Action::PluginUploadAsEmoji
             | Action::PluginCopyStickerLink
             | Action::PluginOpenStickerLink
             | Action::PluginTranslate
@@ -78,6 +81,7 @@ fn message_row_label(label: &'static str, run: Action) -> &'static str {
             | Action::PluginAddAttachments
             | Action::PluginRemixImage
             | Action::PluginFileUpload
+            | Action::PluginOpenInMpv
     ) {
         label
     } else {
@@ -116,6 +120,25 @@ fn message_menu_width(rows: impl Iterator<Item = f32>) -> f32 {
 /// whole pixels, and a label box a fraction narrower than its text would cut it with an ellipsis.
 pub(super) fn menu_label_width(window: &Window, text: &str) -> f32 {
     super::threads::measure_text(window, text, 14., 500.).ceil()
+}
+
+/// `submenu_M3qk4j`'s least width.
+const SUBMENU_MIN_WIDTH: f32 = 188.;
+
+thread_local! {
+    /// The labels of the submenu rows made since the last submenu was placed, and whether each has
+    /// something before it.
+    static SUBMENU_LABELS: std::cell::RefCell<Vec<(String, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `submenu_M3qk4j` is as wide as its widest row: 8px of padding either side of the label, 20px and
+/// 8px for what stands before it, the menu's own 8px and the border, kept between 188 and 320.
+fn submenu_width(labels: impl Iterator<Item = (f32, bool)>) -> f32 {
+    let widest = labels
+        .map(|(label, leading)| message_row_width(label, leading, false))
+        .fold(0., f32::max);
+    flexible_width_unclamped(widest).clamp(SUBMENU_MIN_WIDTH, FLEXIBLE_MAX_WIDTH)
 }
 
 /// The hover bar menu's top and max-height for a More button at `button_top` (ReferencePositionLayer, module 623646).
@@ -208,8 +231,10 @@ pub(super) enum Action {
     PluginQuote,
     /// Not in the pinned client: GifMaker's "Make GIF" (`plugin_hooks/gif_maker.rs`).
     PluginMakeGif,
-    /// Not in the pinned client: ExpressionManager's sticker rows (`plugin_hooks/expression_manager.rs`).
+    /// Not in the pinned client: ExpressionManager's rows (`plugin_hooks/expression_manager.rs`).
     PluginCloneSticker,
+    PluginCloneEmoji,
+    PluginUploadAsEmoji,
     PluginCopyStickerLink,
     PluginOpenStickerLink,
     /// Not in the pinned client: MessageLogger's rows (`plugin_hooks/message_logger.rs`).
@@ -255,6 +280,8 @@ pub(super) enum Action {
     PluginRemixImage,
     /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
     PluginFileUpload,
+    /// Not in the pinned client: OpenInMpv (`plugin_hooks/open_in_mpv.rs`).
+    PluginOpenInMpv,
     /// "Save File" of a voice message (module 761304 `save-voice-message-audio`): its audio file is downloaded.
     SaveVoiceFile,
     /// "Favorite Emoji" / "Unfavorite Emoji" of the emoji under the pointer (module 253925).
@@ -318,6 +345,9 @@ pub(super) struct SavedState {
     /// Not in the pinned client: ExpressionManager's rows for the sticker under the pointer, and whether its links
     /// come too (`stickerCopyAndOpen`).
     pub clone_sticker: Option<bool>,
+    /// ExpressionManager's Clone Emoji and Upload as Emoji.
+    pub clone_emoji: bool,
+    pub upload_emoji: bool,
     /// Not in the pinned client: MessageLogger's state of a message with history: deleted, and the diff toggle
     /// (whether it is off) while diffs are shown.
     pub logged: Option<(bool, Option<bool>)>,
@@ -360,6 +390,8 @@ pub(super) struct SavedState {
     pub remix_image: bool,
     /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
     pub file_upload_media: bool,
+    /// Not in the pinned client: OpenInMpv (`plugin_hooks/open_in_mpv.rs`).
+    pub open_in_mpv: bool,
     /// A voice message with its audio file: Save File joins the picture rows' group.
     pub voice_file: bool,
     /// The pointer was on a video: "Stats for Nerds" ends the picture rows' group.
@@ -378,8 +410,15 @@ pub(super) struct SavedState {
     pub no_reply: bool,
     /// Pin/Unpin is unavailable (non-user message, voice/stage, or lacks `PIN_MESSAGES` / `READ_MESSAGE_HISTORY`).
     pub no_pin: bool,
-    /// May delete another person's message (`MANAGE_MESSAGES` on a deletable message type).
+    /// May delete another person's message: `MANAGE_MESSAGES`, or the answer to a command of an app of the account's own,
+    /// on a deletable message type.
     pub delete_other: bool,
+    /// A type nobody wrote, as the new name of a thread: no Edit.
+    pub no_edit: bool,
+    /// A type that cannot be forwarded, or a launched activity's message (module 843626 `activityInstance == null`).
+    pub no_forward: bool,
+    /// A type that cannot be deleted, not by its author either.
+    pub no_delete: bool,
     /// Developer Mode is enabled: append "Copy Message ID" at the bottom.
     pub developer: bool,
 }
@@ -700,7 +739,7 @@ fn saved_link_rows(saved: SavedState) -> Vec<Item> {
     }
     if saved.search_image {
         media.push(Item::Entry(
-            "Search Image",
+            dc_intl::tr("Search Image"),
             "settings_search",
             Action::SearchImage,
             true,
@@ -719,7 +758,7 @@ pub(super) fn search_result_items(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![Item::Entry(
-                "Copy",
+                dc_intl::tr("Copy"),
                 "menu_copy_text",
                 Action::CopySelection,
                 false,
@@ -728,7 +767,7 @@ pub(super) fn search_result_items(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![Item::Entry(
-                "Search with Google",
+                dc_intl::tr("Search with Google"),
                 "search",
                 Action::SearchGoogle,
                 false,
@@ -738,26 +777,26 @@ pub(super) fn search_result_items(own: bool, saved: SavedState) -> Vec<Item> {
     let mut actions = Vec::new();
     if !saved.failed && !saved.no_pin {
         actions.push(if saved.pinned {
-            Item::Entry("Unpin Message", "menu_pin_message", Action::Pin, false)
+            Item::Entry(dc_intl::tr("Unpin Message"), "menu_pin_message", Action::Pin, false)
         } else {
-            Item::Entry("Pin Message", "menu_pin_message", Action::Pin, false)
+            Item::Entry(dc_intl::tr("Pin Message"), "menu_pin_message", Action::Pin, false)
         });
     }
     actions.push(Item::Entry(
-        "Mark Unread",
+        dc_intl::tr("Mark Unread"),
         "menu_mark_unread",
         Action::MarkUnread,
         false,
     ));
     actions.push(Item::Entry(
-        "Copy Message Link",
+        dc_intl::tr("Copy Message Link"),
         "menu_copy_message_link",
         Action::CopyLink,
         false,
     ));
-    if own || saved.delete_other {
+    if (own && !saved.no_delete) || saved.delete_other {
         actions.push(Item::Danger(
-            "Delete Message",
+            dc_intl::tr("Delete Message"),
             "menu_delete_message",
             Action::Delete,
         ));
@@ -771,8 +810,8 @@ pub(super) fn search_result_items(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![
-                Item::Entry("Copy Message ID", "menu_id", Action::CopyId, false),
-                Item::Entry("Copy Author ID", "menu_id", Action::CopyAuthorId, false),
+                Item::Entry(dc_intl::tr("Copy Message ID"), "menu_id", Action::CopyId, false),
+                Item::Entry(dc_intl::tr("Copy Author ID"), "menu_id", Action::CopyAuthorId, false),
             ],
         );
     }
@@ -785,7 +824,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     if saved.selection {
         // Modules 373963 and 826308: each of the two is a group of its own, ahead of the rest.
         items.push(Item::Entry(
-            "Copy",
+            dc_intl::tr("Copy"),
             "menu_copy_text",
             Action::CopySelection,
             false,
@@ -793,14 +832,14 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         items.push(Item::Separator);
         if saved.replace_search_submenu {
             items.push(Item::Entry(
-                "Search Text",
+                dc_intl::tr("Search Text"),
                 "search",
                 Action::PluginReplaceGoogleSearch,
                 true,
             ));
         } else {
             items.push(Item::Entry(
-                "Search with Google",
+                dc_intl::tr("Search with Google"),
                 "search",
                 Action::SearchGoogle,
                 false,
@@ -810,7 +849,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     let mut reactions = Vec::new();
     if !saved.no_react {
         reactions.push(Item::Entry(
-            "Add Reaction",
+            dc_intl::tr("Add Reaction"),
             "menu_add_reaction",
             Action::AddReaction,
             true,
@@ -818,7 +857,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.reacted {
         reactions.push(Item::Entry(
-            "View Reactions",
+            dc_intl::tr("View Reactions"),
             "menu_view_reactions",
             Action::ViewReactions,
             false,
@@ -827,9 +866,9 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     push_menu_group(&mut items, reactions);
 
     let mut compose = Vec::new();
-    if own && !saved.poll && !saved.failed {
+    if own && !saved.poll && !saved.failed && !saved.no_edit {
         compose.push(Item::Entry(
-            "Edit Message",
+            dc_intl::tr("Edit Message"),
             "menu_edit_message",
             Action::Edit,
             false,
@@ -837,18 +876,18 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.add_attachments {
         compose.push(Item::Entry(
-            "Add Attachments",
+            dc_intl::tr("Add Attachments"),
             "attach",
             Action::PluginAddAttachments,
             false,
         ));
     }
     if !saved.failed && !saved.no_reply {
-        compose.push(Item::Entry("Reply", "menu_reply", Action::Reply, false));
+        compose.push(Item::Entry(dc_intl::tr("Reply"), "menu_reply", Action::Reply, false));
     }
-    if !saved.poll && !saved.failed {
+    if !saved.poll && !saved.failed && !saved.no_forward {
         compose.push(Item::Entry(
-            "Forward",
+            dc_intl::tr("Forward"),
             "menu_forward",
             Action::Forward,
             false,
@@ -856,7 +895,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if !saved.no_thread {
         compose.push(Item::Entry(
-            "Create Thread",
+            dc_intl::tr("Create Thread"),
             "menu_create_thread",
             Action::Thread,
             false,
@@ -868,7 +907,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     // Module 761304 `tf`: the row is left out when the message has no text.
     if !saved.empty {
         actions.push(Item::Entry(
-            "Copy Text",
+            dc_intl::tr("Copy Text"),
             "menu_copy_text",
             Action::CopyText,
             false,
@@ -877,7 +916,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     // Not in the pinned client: Translate+, right after Copy Text (`plugin_hooks/translate_plus.rs`).
     if saved.translate {
         actions.push(Item::Entry(
-            "Translate",
+            dc_intl::tr("Translate"),
             "plugin_translate",
             Action::PluginTranslate,
             false,
@@ -885,7 +924,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.decrypt_invisible {
         actions.push(Item::Entry(
-            "Decrypt Message",
+            dc_intl::tr("Decrypt Message"),
             "channel_private_lock",
             Action::PluginDecryptInvisible,
             false,
@@ -893,7 +932,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.decode_base64 {
         actions.push(Item::Entry(
-            "Decode Base64",
+            dc_intl::tr("Decode Base64"),
             "file_language",
             Action::PluginDecodeBase64,
             false,
@@ -901,7 +940,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.export_message {
         actions.push(Item::Entry(
-            "Export Message",
+            dc_intl::tr("Export Message"),
             "clips_download",
             Action::PluginExportMessage,
             false,
@@ -909,7 +948,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.repeat_message {
         actions.push(Item::Entry(
-            "Repeat",
+            dc_intl::tr("Repeat"),
             "system_refresh",
             Action::PluginRepeatMessage,
             false,
@@ -925,7 +964,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.hide_message {
         actions.push(Item::Entry(
-            "Hide Message",
+            dc_intl::tr("Hide Message"),
             "eye_slash",
             Action::PluginHideMessage,
             false,
@@ -933,7 +972,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.find_reply {
         actions.push(Item::Entry(
-            "Find Reply",
+            dc_intl::tr("Find Reply"),
             "menu_reply",
             Action::PluginFindReply,
             false,
@@ -949,7 +988,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.unit_converter {
         actions.push(Item::Entry(
-            "Convert Units",
+            dc_intl::tr("Convert Units"),
             "system_refresh",
             Action::PluginUnitConverter,
             false,
@@ -957,22 +996,22 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if !saved.failed && !saved.no_pin {
         actions.push(if saved.pinned {
-            Item::Entry("Unpin Message", "menu_pin_message", Action::Pin, false)
+            Item::Entry(dc_intl::tr("Unpin Message"), "menu_pin_message", Action::Pin, false)
         } else {
-            Item::Entry("Pin Message", "menu_pin_message", Action::Pin, false)
+            Item::Entry(dc_intl::tr("Pin Message"), "menu_pin_message", Action::Pin, false)
         });
     }
     if !saved.reminder {
         actions.push(if saved.bookmarked {
             Item::Entry(
-                "Remove Bookmark",
+                dc_intl::tr("Remove Bookmark"),
                 "menu_remove_bookmark",
                 Action::Bookmark,
                 false,
             )
         } else {
             Item::Entry(
-                "Bookmark Message",
+                dc_intl::tr("Bookmark Message"),
                 "menu_bookmark_message",
                 Action::Bookmark,
                 false,
@@ -981,28 +1020,28 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     actions.push(Item::Entry(
         if saved.reminder {
-            "Edit Reminder"
+            dc_intl::tr("Edit Reminder")
         } else {
-            "Create Reminder"
+            dc_intl::tr("Create Reminder")
         },
         "menu_create_reminder",
         Action::Reminder,
         true,
     ));
-    actions.push(Item::Entry("Apps", "menu_apps", Action::Apps, true));
+    actions.push(Item::Entry(dc_intl::tr("Apps"), "menu_apps", Action::Apps, true));
     if saved.failed {
         // `lXHojr`, between Apps and Mark Unread.
         actions.push(Item::Entry(
-            "Resend message",
+            dc_intl::tr("Resend message"),
             "system_refresh",
             Action::Resend,
             false,
         ));
     }
     actions.extend([
-        Item::Entry("Mark Unread", "menu_mark_unread", Action::MarkUnread, false),
+        Item::Entry(dc_intl::tr("Mark Unread"), "menu_mark_unread", Action::MarkUnread, false),
         Item::Entry(
-            "Copy Message Link",
+            dc_intl::tr("Copy Message Link"),
             "menu_copy_message_link",
             Action::CopyLink,
             false,
@@ -1011,9 +1050,9 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     if !saved.empty {
         actions.push(Item::Entry(
             if saved.speaking {
-                "Stop Speaking Message"
+                dc_intl::tr("Stop Speaking Message")
             } else {
-                "Speak Message"
+                dc_intl::tr("Speak Message")
             },
             "menu_speak_message",
             Action::Speak,
@@ -1022,7 +1061,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.poll_end {
         actions.push(Item::Entry(
-            "End Poll Now", // grdwwt
+            dc_intl::tr("End Poll Now"), // grdwwt
             "menu_end_poll",
             Action::EndPoll,
             false,
@@ -1034,22 +1073,22 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     let mut danger = Vec::new();
     if saved.manage_reactions {
         danger.push(Item::Danger(
-            "Remove Reactions",
+            dc_intl::tr("Remove Reactions"),
             "menu_remove_reactions",
             Action::RemoveReactions,
         ));
         danger.push(Item::Danger(
-            "Remove All Reactions",
+            dc_intl::t("iz3vYX"),
             "menu_remove_all_reactions",
             Action::RemoveAllReactions,
         ));
     }
     if !own {
-        danger.push(Item::Danger("Report Message", "menu_flag", Action::Report));
+        danger.push(Item::Danger(dc_intl::tr("Report Message"), "menu_flag", Action::Report));
     }
-    if own || saved.delete_other {
+    if (own && !saved.no_delete) || saved.delete_other {
         danger.push(Item::Danger(
-            "Delete Message",
+            dc_intl::tr("Delete Message"),
             "menu_delete_message",
             Action::Delete,
         ));
@@ -1060,16 +1099,25 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     // the delete group when the menu is the hover bar's or a right press's (`to`).
     // `tz`: the picture rows (`tP`), then Save File of a voice message (`tB`).
     let mut pictures = Vec::new();
+    // Not in the pinned client: ExpressionManager puts Clone Emoji first in the favourite group.
+    if saved.clone_emoji {
+        pictures.push(Item::Entry(
+            dc_intl::tr("Clone Emoji"),
+            "plugin_plus",
+            Action::PluginCloneEmoji,
+            false,
+        ));
+    }
     // `tw` (module 253925) opens the group: the emoji's favourite row.
     match saved.favorite_emoji {
         Some(true) => pictures.push(Item::Entry(
-            "Unfavorite Emoji",
+            dc_intl::tr("Unfavorite Emoji"),
             "clips_star_outline",
             Action::FavoriteEmoji,
             false,
         )),
         Some(false) => pictures.push(Item::Entry(
-            "Favorite Emoji",
+            dc_intl::tr("Favorite Emoji"),
             "clips_star",
             Action::FavoriteEmoji,
             false,
@@ -1079,7 +1127,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     // Not in the pinned client: ExpressionManager puts Clone Sticker first in the favourite group.
     if saved.clone_sticker.is_some() {
         pictures.push(Item::Entry(
-            "Clone Sticker",
+            dc_intl::tr("Clone Sticker"),
             "plugin_plus",
             Action::PluginCloneSticker,
             false,
@@ -1087,13 +1135,13 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     match saved.favorite_sticker {
         Some(true) => pictures.push(Item::Entry(
-            "Unfavorite Sticker",
+            dc_intl::tr("Unfavorite Sticker"),
             "clips_star_outline",
             Action::FavoriteSticker,
             false,
         )),
         Some(false) => pictures.push(Item::Entry(
-            "Favorite Sticker",
+            dc_intl::tr("Favorite Sticker"),
             "clips_star",
             Action::FavoriteSticker,
             false,
@@ -1102,13 +1150,13 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     match saved.block_sticker {
         Some(true) => pictures.push(Item::Entry(
-            "Unblock Sticker",
+            dc_intl::tr("Unblock Sticker"),
             "clips_eye",
             Action::PluginBlockSticker,
             false,
         )),
         Some(false) => pictures.push(Item::Entry(
-            "Block Sticker",
+            dc_intl::tr("Block Sticker"),
             "circle_warning",
             Action::PluginBlockSticker,
             false,
@@ -1119,22 +1167,31 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     if saved.clone_sticker == Some(true) {
         pictures.push(Item::Separator);
         pictures.push(Item::Entry(
-            "Copy Sticker Link",
+            dc_intl::tr("Copy Sticker Link"),
             "plugin_link",
             Action::PluginCopyStickerLink,
             false,
         ));
         pictures.push(Item::Entry(
-            "Open Sticker Link",
+            dc_intl::tr("Open Sticker Link"),
             "plugin_link",
             Action::PluginOpenStickerLink,
             false,
         ));
     }
     push_saved_image_rows(&mut pictures, saved);
+    // Not in the pinned client: ExpressionManager's row after the picture's own.
+    if saved.upload_emoji {
+        pictures.push(Item::Entry(
+            dc_intl::tr("Upload as Emoji"),
+            "plugin_plus",
+            Action::PluginUploadAsEmoji,
+            false,
+        ));
+    }
     if saved.remix_image {
         pictures.push(Item::Entry(
-            "Remix",
+            dc_intl::tr("Remix"),
             "clips_pencil",
             Action::PluginRemixImage,
             false,
@@ -1142,15 +1199,23 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     }
     if saved.file_upload_media {
         pictures.push(Item::Entry(
-            "Re-Upload File",
+            dc_intl::tr("Re-Upload File"),
             "plugin_cloud_upload",
             Action::PluginFileUpload,
             false,
         ));
     }
+    if saved.open_in_mpv {
+        pictures.push(Item::Entry(
+            dc_intl::t("plugin.open-in-mpv.open"),
+            "plugin_play_external",
+            Action::PluginOpenInMpv,
+            false,
+        ));
+    }
     if saved.sensitive_media {
         pictures.push(Item::Entry(
-            "Mark As Not Sensitive",
+            dc_intl::tr("Mark As Not Sensitive"),
             "circle_warning",
             Action::MarkNotSensitive,
             false,
@@ -1159,7 +1224,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
     // `tF`: a check box with the circled information icon.
     if saved.video {
         pictures.push(Item::Entry(
-            "Stats for Nerds",
+            dc_intl::tr("Stats for Nerds"),
             "circle_info",
             Action::VideoStats,
             false,
@@ -1172,7 +1237,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![Item::Entry(
-                "Copy Message ID",
+                dc_intl::tr("Copy Message ID"),
                 "menu_id",
                 Action::CopyId,
                 false,
@@ -1183,8 +1248,8 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![
-                Item::Entry("Copy Raw", "menu_copy_text", Action::PluginCopyRaw, false),
-                Item::Entry("View Raw", "clips_copy", Action::PluginViewRaw, false),
+                Item::Entry(dc_intl::tr("Copy Raw"), "menu_copy_text", Action::PluginCopyRaw, false),
+                Item::Entry(dc_intl::tr("View Raw"), "clips_copy", Action::PluginViewRaw, false),
             ],
         );
     }
@@ -1193,13 +1258,13 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             &mut items,
             vec![
                 Item::Entry(
-                    "Jump To First Message",
+                    dc_intl::tr("Jump To First Message"),
                     "inbox_jump",
                     Action::PluginJumpToUserFirst,
                     false,
                 ),
                 Item::Entry(
-                    "Jump To Last Message",
+                    dc_intl::tr("Jump To Last Message"),
                     "inbox_jump",
                     Action::PluginJumpToUserLast,
                     false,
@@ -1211,7 +1276,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![Item::Entry(
-                "User's Last Message",
+                dc_intl::tr("User's Last Message"),
                 "plugin_history",
                 Action::PluginLastActive,
                 false,
@@ -1222,7 +1287,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![Item::Entry(
-                "View Members in Role",
+                dc_intl::tr("View Members in Role"),
                 "plugin_role_members",
                 Action::PluginInRole,
                 false,
@@ -1269,7 +1334,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         let mut logger = Vec::new();
         if deleted {
             logger.push(Item::Entry(
-                "Toggle Deleted Highlight",
+                dc_intl::tr("Toggle Deleted Highlight"),
                 "clips_eye",
                 Action::PluginToggleDeletedHighlight,
                 false,
@@ -1278,16 +1343,16 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         if let Some(off) = diff_off {
             logger.push(Item::Danger(
                 if off {
-                    "Enable Diff View"
+                    dc_intl::tr("Enable Diff View")
                 } else {
-                    "Disable Diff View"
+                    dc_intl::tr("Disable Diff View")
                 },
                 "",
                 Action::PluginToggleDiffView,
             ));
         }
         logger.push(Item::Danger(
-            "Clear Message History",
+            dc_intl::tr("Clear Message History"),
             "plugin_history",
             Action::PluginClearMessageHistory,
         ));
@@ -1298,7 +1363,7 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         push_menu_group(
             &mut items,
             vec![Item::Entry(
-                "Message Logger",
+                dc_intl::tr("Message Logger"),
                 "plugin_history",
                 Action::PluginMessageLogger,
                 true,
@@ -1323,8 +1388,11 @@ pub(super) struct OpenMenu {
     pub own: bool,
     /// The search result's menu (module 847342) instead of the chat's (761304).
     pub search: bool,
-    /// Opened in the popped-out call window (its chat): drawn there, not in the main window.
-    pub in_popout: bool,
+    /// The window with a chat of its own it was opened in ([`SideKind::window`]), which draws it; `None` for the main
+    /// window.
+    pub window: Option<SideKind>,
+    /// The chat beside the main one the message was drawn in.
+    pub view: Option<SideKind>,
 }
 
 pub(super) struct ReactionOp {
@@ -1423,6 +1491,12 @@ impl Root {
             Some(Hit::Sticker { id }) => self.expression_manager_message_sticker(*id),
             _ => None,
         };
+        let clone_emoji = match &self.menu_extra.hit {
+            Some(Hit::Emoji { key }) => {
+                found.is_some_and(|known| self.expression_manager_message_emoji(key, known))
+            }
+            _ => false,
+        };
         let pinned = found.is_some_and(|known| known.pinned);
         let reacted = found.is_some_and(|known| !known.reactions.is_empty());
         // The message's own server, not the one open in the main window: a message of the popped-out call's chat
@@ -1443,9 +1517,10 @@ impl Root {
             dc_state::ChannelKind::Category => 4,
             dc_state::ChannelKind::Other(other) => other,
         });
-        let manage_messages = channel.is_some_and(|channel| {
-            self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
-        });
+        // A thread's come from its parent: it is no channel of the server's list.
+        let place = self.menu_channel(message);
+        let can = |permission| place.and_then(|channel| self.can_in_chat(channel, permission));
+        let manage_messages = can(dc_state::permissions::MANAGE_MESSAGES) == Some(true);
         let own_message = found.is_some_and(|known| {
             self.stores
                 .current_user
@@ -1460,6 +1535,9 @@ impl Root {
             translate,
             decrypt_invisible,
             clone_sticker,
+            clone_emoji,
+            upload_emoji: matches!(&self.menu_extra.hit, Some(Hit::Media { url, .. }) if can_save_image(url))
+                && super::plugin_hooks::expression_manager_on(),
             logged,
             message_logger: super::plugin_hooks::message_logger_enhanced_on(),
             decode_base64: !empty && super::plugin_hooks::decode_base64::on(),
@@ -1511,9 +1589,7 @@ impl Root {
             reacted,
             manage_reactions: reacted
                 && found.is_some_and(|known| known.extra.poll.is_none())
-                && channel.is_some_and(|channel| {
-                    self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
-                }),
+                && can(dc_state::permissions::MANAGE_MESSAGES) == Some(true),
             poll_end: found.is_some_and(|known| self.poll_endable(known)),
             poll: found.is_some_and(|known| known.extra.poll.is_some()),
             selection: !self.menu_extra.selection.is_empty(),
@@ -1545,6 +1621,8 @@ impl Root {
                 && super::plugin_hooks::reverse_image_search(),
             remix_image: matches!(&self.menu_extra.hit, Some(Hit::Media { url, .. }) if can_save_image(url))
                 && super::plugin_hooks::remix_revived::on(),
+            open_in_mpv: super::plugin_hooks::open_in_mpv::of_hit(self.menu_extra.hit.as_ref())
+                .is_some(),
             file_upload_media: super::plugin_hooks::file_upload::on()
                 && match &self.menu_extra.hit {
                     Some(Hit::Media { .. } | Hit::Video { .. } | Hit::Sticker { .. }) => true,
@@ -1565,32 +1643,31 @@ impl Root {
                 _ => None,
             },
             no_react: !self.pref_on("chat_emoji_render_reactions", true)
-                || channel.is_some_and(|channel| {
-                    !self.can_in_channel(channel, dc_state::permissions::ADD_REACTIONS)
-                }),
+                || can(dc_state::permissions::ADD_REACTIONS) == Some(false),
             no_reply: found.is_some_and(|known| !super::hover_bar::REPLYABLE.contains(&known.kind))
-                || channel.is_some_and(|channel| {
-                    !self.can_in_channel(
-                        channel,
-                        dc_state::permissions::SEND_MESSAGES
-                            | dc_state::permissions::READ_MESSAGE_HISTORY,
-                    )
-                }),
+                || can(
+                    dc_state::permissions::SEND_MESSAGES
+                        | dc_state::permissions::READ_MESSAGE_HISTORY,
+                ) == Some(false),
             no_pin: found
                 .is_some_and(|known| !super::hover_bar::USER_MESSAGE.contains(&known.kind))
                 || matches!(channel_type, Some(2 | 13))
-                || channel.is_some_and(|channel| {
-                    !self.can_in_channel(
-                        channel,
-                        super::hover_bar::PIN_MESSAGES
-                            | dc_state::permissions::READ_MESSAGE_HISTORY,
-                    )
-                }),
-            delete_other: found
-                .is_some_and(|known| !super::hover_bar::UNDELETABLE.contains(&known.kind))
-                && channel.is_some_and(|channel| {
-                    self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
-                }),
+                || can(
+                    super::hover_bar::PIN_MESSAGES | dc_state::permissions::READ_MESSAGE_HISTORY,
+                ) == Some(false),
+            delete_other: found.is_some_and(|known| {
+                !super::hover_bar::UNDELETABLE.contains(&known.kind)
+                    && (can(dc_state::permissions::MANAGE_MESSAGES) == Some(true)
+                        || self.may_delete_as_own(known))
+            }),
+            no_edit: found
+                .is_some_and(|known| !super::hover_bar::USER_MESSAGE.contains(&known.kind)),
+            no_forward: found.is_some_and(|known| {
+                !super::hover_bar::FORWARDABLE.contains(&known.kind)
+                    || known.extra.activity_instance
+            }),
+            no_delete: found
+                .is_some_and(|known| super::hover_bar::UNDELETABLE.contains(&known.kind)),
             developer: self.pref_on("developer_mode", false),
         }
     }
@@ -1671,6 +1748,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.last_menu = self.menu.take();
+        // The chat the message was acted on in: its own box, whichever others show the message too.
+        let view = self
+            .rows_view()
+            .or_else(|| self.last_menu.and_then(|open| open.view));
         let found = self.menu_message(message).cloned();
         let Some(found) = found else {
             return;
@@ -1685,8 +1766,14 @@ impl Root {
             self.full_search_context_open(&found, cx);
         }
         match action {
-            Action::Edit => self.begin_edit(message, &found.content, window, cx),
-            Action::Reply => self.begin_reply(found, window, cx),
+            Action::Edit => {
+                self.in_view(view, |this| {
+                    this.begin_edit(message, &found.content, window, cx);
+                });
+            }
+            Action::Reply => {
+                self.in_view(view, |this| this.begin_reply(found, window, cx));
+            }
             // Not in the pinned client: Translate+ / Translate (`plugin_hooks/translate_plus.rs`, `translate.rs`).
             Action::PluginTranslate => {
                 if super::plugin_hooks::translate_plus(&found.content) {
@@ -1710,6 +1797,13 @@ impl Root {
                 false,
                 cx,
             ),
+            Action::PluginCloneEmoji => self.expression_manager_act(
+                super::context_menu::Act::PluginCloneEmoji,
+                super::context_menu::Target::Composer,
+                false,
+                cx,
+            ),
+            Action::PluginUploadAsEmoji => self.expression_manager_upload_picture(cx),
             Action::PluginCopyStickerLink => self.expression_manager_act(
                 super::context_menu::Act::PluginCopyStickerLink,
                 super::context_menu::Target::Composer,
@@ -1785,6 +1879,12 @@ impl Root {
                 };
                 if let Some(url) = target_url {
                     self.file_upload_start_url(url, cx);
+                }
+            }
+            Action::PluginOpenInMpv => {
+                let video = super::plugin_hooks::open_in_mpv::of_hit(self.menu_extra.hit.as_ref());
+                if let Some(url) = video {
+                    self.open_in_mpv(&url, cx);
                 }
             }
             Action::PluginReplaceGoogleSearch => {}
@@ -1881,6 +1981,14 @@ impl Root {
         cx.notify();
     }
 
+    /// Whether the account may delete `message` without managing messages.
+    pub(super) fn may_delete_as_own(&self, message: &dc_state::Message) -> bool {
+        self.stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| message.is_deletable_by(me.id))
+    }
+
     /// Harness: runs the open message menu's row with this label, as a click on it would.
     #[cfg(feature = "capture")]
     pub(crate) fn script_menu_run(
@@ -1956,9 +2064,9 @@ impl Root {
         };
         super::actions::log_effect(
             if emoji.is_some() {
-                dc_intl::tr("Remove Reactions")
+                "Remove Reactions"
             } else {
-                dc_intl::tr("Remove All Reactions")
+                "Remove All Reactions"
             },
             "DELETE reactions",
             route.len(),
@@ -2707,15 +2815,22 @@ impl Root {
         Some(self.submenu_frame(rows, submenu.row, window))
     }
 
-    /// `submenu_M3qk4j`: 188 wide, its first row level with the row it hangs off (8px padding and the border
-    /// above it), to the right when it fits, else to the left, 4px off the row; nudged 8px inside the window.
+    /// `submenu_M3qk4j`: as wide as the widest [`Self::submenu_item`], its first row level with the row
+    /// it hangs off (8px padding and the border above it), to the right when it fits, else to the left,
+    /// 4px off the row; nudged 8px inside the window.
     pub(super) fn submenu_frame(
         &self,
         rows: Vec<(AnyElement, f32)>,
         row: gpui::Bounds<Pixels>,
         window: &Window,
     ) -> AnyElement {
-        self.submenu_frame_wide(rows, row, window, 188.)
+        let labels = SUBMENU_LABELS.with(std::cell::RefCell::take);
+        let width = submenu_width(
+            labels
+                .iter()
+                .map(|(label, leading)| (menu_label_width(window, label), *leading)),
+        );
+        self.submenu_frame_wide(rows, row, window, width)
     }
 
     /// The submenu at another width: it grows with its longest label (the invite list's server names).
@@ -2767,7 +2882,20 @@ impl Root {
         .into_any_element()
     }
 
+    /// A row whose label the next [`Self::submenu_frame`] is made wide enough for.
     pub(super) fn submenu_item(
+        &self,
+        id: SharedString,
+        leading: Option<AnyElement>,
+        label: String,
+        height: f32,
+    ) -> gpui::Stateful<gpui::Div> {
+        SUBMENU_LABELS.with_borrow_mut(|labels| labels.push((label.clone(), leading.is_some())));
+        self.submenu_row(id, leading, label, height)
+    }
+
+    /// The row alone, for a submenu whose width its maker works out.
+    pub(super) fn submenu_row(
         &self,
         id: SharedString,
         leading: Option<AnyElement>,
@@ -2908,7 +3036,7 @@ impl Root {
         };
         let message = self.menu_message(target).cloned()?;
         let tip_spans = dc_markdown::parse(
-            "You can hold down shift when clicking **delete message** to bypass this confirmation entirely.",
+            dc_intl::tr("You can hold down shift when clicking **delete message** to bypass this confirmation entirely."),
         );
         let tip_pieces = tip_spans
             .iter()
@@ -3038,7 +3166,8 @@ impl Root {
             message,
             own,
             search: false,
-            in_popout: self.input_in_popout(cx),
+            window: self.input_window(cx),
+            view: self.rows_view(),
         });
         self.request_quick_reaction_images();
         self.request_reaction_images(message);
@@ -3137,7 +3266,8 @@ impl Root {
             message: id,
             own,
             search,
-            in_popout: self.input_in_popout(cx),
+            window: self.input_window(cx),
+            view: self.rows_view(),
         });
         if !search {
             self.request_quick_reaction_images();
@@ -3602,5 +3732,16 @@ mod width_tests {
             message_menu_width([message_row_width(600., true, true)].into_iter()),
             FLEXIBLE_MAX_WIDTH
         );
+    }
+
+    #[test]
+    fn a_submenu_keeps_188_until_a_label_needs_more() {
+        // 188 less the border, the menu's padding and the row's leaves 154 for a label, 126 beside an emoji.
+        assert_eq!(submenu_width([(154., false)].into_iter()), SUBMENU_MIN_WIDTH);
+        assert_eq!(submenu_width([(126., true)].into_iter()), SUBMENU_MIN_WIDTH);
+        assert_eq!(submenu_width([(60., true), (200., false)].into_iter()), 234.);
+        assert_eq!(submenu_width([(200., true)].into_iter()), 262.);
+        assert_eq!(submenu_width([(900., false)].into_iter()), FLEXIBLE_MAX_WIDTH);
+        assert_eq!(submenu_width(std::iter::empty()), SUBMENU_MIN_WIDTH);
     }
 }

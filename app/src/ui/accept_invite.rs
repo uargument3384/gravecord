@@ -227,7 +227,7 @@ impl Root {
         cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("09Q8yp").to_owned());
+            editor.set_placeholder_key("09Q8yp");
             editor.set_max_utf16(32);
             editor
         })
@@ -389,7 +389,7 @@ impl Root {
             .current_user
             .as_ref()
             .map(|u| u.global_name.as_deref().unwrap_or(&u.username).to_owned())
-            .unwrap_or_else(|| "User".to_owned());
+            .unwrap_or_else(|| dc_intl::tr("User").to_owned());
 
         let card: AnyElement = match &modal.phase {
             AcceptInvitePhase::Loading => div()
@@ -527,8 +527,6 @@ impl Root {
                 let show_activity = modal.show_activity;
 
                 let left = div()
-                    .flex_1()
-                    .min_w_0()
                     .p(px(24.))
                     .flex()
                     .flex_col()
@@ -576,7 +574,7 @@ impl Root {
                             .text_size(px(22.))
                             .font_weight(FontWeight(700.))
                             .text_color(color("--text-strong"))
-                            .child(SharedString::from(title.clone())),
+                            .child(crate::emoji_font::name(SharedString::from(title.clone()))),
                     )
                     // Activity target name subtitle if present
                     .when_some(inv.target_application_name.clone(), |col, app| {
@@ -632,9 +630,7 @@ impl Root {
                                                     div()
                                                         .text_size(px(13.))
                                                         .text_color(color("--text-muted"))
-                                                        .child(SharedString::from(format!(
-                                                            "{online} Online"
-                                                        ))),
+                                                        .child(SharedString::from(dc_intl::msg!("LC+S+m", membersOnline = online))),
                                                 ),
                                         )
                                     })
@@ -654,9 +650,7 @@ impl Root {
                                                     div()
                                                         .text_size(px(13.))
                                                         .text_color(color("--text-muted"))
-                                                        .child(SharedString::from(format!(
-                                                            "{members} Members"
-                                                        ))),
+                                                        .child(SharedString::from(dc_intl::msg!("LM4ufZ", members = members))),
                                                 ),
                                         )
                                     }),
@@ -698,6 +692,7 @@ impl Root {
                                             }))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .flex()
                                                     .flex_col()
                                                     .child(
@@ -783,7 +778,7 @@ impl Root {
                                                         }
                                                     }))
                                                     .child(dc_intl::t("/2ed37"))
-                                                    .child(if allow_dms { "ON" } else { "OFF" }),
+                                                    .child(if allow_dms { dc_intl::tr("ON") } else { dc_intl::tr("OFF") }),
                                             )
                                             .child(
                                                 div()
@@ -802,12 +797,14 @@ impl Root {
                                                             cx.notify();
                                                         }
                                                     }))
-                                                    .child(dc_intl::t("bN4m1G"))
-                                                    .child(if show_activity {
-                                                        "ON"
-                                                    } else {
-                                                        "OFF"
-                                                    }),
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .child(dc_intl::t("bN4m1G")),
+                                                    )
+                                                    .child(div().flex_none().child(
+                                                        if show_activity { dc_intl::tr("ON") } else { dc_intl::tr("OFF") },
+                                                    )),
                                             )
                                     }),
                             )
@@ -1035,7 +1032,14 @@ impl Root {
                     .overflow_hidden()
                     .flex()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(left)
+                    .child(
+                        div()
+                            .id("accept-invite-body")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(left),
+                    )
                     .when(has_splash, |row| {
                         row.child(
                             div()
@@ -1066,6 +1070,7 @@ impl Root {
                     .size_full()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {

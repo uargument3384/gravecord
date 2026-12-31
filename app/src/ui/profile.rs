@@ -31,6 +31,20 @@ pub(super) fn profile_key(user: Id) -> String {
     format!("profile:{user}")
 }
 
+/// `USER_PROFILE_FETCH_SUCCESS` of module 851767: of the mutual servers in a profile's answer only those in the server
+/// list are kept, in its order. The answer can name one the account does not see.
+pub(super) fn keep_known_servers(body: &mut serde_json::Value, guilds: &[dc_state::Guild]) {
+    let Some(servers) = body.get_mut("mutual_guilds").and_then(|list| list.as_array_mut()) else {
+        return;
+    };
+    let place = |server: &serde_json::Value| {
+        let id = server["id"].as_str()?.parse::<Id>().ok()?;
+        guilds.iter().position(|guild| guild.id == id)
+    };
+    servers.retain(|server| place(server).is_some());
+    servers.sort_by_key(place);
+}
+
 /// `getBadges` of the display profile (module 527212): the account's badges, then the server profile's
 /// (`guild_badges`, which module 851767 keeps with the guild member profile) when that server is the one in view.
 pub(super) fn display_badges(
@@ -89,7 +103,7 @@ impl Root {
         mention: Option<Id>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let anchors = self.tip_anchors.clone();
+        let anchors = self.keeps_anchor().then(|| self.tip_anchors.clone());
         let stored = SharedString::from(key.clone());
         let lookup = stored.clone();
         let trigger = div()
@@ -117,7 +131,7 @@ impl Root {
         trigger
             .on_mouse_up(
                 gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                self.on_row(cx, move |this, event: &gpui::MouseUpEvent, _, cx| {
                     let guild = this.guild;
                     this.open_context_menu(
                         super::context_menu::Target::User { user, guild },
@@ -131,7 +145,9 @@ impl Root {
             .child(
                 canvas(
                     move |bounds, _, _| {
-                        anchors.borrow_mut().insert(stored.clone(), bounds);
+                        if let Some(anchors) = &anchors {
+                            anchors.borrow_mut().insert(stored.clone(), bounds);
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -144,7 +160,7 @@ impl Root {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, _| this.press_profile(user)),
             )
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            .on_click(self.on_row(cx, move |this, event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
                 if event.modifiers().shift
                     && let Some(channel) = mention
@@ -463,11 +479,13 @@ impl Root {
         let strong: Hsla = palette.text;
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.subtle;
-        let banner = if palette.themed {
-            palette.top
-        } else {
-            self.banner_color(&user)
-        };
+        // Not in the pinned client: a banner colour of EditUsers goes before the theme's (`plugin_hooks/edit_users.rs`).
+        let banner =
+            if palette.themed && crate::plugins::edit_users::banner_color(user.id).is_none() {
+                palette.top
+            } else {
+                self.banner_color(&user)
+            };
         let banner_img = self.profile_banner_image(user.id);
         let live_banner = self.live_banner(user.id, 300., 105., cx);
         let for_guild = self.guild.is_some_and(|guild| {
@@ -491,6 +509,8 @@ impl Root {
             })
             .filter(|pronouns| !pronouns.is_empty())
             .map(str::to_owned);
+        // Not in the pinned client: EditUsers' pronouns (`plugin_hooks/edit_users.rs`).
+        let pronouns = crate::plugins::edit_users::pronouns(user.id).or(pronouns);
         let bio = body_json
             .and_then(|body| {
                 for_guild
@@ -539,12 +559,10 @@ impl Root {
                     .top(px(53.))
                     .size(px(92.))
                     .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                    .bg(palette.top)
+                    .bg(palette.ring(palette.top))
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                            .bg(palette.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -565,7 +583,7 @@ impl Root {
                                     .child(self.profile_avatar_hoverable(
                                         &user,
                                         self.guild,
-                                        &self.stores.status,
+                                        self.live_status(),
                                         "self-popout-avatar",
                                         cx,
                                     ))
@@ -1070,8 +1088,8 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
             div()
                 .id(id)
                 .cursor_pointer()
-                .when(!modal, |button| button.flex_1())
-                .when(modal, |button| button.flex_none().px(px(11.)))
+                .when(!modal, |button| button.flex_1().min_w_0().px(px(4.)))
+                .when(modal, |button| button.flex_none().max_w_full().px(px(11.)))
                 .h(px(32.))
                 .rounded(px(crate::ui::theme_radius(8.)))
                 .border_1()
@@ -1086,7 +1104,7 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-secondary-text-default"))
                 .child(icon(icon_name, 20., "--control-secondary-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.status_popout = None;
                     this.profile = None;
@@ -1113,12 +1131,13 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
         .child(
             div()
                 .mb(px(12.))
-                .h(px(18.))
+                .min_h(px(18.))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(color("--text-strong"))
@@ -1140,6 +1159,7 @@ fn upsell(premium: bool, modal: bool, cx: &mut Context<Root>) -> impl IntoElemen
         .child(
             div()
                 .flex()
+                .when(modal, |row| row.flex_wrap())
                 .gap(px(8.))
                 .child({
                     let (icon_name, label) = upsell_first_button(premium);

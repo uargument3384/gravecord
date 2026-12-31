@@ -478,7 +478,7 @@ impl Root {
                 self.profile_editor_too_big(size, cx)
             }
             // `maxFileSizeBytes: 8388608` (module 396787).
-            Purpose::GroupIcon => (size > 8_388_608).then(|| "The file is too large".to_owned()),
+            Purpose::GroupIcon => (size > 8_388_608).then(|| dc_intl::tr("The file is too large").to_owned()),
             _ => None,
         }
     }
@@ -1015,7 +1015,7 @@ impl Root {
                     .recent
                     .avatars
                     .retain(|avatar| avatar.id != id);
-                tracing::info!("image-crop: {}", dc_intl::t("YJPieI"));
+                tracing::info!("image-crop: Avatar removed");
             } else {
                 self.chat_extra.alert = Some(super::chat_notices::Alert::show(
                     "recent-avatar-remove-failed",
@@ -1280,7 +1280,7 @@ impl Root {
                                 "--text-strong",
                             )))
                         })
-                        .child(div().when(premium, |this| this.mr(px(2.))).child(text)),
+                        .child(div().min_w_0().when(premium, |this| this.mr(px(2.))).child(text)),
                 )
         };
         // Upload Image: the file input under `imageUploadOption` (its hover darkens it by `--opacity-black-8`).
@@ -1620,6 +1620,7 @@ impl Root {
                     .child(icon("shop_circle_error", 16., "--text-feedback-critical"))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-feedback-critical"))
@@ -1827,6 +1828,8 @@ impl Root {
                 )))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))
@@ -1886,6 +1889,8 @@ impl Root {
                 .child(icon("nitro_wheel", 20., "--guild-boosting-pink"))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .font_weight(FontWeight(600.))

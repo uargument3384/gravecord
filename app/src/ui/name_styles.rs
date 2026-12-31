@@ -13,7 +13,7 @@ mod sheet;
 #[cfg(feature = "capture")]
 pub(in crate::ui) use sheet::layer as sheet_layer;
 
-use super::{color, role_gradient};
+use super::{color, joined_text, role_gradient};
 pub(in crate::ui) use raster::Slide;
 use crate::parity::Parity;
 use dc_state::RoleColors;
@@ -24,7 +24,7 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Corners, Element, ElementId, EntityId, Font,
     FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, ParentElement as _, Pixels, RenderImage, ShapedLine, SharedString, Size,
-    Style, Styled as _, TextAlign, TextOverflow, TextRun, Window, WindowTextSystem, point, px,
+    Style, Styled as _, TextOverflow, TextRun, Window, WindowTextSystem, point, px,
     size,
 };
 use std::borrow::Cow;
@@ -613,7 +613,8 @@ fn face_glyphs(
     face_split(plan, face, text_system).map(|(glyphs, _)| glyphs)
 }
 
-/// Characters a fallback face draws, each with its place in the name.
+/// Characters a fallback face draws, each with its place in the name. Those of a script that is shaped whole are
+/// together as long as they stand beside each other.
 type LeftOut = Vec<(Pixels, SharedString)>;
 
 /// [`face_glyphs`], and beside them the characters a fallback face draws (a heart, CJK, emoji), each with its place
@@ -642,6 +643,9 @@ fn face_split(
             .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
             .collect();
         starts.sort_unstable();
+        let whole = joined_text::is_shaped_whole(&cluster.text);
+        // The part of the cluster that the last piece left out is.
+        let mut beside: Option<std::ops::Range<usize>> = None;
         for run in line.runs.iter() {
             let ours = match faces.iter().find(|(id, _)| *id == run.font_id) {
                 Some(&(_, ours)) => ours,
@@ -670,6 +674,18 @@ fn face_split(
                     None if ours => u16::try_from(glyph.id.0).ok()?,
                     _ => {
                         let x = cluster.x + glyph.position.x;
+                        let part = glyph.index..end.max(glyph.index);
+                        if whole
+                            && let Some(last) = &mut beside
+                            && let Some((_, piece)) = left_out.last_mut()
+                            && part.start <= last.end
+                            && last.start <= part.end
+                        {
+                            *last = last.start.min(part.start)..last.end.max(part.end);
+                            *piece = cluster.text[last.clone()].to_owned().into();
+                            continue;
+                        }
+                        beside = Some(part);
                         if left_out.last().is_none_or(|(last, _)| *last != x) {
                             let piece = cluster.text[glyph.index..end.max(glyph.index)].to_owned();
                             if !piece.is_empty() {
@@ -679,6 +695,7 @@ fn face_split(
                         continue;
                     }
                 };
+                beside = None;
                 glyphs.push(raster::GlyphAt {
                     id,
                     x: f32::from(cluster.x + glyph.position.x),
@@ -759,10 +776,14 @@ fn plan(
     window: &Window,
 ) -> Plan {
     let metrics = face.and_then(|face| face_metrics(face, font_size));
-    let direct = face.and_then(|face| direct_layout(text, face, font_size, spacing));
+    // Letters that join or run from right to left keep their neighbours, without the space between them.
+    let whole = joined_text::is_shaped_whole(text);
+    let direct = face
+        .filter(|_| !whole)
+        .and_then(|face| direct_layout(text, face, font_size, spacing));
     let parts: Vec<&str> = if direct.is_some() {
         clusters(text)
-    } else if spacing == px(0.) {
+    } else if whole || spacing == px(0.) {
         vec![text]
     } else {
         clusters(text)
@@ -1197,7 +1218,7 @@ impl IntoElement for StyledName {
                 Some((colors, moves)) => role_gradient::name(self.text, colors)
                     .animate(moves)
                     .into_any_element(),
-                None => self.text.into_any_element(),
+                None => crate::emoji_font::name(self.text),
             },
         }
     }
@@ -1578,11 +1599,10 @@ impl Element for NameText {
                 for (x, piece) in &left_out {
                     let line = shape(piece, &plan.font, plan.font_size, other_color, window);
                     let lift = baseline_shift(plan, &line, line_height);
-                    let _ = line.paint(
+                    super::emoji_names::paint_line(
+                        &line,
                         point(bounds.origin.x + *x, bounds.origin.y + lift),
                         line_height,
-                        TextAlign::Left,
-                        None,
                         window,
                         cx,
                     );
@@ -1636,11 +1656,10 @@ impl Element for NameText {
                 );
             }
             let lift = baseline_shift(plan, &line, line_height);
-            let _ = line.paint(
+            super::emoji_names::paint_line(
+                &line,
                 point(bounds.origin.x + cluster.x, bounds.origin.y + lift),
                 line_height,
-                TextAlign::Left,
-                None,
                 window,
                 cx,
             );
@@ -2028,6 +2047,27 @@ mod tests {
         let drawn: Vec<(u16, f32)> = glyphs.iter().map(|glyph| (glyph.id, glyph.x)).collect();
         assert_eq!(drawn, vec![(u16::from(b'a'), 0.), (u16::from(b'b'), 20.)]);
         assert_eq!(left_out, vec![(px(10.), SharedString::from("\u{4e2d}"))]);
+    }
+
+    /// The letters of a word that a fallback face draws are painted as one piece, or each would take the form it has
+    /// alone.
+    #[test]
+    fn effect_picture_leaves_out_joined_letters_as_a_word() {
+        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(SharedFaces::default())));
+        let layouts = WindowTextSystem::new(text_system.clone());
+        let font = name_font();
+        let font_id = text_system.resolve_font(&font);
+        let word = "\u{647}\u{634}\u{645}";
+        let plan = plan_of(&[&format!("{word} a")], font, font_id);
+        let face = face_file(0);
+        if let Ok(mut known) = face.glyphs.lock() {
+            known.extend(word.chars().map(|c| (c, None)));
+        }
+        let (glyphs, left_out) = face_split(&plan, &face, &layouts).unwrap();
+        let drawn: Vec<u16> = glyphs.iter().map(|glyph| glyph.id).collect();
+        assert_eq!(drawn, [u16::from(b' '), u16::from(b'a')]);
+        let pieces: Vec<&str> = left_out.iter().map(|(_, piece)| piece.as_ref()).collect();
+        assert_eq!(pieces, [word]);
     }
 
     /// A picture made while letters were missing is not reused for the whole name.

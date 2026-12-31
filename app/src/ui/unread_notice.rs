@@ -96,6 +96,10 @@ impl Root {
         if !kind.is_some_and(shows_notice) {
             return;
         }
+        // Not in the pinned client: StopAutoUnread (Equicord `src/equicordplugins/stopAutoUnread`).
+        if crate::plugin_on!("StopAutoUnread") {
+            return;
+        }
         if let Some((guild, flags)) =
             self.unread_notice
                 .store
@@ -198,7 +202,7 @@ impl Root {
             &link,
             "",
             cx,
-            |this, cx| this.follow_link(LEARN_MORE, "Learn More", cx),
+            |this, cx| this.follow_link(LEARN_MORE, dc_intl::t("PuB1W7"), cx),
         );
         // `sm` Button: 30px inside a 1px border, 3px by 11px, the 16px icon 4px before the label.
         let undo = div()
@@ -236,6 +240,7 @@ impl Root {
                 .justify_between()
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .text_size(px(14.))
                         .line_height(px(18.))

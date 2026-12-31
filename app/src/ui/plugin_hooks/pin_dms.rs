@@ -124,6 +124,23 @@ fn categories(account: Id) -> Vec<Category> {
     })
 }
 
+/// The categories an Equicord backup brought (by account, checked by the import): each account in the file gets
+/// the file's list, the others keep theirs.
+pub(in crate::ui) fn import_categories(imported: &Value) {
+    crate::storage::set(STORAGE_KEY, with_imported(stored_all(), imported));
+    CATEGORIES.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn with_imported(mut all: Value, imported: &Value) -> Value {
+    if !all.is_object() {
+        all = json!({});
+    }
+    for (account, list) in imported.as_object().into_iter().flatten() {
+        all[account.as_str()] = list.clone();
+    }
+    all
+}
+
 /// Changes `account`'s categories and writes them through.
 fn change(account: Id, edit: impl FnOnce(&mut Vec<Category>)) {
     let mut list = categories(account);
@@ -189,7 +206,7 @@ fn pin_rows(list: &[Category], channel: Id, custom: bool) -> Vec<(PinRow, String
         .iter()
         .find(|category| category.channels.contains(&channel))
     {
-        None => std::iter::once((PinRow::AddCategory, "Add Category".to_owned()))
+        None => std::iter::once((PinRow::AddCategory, dc_intl::tr("Add Category").to_owned()))
             .chain(
                 list.iter()
                     .enumerate()
@@ -202,12 +219,12 @@ fn pin_rows(list: &[Category], channel: Id, custom: bool) -> Vec<(PinRow, String
                 .iter()
                 .position(|id| *id == channel)
                 .unwrap_or(0);
-            let mut rows = vec![(PinRow::Unpin, "Unpin DM".to_owned())];
+            let mut rows = vec![(PinRow::Unpin, dc_intl::tr("Unpin DM").to_owned())];
             if custom && at > 0 {
-                rows.push((PinRow::Up, "Move Up".to_owned()));
+                rows.push((PinRow::Up, dc_intl::tr("Move Up").to_owned()));
             }
             if custom && at + 1 < category.channels.len() {
-                rows.push((PinRow::Down, "Move Down".to_owned()));
+                rows.push((PinRow::Down, dc_intl::tr("Move Down").to_owned()));
             }
             rows
         }
@@ -274,7 +291,7 @@ impl Root {
             .line_height(px(16.))
             .font_weight(FontWeight(500.))
             .text_color(tint)
-            .child(div().truncate().child(category.name.clone()))
+            .child(div().truncate().child(crate::emoji_font::name(category.name.clone())))
             // `.vc-pindms-collapse-icon`: 16px, turned down (90deg) while open.
             .child(
                 div().ml(px(4.)).mt(px(1.)).child(
@@ -348,7 +365,7 @@ impl Root {
         if current().is_none() || self.pin_channel_of(target).is_none() {
             return items;
         }
-        let mut row = Row::new(Act::PluginPinDms, "Pin DMs");
+        let mut row = Row::new(Act::PluginPinDms, dc_intl::tr("Pin DMs"));
         row.caret = true;
         let at_act = |act: Act| {
             items
@@ -456,19 +473,19 @@ impl Root {
         }
         let mut out = vec![Entry::Row(Row::new(
             Act::PluginPinEditCategory,
-            "Edit Category",
+            dc_intl::tr("Edit Category"),
         ))];
         if index > 0 {
-            out.push(Entry::Row(Row::new(Act::PluginPinCategoryUp, "Move Up")));
+            out.push(Entry::Row(Row::new(Act::PluginPinCategoryUp, dc_intl::tr("Move Up"))));
         }
         if index + 1 < count {
             out.push(Entry::Row(Row::new(
                 Act::PluginPinCategoryDown,
-                "Move Down",
+                dc_intl::tr("Move Down"),
             )));
         }
         out.push(Entry::Separator);
-        let mut delete = Row::new(Act::PluginPinDeleteCategory, "Delete Category");
+        let mut delete = Row::new(Act::PluginPinDeleteCategory, dc_intl::tr("Delete Category"));
         delete.danger = true;
         out.push(Entry::Row(delete));
         out
@@ -544,7 +561,7 @@ impl Root {
         let count = self
             .pin_account()
             .map_or(0, |account| categories(account).len());
-        format!("Pin Category {}", count + 1)
+        dc_intl::msg!("plugin.pin-dms.pin-category", count = count + 1)
     }
 }
 
@@ -585,6 +602,36 @@ mod tests {
             channels: channels.to_vec(),
             collapsed: false,
         }
+    }
+
+    #[test]
+    fn imported_categories_replace_the_file_s_accounts_only() {
+        let kept = category("mine", &[1]);
+        let all = json!({ "11": [kept.to_value()], "12": [kept.to_value()] });
+        let imported = json!({ "11": [
+            { "id": "a", "name": "Close", "collapsed": true, "channels": ["21", "22"] },
+        ] });
+        let all = with_imported(all, &imported);
+        let read = |account: &str| -> Vec<Category> {
+            all[account]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Category::from_value)
+                .collect()
+        };
+        assert_eq!(
+            read("11"),
+            vec![Category {
+                id: "a".to_owned(),
+                name: "Close".to_owned(),
+                color: DEFAULT_COLOR,
+                channels: vec![21, 22],
+                collapsed: true,
+            }]
+        );
+        assert_eq!(read("12"), vec![kept]);
+        assert_eq!(with_imported(Value::Null, &imported), imported);
     }
 
     #[test]

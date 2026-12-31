@@ -314,7 +314,7 @@ impl Root {
                 cx.new(|cx| {
                     let mut e = Editor::new(super::editor_style(), cx);
                     e.set_scrolling_single_line();
-                    e.set_placeholder(dc_intl::t("Sojqsr").to_owned());
+                    e.set_placeholder_key("Sojqsr");
                     e
                 })
             });
@@ -495,6 +495,8 @@ impl Root {
                         .justify_center()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .line_height(px(36.))
                                 .font_weight(FontWeight(600.))
                                 .child(text),
@@ -519,6 +521,7 @@ impl Root {
                         })
                         .children(warn_tip.map(|tip_text| {
                             let badge = div()
+                                .flex_none()
                                 .id(if in_settings {
                                     "view-as-role-settings-warn"
                                 } else {

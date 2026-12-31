@@ -4,6 +4,7 @@
 //! `design/dom/settings/voice-video*-darker-cozy.json`; strings from `STRINGS/en-US.json` by the hashes the spec names.
 
 pub(super) mod extra;
+mod rpc;
 
 use super::client_theme::solid;
 use super::model::{Choice, Node, Runs};
@@ -49,6 +50,8 @@ pub(super) const SOUNDBOARD_VOLUME: &str = "soundboard_volume_setting";
 pub(super) const SOUNDMOJI_VOLUME: &str = "soundmoji_volume_setting";
 const MIC_TEST: &str = "voice_microphone_test_setting";
 pub(super) const ADVANCED_ACCORDION: &str = "input_profile_voice_advanced_accordion";
+const STREAMING_ACCORDION: &str = "streaming_advanced_accordion";
+const NOTIFICATIONS_ACCORDION: &str = "notifications_advanced_accordion";
 
 /// Where the choices are kept in storage.json, beside the user panel's devices and volumes (`audio.input_device`...).
 const NOISE_STORED: &str = "audio.noise_suppression";
@@ -475,6 +478,19 @@ pub(super) fn collapsed_subtitle(titles: &[&str], limit: usize) -> String {
         .into_iter()
         .map(|(text, _)| text)
         .collect()
+}
+
+/// `formatter` of `j6` in module 565133: small letters, the first title's first letter a capital. A title that ends in
+/// a full stop, as one of the Turkish ones does, loses it before the comma.
+fn as_one_sentence(titles: &[&str]) -> Vec<String> {
+    let mut titles: Vec<String> = titles.iter().map(|title| dc_intl::lowercase(title.trim_end_matches('.'))).collect();
+    if let Some(first) = titles.first_mut()
+        && let Some(letter) = first.chars().next()
+    {
+        let rest = first.split_off(letter.len_utf8());
+        *first = dc_intl::uppercase(first) + &rest;
+    }
+    titles
 }
 
 /// The title a node shows (`useTitle`), for the accordion's collapsed subtitle.
@@ -1018,26 +1034,6 @@ struct MicTest {
     detecting: bool,
 }
 
-/// The system's devices, read when the page opens and when a select opens.
-#[derive(Default)]
-struct Devices {
-    inputs: Vec<String>,
-    outputs: Vec<String>,
-    default_input: Option<String>,
-    default_output: Option<String>,
-}
-
-impl Devices {
-    fn read() -> Self {
-        Self {
-            inputs: dc_voice::input_devices(),
-            outputs: dc_voice::output_devices(),
-            default_input: dc_voice::default_input_device(),
-            default_output: dc_voice::default_output_device(),
-        }
-    }
-}
-
 /// The voice settings' state on `Root`.
 pub(in crate::ui) struct VoiceState {
     stored: Stored,
@@ -1061,7 +1057,9 @@ pub(in crate::ui) struct VoiceState {
     hovered_slider: Option<&'static str>,
     device_open: Option<Side>,
     device_scroll: gpui::ScrollHandle,
-    devices: Devices,
+    /// The first list of the audio devices, and of the cameras, is being made on another thread.
+    listing: std::cell::Cell<bool>,
+    listing_cameras: std::cell::Cell<bool>,
     /// The Camera section: its select and Test Video.
     pub(in crate::ui) camera: super::voice_camera::CameraPage,
     page_shown: bool,
@@ -1097,7 +1095,8 @@ impl VoiceState {
             hovered_slider: None,
             device_open: None,
             device_scroll: gpui::ScrollHandle::new(),
-            devices: Devices::default(),
+            listing: Default::default(),
+            listing_cameras: Default::default(),
             camera: Default::default(),
             page_shown: false,
             extra,
@@ -1372,15 +1371,31 @@ impl Root {
         }
     }
 
-    /// The advanced accordion's collapsed subtitle, from the rows it shows now.
-    pub(super) fn voice_accordion_subtitle(&self, children: &'static [Node]) -> String {
+    /// An accordion's collapsed subtitle, from the rows it holds now (`useCollapsedSubtitle`, module 565133); none for
+    /// one whose subtitle is a text of its own.
+    pub(super) fn accordion_subtitle(
+        &self,
+        key: &str,
+        children: &'static [Node],
+    ) -> Option<String> {
+        let limit = match key {
+            ADVANCED_ACCORDION if self.voice_custom_profile() => 3,
+            super::render::VOICE_SOUNDS_LIST => 3,
+            ADVANCED_ACCORDION | STREAMING_ACCORDION | NOTIFICATIONS_ACCORDION => 2,
+            _ => return None,
+        };
         let titles: Vec<&str> = children
             .iter()
             .filter(|child| self.voice_row_shown(child.key()))
             .filter_map(node_title)
+            .map(dc_intl::tr)
             .collect();
-        let limit = if self.voice_custom_profile() { 3 } else { 2 };
-        collapsed_subtitle(&titles, limit)
+        if key != NOTIFICATIONS_ACCORDION {
+            return Some(collapsed_subtitle(&titles, limit));
+        }
+        let titles = as_one_sentence(&titles);
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        Some(collapsed_subtitle(&titles, limit))
     }
 
     /// A page choice changed (the generated switch, radio or select already wrote it into `setting_choices`): the
@@ -1564,7 +1579,6 @@ impl Root {
     pub(in crate::ui) fn sync_voice_page(&mut self, cx: &mut Context<Self>) {
         let visible = self.voice_page_visible();
         if visible && !self.voice.page_shown {
-            self.voice.devices = Devices::read();
             self.video_background_page_shown();
         }
         if !visible && self.voice.page_shown {
@@ -2189,7 +2203,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(label_text(label))
+                .child(label_text(dc_intl::tr(label)))
                 .child(
                     div()
                         .text_size(px(14.))
@@ -2206,7 +2220,7 @@ impl Root {
                 )
                 .into_any_element()
         } else if description.is_empty() {
-            label_text(label).into_any_element()
+            label_text(dc_intl::tr(label)).into_any_element()
         } else {
             super::render::label_block(label, false, description).into_any_element()
         };
@@ -2776,9 +2790,63 @@ impl Root {
             .into_any_element()
     }
 
+    /// The system's microphones and speakers for a view: the list `dc_voice::devices` keeps. Until there is one it is
+    /// empty and the first is made on another thread, which draws the window again.
+    pub(in crate::ui) fn audio_devices(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> dc_voice::devices::DeviceList {
+        if let Some(kept) = dc_voice::devices::kept() {
+            return kept;
+        }
+        if !self.voice.listing.replace(true) {
+            let listed = cx.background_executor().spawn(async {
+                dc_voice::devices::watch();
+            });
+            cx.spawn(async move |this, cx| {
+                listed.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.voice.listing.set(false);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        Default::default()
+    }
+
+    /// The cameras for a view, as [`Self::audio_devices`].
+    pub(in crate::ui) fn cameras(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<dc_media::camera::CameraDevice> {
+        if super::voice_camera::made_up_cameras() || dc_voice::cameras_listed() {
+            return super::voice_camera::cameras();
+        }
+        if !self.voice.listing_cameras.replace(true) {
+            let listed = cx.background_executor().spawn(async {
+                dc_voice::camera_devices();
+            });
+            cx.spawn(async move |this, cx| {
+                listed.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.voice.listing_cameras.set(false);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        Vec::new()
+    }
+
+    /// Whether there is a camera, for a view. Until the first list is made, the machine is taken to have one.
+    pub(in crate::ui) fn has_camera(&self, cx: &mut Context<Self>) -> bool {
+        !self.cameras(cx).is_empty() || self.voice.listing_cameras.get()
+    }
+
     /// `voice_microphone_input_select` / `voice_speakers_output_select` (625841 with 74848's options).
     fn device_select(&self, side: Side, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let devices = &self.voice.devices;
+        let devices = self.audio_devices(cx);
         let prefs = dc_voice::prefs();
         let (label, list, default, chosen, icon) = match side {
             Side::Input => (
@@ -2789,7 +2857,7 @@ impl Root {
                 "voice_select_mic",
             ),
             Side::Output => (
-                dc_intl::tr("Speaker"),
+                dc_intl::t("xuYQ0n"),
                 &devices.outputs,
                 &devices.default_output,
                 prefs.output_device(),
@@ -2833,7 +2901,6 @@ impl Root {
                 if this.voice.device_open == Some(side) {
                     this.voice.device_open = None;
                 } else {
-                    this.voice.devices = Devices::read();
                     this.voice.device_open = Some(side);
                     this.voice
                         .device_scroll
@@ -2856,12 +2923,16 @@ impl Root {
                     .child(mask_icon(icon, 20., "--text-default"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(8.))
                             .text_color(color("--text-default"))
                             .child(name),
                     )
                     .children(sub.map(|sub| {
                         div()
+                            .min_w_0()
+                            .truncate()
                             .ml(px(4.))
                             .text_color(color("--text-muted"))
                             .child(format!("({sub})"))
@@ -3137,7 +3208,7 @@ impl Root {
                     self.text_with_link(
                         "mic-test-help",
                         &format!("{text} "),
-                        dc_intl::tr("Help!"),
+                        "Help!",
                         "",
                         cx,
                         |_, cx| cx.open_url(NO_INPUT_HELP),
@@ -3320,8 +3391,8 @@ impl Root {
                                 // `openUserSettings(SYSTEM_CUSTOM_KEYBINDS_CATEGORY)`.
                                 |this, cx| {
                                     this.open_settings_category(
-                                        dc_intl::tr("System"),
-                                        dc_intl::tr("Custom Keybinds"),
+                                        "System",
+                                        "Custom Keybinds",
                                         cx,
                                     )
                                 },
@@ -3506,6 +3577,58 @@ mod tests {
                     root.camera_test_synthetic(cx);
                     root.sync_voice_page(cx);
                     assert!(root.camera_test_image().is_none());
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn a_view_never_waits_for_the_first_list_of_devices() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                cx.run_until_parked();
+                let draws = std::rc::Rc::new(std::cell::Cell::new(0));
+                let counted = draws.clone();
+                let _notified = cx
+                    .update(|_, cx| cx.observe(&root, move |_, _| counted.set(counted.get() + 1)));
+                // Two frames of a view that shows devices: nothing is listed on this thread, one listing is asked
+                // for. (The lists are the process's; another test may have made them.)
+                let listing = root.update(cx, |root, cx| {
+                    let devices = root.audio_devices(cx);
+                    let listing = root.voice.listing.get();
+                    if listing {
+                        assert_eq!(devices, Default::default());
+                    } else {
+                        assert!(dc_voice::devices::kept().is_some());
+                    }
+                    root.audio_devices(cx);
+                    listing
+                });
+                cx.run_until_parked();
+                assert_eq!(draws.get(), usize::from(listing));
+                // The listing is kept, and the next frame shows it.
+                let kept = dc_voice::devices::kept();
+                assert!(kept.is_some());
+                root.update(cx, |root, cx| {
+                    assert_eq!(Some(root.audio_devices(cx)), kept);
+                    assert!(!root.voice.listing.get());
+                    let there = root.has_camera(cx);
+                    if root.voice.listing_cameras.get() {
+                        assert!(there && root.cameras(cx).is_empty());
+                    }
+                });
+                cx.run_until_parked();
+                assert!(dc_voice::cameras_listed());
+                root.update(cx, |root, cx| {
+                    assert_eq!(root.has_camera(cx), !root.cameras(cx).is_empty());
                 });
             })
             .unwrap()
@@ -3877,6 +4000,41 @@ mod tests {
         assert_eq!(collapsed_subtitle(&["A", "B"], 3), "A and B");
         assert_eq!(collapsed_subtitle(&["A", "B", "C"], 3), "A, B, and C");
         assert_eq!(collapsed_subtitle(&["A"], 2), "A");
+    }
+
+    /// The subtitles the generated pages were captured with are the ones the rows give.
+    #[test]
+    fn the_other_accordions_name_their_rows() {
+        let titles = |key: &str, skip: usize| -> Vec<&'static str> {
+            fn find(nodes: &'static [Node], key: &str) -> Option<&'static [Node]> {
+                nodes.iter().find_map(|node| match node {
+                    Node::Accordion { key: known, children, .. } if *known == key => Some(*children),
+                    Node::Category { children, .. } => find(children, key),
+                    _ => None,
+                })
+            }
+            let nodes = [super::super::Page::VoiceVideo, super::super::Page::Notifications]
+                .into_iter()
+                .find_map(|page| find(super::super::pages::nodes(page), key))
+                .expect("a generated accordion");
+            nodes[skip..].iter().filter_map(node_title).collect()
+        };
+        assert_eq!(
+            collapsed_subtitle(&titles(STREAMING_ACCORDION, 0), 2),
+            "Stream Attenuation, Stream Attenuation Strength, and more"
+        );
+        let hidden = super::super::render::SOUNDS_SHOWN_NODES + 1;
+        assert_eq!(
+            collapsed_subtitle(&titles(super::super::render::VOICE_SOUNDS_LIST, hidden), 3),
+            "Camera On, Camera Off, Voice Disconnected, and more"
+        );
+        assert_eq!(as_one_sentence(&["Bir gecikme", "Komutlara izin ver."]), ["Bir gecikme", "komutlara izin ver"]);
+        let titles = as_one_sentence(&titles(NOTIFICATIONS_ACCORDION, 0));
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        assert_eq!(
+            collapsed_subtitle(&titles, 2),
+            "Mobile notification delay, allow playback and usage of /tts command, and more"
+        );
     }
 
     /// The meter is a whole number of 8px cells and uncovers the gradient in 8px steps.

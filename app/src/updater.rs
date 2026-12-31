@@ -77,6 +77,27 @@ pub(crate) fn next_check_interval(channel: Channel, has_staged: bool) -> Duratio
 const MAX_FEED_BYTES: usize = 1024 * 1024;
 /// The last release answer with its ETag, for a conditional request next time.
 static LAST_FEED: Mutex<Option<(Url, String, Vec<u8>)>> = Mutex::new(None);
+/// The feed the start asked and when: the background check that begins with the main window takes that answer instead
+/// of a second request.
+static START_ANSWER: Mutex<Option<(Url, std::time::Instant)>> = Mutex::new(None);
+/// How long the start's answer stands in for a request.
+const START_ANSWER_FOR: Duration = Duration::from_secs(60);
+
+fn answered_at_start(feed: &Url) {
+    if let Ok(mut answer) = START_ANSWER.lock() {
+        *answer = Some((feed.clone(), std::time::Instant::now()));
+    }
+}
+
+/// Whether [`LAST_FEED`] is the answer the start got for `feed` moments ago. True once.
+fn take_start_answer(feed: &Url) -> bool {
+    let Ok(mut answer) = START_ANSWER.lock() else {
+        return false;
+    };
+    answer
+        .take_if(|(asked, _)| asked == feed)
+        .is_some_and(|(_, at)| at.elapsed() < START_ANSWER_FOR)
+}
 /// A setup file larger than this is refused whatever the feed says.
 pub const MAX_SETUP_BYTES: u64 = 1 << 30;
 const MAX_REDIRECTS: usize = 5;
@@ -806,6 +827,11 @@ async fn fetch_feed(
         .ok()
         .and_then(|last| last.clone())
         .filter(|(url, _, _)| url == feed);
+    if let Some((_, _, body)) = &cached
+        && take_start_answer(feed)
+    {
+        return Ok(Some(body.clone()));
+    }
     let mut request = client
         .get(feed.clone())
         .header("Accept", "application/vnd.github+json")
@@ -1415,6 +1441,8 @@ struct SetupWindow {
     inactive: bool,
     /// The app's window is in use: it is closed only once the files are ready to be swapped in.
     app_in_use: bool,
+    /// The splash the setup's window takes over from has just filled its mark with the download.
+    downloaded: bool,
 }
 
 #[cfg(windows)]
@@ -1439,6 +1467,8 @@ fn detached_launch(path: &Path, args: &[OsString], window: SetupWindow) -> std::
         .env("GRAVECORD_SETUP_SPLASH", flag(!window.hidden))
         .env("GRAVECORD_SETUP_INACTIVE", flag(window.inactive))
         .env("GRAVECORD_SETUP_APP_IN_USE", flag(window.app_in_use))
+        .env("GRAVECORD_SETUP_DOWNLOADED", flag(window.downloaded))
+        .env("GRAVECORD_SETUP_LANGUAGE", dc_intl::locale())
         .creation_flags(
             CREATE_NEW_PROCESS_GROUP
                 | DETACHED_PROCESS

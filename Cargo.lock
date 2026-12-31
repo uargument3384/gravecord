@@ -2040,8 +2040,10 @@ name = "dc-gateway"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dc-http",
  "dc-proto",
+ "dc-state",
  "flate2",
  "futures-util",
  "rand 0.9.5",
@@ -2145,6 +2147,7 @@ dependencies = [
  "tracing",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "x11rb",
  "zbus",
  "zune-jpeg",
 ]
@@ -6466,8 +6469,6 @@ dependencies = [
 [[package]]
 name = "openh264-sys2"
 version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "414f5bd53da84e126dc9449eb6f0003bb6994b2de63c48119b0c9b7a8b28086a"
 dependencies = [
  "cc",
  "nasm-rs",
@@ -11560,6 +11561,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "crc32fast",
+ "dc-intl",
  "dc-proto",
  "dc-release",
  "dc-setup",

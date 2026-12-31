@@ -36,6 +36,10 @@ pub(super) enum CaptchaContext {
     GuildJoin {
         key: String,
     },
+    /// A new server by its request key (`add_server/create.rs`).
+    GuildCreate {
+        key: String,
+    },
     /// A group DM create by its request key (`group_dm_create.rs`).
     GroupDm {
         key: String,
@@ -267,13 +271,13 @@ impl RestCaptchaState {
             (Source::Browser, CaptchaEvent::Expired) => {
                 self.browser = None;
                 self.retry_note =
-                    Some("Verification expired. Click \"Open it again\" to try again.".to_owned());
+                    Some(dc_intl::tr("Verification expired. Click \"Open it again\" to try again.").to_owned());
                 Outcome::Redraw
             }
             (Source::Browser, CaptchaEvent::Failed) => {
                 self.browser = None;
                 self.retry_note = Some(
-                    "Verification failed to load. Click \"Open it again\" to try again.".to_owned(),
+                    dc_intl::tr("Verification failed to load. Click \"Open it again\" to try again.").to_owned(),
                 );
                 Outcome::Redraw
             }
@@ -316,7 +320,7 @@ pub(super) fn parse_captcha_response(wrapper: &Value) -> Option<(CaptchaChalleng
     Some((challenge, invalid_retry))
 }
 
-fn first_nested_error_message(value: &Value) -> Option<String> {
+pub(super) fn first_nested_error_message(value: &Value) -> Option<String> {
     if let Some(errs) = value.get("_errors").and_then(Value::as_array) {
         for err in errs {
             if let Some(msg) = err["message"].as_str().filter(|s| !s.is_empty()) {
@@ -333,7 +337,7 @@ fn first_nested_error_message(value: &Value) -> Option<String> {
 
 /// Returns the warning text when a previous CAPTCHA token was rejected.
 pub(super) fn invalid_retry_note(invalid_retry: bool) -> Option<String> {
-    invalid_retry.then(|| "Verification was not accepted. Please try again.".to_owned())
+    invalid_retry.then(|| dc_intl::tr("Verification was not accepted. Please try again.").to_owned())
 }
 
 /// Extracts the first human-readable message from an un-nested `oldFormErrors` flat body (`{"field": ["msg"]}`).
@@ -406,7 +410,7 @@ pub(super) fn extract_rest_error_message(wrapper: &Value, fallback: &str) -> Str
             .filter(|s| !s.is_empty())
             .collect();
         if !joined.is_empty() {
-            return format!("CAPTCHA verification failed: {}", joined.join(", "));
+            return dc_intl::msg!("captcha.failed", why = joined.join(", "));
         }
     }
     let status = wrapper["status"].as_u64().unwrap_or(0);
@@ -433,6 +437,14 @@ impl Root {
     ) {
         let app_key = self.rest_captcha_app_key.take();
         let refused = refused_after_app(app_key.as_deref(), &pending.key);
+        // One captcha is open at a time: another request's ends as if it was closed, so that request does not wait on.
+        if self
+            .rest_captcha
+            .as_ref()
+            .is_some_and(|open| open.pending.key != pending.key)
+        {
+            self.cancel_rest_captcha_silent();
+        }
         {
             let mut anchors = self.tip_anchors.borrow_mut();
             anchors.remove(SLOT_ANCHOR);
@@ -683,7 +695,7 @@ impl Root {
             }
             Err(error) => {
                 tracing::warn!("rest_captcha: loopback page could not start: {error}");
-                state.retry_note = Some(format!("Verification page could not start ({error})."));
+                state.retry_note = Some(dc_intl::msg!("captcha.page-failed", error = error));
             }
         }
         cx.notify();
@@ -747,6 +759,7 @@ impl Root {
             }
             CaptchaContext::Relationship { key } => self.relationship_write_cancelled(key),
             CaptchaContext::GuildJoin { key } => self.guild_join_cancelled(key),
+            CaptchaContext::GuildCreate { key } => self.guild_create_cancelled(key),
             CaptchaContext::GroupDm { key } => self.group_dm_flow_cancelled(key),
         }
         true
@@ -819,8 +832,8 @@ impl Root {
                 } else {
                     "--text-default"
                 }))
-                .child(note.clone().unwrap_or_else(|| IN_BROWSER.to_owned()))
-                .child(browser_action("rest-captcha-open-browser", OPEN_AGAIN))
+                .child(note.clone().unwrap_or_else(|| dc_intl::tr(IN_BROWSER).to_owned()))
+                .child(browser_action("rest-captcha-open-browser", dc_intl::tr(OPEN_AGAIN)))
             });
         let panel = div()
             .id("rest-captcha-modal")
@@ -899,7 +912,7 @@ impl Root {
                         .w_full()
                         .flex()
                         .justify_center()
-                        .child(browser_action("rest-captcha-offer-browser", OFFER_BROWSER)),
+                        .child(browser_action("rest-captcha-offer-browser", dc_intl::tr(OFFER_BROWSER))),
                 )
             })
             .child(

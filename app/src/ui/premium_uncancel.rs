@@ -413,7 +413,7 @@ impl Root {
         } else {
             let msg = body
                 .and_then(|v| v["message"].as_str())
-                .unwrap_or("Failed to reinstate subscription. Please try again.");
+                .unwrap_or(dc_intl::tr("Failed to reinstate subscription. Please try again."));
             modal.error = Some(msg.to_owned());
         }
         cx.notify();
@@ -438,6 +438,7 @@ impl Root {
                     .size_full()
                     .bg(gpui::rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -643,6 +644,7 @@ impl Root {
             // Footer actions: Dismiss (`XDpS4K`) + Keep Nitro (`2+luBl`)
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))
@@ -765,7 +767,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(800.))
                                     .text_color(color("--text-strong"))
-                                    .child("NITRO ACTIVATED"),
+                                    .child(dc_intl::uppercase(dc_intl::t("QWljxE"))),
                             ),
                     ),
             )

@@ -91,7 +91,7 @@ impl Root {
             }
             // The overlay is a separate window with its own scale: main-window covers never hide it, and the picture
             // is kept whole while it shows.
-            self.video_shown_unmasked(key, super::video_tiles::Shown::Whole);
+            self.video_shown_unmasked(key, super::video_tiles::Shown::Overlay);
         }
         let fit = if cover {
             gpui::ObjectFit::Cover
@@ -175,7 +175,7 @@ impl Root {
             self.stores
                 .members
                 .get(guild, state.user_id)
-                .and_then(|member| member.nick.clone())
+                .and_then(|member| member.shown_nick().map(str::to_owned))
                 .unwrap_or_else(|| self.user_of(state.user_id).display_name().to_owned())
         });
         if mark.is_none() && name.is_none() {

@@ -185,6 +185,19 @@ pub(super) struct State {
     candidates: std::cell::RefCell<Option<(CandidatesKey, Candidates)>>,
 }
 
+impl State {
+    /// Exchanges what belongs to one composer (`Root::in_view`). The members asked for and the dialog about the legacy
+    /// input are the client's.
+    pub(super) fn swap_view(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.searches, &mut other.searches);
+        std::mem::swap(
+            &mut self.legacy_explanation_modal,
+            &mut other.legacy_explanation_modal,
+        );
+    }
+}
+
 /// The people `@` can offer, with the name each is ranked and shown by.
 pub(super) type Candidates = std::rc::Rc<Vec<(User, Option<String>)>>;
 
@@ -613,7 +626,7 @@ impl Root {
                 {
                     continue;
                 }
-                out.push((member.user.clone(), member.nick.clone()));
+                out.push((member.user.clone(), member.shown_nick().map(str::to_owned)));
             }
         } else if let Some(dm) = channel_id.and_then(|id| {
             self.stores
@@ -971,11 +984,11 @@ impl Root {
                         super::media_image::custom_reaction_emoji_url(*id, false, false),
                     ),
                     picker::Item::Unicode(index) => {
-                        let emoji = &EMOJIS[usize::from(*index)];
-                        if emoji.sprite.is_none() {
-                            self.request_emoji_image(emoji.surrogates);
+                        let key = item.image_key(0);
+                        if picker::is_emoji_cell_key(&key) {
+                            sheet_cells.push(key);
                         } else {
-                            sheet_cells.push(item.image_key(0));
+                            self.request_emoji_image(EMOJIS[usize::from(*index)].surrogates);
                         }
                     }
                 },
@@ -992,17 +1005,26 @@ impl Root {
         let Some(open) = self.autocomplete.open.as_ref() else {
             return;
         };
-        let cells: Vec<String> = open
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Emoji {
-                    item: item @ picker::Item::Unicode(index),
-                    ..
-                } if EMOJIS[usize::from(*index)].sprite.is_some() => Some(item.image_key(0)),
-                _ => None,
-            })
-            .collect();
+        let mut cells = Vec::new();
+        let mut pictures = Vec::new();
+        for entry in &open.entries {
+            let Entry::Emoji {
+                item: item @ picker::Item::Unicode(index),
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let key = item.image_key(0);
+            if picker::is_emoji_cell_key(&key) {
+                cells.push(key);
+            } else {
+                pictures.push(EMOJIS[usize::from(*index)].surrogates);
+            }
+        }
+        for text in pictures {
+            self.request_emoji_image(text);
+        }
         if !cells.is_empty() {
             self.request_emoji_cells(cells);
         }
@@ -1043,20 +1065,23 @@ impl Root {
         }
         self.autocomplete.scheduled = Some(key.clone());
         let query = query.to_owned();
+        let view = self.view();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REQUEST_DELAY).await;
             let _ = this.update(cx, |this, _| {
-                this.autocomplete.scheduled = None;
-                // Only when the word is still the one that was asked for.
-                if this.autocomplete.query.as_deref() != Some(query.as_str()) {
-                    return;
-                }
-                this.autocomplete.searches.insert(key, Instant::now());
-                let _ = this.requests.send(Request::GuildMembers {
-                    guilds: vec![guild],
-                    query,
-                    limit: ac::LIMIT as u64,
-                    user_ids,
+                this.in_view(view, |this| {
+                    this.autocomplete.scheduled = None;
+                    // Only when the word is still the one that was asked for.
+                    if this.autocomplete.query.as_deref() != Some(query.as_str()) {
+                        return;
+                    }
+                    this.autocomplete.searches.insert(key, Instant::now());
+                    let _ = this.requests.send(Request::GuildMembers {
+                        guilds: vec![guild],
+                        query,
+                        limit: ac::LIMIT as u64,
+                        user_ids,
+                    });
                 });
             });
         })
@@ -1219,14 +1244,14 @@ impl Root {
         let (height_pad, content): (f32, AnyElement) = match entry {
             Entry::User { user, name } => {
                 let (key, _) = avatar_source(user);
-                // The account's own presence is its settings status; others come from presences and member chunks.
+                // The account's own presence is its live status; others come from presences and member chunks.
                 let status = if self
                     .stores
                     .current_user
                     .as_ref()
                     .is_some_and(|me| me.id == user.id)
                 {
-                    self.stores.status.clone()
+                    self.live_status().to_owned()
                 } else {
                     self.stores.status(user.id).to_owned()
                 };
@@ -1270,7 +1295,7 @@ impl Root {
                     None,
                     &format!("@{name}"),
                     (*tint != 0).then_some(*tint),
-                    "Notify users with this role who have permission to view this channel."
+                    dc_intl::tr("Notify users with this role who have permission to view this channel.")
                         .to_owned(),
                     selected,
                 ),
@@ -1359,7 +1384,7 @@ impl Root {
                     })
                     .child(content),
             )
-            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+            .on_mouse_move(self.on_view(cx, move |this, _, _, cx| {
                 if let Some(open) = this.autocomplete.open.as_mut()
                     && open.selected != index
                 {
@@ -1370,7 +1395,7 @@ impl Root {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
+                self.on_view(cx, move |this, _, window, cx| {
                     this.accept_autocomplete(index, window, cx);
                     cx.stop_propagation();
                 }),
@@ -1402,7 +1427,7 @@ impl Root {
                         Some(rgb) => gpui::rgb(rgb).into(),
                         None => gpui::Hsla::from(color("--interactive-text-active")),
                     })
-                    .child(primary.to_owned()),
+                    .child(crate::emoji_font::name(primary.to_owned())),
             )
             .when(!secondary.is_empty(), |this| {
                 this.child(
@@ -1416,7 +1441,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(400.))
                         .text_color(color("--interactive-text-default"))
-                        .child(secondary),
+                        .child(crate::emoji_font::name(secondary)),
                 )
             })
             .into_any_element()
@@ -1515,7 +1540,7 @@ impl Root {
         let composer = self
             .tip_anchors
             .borrow()
-            .get("composer-box")
+            .get(self.view_key("composer-box"))
             .map_or(0., |bounds| f32::from(bounds.size.height));
         list_height(self.viewport.1, composer)
     }
@@ -1692,6 +1717,7 @@ impl Root {
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(20.))
                                             .line_height(px(24.))
                                             .font_weight(FontWeight(600.))
@@ -1700,6 +1726,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .id("legacy-chat-modal-close")
                                             .size(px(24.))
                                             .flex()
@@ -2712,11 +2739,11 @@ mod tests {
                         })
                         .unwrap()
                     });
-                    root.update(cx, |root, cx| {
+                    root.update_in(cx, |root, window, cx| {
                         root.fake_guild_call(CALL_GUILD, CALL_CHAN);
                         root.vv.chat_open.insert(CALL_CHAN);
                         root.vv.popout = Some(popout);
-                        root.popout_chat_body(CALL_GUILD, CALL_CHAN, 450., cx);
+                        root.popout_chat_body(CALL_CHAN, 450., window, cx);
                     });
                     let popout_win = gpui::AnyWindowHandle::from(popout);
                     popout_win

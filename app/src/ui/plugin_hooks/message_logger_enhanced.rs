@@ -889,7 +889,7 @@ impl Root {
         Some(
             self.with_tip(
                 "mle-open-logs-tip",
-                super::super::tooltip::Tip::text("Open Logs", super::super::tooltip::Side::Bottom),
+                super::super::tooltip::Tip::text(dc_intl::tr("Open Logs"), super::super::tooltip::Side::Bottom),
                 button,
                 cx,
             )
@@ -1018,18 +1018,15 @@ impl Root {
                 private
                     .name
                     .clone()
-                    .map(|name| format!("From {name} Group DM"))
+                    .map(|name| dc_intl::msg!("plugin.message-logger-enhanced.from-group-dm", name = name))
             } else {
                 message["author"]["username"]
                     .as_str()
-                    .map(|name| format!("From {name}'s DMs"))
+                    .map(|name| dc_intl::msg!("plugin.message-logger-enhanced.from-s-dms", name = name))
             };
         }
         let place = self.mle_place(message);
-        Some(format!(
-            "From {} in {}",
-            place.channel_name?, place.guild_name?
-        ))
+        Some(dc_intl::msg!("plugin.message-logger-enhanced.from-in", channel_name = place.channel_name?, guild_name = place.guild_name?))
     }
 
     /// One logged message as the log draws it (`LMessage`, `MessagePreview`): the head on a group's first one, the
@@ -1175,9 +1172,9 @@ impl Root {
                     .flex()
                     .border_b_1()
                     .border_color(color("--border-subtle"))
-                    .child(tab_item(Status::Deleted, "Deleted", cx))
-                    .child(tab_item(Status::Edited, "Edited", cx))
-                    .child(tab_item(Status::GhostPinged, "Ghost Pinged", cx)),
+                    .child(tab_item(Status::Deleted, dc_intl::tr("Deleted"), cx))
+                    .child(tab_item(Status::Edited, dc_intl::tr("Edited"), cx))
+                    .child(tab_item(Status::GhostPinged, dc_intl::tr("Ghost Pinged"), cx)),
             )
             .child(
                 div()
@@ -1199,14 +1196,14 @@ impl Root {
                                 .absolute()
                                 .left(px(12.))
                                 .text_color(color("--input-placeholder-text-default"))
-                                .child("Filter Messages"),
+                                .child(dc_intl::tr("Filter Messages")),
                         )
                     }),
             );
         let tab_name = match tab {
-            Status::Deleted => "Deleted",
-            Status::Edited => "Edited",
-            Status::GhostPinged => "Ghost Pinged",
+            Status::Deleted => dc_intl::tr("Deleted"),
+            Status::Edited => dc_intl::tr("Edited"),
+            Status::GhostPinged => dc_intl::tr("Ghost Pinged"),
         };
         let text = |line: String| {
             div()
@@ -1221,28 +1218,28 @@ impl Root {
             content = content
                 .items_center()
                 .gap(px(12.))
-                .child(text("Empty eh".to_owned()));
+                .child(text(dc_intl::tr("Empty eh").to_owned()));
             if query.is_empty() {
                 content = content.child(
                     div()
                         .text_size(px(14.))
                         .text_color(color("--text-muted"))
-                        .child("Logs are kept on this computer. Import Logs reads a log file; importing replaces the current log."),
-                ).child(small_button("mle-empty-import", "Import Logs", Tone::Primary, cx, |this, _, cx| {
+                        .child(dc_intl::tr("Logs are kept on this computer. Import Logs reads a log file; importing replaces the current log.")),
+                ).child(small_button("mle-empty-import", dc_intl::tr("Import Logs"), Tone::Primary, cx, |this, _, cx| {
                     this.message_logger_enhanced_import(cx);
                 }));
             }
         } else if visible.is_empty() {
             // `NoResults`.
             let (next, last) = match tab {
-                Status::Deleted => ("Edited", "Ghost Pinged"),
-                Status::Edited => ("Ghost Pinged", "Deleted"),
-                Status::GhostPinged => ("Deleted", "Edited"),
+                Status::Deleted => (dc_intl::tr("Edited"), dc_intl::tr("Ghost Pinged")),
+                Status::Edited => (dc_intl::tr("Ghost Pinged"), dc_intl::tr("Deleted")),
+                Status::GhostPinged => (dc_intl::tr("Deleted"), dc_intl::tr("Edited")),
             };
             content = content
                 .items_center()
-                .child(text(format!("No results in {tab_name}.")))
-                .child(text(format!("Maybe try {next} or {last}")));
+                .child(text(dc_intl::msg!("plugin.message-logger-enhanced.no-results-in", tab_name = tab_name)))
+                .child(text(dc_intl::msg!("plugin.message-logger-enhanced.maybe-try-or", next = next, last = last)));
         } else {
             for (index, record) in visible.iter().enumerate() {
                 let head = rules::is_group_start(
@@ -1254,7 +1251,7 @@ impl Root {
             if visible.len() < status_total && visible.len() >= settings.at_once {
                 content = content.child(div().mt(px(16.)).child(small_button(
                     "mle-load-more",
-                    "Load More",
+                    dc_intl::tr("Load More"),
                     Tone::Primary,
                     cx,
                     |_, _, cx| {
@@ -1284,7 +1281,7 @@ impl Root {
             .into_any_element();
         let clear_visible = modal::button(
             "mle-clear-visible",
-            "Clear Visible Logs",
+            dc_intl::tr("Clear Visible Logs"),
             Tone::CriticalSecondary,
             move |_, _, cx| {
                 if count > 0 {
@@ -1299,16 +1296,16 @@ impl Root {
         );
         let spec = modal::Spec {
             id: "mle-logs",
-            title: "Message Logger".into(),
+            title: dc_intl::tr("Message Logger").into(),
             subtitle: None,
             body: Some(body),
             buttons: vec![
                 modal::button(
                     "mle-sort",
                     if sort_newest {
-                        "Sort Oldest First"
+                        dc_intl::tr("Sort Oldest First")
                     } else {
-                        "Sort Newest First"
+                        dc_intl::tr("Sort Newest First")
                     },
                     Tone::Secondary,
                     |_, _, cx| {
@@ -1329,7 +1326,7 @@ impl Root {
                 clear_visible,
                 modal::button(
                     "mle-clear-all",
-                    "Clear All Logs",
+                    dc_intl::tr("Clear All Logs"),
                     Tone::Critical,
                     |_, _, cx| {
                         KEPT.with(|kept| {
@@ -1354,20 +1351,20 @@ impl Root {
             let ids = visible_ids.clone();
             let spec = modal::Spec {
                 id: "mle-clear-confirm",
-                title: "Clear Logs".into(),
+                title: dc_intl::tr("Clear Logs").into(),
                 subtitle: None,
                 body: Some(
                     div()
                         .text_size(px(16.))
                         .text_color(color("--text-default"))
                         .child(match which {
-                            Some(count) => format!("Are you sure you want to clear {count} logs"),
-                            None => "Are you sure you want to clear all the logs".to_owned(),
+                            Some(count) => dc_intl::msg!("plugin.message-logger-enhanced.are-you-sure-you-want-to", count = count),
+                            None => dc_intl::tr("Are you sure you want to clear all the logs").to_owned(),
                         })
                         .into_any_element(),
                 ),
                 buttons: vec![
-                    modal::button("mle-clear-cancel", "Cancel", Tone::Secondary, |_, _, cx| {
+                    modal::button("mle-clear-cancel", dc_intl::tr("Cancel"), Tone::Secondary, |_, _, cx| {
                         KEPT.with(|kept| {
                             if let Some(view) = kept.borrow_mut().view.as_mut() {
                                 view.confirm = None;
@@ -1377,7 +1374,7 @@ impl Root {
                     }),
                     modal::button(
                         "mle-clear-yes",
-                        "Clear",
+                        dc_intl::tr("Clear"),
                         Tone::Critical,
                         move |this, _, cx| {
                             match which {
@@ -1432,29 +1429,29 @@ impl Root {
             .to_owned();
         let guild = message["guildId"].as_str().map(str::to_owned);
         let mut rows: Vec<(&'static str, &'static str, MenuRun)> = vec![
-            ("mle-menu-jump", "Jump To Message", MenuRun::Jump),
-            ("mle-menu-profile", "Open user profile", MenuRun::Profile),
+            ("mle-menu-jump", dc_intl::tr("Jump To Message"), MenuRun::Jump),
+            ("mle-menu-profile", dc_intl::tr("Open user profile"), MenuRun::Profile),
             (
                 "mle-menu-content",
-                "Copy Content",
+                dc_intl::tr("Copy Content"),
                 MenuRun::Copy(text("content")),
             ),
-            ("mle-menu-user", "Copy User ID", MenuRun::Copy(author)),
+            ("mle-menu-user", dc_intl::tr("Copy User ID"), MenuRun::Copy(author)),
             (
                 "mle-menu-message",
-                "Copy Message ID",
+                dc_intl::tr("Copy Message ID"),
                 MenuRun::Copy(text("id")),
             ),
             (
                 "mle-menu-channel",
-                "Copy Channel ID",
+                dc_intl::tr("Copy Channel ID"),
                 MenuRun::Copy(channel),
             ),
         ];
         if let Some(guild) = guild {
-            rows.push(("mle-menu-guild", "Copy Server ID", MenuRun::Copy(guild)));
+            rows.push(("mle-menu-guild", dc_intl::tr("Copy Server ID"), MenuRun::Copy(guild)));
         }
-        rows.push(("mle-menu-delete", "Delete Log", MenuRun::Delete));
+        rows.push(("mle-menu-delete", dc_intl::tr("Delete Log"), MenuRun::Delete));
         let mut menu = div()
             .id("mle-row-menu")
             .occlude()
@@ -1495,7 +1492,7 @@ impl Root {
                         color("--interactive-text-default")
                     })
                     .hover(|style| style.bg(color("--background-mod-subtle")))
-                    .child(label)
+                    .child(div().min_w_0().truncate().child(label))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         KEPT.with(|kept| {
                             if let Some(view) = kept.borrow_mut().view.as_mut() {
@@ -1505,7 +1502,7 @@ impl Root {
                         match &run {
                             MenuRun::Copy(text) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                this.show_success_toast("Copied to clipboard!".to_owned(), cx);
+                                this.show_success_toast(dc_intl::tr("Copied to clipboard!").to_owned(), cx);
                             }
                             MenuRun::Delete => {
                                 if with_records(|records| records.remove(&record).is_some()) {
@@ -1539,7 +1536,7 @@ impl Root {
         KEPT.with(|kept| kept.borrow_mut().cache = Cache::default());
         save();
         if toast {
-            self.show_success_toast("Cleared message log database and cache.".to_owned(), cx);
+            self.show_success_toast(dc_intl::tr("Cleared message log database and cache.").to_owned(), cx);
         }
     }
 
@@ -1553,7 +1550,7 @@ impl Root {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import Logs".into()),
+            prompt: Some(dc_intl::tr("Import Logs").into()),
         };
         let picked = super::super::native_dialog::open_paths(
             options,
@@ -1582,9 +1579,9 @@ impl Root {
                         let count = records.len();
                         with_records(|known| *known = records);
                         save();
-                        this.show_success_toast(format!("Successfully imported {count} logs"), cx);
+                        this.show_success_toast(dc_intl::msg!("plugin.message-logger-enhanced.successfully-imported-logs", count = count), cx);
                     }
-                    _ => this.put_app_toast("No messages found in log file".to_owned(), false, cx),
+                    _ => this.put_app_toast(dc_intl::tr("No messages found in log file").to_owned(), false, cx),
                 }
                 cx.notify();
             });
@@ -1616,10 +1613,10 @@ impl Root {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if written {
-                    this.show_success_toast("Successfully exported logs".to_owned(), cx);
+                    this.show_success_toast(dc_intl::tr("Successfully exported logs").to_owned(), cx);
                 } else {
                     this.put_app_toast(
-                        "Error exporting logs. Check the console for more information".to_owned(),
+                        dc_intl::tr("Error exporting logs. Check the console for more information").to_owned(),
                         false,
                         cx,
                     );
@@ -1635,7 +1632,7 @@ impl Root {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select".into()),
+            prompt: Some(dc_intl::tr("Select").into()),
         };
         let picked = super::super::native_dialog::open_paths(
             options,
@@ -1654,9 +1651,9 @@ impl Root {
                     state.set_value(ID, key, &Value::from(dir.to_string_lossy().into_owned()));
                 });
                 let message = if key == "imageCacheDir" {
-                    "Successfully updated Image Cache Dir"
+                    dc_intl::tr("Successfully updated Image Cache Dir")
                 } else {
-                    "Successfully updated Logs Dir"
+                    dc_intl::tr("Successfully updated Logs Dir")
                 };
                 this.show_success_toast(message.to_owned(), cx);
                 cx.notify();
@@ -1675,7 +1672,7 @@ impl Root {
             return div()
                 .text_size(px(14.))
                 .text_color(color("--text-muted"))
-                .child("Turn the plugin on to open, clear, import or export its logs.")
+                .child(dc_intl::tr("Turn the plugin on to open, clear, import or export its logs."))
                 .into_any_element();
         };
         let folder = |key: &'static str,
@@ -1690,7 +1687,7 @@ impl Root {
                         .collect();
                     parts[parts.len().saturating_sub(2)..].join("\\")
                 })
-                .unwrap_or_else(|| "Choose Folder".to_owned());
+                .unwrap_or_else(|| dc_intl::tr("Choose Folder").to_owned());
             div()
                 .flex()
                 .flex_col()
@@ -1724,7 +1721,7 @@ impl Root {
                             } else {
                                 "mle-browse-logs"
                             },
-                            "Browse",
+                            dc_intl::tr("Browse"),
                             Tone::Primary,
                             cx,
                             move |this, _, cx| this.message_logger_enhanced_choose_dir(key, cx),
@@ -1745,11 +1742,11 @@ impl Root {
             .gap(px(16.))
             .child(folder(
                 "imageCacheDir",
-                "Select saved images directory",
+                dc_intl::tr("Select saved images directory"),
                 images,
                 cx,
             ))
-            .child(folder("logsDir", "Select logs directory", logs, cx))
+            .child(folder("logsDir", dc_intl::tr("Select logs directory"), logs, cx))
             .child(
                 div()
                     .flex()
@@ -1757,7 +1754,7 @@ impl Root {
                     .gap(px(8.))
                     .child(small_button(
                         "mle-open-logs-card",
-                        "Open Logs",
+                        dc_intl::tr("Open Logs"),
                         Tone::Primary,
                         cx,
                         |this, _, cx| {
@@ -1766,7 +1763,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-import",
-                        "Import Logs",
+                        dc_intl::tr("Import Logs"),
                         Tone::Primary,
                         cx,
                         |this, _, cx| {
@@ -1775,7 +1772,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-export",
-                        "Export Logs",
+                        dc_intl::tr("Export Logs"),
                         Tone::Primary,
                         cx,
                         |this, _, cx| {
@@ -1784,7 +1781,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-open-folder",
-                        "Open Image Cache Folder",
+                        dc_intl::tr("Open Image Cache Folder"),
                         Tone::Primary,
                         cx,
                         move |_, _, cx| {
@@ -1799,7 +1796,7 @@ impl Root {
                     ))
                     .child(small_button(
                         "mle-clear-logs",
-                        "Clear Logs",
+                        dc_intl::tr("Clear Logs"),
                         Tone::Critical,
                         cx,
                         |_, _, cx| {
@@ -1818,11 +1815,11 @@ impl Root {
                             div()
                                 .flex_1()
                                 .text_color(color("--text-default"))
-                                .child("Are you sure you want to clear all logs?"),
+                                .child(dc_intl::tr("Are you sure you want to clear all logs?")),
                         )
                         .child(small_button(
                             "mle-clear-logs-cancel",
-                            "Cancel",
+                            dc_intl::tr("Cancel"),
                             Tone::Secondary,
                             cx,
                             |_, _, cx| {
@@ -1832,13 +1829,13 @@ impl Root {
                         ))
                         .child(small_button(
                             "mle-clear-logs-yes",
-                            "Clear",
+                            dc_intl::tr("Clear"),
                             Tone::Critical,
                             cx,
                             |this, _, cx| {
                                 KEPT.with(|kept| kept.borrow_mut().clear_question = false);
                                 this.message_logger_enhanced_clear_all(false, cx);
-                                this.show_success_toast("Cleared Logs".to_owned(), cx);
+                                this.show_success_toast(dc_intl::tr("Cleared Logs").to_owned(), cx);
                             },
                         )),
                 )
@@ -1879,13 +1876,13 @@ impl Root {
         let Some(settings) = current() else {
             return Vec::new();
         };
-        let mut rows = vec![("Open Logs".to_owned(), SubAct::Open(None))];
+        let mut rows = vec![(dc_intl::tr("Open Logs").to_owned(), SubAct::Open(None))];
         let ids = self.mle_menu_ids(user, channel, guild);
         for (kind, list) in &ids {
             if let [one] = list.as_slice() {
                 rows.push((
-                    format!("Open Logs For {}", kind.name()),
-                    SubAct::Open(Some(format!("{}:{one}", kind.name().to_lowercase()))),
+                    dc_intl::msg!("plugin.message-logger-enhanced.open-for", kind = kind.id()),
+                    SubAct::Open(Some(format!("{}:{one}", kind.id()))),
                 ));
             }
         }
@@ -1897,15 +1894,16 @@ impl Root {
                 } else {
                     (&settings.ignore.whitelisted, &settings.ignore.blacklisted)
                 };
-                let name = if black { "Blacklist" } else { "Whitelist" };
+                let name = if black { "black" } else { "white" };
+                let kind = kind.id();
                 let blocked = list.iter().all(|id| listed(own, *id));
                 let opposite = list.iter().any(|id| listed(other, *id));
                 let label = if opposite {
-                    format!("Move {} to {name}", kind.name())
+                    dc_intl::msg!("plugin.message-logger-enhanced.move", kind = kind, list = name)
                 } else if blocked {
-                    format!("Remove {} From {name}", kind.name())
+                    dc_intl::msg!("plugin.message-logger-enhanced.remove", kind = kind, list = name)
                 } else {
-                    format!("{name} {}", kind.name())
+                    dc_intl::msg!("plugin.message-logger-enhanced.add", kind = kind, list = name)
                 };
                 rows.push((label, SubAct::List(black, blocked, list.clone())));
             }
@@ -1917,9 +1915,9 @@ impl Root {
             if deleted || has_history {
                 rows.push((
                     if deleted {
-                        "Remove Message (Permanent)".to_owned()
+                        dc_intl::tr("Remove Message (Permanent)").to_owned()
                     } else {
-                        "Remove Message History (Permanent)".to_owned()
+                        dc_intl::tr("Remove Message History (Permanent)").to_owned()
                     },
                     SubAct::Remove(message),
                 ));
@@ -2017,7 +2015,7 @@ impl Root {
         if !on() || self.mle_target(target).is_none() {
             return items;
         }
-        let mut row = Row::new(Act::PluginMessageLogger, "Message Logger");
+        let mut row = Row::new(Act::PluginMessageLogger, dc_intl::tr("Message Logger"));
         row.caret = true;
         if !items.is_empty() {
             items.push(Entry::Separator);
@@ -2105,29 +2103,20 @@ pub(in crate::ui) fn message_logger_enhanced_on() -> bool {
     on()
 }
 
-/// The log view is open (a modal for the key layer).
-pub(in crate::ui) fn message_logger_enhanced_view_open() -> bool {
-    KEPT.with(|kept| kept.borrow().view.is_some()) && on()
+pub(super) fn is_open() -> bool {
+    KEPT.with_borrow(|kept| kept.view.is_some())
 }
 
-impl Root {
-    /// Escape closes what the log view has open on top first: the row menu, the question, then the view.
-    pub(in crate::ui) fn message_logger_enhanced_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        let closed = KEPT.with(|kept| {
-            let mut kept = kept.borrow_mut();
-            let Some(view) = kept.view.as_mut() else {
-                return false;
-            };
-            if view.menu.take().is_none() && view.confirm.take().is_none() {
-                kept.view = None;
-            }
-            true
-        });
-        if closed {
-            cx.notify();
+/// Closes the row menu, else the question, else the view.
+pub(super) fn close() {
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(view) = kept.view.as_mut()
+            && view.menu.take().is_none()
+            && view.confirm.take().is_none()
+        {
+            kept.view = None;
         }
-        closed
-    }
+    });
 }
 
 /// What the view's list is drawn from.
@@ -2153,11 +2142,12 @@ enum MenuKind {
 }
 
 impl MenuKind {
-    fn name(self) -> &'static str {
+    /// What the search and the messages of the submenu call it.
+    fn id(self) -> &'static str {
         match self {
-            MenuKind::Server => "Server",
-            MenuKind::User => "User",
-            MenuKind::Channel => "Channel",
+            MenuKind::Server => "server",
+            MenuKind::User => "user",
+            MenuKind::Channel => "channel",
         }
     }
 }

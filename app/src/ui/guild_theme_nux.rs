@@ -59,7 +59,7 @@ impl Root {
             .stores
             .guild(guild_id)
             .map(|g| g.name.clone())
-            .unwrap_or_else(|| "Server".to_owned());
+            .unwrap_or_else(|| dc_intl::t("5qyruI").to_owned());
         let saved_personal = crate::storage::get(STORAGE_KEY)
             .and_then(|v| v.as_str().map(|s| s == "personal"))
             .unwrap_or(false);
@@ -125,7 +125,7 @@ impl Root {
                             .font_weight(FontWeight(700.))
                             .text_color(color("--white"))
                             .truncate()
-                            .child(modal.guild_name.clone()),
+                            .child(crate::emoji_font::name(modal.guild_name.clone())),
                     )
                     .child(
                         div()
@@ -213,9 +213,9 @@ impl Root {
                             .text_size(px(10.))
                             .text_color(rgba(0xffffffaa))
                             .child(if is_personal {
-                                "Personal theme"
+                                dc_intl::tr("Personal theme")
                             } else {
-                                "Server custom theme"
+                                dc_intl::tr("Server custom theme")
                             }),
                     ),
             );
@@ -631,6 +631,8 @@ impl Root {
                     .pb(px(4.))
                     .child(
                         div()
+                            .max_w_full()
+                            .truncate()
                             .text_size(px(9.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--white"))
@@ -1103,6 +1105,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_wrap()
                                 .px(px(20.))
                                 .py(px(14.))
                                 .bg(color("--modal-footer-background"))

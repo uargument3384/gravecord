@@ -11,6 +11,7 @@
 
 use super::tag_badges::{BADGE_IDS, BADGE_SVGS, COLOR_PAIRS, PREVIEW_AVATARS};
 use super::tag_badges_extra::EXTRA_LOCKED_BADGES;
+use super::tile_rows::TileRows;
 use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -442,7 +443,7 @@ impl Root {
             |_, cx| cx.open_url("https://support.discord.com/hc/en-us/articles/31444248479639"),
         );
         // Module 708964 `N`: unlocked badges radio grid (`pickerGrid_SMlho9`) with accessible names (`j`).
-        let mut badges = div().w(px(352.)).flex().flex_wrap().gap(px(8.));
+        let mut badges = TileRows::new(5, 8.);
         for badge in &unlocked_badges {
             let id = badge.id;
             let selected = id == selected_badge;
@@ -457,7 +458,7 @@ impl Root {
                         cx.notify();
                     }))
                 });
-            badges = badges.child(if label.is_empty() {
+            badges.push(if label.is_empty() {
                 tile.into_any_element()
             } else {
                 self.with_tip(
@@ -524,7 +525,7 @@ impl Root {
                     .into_any_element(),
             )
         } else {
-            let mut grid = div().mt(px(8.)).w(px(352.)).flex().flex_wrap().gap(px(8.));
+            let mut grid = TileRows::new(5, 8.);
             for badge in &locked_badges {
                 let id = badge.id;
                 let group = SharedString::from(format!("tag-locked-group-{id}"));
@@ -553,11 +554,11 @@ impl Root {
                     }));
                 let tip_text = match badge.pack_name {
                     Some(pack) if !pack.is_empty() => {
-                        dc_intl::t!("ECl8SQ", packName = pack)
+                        dc_intl::t!("ECl8SQ", packName = dc_intl::tr(pack))
                     }
                     _ => badge_label(id).to_owned(),
                 };
-                grid = grid.child(if tip_text.is_empty() {
+                grid.push(if tip_text.is_empty() {
                     tile.into_any_element()
                 } else {
                     self.with_tip(
@@ -647,17 +648,17 @@ impl Root {
                 div()
                     .flex()
                     .flex_col()
-                    .child(grid)
+                    .child(grid.finish().mt(px(8.)).w(px(352.)))
                     .child(upsell)
                     .child(hide)
                     .into_any_element(),
             )
         };
-        let mut pairs = div().w(px(352.)).flex().flex_wrap().gap(px(8.));
+        let mut pairs = TileRows::new(5, 8.);
         for (index, (first, second)) in COLOR_PAIRS.iter().copied().enumerate() {
             let selected =
                 primary.as_deref() == Some(first) && secondary.as_deref() == Some(second);
-            pairs = pairs.child(
+            pairs.push(
                 Self::tag_item(selected, enabled, format!("tag-color-{index}").into())
                     .children(badge_of(index + VISIBLE_BADGES + LOCKED_BADGES, 32., false))
                     .when(enabled, |this| {
@@ -673,7 +674,7 @@ impl Root {
         }
         // `pickerItemDefault`: the badge's own colours, which is no pair at all.
         let swatches = VISIBLE_BADGES + LOCKED_BADGES + COLOR_PAIRS.len();
-        pairs = pairs.child(
+        pairs.push(
             Self::tag_item(primary.is_none(), enabled, "tag-color-default".into())
                 .children(badge_of(swatches, 32., false))
                 .when(enabled, |this| {
@@ -687,7 +688,7 @@ impl Root {
                 }),
         );
         // The custom pair's picker is not drawn; its tile is.
-        pairs = pairs.child(
+        pairs.push(
             Self::tag_item(false, false, "tag-color-custom".into()).children(badge_of(
                 swatches + 1,
                 20.,
@@ -757,13 +758,13 @@ impl Root {
                             .text_color(color("--text-subtle"))
                             .child(dc_intl::t("X4LEbC")),
                     )
-                    .child(badges)
+                    .child(badges.finish().w(px(352.)))
                     .children(locked_section),
             )
             .child(
                 div()
                     .child(Self::tag_label(dc_intl::t("zSbMdX")).mb(px(8.)))
-                    .child(pairs),
+                    .child(pairs.finish().w(px(352.))),
             )
             .into_any_element()
     }
@@ -804,6 +805,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -813,6 +815,8 @@ impl Root {
                                     .items_center()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(16.))
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(500.))
@@ -849,7 +853,7 @@ impl Root {
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(color("--text-strong"))
-                                    .child(*text),
+                                    .child(dc_intl::tr(text)),
                             ),
                     )
                     .into_any_element()
@@ -885,29 +889,21 @@ impl Root {
         let error = state.error.clone();
         use super::server_settings::Page;
         // Two links in one sentence: each opens its page.
-        let before = "Create a tag that your server members can display next to their name! Anyone outside your server can view your ";
-        let first = "Server Profile";
-        let middle = " through the Server Tag, and if applications are enabled, they can ";
-        let second = "apply to join";
-        let text = format!("{before}{first}{middle}{second}.");
-        let first_range = before.len()..before.len() + first.len();
-        let second_start = first_range.end + middle.len();
-        let second_range = second_start..second_start + second.len();
-        let link = gpui::HighlightStyle {
-            color: Some(color("--text-link").into()),
-            ..Default::default()
-        };
         let root = cx.entity().downgrade();
-        let description = gpui::InteractiveText::new(
+        let description = super::message_text::linked_message(
             "tag-description",
-            gpui::StyledText::new(text)
-                .with_highlights([(first_range.clone(), link), (second_range.clone(), link)]),
-        )
-        .on_click(vec![first_range, second_range], move |at, _, cx| {
-            let _ = root.update(cx, |this, cx| {
-                this.go_to_page(if at == 0 { Page::Profile } else { Page::Access }, cx);
-            });
-        });
+            "655Uny",
+            &[
+                ("onClickServerProfile", "profile".into()),
+                ("onClickApplyToJoin", "access".into()),
+            ],
+            move |link, _, cx| {
+                let page = if link == "profile" { Page::Profile } else { Page::Access };
+                let _ = root.update(cx, |this, cx| {
+                    this.go_to_page(page, cx);
+                });
+            },
+        );
         let edit_setting = self.text_with_link(
             "tag-edit-setting",
             "Your Server Profile is private. Users will not be able to see it from a Server Tag. ",
@@ -930,7 +926,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("Enable Server Tag"),
+                        .child(dc_intl::tr("Enable Server Tag")),
                 )
                 .child(
                     div()
@@ -980,7 +976,7 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(gpui::rgb(0x000000))
-                        .child("Unlock with Boosting"),
+                        .child(dc_intl::tr("Unlock with Boosting")),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_perks(super::server_boost::Perks::Vanity, cx);
@@ -997,7 +993,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Tag"),
+                    .child(dc_intl::tr("Server Tag")),
             )
             .child(
                 div()

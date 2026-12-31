@@ -3,6 +3,7 @@
 //! `computeVoiceFlags` (CLIPS_ENABLED 1, ALLOW_VOICE_RECORDING 2).
 
 use super::lottie_icon::{self, Anim};
+use super::sidebar_window::Grid;
 use super::tooltip::{Body, Side, Tip};
 use super::voice_panel::{Popout, Tab};
 use super::voice_user_popout::VoiceUserTarget;
@@ -64,6 +65,16 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    /// `RTCConnection.hostname`: the voice server's host without its port, empty before one is known.
+    pub(super) fn hostname(&self) -> &str {
+        let endpoint = self
+            .rtc_server
+            .as_ref()
+            .map_or("", |(endpoint, _)| endpoint.as_str());
+        let host = endpoint.rsplit("//").next().unwrap_or(endpoint);
+        host.split([':', '/']).next().unwrap_or(host)
+    }
+
     /// `getUserIds()` is more than this client (module 83942 `c`).
     pub fn has_others(&self, me: Option<Id>) -> bool {
         self.rtc_users.iter().any(|user| Some(*user) != me)
@@ -228,8 +239,7 @@ impl Root {
         let _ = self.requests.send(Request::VoiceState {
             guild,
             channel,
-            // Advertise the same effective mute that the audio engine applies.
-            self_mute: self.engine_mute(),
+            self_mute: self.announced_mute(),
             self_deaf: self.self_deaf,
             self_video: self.call.as_ref().is_some_and(|call| call.camera),
             flags: self.voice_flags(),
@@ -326,6 +336,8 @@ impl Root {
     /// played).
     fn open_call_with(&mut self, guild: Id, channel: Id, controls: dc_voice::Controls) {
         self.clips_stop_mic();
+        // The connection of a call this one replaces (a move to another channel) no longer tells who stops speaking.
+        self.speaking.clear();
         controls.set_self_mute(self.engine_mute());
         controls.set_self_deaf(self.self_deaf);
         self.give_call_the_mix(&controls);
@@ -374,7 +386,6 @@ impl Root {
         let camera = call.camera;
         let controls = call.controls.rejoin();
         call.controls.disconnect();
-        self.speaking.clear();
         self.vv.invite_suggestions.on_disconnect_for_reconnect();
         let server = self.stores.voice_server.take();
         self.open_call_with(call.guild, call.channel, controls);
@@ -885,7 +896,9 @@ impl Root {
                 } else {
                     self.speaking.remove(&user_id);
                 }
+                self.overlay.tally.1 = self.overlay.tally.1.saturating_add(1);
                 self.orbolay_speaking(user_id, speaking);
+                self.rpc_speaking(user_id, speaking);
             }
             dc_voice::Event::Ping { ms } => {
                 if let Some(call) = self.call.as_mut() {
@@ -1359,15 +1372,24 @@ impl Root {
         };
         let density = self.ui_density();
         let action_h = density.voice_action_button_height();
+        // `.buttonColor_9U6LUN` of a colour theme takes the place of the button's own fill, green and open included.
+        let wide_covers = |id: &'static str| {
+            super::settings::client_theme::wide_button_covers(8., id)
+                .into_iter()
+                .flatten()
+        };
         let wide_box = |id: &'static str| {
             div()
                 .id(id)
+                .group(id)
+                .relative()
                 .w_full()
                 .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--control-secondary-border-default"))
                 .bg(color("--control-secondary-background-default"))
+                .children(wide_covers(id))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1375,12 +1397,15 @@ impl Root {
         let wide_active_box = |id: &'static str| {
             div()
                 .id(id)
+                .group(id)
+                .relative()
                 .w_full()
                 .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(gpui::rgba(0x00854520))
                 .bg(gpui::rgba(0x00854520))
+                .children(wide_covers(id))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1459,7 +1484,7 @@ impl Root {
         } else {
             self.with_tip(
                 "voice-krisp-tip",
-                Tip::text("Noise Suppression powered by DPDFNet", Side::Top),
+                Tip::text(dc_intl::tr("Noise Suppression powered by DPDFNet"), Side::Top),
                 noise,
                 cx,
             )
@@ -1481,26 +1506,37 @@ impl Root {
                 .on_click(cx.listener(|this, _, _, cx| this.disconnect_from_call(cx))),
             cx,
         );
-        let camera = self.with_tip(
-            "voice-camera-tip",
-            Tip::text(
-                dc_intl::tr(if camera_on {
-                    "Turn Off Camera"
-                } else {
-                    "Turn On Camera"
-                }),
-                Side::Top,
-            ),
-            if camera_on {
-                wide_active("voice-camera", &camera_id, Anim::Camera, Some("disable"))
-            } else {
-                wide("voice-camera", &camera_id, Anim::Camera, Some("enable"))
-            }
-            .on_hover(lottie_hover(camera_id.clone(), cx))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx))),
-            cx,
-        );
+        let camera_button = if camera_on {
+            wide_active("voice-camera", &camera_id, Anim::Camera, Some("disable"))
+        } else {
+            wide("voice-camera", &camera_id, Anim::Camera, Some("enable"))
+        }
+        .child(self.anchor_probe("voice-camera"))
+        .on_hover(lottie_hover(camera_id.clone(), cx))
+        .cursor_pointer()
+        .on_mouse_up(
+            gpui::MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.voice_panel_camera_menu(cx)),
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx)));
+        let camera: AnyElement = if self.panel.popout == Some(Popout::Camera) {
+            camera_button.into_any_element()
+        } else {
+            self.with_tip(
+                "voice-camera-tip",
+                Tip::text(
+                    dc_intl::tr(if camera_on {
+                        "Turn Off Camera"
+                    } else {
+                        "Turn On Camera"
+                    }),
+                    Side::Top,
+                ),
+                camera_button,
+                cx,
+            )
+            .into_any_element()
+        };
         let screen_menu_open = self.panel.popout == Some(Popout::ManageStreams);
         let screen_button = if own_stream.is_some() {
             wide_active(
@@ -1566,6 +1602,12 @@ impl Root {
             .when(soundboard_reason.is_none(), |this| {
                 let id = soundboard_id.clone();
                 this.cursor_pointer()
+                    .on_mouse_up(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.open_soundboard_button_menu(event.position, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         lottie_icon::click(&id);
                         this.toggle_soundboard(window, cx);
@@ -1646,7 +1688,10 @@ impl Root {
                             .w(px(16.))
                             .h(px(13.))
                             .rounded_tl(px(4.))
-                            .bg(color("--background-surface-high")),
+                            .when_some(super::settings::client_theme::panel_fill(), |cut, fill| {
+                                cut.bg(fill)
+                            })
+                            .children(super::settings::client_theme::panel_corner_cover(4.)),
                     )
                     .child(
                         div()
@@ -1706,7 +1751,9 @@ impl Root {
                 div()
                     .ml(px(-1.))
                     .p(px(12.))
-                    .bg(color("--background-surface-high"))
+                    .when_some(super::settings::client_theme::panel_fill(), |row, fill| {
+                        row.bg(fill)
+                    })
                     .border_b_1()
                     .border_color(color("--background-mod-subtle"))
                     .child(row)
@@ -1827,12 +1874,12 @@ impl Root {
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child(match guild {
+                                                .child(crate::emoji_font::name(match guild {
                                                     Some(guild) => {
                                                         format!("{channel} / {}", guild.name)
                                                     }
                                                     None => channel.clone(),
-                                                }),
+                                                })),
                                         )
                                         // Not in the pinned client: CallTimer (`plugin_hooks/call_timer.rs`).
                                         .children(call_timer),
@@ -1980,32 +2027,21 @@ impl Root {
     }
 
     /// Stage channel sidebar rows (module 588224): un-suppressed speakers plus the `"N listening"` audience row
-    /// (`audienceContainer_xIeVT2`). Returns `(rows, total_height_px)`.
+    /// (`audienceContainer_xIeVT2`).
     pub(super) fn stage_members_and_audience(
         &self,
         guild: Id,
         channel: Id,
         collapsed: bool,
         cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, f32) {
+    ) -> Vec<AnyElement> {
         let mut out = Vec::new();
-        let mut height = 0.;
         if collapsed {
-            if let Some((strip, strip_h)) = self.voice_members_collapsed(guild, channel, true, cx) {
-                out.push(strip);
-                height += strip_h;
-            }
+            out.extend(self.voice_members_collapsed(guild, channel, true, cx));
         } else {
-            let speakers = self.voice_members_filtered(guild, channel, false, true, cx);
-            height += 32. * (speakers.len() as f32);
-            out.extend(speakers);
+            out.extend(self.voice_members_filtered(guild, channel, false, true, cx));
         }
-        let audience = self
-            .stores
-            .voice_members(guild, channel)
-            .iter()
-            .filter(|state| state.suppress || state.request_to_speak_timestamp.is_some())
-            .count();
+        let audience = self.stage_audience(guild, channel);
         if audience > 0 {
             let space_xs = self.ui_density().space_xs();
             let label = stage_listening_label(audience);
@@ -2047,9 +2083,83 @@ impl Root {
                     )
                     .into_any_element(),
             );
-            height += 28.;
         }
-        (out, height)
+        out
+    }
+
+    /// How many people of a Stage only listen.
+    fn stage_audience(&self, guild: Id, channel: Id) -> usize {
+        self.stores
+            .voice_members(guild, channel)
+            .iter()
+            .filter(|state| state.suppress || state.request_to_speak_timestamp.is_some())
+            .count()
+    }
+
+    /// The rows under a voice or Stage channel of the channel list: who is in it, what runs in it and the invite row.
+    /// With `near`, the span of the list to build measured from the first row's top, the people outside it are left
+    /// out (`voice_member_rows`).
+    pub(super) fn voice_rows(
+        &self,
+        guild: Id,
+        row: &dc_state::Channel,
+        collapsed: bool,
+        near: Option<(f32, f32)>,
+        grid: Grid,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if row.kind != dc_state::ChannelKind::Voice {
+            return self.stage_members_and_audience(guild, row.id, collapsed, cx);
+        }
+        // Hide Names collapses the channel (`CollapsedVoiceChannelStore`) into an overlapping avatar strip (up to 6
+        // avatars + `+N` overflow pill, module 588224 `collapsed: true`).
+        let mut rows: Vec<AnyElement> = if collapsed {
+            self.voice_members_collapsed(guild, row.id, false, cx)
+                .into_iter()
+                .collect()
+        } else {
+            self.voice_member_rows(guild, row.id, near, grid, cx)
+        };
+        rows.extend(self.voice_activity_rows(guild, row.id, cx));
+        if !collapsed {
+            rows.extend(self.voice_invite_row(guild, row.id, cx));
+        }
+        rows
+    }
+
+    /// The height of [`Self::voice_rows`] with nobody left out; none when there is no row.
+    pub(super) fn voice_rows_height(
+        &self,
+        guild: Id,
+        row: &dc_state::Channel,
+        collapsed: bool,
+        grid: Grid,
+    ) -> Option<f32> {
+        let stage = row.kind != dc_state::ChannelKind::Voice;
+        let people = self.shown_voice_members(guild, row.id, stage).len();
+        let mut heights = Vec::new();
+        if people > 0 {
+            heights.push(if collapsed {
+                grid.snap(COLLAPSED_ROW_H)
+            } else {
+                grid.snap(VOICE_MEMBER_ROW_H) * people as f32
+            });
+        }
+        if stage {
+            if self.stage_audience(guild, row.id) > 0 {
+                // `mt(4)` and the 24px row.
+                heights.push(grid.snap(4.) + grid.snap(24.));
+            }
+        } else {
+            let activities = self.activities.in_channel(row.id).len();
+            if activities > 0 {
+                heights.push(grid.snap(32.) * activities as f32);
+            }
+            if !collapsed {
+                heights.extend(self.voice_invite_row_height(guild, row.id));
+            }
+        }
+        (!heights.is_empty()).then(|| heights.iter().sum())
     }
 
     /// Whether a voice member should display the green speaking ring: suppresses the ring when their
@@ -2082,7 +2192,7 @@ impl Root {
         channel: Id,
         stage_speakers_only: bool,
         cx: &mut Context<Self>,
-    ) -> Option<(AnyElement, f32)> {
+    ) -> Option<AnyElement> {
         let members = self.sorted_voice_members(guild, channel, stage_speakers_only);
         if members.is_empty() {
             return None;
@@ -2094,7 +2204,7 @@ impl Root {
             .id(gpui::SharedString::from(format!("vu-collapsed-{channel}")))
             .parity("vu-collapsed")
             .flex_none()
-            .h(px(28.))
+            .h(px(COLLAPSED_ROW_H))
             .pl(px(44.))
             .pr(px(17.))
             .py(px(2.))
@@ -2105,7 +2215,7 @@ impl Root {
             let user = self.voice_user_identity(scope, member);
             let display_name = scope
                 .and_then(|id| self.stores.members.get(id, member))
-                .and_then(|m| m.nick.clone())
+                .and_then(|m| m.shown_nick().map(str::to_owned))
                 .unwrap_or_else(|| user.display_name().to_owned());
             let (key, url) = self.guild_avatar_source_in(&user, scope);
             let avatar = self.images.get(&key).cloned();
@@ -2202,7 +2312,25 @@ impl Root {
                     .child(super::voice_badge::avatar_stack_overflow_text(extra)),
             );
         }
-        Some((stack.into_any_element(), 28.))
+        Some(stack.into_any_element())
+    }
+
+    /// The people a voice channel lists, or the speakers of a Stage, in no order.
+    fn shown_voice_members(
+        &self,
+        guild: Id,
+        channel: Id,
+        stage_speakers_only: bool,
+    ) -> Vec<&dc_state::VoiceState> {
+        self.stores
+            .voice_members(guild, channel)
+            .into_iter()
+            .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
+            .filter(|state| {
+                !stage_speakers_only
+                    || (!state.suppress && state.request_to_speak_timestamp.is_none())
+            })
+            .collect()
     }
 
     fn sorted_voice_members(
@@ -2212,22 +2340,13 @@ impl Root {
         stage_speakers_only: bool,
     ) -> Vec<&dc_state::VoiceState> {
         let scope = (guild != 0).then_some(guild);
-        let mut members: Vec<&dc_state::VoiceState> = self
-            .stores
-            .voice_members(guild, channel)
-            .into_iter()
-            .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
-            .filter(|state| {
-                !stage_speakers_only
-                    || (!state.suppress && state.request_to_speak_timestamp.is_none())
-            })
-            .collect();
+        let mut members = self.shown_voice_members(guild, channel, stage_speakers_only);
         // Module 607567 `R(e, t)`: LIVE broadcasters first (`!self_stream`), then case-insensitive display name,
         // then user id string.
         members.sort_by_cached_key(|state| {
             let name = scope
                 .and_then(|id| self.stores.members.get(id, state.user_id))
-                .and_then(|member| member.nick.clone())
+                .and_then(|member| member.shown_nick().map(str::to_owned))
                 .unwrap_or_else(|| {
                     let display = self
                         .voice_user_identity(scope, state.user_id)
@@ -2259,18 +2378,21 @@ impl Root {
     /// The sidebar's voice user rows of a voice channel (module 588224), each `VOICE_MEMBER_ROW_H` high. With `near`,
     /// the span of the channel list to build measured from the first row's top, the rows outside it are left out: an
     /// empty box of their height stands for those before it and another for those after, as the list does for its far
-    /// channels (`sidebar_window`). Returns the rows and the height of all of them.
-    pub(super) fn voice_member_rows(
+    /// channels (`sidebar_window`).
+    fn voice_member_rows(
         &self,
         guild: Id,
         channel: Id,
         near: Option<(f32, f32)>,
+        grid: Grid,
         cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, f32) {
+    ) -> Vec<AnyElement> {
         let mut members = self.sorted_voice_members(guild, channel, false);
         let total = members.len();
+        let row_h = grid.snap(VOICE_MEMBER_ROW_H);
         let (first, last) = near.map_or((0, total), |(from, to)| {
-            voice_member_rows_in(from, to, total)
+            let laid = VOICE_MEMBER_ROW_H / row_h;
+            voice_member_rows_in(from * laid, to * laid, total)
         });
         members.truncate(last);
         let shown = members.split_off(first);
@@ -2278,7 +2400,7 @@ impl Root {
             (rows > 0).then(|| {
                 div()
                     .flex_none()
-                    .h(px(VOICE_MEMBER_ROW_H * rows as f32))
+                    .h(px(row_h * rows as f32))
                     .into_any_element()
             })
         };
@@ -2286,7 +2408,7 @@ impl Root {
         rows.extend(gap(first));
         rows.extend(self.voice_member_elements(guild, channel, shown, false, false, cx));
         rows.extend(gap(total - last));
-        (rows, VOICE_MEMBER_ROW_H * total as f32)
+        rows
     }
 
     fn voice_member_elements(
@@ -2374,7 +2496,9 @@ impl Root {
                         scope,
                         super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
                     )
-                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
+                    .or_else(|| {
+                        member_info.and_then(|member| member.shown_nick().map(str::to_owned))
+                    })
                     .unwrap_or_else(|| user.display_name().to_owned());
                 let voice_name = if voice_name.is_empty() {
                     "...".to_owned()
@@ -2537,7 +2661,7 @@ impl Root {
                     } else {
                         right_icons.push(icon_with_tip(
                             "game",
-                            format!("Playing {game_name}").into(),
+                            dc_intl::msg!("nmMsyj", game = game_name).into(),
                             game_el,
                             cx,
                         ));
@@ -2558,7 +2682,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(700.))
                             .text_color(gpui::rgba(0xffffffff))
-                            .child(dc_intl::t("dI3q4h").to_uppercase())
+                            .child(dc_intl::uppercase(dc_intl::t("dI3q4h")))
                             .into_any_element(),
                     );
                 }
@@ -2851,6 +2975,9 @@ impl Root {
 /// The height of a voice user row (`.content_YUoOxm`).
 pub(super) const VOICE_MEMBER_ROW_H: f32 = 32.;
 
+/// The height of the avatar strip of a collapsed voice channel (`vu-collapsed`).
+const COLLAPSED_ROW_H: f32 = 28.;
+
 /// The rows of a list of `total` rows `VOICE_MEMBER_ROW_H` high that meet the span `from..to` (measured from the first
 /// row's top): the first of them and the one after the last.
 pub(super) fn voice_member_rows_in(from: f32, to: f32, total: usize) -> (usize, usize) {
@@ -2862,7 +2989,7 @@ pub(super) fn voice_member_rows_in(from: f32, to: f32, total: usize) -> (usize, 
 fn stage_listening_label(audience: usize) -> String {
     let raw = dc_intl::format("+v2pN2", &[("count", dc_intl::Arg::Num(audience as f64))]);
     if raw == "+v2pN2" {
-        format!("{audience} listening")
+        dc_intl::msg!("L9FN16", userCount = audience)
     } else {
         raw
     }
@@ -3284,11 +3411,6 @@ mod crowded_voice_tests {
     fn only_the_voice_users_near_the_view_are_built() {
         window_test(|cx| {
             let (root, cx) = crowded(cx);
-            // The first frames of a server build every row, until one of them was measured.
-            for _ in 0..3 {
-                root.update(cx, |_, cx| cx.notify());
-                cx.run_until_parked();
-            }
             let rows = built(&root, cx);
             assert!(rows.contains(&FIRST), "the first person is in view: {rows:?}");
             assert!(
@@ -3301,7 +3423,7 @@ mod crowded_voice_tests {
                 rows.len()
             );
             assert!(
-                !root.read_with(cx, |root, _| root.sidebar_window.get().is_off()),
+                root.read_with(cx, |root, _| root.sidebar_window.borrow().is_exact()),
                 "the list's height follows its bookkeeping"
             );
         });
@@ -3390,6 +3512,20 @@ mod crowded_voice_tests {
             root.update(cx, |root, cx| {
                 root.speaking.insert(FIRST);
                 root.end_voice(true, cx);
+            });
+            assert!(root.read_with(cx, |root, _| root.speaking.is_empty()));
+        });
+    }
+
+    /// So does a call that takes the place of another one, as a click on another voice channel does.
+    #[test]
+    fn a_call_in_another_channel_puts_out_the_speaking_rings_of_the_last() {
+        window_test(|cx| {
+            let (root, cx) = crowded(cx);
+            root.update(cx, |root, _| {
+                root.open_call(GUILD, VOICE);
+                root.speaking.insert(FIRST);
+                root.open_call(GUILD, VOICE + 1);
             });
             assert!(root.read_with(cx, |root, _| root.speaking.is_empty()));
         });

@@ -209,11 +209,10 @@ impl Root {
         {
             return ed;
         }
-        let placeholder = dc_intl::t("Kd5RaI").to_owned();
         let editor = cx.new(|cx| {
             let mut ed = crate::editor::Editor::new(editor_style(), cx);
             ed.set_scrolling_single_line();
-            ed.set_placeholder(placeholder);
+            ed.set_placeholder_key("Kd5RaI");
             ed
         });
         if let Some(m) = self.nitro_trials_picker.as_mut() {
@@ -294,7 +293,7 @@ impl Root {
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| {
                             if username.is_empty() {
-                                format!("User {uid}")
+                                dc_intl::msg!("cards.user", id = uid)
                             } else {
                                 username.clone()
                             }
@@ -338,7 +337,7 @@ impl Root {
                         c.status == RecipientTrialStatus::Eligible,
                     )
                 })
-                .unwrap_or_else(|| (format!("User {uid}"), None, true));
+                .unwrap_or_else(|| (dc_intl::msg!("cards.user", id = uid), None, true));
             modal.results.push(TrialShareResult {
                 user_id: uid,
                 display_name,
@@ -431,6 +430,7 @@ impl Root {
                         .gap(px(12.))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(20.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
@@ -475,6 +475,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -522,6 +523,7 @@ impl Root {
                             .cursor_pointer()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
@@ -860,6 +862,7 @@ impl Root {
                                     .child(icon("nitro_wheel", 28., "--guild-boosting-pink"))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(20.))
                                             .font_weight(FontWeight(700.))
                                             .text_color(color("--text-strong"))
@@ -1276,6 +1279,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))

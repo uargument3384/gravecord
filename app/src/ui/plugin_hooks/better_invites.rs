@@ -28,33 +28,32 @@ pub(in crate::ui) fn expiry_label(expires_at: &str, now_secs: i64) -> Option<Str
     let parsed = chrono::DateTime::parse_from_rfc3339(expires_at.trim()).ok()?;
     let delta = parsed.timestamp() - now_secs;
     if delta <= 0 {
-        return Some("This invite has expired".to_owned());
+        return Some(dc_intl::tr("This invite has expired").to_owned());
     }
-    let rel = if delta < 60 {
-        "in less than a minute".to_owned()
+    let (key, count) = if delta < 60 {
+        return Some(dc_intl::tr("This invite will expire in less than a minute").to_owned());
     } else if delta < 3600 {
-        let mins = delta / 60;
-        if mins == 1 {
-            "in 1 minute".to_owned()
-        } else {
-            format!("in {mins} minutes")
-        }
+        ("plugin.better-invites.expires-minutes", delta / 60)
     } else if delta < 86400 {
-        let hrs = delta / 3600;
-        if hrs == 1 {
-            "in 1 hour".to_owned()
-        } else {
-            format!("in {hrs} hours")
-        }
+        ("plugin.better-invites.expires-hours", delta / 3600)
     } else {
-        let days = delta / 86400;
-        if days == 1 {
-            "in 1 day".to_owned()
-        } else {
-            format!("in {days} days")
-        }
+        ("plugin.better-invites.expires-days", delta / 86400)
     };
-    Some(format!("This invite will expire {rel}"))
+    Some(dc_intl::msg!(key, count = count))
+}
+
+/// Key and address of the inviter's picture; the client's blue one for an account without a picture.
+fn inviter_picture(uid: Id, hash: Option<&str>) -> (String, String) {
+    match hash {
+        Some(hash) => (
+            format!("bi-inviter:{uid}:{hash}"),
+            format!("https://cdn.discordapp.com/avatars/{uid}/{hash}.webp?size=80"),
+        ),
+        None => (
+            "bi-inviter:default".to_owned(),
+            "https://cdn.discordapp.com/embed/avatars/0.png".to_owned(),
+        ),
+    }
 }
 
 /// Formats the inviter header subtitle shown above invite details.
@@ -64,9 +63,9 @@ pub(in crate::ui) fn inviter_headline(
     guild_name: &str,
 ) -> String {
     if is_self {
-        format!("You sent an invite to join {guild_name}")
+        dc_intl::msg!("plugin.better-invites.you-sent-an-invite-to-join", guild = guild_name)
     } else {
-        format!("{inviter_name} invited you to {guild_name}")
+        dc_intl::msg!("plugin.better-invites.invited-you-to", inviter = inviter_name, guild = guild_name)
     }
 }
 
@@ -131,7 +130,7 @@ impl Root {
         let username = inviter
             .get("username")
             .and_then(Value::as_str)
-            .unwrap_or("Unknown");
+            .unwrap_or(dc_intl::t("yWkgeO"));
         let display = global_name.unwrap_or(username);
         let is_self = self
             .stores
@@ -139,27 +138,19 @@ impl Root {
             .as_ref()
             .is_some_and(|me| me.id == uid);
         let headline = inviter_headline(display, is_self, guild_name);
-        let avatar_hash = inviter.get("avatar").and_then(Value::as_str);
-        let picture = avatar_hash.and_then(|hash| {
-            let img_key = format!("bi-inviter:{uid}:{hash}");
-            if let Some(pic) = self.images.get(&img_key).cloned() {
-                return Some(pic);
-            }
-            self.want_image(
-                img_key,
-                format!("https://cdn.discordapp.com/avatars/{uid}/{hash}.webp?size=80"),
-                cx,
-            );
-            None
-        });
+        let (img_key, url) = inviter_picture(uid, inviter.get("avatar").and_then(Value::as_str));
+        let picture = self.images.get(&img_key).cloned();
+        if picture.is_none() {
+            self.want_image(img_key, url, cx);
+        }
         crate::plugins::note(ID);
         Some(
             div()
-                .mt(px(4.))
-                .mb(px(4.))
+                .debug_selector(|| "bi-inviter-row".to_owned())
+                .mb(px(5.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(
                     div()
                         .id(SharedString::from(format!("bi-inviter-{key}-{uid}")))
@@ -179,11 +170,10 @@ impl Root {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .text_color(color("--text-muted"))
-                        .child(headline),
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-subtle"))
+                        .child(crate::emoji_font::name(headline)),
                 )
                 .into_any_element(),
         )
@@ -224,6 +214,76 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capture")]
+    struct Host(gpui::Entity<Root>);
+
+    #[cfg(feature = "capture")]
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let message = dc_state::Message::from_value(&json!({
+                "id": "900", "channel_id": "30", "content": "https://discord.gg/abc", "type": 0,
+                "timestamp": "2026-12-20T10:00:00.000000+00:00", "attachments": [],
+                "author": {"id": "20", "username": "ivy", "discriminator": "0"}
+            }))
+            .unwrap();
+            let card = self
+                .0
+                .update(cx, |root, cx| root.invite_card("abc", &message, (900, 0), cx));
+            div().size_full().children(card)
+        }
+    }
+
+    /// The line stands under the server's name and above the counts, in the same column.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_inviter_stands_above_the_counts() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = gpui::AppContext::new(&mut app, |cx| Root::new(requests, updates, cx));
+                root.update(&mut app, |root, _| {
+                    root.fetched.insert(
+                        "invite:abc".to_owned(),
+                        json!({
+                            "code": "abc", "type": 0,
+                            "guild": {"id": "77", "name": "Book Club", "features": []},
+                            "channel": {"id": "78", "name": "lobby", "type": 0},
+                            "inviter": {"id": "20", "username": "ivy", "avatar": null},
+                            "approximate_member_count": 120, "approximate_presence_count": 14
+                        }),
+                    );
+                });
+                crate::plugins::update_on_this_thread(|state| {
+                    state.master = true;
+                    state.set_enabled(ID, true);
+                });
+                let (_, cx) = app.add_window_view(|_, _| Host(root));
+                cx.run_until_parked();
+                let line = cx.debug_bounds("bi-inviter-row").expect("the inviter");
+                let counts = cx.debug_bounds("invite-stats").expect("the counts");
+                assert_eq!(line.left(), counts.left());
+                assert!(line.bottom() <= counts.top());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn an_inviter_without_a_picture_gets_the_default_one() {
+        assert_eq!(
+            inviter_picture(20, None).1,
+            "https://cdn.discordapp.com/embed/avatars/0.png"
+        );
+        assert_eq!(
+            inviter_picture(20, Some("abc")).1,
+            "https://cdn.discordapp.com/avatars/20/abc.webp?size=80"
+        );
+    }
 
     #[test]
     fn off_state_disables_better_invites_and_formats_expiry() {

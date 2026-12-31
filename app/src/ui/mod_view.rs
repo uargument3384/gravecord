@@ -409,7 +409,7 @@ fn chip_titles(total: u64) -> Vec<(&'static str, bool)> {
     for section in permission_spec::GUILD {
         for permission in section.permissions {
             if LISTED.contains(&permission.flag) && total & permission.flag != 0 {
-                out.push((permission.title, ELEVATED.contains(&permission.flag)));
+                out.push((dc_intl::tr(permission.title), ELEVATED.contains(&permission.flag)));
             }
         }
     }
@@ -418,15 +418,7 @@ fn chip_titles(total: u64) -> Vec<(&'static str, bool)> {
 
 /// `Intl.NumberFormat` for the counts.
 fn count_text(value: i64) -> String {
-    let digits = value.max(0).to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
+    dc_intl::count(value.max(0))
 }
 
 /// The dates of the Account section (`toLocaleDateString` with `month: short, day: numeric, year: numeric`).
@@ -435,7 +427,7 @@ fn short_date(ms: i64) -> String {
     chrono::Local
         .timestamp_millis_opt(ms)
         .single()
-        .map(|date| date.format("%b %-d, %Y").to_string())
+        .map(|date| super::timestamps::date_words(date.date_naive(), "yMMMd"))
         .unwrap_or_default()
 }
 
@@ -459,7 +451,7 @@ fn signal_age(seconds: i64) -> String {
 
 /// The countdown of module 576470 with `showUnits` and `stopAtOneSec` (`Tf` of module 5377): days (left out at none),
 /// hours, minutes and seconds, two digits each with its unit; one second once less than 1.2 seconds are left.
-fn timeout_left(now_ms: i64, deadline_ms: i64) -> String {
+pub(super) fn timeout_left(now_ms: i64, deadline_ms: i64) -> String {
     let mut parts = [0i64, 0, 0, 1];
     if now_ms + 1_200 <= deadline_ms {
         let mut left = deadline_ms - now_ms;
@@ -500,7 +492,11 @@ fn tone((r, g, b): (u8, u8, u8)) -> Rgba {
 
 /// The status of the member card's 48px avatar (`memberAvatar_ebzPvR`, the 57px mask): a 12px dot at its corner in a
 /// 16px hole of the card's colour; the dnd bar, the offline hole and the idle bite are cut in the same colour.
-fn card_status_dot(status: &str) -> impl IntoElement {
+pub(super) fn card_status_dot(status: &str) -> AnyElement {
+    // Not in the pinned client: the status as a ring around the avatar.
+    if let Some(around) = super::status_ring::around(status, 12.) {
+        return around;
+    }
     let tint = match status {
         "dnd" => "--red-new-46",
         "idle" => "--yellow-new-30",
@@ -545,12 +541,20 @@ fn card_status_dot(status: &str) -> impl IntoElement {
                     )
                 }),
         )
+        .into_any_element()
 }
 
 /// The words and icon of a join source (`v` of module 589935 over `getEnhancedMember`, mapped by module 11541 `h`):
 /// `None` when the source is unknown (no type, or type 0).
 fn join_label(entry: &serde_json::Value) -> Option<(String, Option<&'static str>)> {
-    let kind = entry["join_source_type"].as_u64()?;
+    join_source_label(entry["join_source_type"].as_u64()?, entry)
+}
+
+/// The same for a source whose type the caller has settled.
+pub(super) fn join_source_label(
+    kind: u64,
+    entry: &serde_json::Value,
+) -> Option<(String, Option<&'static str>)> {
     let code = entry["source_invite_code"].as_str();
     let label = match kind {
         1 => dc_intl::t("HumZAi").to_owned(),
@@ -682,7 +686,7 @@ impl Root {
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("yD9+dN").to_owned());
+            editor.set_placeholder_key("yD9+dN");
             editor
         });
         let events = cx.subscribe(&editor, Self::mod_view_permission_search_event);
@@ -1179,6 +1183,7 @@ impl Root {
             }))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
@@ -1307,6 +1312,7 @@ impl Root {
             .child(icon_view)
             .child(
                 div()
+                    .min_w_0()
                     .flex_1()
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -1719,9 +1725,9 @@ impl Root {
                         } else {
                             None
                         };
-                        let found = holds(permission.title, query)
-                            || holds(permission.description, query)
-                            || holds(section.title, query)
+                        let found = holds(dc_intl::tr(permission.title), query)
+                            || holds(&super::message_text::filled(permission.description), query)
+                            || holds(dc_intl::tr(section.title), query)
                             || mark.is_some_and(|mark| holds(mark, query));
                         if !found {
                             continue;
@@ -1780,7 +1786,7 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(text(12., 16., 400., "--text-muted", section.title.to_owned()))
+                        .child(text(12., 16., 400., "--text-muted", dc_intl::tr(section.title).to_owned()))
                         .when(elevated, |line| {
                             let mark = div()
                                 .flex()
@@ -1794,7 +1800,13 @@ impl Root {
                                     "--text-brand",
                                     dc_intl::t("k7Kqj7").to_owned(),
                                 ));
-                            line.child(div().size(px(4.)).rounded_full().bg(color("--icon-muted")))
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(4.))
+                                    .rounded_full()
+                                    .bg(color("--icon-muted")),
+                            )
                                 .child(self.with_tip(
                                     format!("mod-view-elevated-{flag}"),
                                     super::tooltip::Tip::text(
@@ -1806,14 +1818,20 @@ impl Root {
                                 ))
                         })
                         .when(moderator, |line| {
-                            line.child(div().size(px(4.)).rounded_full().bg(color("--icon-muted")))
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(4.))
+                                    .rounded_full()
+                                    .bg(color("--icon-muted")),
+                            )
                                 .child(text(
                                     12.,
                                     16.,
                                     400.,
                                     "--text-muted",
                                     dc_intl::t("IfqUEM").to_owned(),
-                                ))
+                                ).min_w_0())
                         });
                     let count = dc_intl::format("KmJI4A", &[("roleCount", ids.len().into())]);
                     list = list.child(
@@ -1844,7 +1862,7 @@ impl Root {
                                                 20.,
                                                 500.,
                                                 "--text-strong",
-                                                permission.title.to_owned(),
+                                                dc_intl::tr(permission.title).to_owned(),
                                             ))
                                             .child(subheader),
                                     )
@@ -1855,7 +1873,7 @@ impl Root {
                                 18.,
                                 400.,
                                 "--text-subtle",
-                                permission.description.to_owned(),
+                                super::message_text::filled(permission.description).to_string(),
                             ))
                             .child(chips),
                     );
@@ -1971,6 +1989,21 @@ impl Root {
             .into_any_element()
     }
 
+    /// The panel as it slides in and out beside a page of its server.
+    pub(super) fn mod_view_side(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use super::motion::side_panel::{Slot, snap, step, wrap};
+        if !self.mod_view_here() {
+            snap(Slot::ModView, false, 0.);
+            return None;
+        }
+        let frame = step(Slot::ModView, true, 480.)?;
+        Some(wrap(frame, self.mod_view_panel(window, cx)?))
+    }
+
     /// The panel itself, beside the chat in place of the member list.
     pub(super) fn mod_view_panel(
         &self,
@@ -2015,7 +2048,7 @@ impl Root {
             .as_ref()
             .is_some_and(|me| me.id == user_id)
         {
-            self.stores.status.clone()
+            self.live_status().to_owned()
         } else {
             self.stores
                 .known_status(user_id)
@@ -2040,7 +2073,7 @@ impl Root {
                 .line_height(px(10.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child(guild.acronym())
+                .child(crate::emoji_font::name(guild.acronym()))
                 .into_any_element(),
         };
 
@@ -2071,6 +2104,7 @@ impl Root {
                     .child(
                         // `memberNameAndTagContainer_ebzPvR`: its top is the avatar's (names at y 52 and 76).
                         div()
+                            .min_w_0()
                             .self_start()
                             .flex()
                             .flex_col()
@@ -2081,7 +2115,7 @@ impl Root {
                                     .line_height(px(24.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child(user.display_name().to_owned()),
+                                    .child(crate::emoji_font::name(user.display_name().to_owned())),
                             )
                             .child(
                                 div()
@@ -2266,18 +2300,18 @@ impl Root {
                 })
         };
         let activity = Self::mod_view_section(
-            "Server Activity",
+            dc_intl::tr("Server Activity"),
             div()
                 .flex()
                 .flex_col()
                 .child(activity_row(
                     Activity::Messages,
                     "mod_info_messages",
-                    "Messages",
+                    dc_intl::tr("Messages"),
                     1,
                 ))
-                .child(activity_row(Activity::Links, "mod_info_links", "Links", 0))
-                .child(activity_row(Activity::Media, "mod_info_media", "Media", 0))
+                .child(activity_row(Activity::Links, "mod_info_links", dc_intl::tr("Links"), 0))
+                .child(activity_row(Activity::Media, "mod_info_media", dc_intl::tr("Media"), 0))
                 .child({
                     // `tp`: the row opens the entries once they came and there are some; a failed request says so in
                     // the critical colour.
@@ -2298,7 +2332,7 @@ impl Root {
                         .debug_selector(|| "mod-view-audit".into())
                         .child(self.mod_view_item(
                             glyph("role_shield"),
-                            "Audit Log",
+                            dc_intl::t("SPWLyT"),
                             value,
                             600.,
                             audit > 0,
@@ -2318,7 +2352,7 @@ impl Root {
             div()
                 .text_size(px(14.))
                 .text_color(color("--text-feedback-positive"))
-                .child("No Mod Permissions")
+                .child(dc_intl::tr("No Mod Permissions"))
                 .into_any_element()
         } else {
             let mut wrap = div().flex().flex_wrap().gap(px(8.)).w_full();
@@ -2338,6 +2372,8 @@ impl Root {
                         })
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(500.))
@@ -2365,7 +2401,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Mod Permissions"),
+                            .child(dc_intl::tr("Mod Permissions")),
                     )
                     .child(
                         div()
@@ -2382,7 +2418,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--interactive-text-default"))
-                            .child(format!("All ({all})"))
+                            .child(dc_intl::msg!("0x6aTm", count = all))
                             .child(icon("menu_caret_right", 16., "--interactive-icon-default")),
                     ),
             )
@@ -2468,7 +2504,7 @@ impl Root {
             ));
         }
         let roles_section = Self::mod_view_section(
-            "Roles",
+            dc_intl::tr("Roles"),
             div()
                 .p(px(12.))
                 .rounded(px(8.))
@@ -2498,13 +2534,13 @@ impl Root {
             .map(short_date)
             .unwrap_or_default();
         let account = Self::mod_view_section(
-            "Account",
+            dc_intl::tr("Account"),
             div()
                 .flex()
                 .flex_col()
                 .child(self.mod_view_item(
                     glyph("mod_info_verified"),
-                    "Passed Verification Level",
+                    dc_intl::tr("Passed Verification Level"),
                     mark,
                     500.,
                     false,
@@ -2512,7 +2548,7 @@ impl Root {
                 ))
                 .child(self.mod_view_item(
                     glyph("sb_discord"),
-                    "Discord Join Date",
+                    dc_intl::tr("Discord Join Date"),
                     text(short_date(created)),
                     500.,
                     false,
@@ -2520,7 +2556,7 @@ impl Root {
                 ))
                 .child(self.mod_view_item(
                     guild_glyph,
-                    "Server Join Date",
+                    dc_intl::tr("Server Join Date"),
                     text(joined),
                     500.,
                     false,
@@ -2528,7 +2564,7 @@ impl Root {
                 ))
                 .child(self.mod_view_item(
                     glyph("mod_info_join_method"),
-                    "Join Method",
+                    dc_intl::tr("Join Method"),
                     self.mod_view_join_method(guild_id, user_id, cx),
                     500.,
                     false,
@@ -2620,7 +2656,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Mod View"),
+                            .child(dc_intl::tr("Mod View")),
                     ),
             )
             .child(

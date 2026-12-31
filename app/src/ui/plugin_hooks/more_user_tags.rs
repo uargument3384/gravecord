@@ -31,7 +31,7 @@ fn current() -> Option<Settings> {
     if crate::plugins::bypassed() {
         return None;
     }
-    crate::plugins::with(read)
+    (*crate::plugins::kept(read)).clone()
 }
 
 /// `dontShowBotTag`: hides Discord's own `APP` / `BOT` tag when `MoreUserTags` is on and the switch is enabled.
@@ -48,7 +48,7 @@ pub(super) fn app_tag_text_in(state: &State) -> &'static str {
     if read(state).is_some_and(|settings| settings.no_apps_allowed) {
         "BOT"
     } else {
-        "APP"
+        dc_intl::tr("APP")
     }
 }
 

@@ -230,7 +230,7 @@ fn recolor(json: &str, accent: [u8; 3]) -> String {
 
 /// The emoji's picture: the first frame of a server emoji, or a standard one's SVG drawn 128px wide, as the files
 /// place it.
-fn emoji_picture(bytes: &[u8]) -> Option<RgbaImage> {
+pub(super) fn emoji_picture(bytes: &[u8]) -> Option<RgbaImage> {
     if let Some(picture) = crate::clipboard_image::decode(bytes) {
         return Some(picture);
     }
@@ -768,8 +768,6 @@ impl Root {
     fn burst_channel_shown(&self, channel: Id) -> bool {
         self.active_translation_channels()
             .is_some_and(|shown| shown.contains(&Some(channel)))
-            || super::plugin_hooks::sidebar_chat::active_sidebar_channel()
-                .is_some_and(|(_, shown)| shown == channel)
     }
 
     fn burst_plays(&self, target: &Target, kind: Kind) -> bool {

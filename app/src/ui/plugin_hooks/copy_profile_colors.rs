@@ -27,9 +27,7 @@ pub(in crate::ui) fn format_theme_colors(profile: &Value) -> Option<String> {
     }
     let primary = colors[0].as_u64()? & 0x00FF_FFFF;
     let secondary = colors[1].as_u64()? & 0x00FF_FFFF;
-    Some(format!(
-        "Primary-color #{primary:06x}, Secondary-Color #{secondary:06x}"
-    ))
+    Some(dc_intl::msg!("plugin.copy-profile-colors.primary-color-secondary-color", primary = format!("{:06x}", primary), secondary = format!("{:06x}", secondary)))
 }
 
 pub(in crate::ui) fn extract_profile_colors(body: &Value, guild: Option<Id>) -> Option<String> {
@@ -43,6 +41,13 @@ pub(in crate::ui) fn extract_profile_colors(body: &Value, guild: Option<Id>) -> 
         return format_theme_colors(gp);
     }
     format_theme_colors(&body["user_profile"]).or_else(|| format_theme_colors(&body["user"]))
+}
+
+/// A row of the plugin: its `ColorIcon` is both the `leadingAccessory` and the `icon` after the label.
+fn color_row(act: Act, label: &str) -> Row {
+    Row::new(act, label)
+        .icon("plugin_copy_colors")
+        .trailing("plugin_copy_colors")
 }
 
 impl Root {
@@ -72,9 +77,9 @@ impl Root {
         let Some((user, guild)) = self.copy_profile_colors_target(target) else {
             return items;
         };
-        items.push(Entry::Row(Row::new(
+        items.push(Entry::Row(color_row(
             Act::PluginCopyProfileColors,
-            "Copy Profile Colors",
+            dc_intl::tr("Copy Profile Colors"),
         )));
         let has_guild_colors = guild.is_some_and(|gid| {
             self.fetched
@@ -83,9 +88,9 @@ impl Root {
                 .is_some()
         });
         if has_guild_colors {
-            items.push(Entry::Row(Row::new(
+            items.push(Entry::Row(color_row(
                 Act::PluginCopyServerProfileColors,
-                "Copy Server Profile Colors",
+                dc_intl::tr("Copy Server Profile Colors"),
             )));
         }
         items
@@ -105,10 +110,10 @@ impl Root {
             match extract_profile_colors(body, guild_filter) {
                 Some(formatted) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(formatted));
-                    self.show_success_toast("Profile colors copied to clipboard!".to_owned(), cx);
+                    self.show_success_toast(dc_intl::tr("Profile colors copied to clipboard!").to_owned(), cx);
                 }
                 None => {
-                    self.put_app_toast("No profile colors found!".to_owned(), false, cx);
+                    self.put_app_toast(dc_intl::tr("No profile colors found!").to_owned(), false, cx);
                 }
             }
             return;
@@ -146,10 +151,10 @@ impl Root {
         match extract_profile_colors(body, guild_id) {
             Some(formatted) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(formatted));
-                self.show_success_toast("Profile colors copied to clipboard!".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Profile colors copied to clipboard!").to_owned(), cx);
             }
             None => {
-                self.put_app_toast("No profile colors found!".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("No profile colors found!").to_owned(), false, cx);
             }
         }
         cx.notify();
@@ -162,6 +167,13 @@ mod tests {
     use super::*;
     use crate::ui::plugin_hooks::tests::with_on;
     use serde_json::json;
+
+    #[test]
+    fn the_rows_have_the_clipboard_on_both_sides() {
+        let row = color_row(Act::PluginCopyProfileColors, "Copy Profile Colors");
+        assert_eq!(row.icon, Some("plugin_copy_colors"));
+        assert_eq!(row.trailing, Some("plugin_copy_colors"));
+    }
 
     #[test]
     fn off_state_and_hex_color_formatting_match_original() {

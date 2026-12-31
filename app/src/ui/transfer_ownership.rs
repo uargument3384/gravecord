@@ -42,7 +42,7 @@ fn classify_transfer_ownership_response(envelope: &Value) -> Result<(), (Option<
     let msg = inner["message"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or("Failed to transfer ownership.")
+        .unwrap_or(dc_intl::tr("Failed to transfer ownership."))
         .to_owned();
     Err((err_code, msg))
 }
@@ -190,8 +190,8 @@ impl Root {
                 let msg = inner["message"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Failed to resend verification code.");
-                self.put_app_toast(msg.to_owned(), false, cx);
+                    .map_or_else(|| format!("{}.", dc_intl::t("3AXMYu")), str::to_owned);
+                self.put_app_toast(msg, false, cx);
             }
             return;
         }
@@ -205,7 +205,7 @@ impl Root {
                     let msg = inner["message"]
                         .as_str()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("Failed to send verification code.");
+                        .unwrap_or(dc_intl::tr("Failed to send verification code."));
                     m.error = Some(msg.to_owned());
                 }
                 cx.notify();
@@ -277,23 +277,27 @@ impl Root {
         let to_av = self.images.get(&avatar_source(&modal.to_user).0).cloned();
         let to_name = modal.to_user.display_name().to_owned();
         let to_username = modal.to_user.username.clone();
-        let subheader = if let Some(nick) = modal.to_nickname.as_deref() {
-            format!(
-                "This will transfer ownership of {} to {}, {} {}. This cannot be undone!",
-                modal.guild_name,
-                to_name,
-                dc_intl::t("l1QVfj"),
-                nick
-            )
-        } else {
-            format!(
-                "This will transfer ownership of {} to {}. This cannot be undone!",
-                modal.guild_name, to_name
-            )
-        };
-        // Cite `E90vgp` and `2XLnG0` directly for intl parity.
-        let _intl_aka = format_plain("E90vgp", &[("user", Arg::Str(Cow::Borrowed(&to_name)))]);
-        let _intl_plain = format_plain("2XLnG0", &[("user", Arg::Str(Cow::Borrowed(&to_name)))]);
+        let guild_name = Arg::Str(Cow::Borrowed(modal.guild_name.as_str()));
+        let subheader: String = match modal.to_nickname.as_deref() {
+            Some(nick) => dc_intl::format_runs(
+                "E90vgp",
+                &[
+                    ("GuildHook", guild_name),
+                    ("user", Arg::Str(Cow::Borrowed(&to_name))),
+                    ("AKAHook", format!("{} {nick}", dc_intl::t("l1QVfj")).into()),
+                ],
+            ),
+            None => dc_intl::format_runs(
+                "2XLnG0",
+                &[
+                    ("GuildHook", guild_name),
+                    ("user", Arg::Str(Cow::Borrowed(&to_name))),
+                ],
+            ),
+        }
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
         let ack_label = format_plain(
             "xm6ACJ",
             &[("username", Arg::Str(Cow::Borrowed(&to_username)))],
@@ -326,6 +330,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(700.))
@@ -335,6 +340,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("transfer-ownership-close")
                             .size(px(28.))
                             .rounded(px(6.))
@@ -552,6 +558,7 @@ impl Root {
             // Footer: Cancel (`ETE/oC`) + Critical Transfer Ownership (`Z5s7PM`)
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))
@@ -680,7 +687,7 @@ impl Root {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-subtle"))
-                                    .child(dc_intl::t("8mZX6M").to_uppercase()),
+                                    .child(dc_intl::uppercase(dc_intl::t("8mZX6M"))),
                             )
                             .child(
                                 div()
@@ -727,6 +734,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))

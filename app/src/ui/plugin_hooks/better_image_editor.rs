@@ -17,9 +17,9 @@ use crate::plugins::better_image_editor::{
 };
 use base64::Engine as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
     MouseButton, ParentElement, PathPromptOptions, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, div, img, prelude::*, px, rgba,
+    StatefulInteractiveElement, Styled, div, img, prelude::*, px, svg,
 };
 use serde_json::Value;
 use std::cell::RefCell;
@@ -57,6 +57,55 @@ pub(in crate::ui) enum ConfirmDialog {
     SaveCropped(PendingCroppedSave),
 }
 
+/// `SQUARE` and `style.css`: a round 44 px tile for square pictures, 96 x 40 px with 6 px corners for wide ones.
+fn tile_shape(kind: &str) -> (f32, f32, f32) {
+    match kind {
+        "AVATAR" | "AVATAR_DECORATION" | "GUILD_ICON" | "PERSONAL_WIDGET_FIELD" => (44., 44., 22.),
+        _ => (96., 40., 6.),
+    }
+}
+
+/// The pin button's title.
+fn pin_title(pinned: bool) -> &'static str {
+    if pinned {
+        dc_intl::tr("Pinned, so it never drops off the shelf")
+    } else {
+        dc_intl::tr("Pin so it never drops off the shelf")
+    }
+}
+
+/// One of a tile's two round buttons (`.vc-bie-pin`, `.vc-bie-remove`).
+fn tile_button(
+    id: String,
+    icon: &'static str,
+    on: bool,
+    hover: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    let group = SharedString::from(id.clone());
+    div()
+        .id(SharedString::from(id))
+        .group(group.clone())
+        .size(px(16.))
+        .rounded_full()
+        .bg(color("--background-base-lowest"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .path(icon)
+                .size(px(10.))
+                .text_color(color(if on {
+                    "--brand-500"
+                } else {
+                    "--interactive-text-default"
+                }))
+                .when(!on, |icon| {
+                    icon.group_hover(group, |style| style.text_color(color(hover)))
+                }),
+        )
+}
+
 struct BieUiState {
     loaded: bool,
     root_dir: Option<PathBuf>,
@@ -92,6 +141,19 @@ impl Default for BieUiState {
 thread_local! {
     static BIE: RefCell<BieUiState> = RefCell::new(BieUiState::default());
     static SEARCH_EDITOR: RefCell<Option<Entity<Editor>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn is_open() -> bool {
+    BIE.with_borrow(|editor| editor.confirm.is_some())
+}
+
+#[cfg(all(test, feature = "capture"))]
+pub(super) fn show() {
+    BIE.with_borrow_mut(|editor| editor.confirm = Some(ConfirmDialog::ClearLibrary));
+}
+
+pub(super) fn close() {
+    BIE.with_borrow_mut(|editor| editor.confirm = None);
 }
 
 pub(in crate::ui) fn on() -> bool {
@@ -172,7 +234,7 @@ fn ensure_search_editor(cx: &mut Context<Root>) -> Entity<Editor> {
                 let ed = cx.new(|cx| {
                     let mut e = Editor::new(editor_style(), cx);
                     e.set_single_line(true);
-                    e.set_placeholder("Search...".to_owned());
+                    e.set_placeholder_message("Search");
                     e
                 });
                 cx.subscribe(&ed, |_, entity, event: &EditorEvent, cx| {
@@ -399,7 +461,7 @@ impl Root {
             Some(raw)
         });
         let Some(bytes) = bytes else {
-            self.put_app_toast("That picture is missing".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("That picture is missing").to_owned(), false, cx);
             return;
         };
 
@@ -540,7 +602,8 @@ impl Root {
         };
 
         let cropped_tab_label = cropped_label(kind);
-        let search_ed = (total > 8).then(|| ensure_search_editor(cx));
+        let search_ed = (total > 12).then(|| ensure_search_editor(cx));
+        let (tile_w, tile_h, tile_r) = tile_shape(kind);
         let strip_children: Vec<AnyElement> = shown
             .into_iter()
             .map(|entry| {
@@ -552,36 +615,52 @@ impl Root {
                 let entry_pin = entry.clone();
                 let entry_del = entry.clone();
                 let tip_label = if is_worn {
-                    format!("{}\nYou are wearing this", entry.name)
+                    dc_intl::msg!("plugin.better-image-editor.you-are-wearing-this", name = entry.name)
                 } else {
                     entry.name.clone()
                 };
+                let tile = SharedString::from(format!("bie-tile-{}", entry.id));
                 div()
-                    .id(SharedString::from(format!("bie-tile-{}", entry.id)))
+                    .id(tile.clone())
+                    .group(tile.clone())
                     .relative()
-                    .w(px(58.))
-                    .h(px(58.))
+                    .w(px(tile_w))
+                    .h(px(tile_h))
                     .flex_none()
-                    .rounded(px(8.))
-                    .overflow_hidden()
-                    .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
-                    .border_2()
-                    .border_color(color(if is_active {
-                        "--brand-500"
-                    } else if is_worn {
-                        "--text-feedback-positive"
-                    } else {
-                        "--border-subtle"
-                    }))
                     .cursor_pointer()
+                    // `.vc-bie-worn`: a 2 px ring around the tile.
+                    .when(is_worn, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset(px(-2.))
+                                .rounded(px(tile_r + 2.))
+                                .border_2()
+                                .border_color(color("--status-positive")),
+                        )
+                    })
                     .child(
                         self.with_tip(
                             format!("bie-tip-{}", entry.id),
                             Tip::body(Body::Text(tip_label.into()), Side::Top),
                             div()
                                 .id(SharedString::from(format!("bie-open-{}", entry.id)))
-                                .size_full()
-                                .children(thumb.map(|im| img(im).size_full().rounded(px(6.))))
+                                .w(px(tile_w))
+                                .h(px(tile_h))
+                                .rounded(px(tile_r))
+                                .bg(color("--background-mod-subtle"))
+                                .border_2()
+                                .border_color(if is_active {
+                                    gpui::Hsla::from(color("--brand-500"))
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .children(thumb.map(|im| {
+                                    img(im)
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Cover)
+                                        .rounded(px(tile_r - 2.))
+                                }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.better_image_editor_pick_entry(
                                         purpose,
@@ -617,20 +696,29 @@ impl Root {
                             cx.notify();
                         }),
                     )
+                    // `.vc-bie-pinned::before`: the dot that gives way to the buttons under the pointer.
+                    .when(is_pinned, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .left(px(1.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(color("--brand-500"))
+                                .group_hover(tile.clone(), |style| style.invisible()),
+                        )
+                    })
                     .child(
-                        div()
-                            .id(SharedString::from(format!("bie-pin-{}", entry.id)))
-                            .absolute()
-                            .top(px(2.))
-                            .left(px(2.))
-                            .px(px(4.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(rgba(if is_pinned { 0x5865_f2ee } else { 0x0000_00aa }))
-                            .text_size(px(9.))
-                            .font_weight(FontWeight(700.))
-                            .text_color(color("--white"))
-                            .child(if is_pinned { "PIN" } else { "Pin" })
+                        self.with_tip(
+                            format!("bie-pin-tip-{}", entry.id),
+                            Tip::text(pin_title(is_pinned), Side::Top),
+                            tile_button(
+                                format!("bie-pin-{}", entry.id),
+                                "icons/plugin_bie_pin.svg",
+                                is_pinned,
+                                "--interactive-text-active",
+                            )
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
                                 BIE.with(|c| {
@@ -641,22 +729,24 @@ impl Root {
                                 });
                                 cx.notify();
                             })),
+                            cx,
+                        )
+                        .absolute()
+                        .top(px(-2.))
+                        .left(px(-2.))
+                        .invisible()
+                        .group_hover(tile.clone(), |style| style.visible()),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("bie-rm-{}", entry.id)))
-                            .absolute()
-                            .top(px(2.))
-                            .right(px(2.))
-                            .size(px(16.))
-                            .rounded(px(4.))
-                            .bg(rgba(0x0000_00bb))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.))
-                            .text_color(color("--white"))
-                            .child("x")
+                        self.with_tip(
+                            format!("bie-rm-tip-{}", entry.id),
+                            Tip::text(dc_intl::tr("Remove. Hold Shift to skip the confirmation"), Side::Top),
+                            tile_button(
+                                format!("bie-rm-{}", entry.id),
+                                "icons/plugin_trash.svg",
+                                false,
+                                "--status-danger",
+                            )
                             .on_click(cx.listener(move |_, ev: &gpui::ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 if ev.modifiers().shift {
@@ -678,6 +768,13 @@ impl Root {
                                 }
                                 cx.notify();
                             })),
+                            cx,
+                        )
+                        .absolute()
+                        .top(px(-2.))
+                        .right(px(-2.))
+                        .invisible()
+                        .group_hover(tile, |style| style.visible()),
                     )
                     .into_any_element()
             })
@@ -703,7 +800,7 @@ impl Root {
                         .child(
                             action_chip(
                                 "bie-tab-orig",
-                                "Originals",
+                                dc_intl::tr("Originals"),
                                 group == Group::Original,
                                 false,
                             )
@@ -725,7 +822,7 @@ impl Root {
                             })),
                         )
                         .children(prev_applied.map(|prev| {
-                            action_chip("bie-put-back", "Put back last", false, false).on_click(
+                            action_chip("bie-put-back", dc_intl::tr("Put back the last one"), false, false).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.better_image_editor_pick_entry(purpose, &prev, false, cx);
                                 }),
@@ -745,7 +842,7 @@ impl Root {
                                 .child(if q.is_empty() {
                                     format!("{total} kept")
                                 } else {
-                                    format!("{} of {total}", strip_children.len())
+                                    dc_intl::msg!("wmUSiy", count = strip_children.len(), max = total)
                                 }),
                         )
                         .when_some(search_ed, |d, ed| {
@@ -770,19 +867,23 @@ impl Root {
                         .text_size(px(12.))
                         .text_color(color("--text-muted"))
                         .child(if total > 0 {
-                            "Nothing here matches that"
+                            dc_intl::tr("Nothing here matches that")
                         } else if group == Group::Original {
-                            "Pictures you pick, paste or drop land here"
+                            dc_intl::tr("Pictures you pick, paste or drop land here")
                         } else {
-                            "Pictures you crop land here"
+                            dc_intl::tr("Pictures you crop land here")
                         })
                         .into_any_element()
                 } else {
                     div()
+                        .id("bie-strip")
                         .w_full()
+                        .max_h(px(if tile_w > tile_h { 200. } else { 168. }))
+                        .overflow_y_scroll()
+                        .p(px(4.))
                         .flex()
                         .flex_wrap()
-                        .gap(px(6.))
+                        .gap(px(if tile_w > tile_h { 8. } else { 6. }))
                         .children(strip_children)
                         .into_any_element()
                 })
@@ -821,7 +922,7 @@ impl Root {
             .child(
                 action_chip(
                     "bie-forget-framing",
-                    "Forget remembered framing",
+                    dc_intl::tr("Forget remembered framing"),
                     false,
                     !on_now,
                 )
@@ -831,7 +932,7 @@ impl Root {
                 })),
             )
             .child(
-                action_chip("bie-export-lib", "Export library", false, !on_now).on_click(
+                action_chip("bie-export-lib", dc_intl::tr("Export to a file"), false, !on_now).on_click(
                     cx.listener(|this, _, _, cx| {
                         ensure_loaded();
                         let json_res = BIE.with(|c| {
@@ -839,7 +940,7 @@ impl Root {
                             let dir = st
                                 .root_dir
                                 .as_ref()
-                                .ok_or_else(|| "no data directory".to_owned())?;
+                                .ok_or_else(|| dc_intl::tr("no data directory").to_owned())?;
                             export_all_json(dir, &st.lib)
                         });
                         match json_res {
@@ -853,9 +954,9 @@ impl Root {
                                         let _ = this.update(cx, |root, cx| {
                                             root.put_app_toast(
                                                 if ok {
-                                                    "Exported picture library".to_owned()
+                                                    dc_intl::tr("Exported picture library").to_owned()
                                                 } else {
-                                                    "Could not export your pictures".to_owned()
+                                                    dc_intl::tr("Could not export your pictures").to_owned()
                                                 },
                                                 ok,
                                                 cx,
@@ -867,7 +968,7 @@ impl Root {
                             }
                             Err(_) => {
                                 this.put_app_toast(
-                                    "Could not export your pictures".to_owned(),
+                                    dc_intl::tr("Could not export your pictures").to_owned(),
                                     false,
                                     cx,
                                 );
@@ -877,14 +978,14 @@ impl Root {
                 ),
             )
             .child(
-                action_chip("bie-import-lib", "Import library", false, !on_now).on_click(
+                action_chip("bie-import-lib", dc_intl::tr("Import from a file"), false, !on_now).on_click(
                     cx.listener(|_, _, _, cx| {
                         let rx = open_paths(
                             PathPromptOptions {
                                 files: true,
                                 directories: false,
                                 multiple: false,
-                                prompt: Some("Import BetterImageEditor library".into()),
+                                prompt: Some(dc_intl::tr("Import BetterImageEditor library").into()),
                             },
                             JSON_FILTERS,
                             cx,
@@ -902,24 +1003,21 @@ impl Root {
                                         let dir = st
                                             .root_dir
                                             .clone()
-                                            .ok_or_else(|| "no data directory".to_owned())?;
+                                            .ok_or_else(|| dc_intl::tr("no data directory").to_owned())?;
                                         import_all_json(&dir, &mut st.lib, &raw, limit)
                                     });
                                     match res {
                                         Ok(n) => root.put_app_toast(
                                             if n > 0 {
-                                                format!(
-                                                    "Added {n} {}",
-                                                    if n == 1 { "picture" } else { "pictures" }
-                                                )
+                                                dc_intl::msg!("plugin.better-image-editor.added", n = n)
                                             } else {
-                                                "Nothing new in that file".to_owned()
+                                                dc_intl::tr("Nothing new in that file").to_owned()
                                             },
                                             true,
                                             cx,
                                         ),
                                         Err(_) => root.put_app_toast(
-                                            "Could not read that file".to_owned(),
+                                            dc_intl::tr("Could not read that file").to_owned(),
                                             false,
                                             cx,
                                         ),
@@ -933,7 +1031,7 @@ impl Root {
                 ),
             )
             .child(
-                action_chip("bie-clear-lib", "Clear saved pictures", false, !on_now).on_click(
+                action_chip("bie-clear-lib", dc_intl::tr("Clear saved pictures"), false, !on_now).on_click(
                     cx.listener(|_, _, _, cx| {
                         BIE.with(|c| c.borrow_mut().confirm = Some(ConfirmDialog::ClearLibrary));
                         cx.notify();
@@ -951,28 +1049,28 @@ impl Root {
         let confirm = BIE.with(|c| c.borrow().confirm.clone())?;
         let (title, body, confirm_label, cancel_label) = match &confirm {
             ConfirmDialog::ForgetFraming => (
-                "Forget every remembered crop?",
-                "Your pictures stay. Each one opens unframed from now on, until you crop it again.".to_owned(),
-                "Forget",
-                "Cancel",
+                dc_intl::tr("Forget every remembered crop?"),
+                dc_intl::tr("Your pictures stay. Each one opens unframed from now on, until you crop it again.").to_owned(),
+                dc_intl::tr("Forget"),
+                dc_intl::tr("Cancel"),
             ),
             ConfirmDialog::ClearLibrary => (
-                "Clear saved pictures?",
-                "Every picture you have saved here goes, along with the crop remembered for each one. Discord's own archive and your current avatar and banner are not touched.".to_owned(),
-                "Clear",
-                "Cancel",
+                dc_intl::tr("Clear saved pictures?"),
+                dc_intl::tr("Every picture you have saved here goes, along with the crop remembered for each one. Discord's own archive and your current avatar and banner are not touched.").to_owned(),
+                dc_intl::tr("Clear"),
+                dc_intl::tr("Cancel"),
             ),
             ConfirmDialog::ForgetPicture { name, .. } => (
-                "Remove this picture?",
-                format!("{name} goes from your saved pictures, along with the crop remembered for it."),
-                "Remove",
-                "Cancel",
+                dc_intl::tr("Remove this picture?"),
+                dc_intl::msg!("plugin.better-image-editor.goes-from-your-saved-pictures-along", name = name),
+                dc_intl::t("0lFmC9"),
+                dc_intl::tr("Cancel"),
             ),
             ConfirmDialog::SaveCropped(p) => (
-                "Keep the cropped copy?",
-                format!("It goes on the {} shelf, next to your originals.", cropped_label(&p.kind).to_ascii_lowercase()),
-                "Keep",
-                "No thanks",
+                dc_intl::tr("Keep the cropped copy?"),
+                dc_intl::msg!("plugin.better-image-editor.keep-about", shelf = dc_intl::lowercase(&cropped_label(&p.kind))),
+                dc_intl::tr("Keep"),
+                dc_intl::t("01Jl9Z"),
             ),
         };
 
@@ -1015,12 +1113,9 @@ impl Root {
                                 });
                                 this.put_app_toast(
                                     if n > 0 {
-                                        format!(
-                                            "Forgot the framing on {n} {}",
-                                            if n == 1 { "picture" } else { "pictures" }
-                                        )
+                                        dc_intl::msg!("plugin.better-image-editor.forgot-the-framing-on", n = n)
                                     } else {
-                                        "Nothing was framed".to_owned()
+                                        dc_intl::tr("Nothing was framed").to_owned()
                                     },
                                     true,
                                     cx,
@@ -1091,6 +1186,15 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tiles_are_round_for_square_pictures_and_wide_for_banners() {
+        assert_eq!(tile_shape("AVATAR"), (44., 44., 22.));
+        assert_eq!(tile_shape("GUILD_ICON"), (44., 44., 22.));
+        assert_eq!(tile_shape("BANNER"), (96., 40., 6.));
+        assert_eq!(pin_title(false), "Pin so it never drops off the shelf");
+        assert_eq!(pin_title(true), "Pinned, so it never drops off the shelf");
+    }
 
     #[test]
     fn settings_defaults_and_reads_match_spec() {

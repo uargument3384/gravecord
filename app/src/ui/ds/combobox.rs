@@ -299,7 +299,7 @@ pub(in crate::ui) fn empty_text(query: &str) -> String {
     if query.is_empty() {
         dc_intl::tr(EMPTY).to_owned()
     } else {
-        format!("No results for \u{2018}{query}\u{2019}")
+        dc_intl::msg!("bPKiId", query = query)
     }
 }
 
@@ -990,7 +990,8 @@ impl Root {
                     }])
                     .child(body),
             )
-            .with_priority(1);
+            // Above every dialog a field can be in: those over an open layer are at 4, the plugins' at 6.
+            .with_priority(7);
             // The list hangs off a zero-height box 4 under (or over) the field (`offset` of 561392).
             div()
                 .absolute()

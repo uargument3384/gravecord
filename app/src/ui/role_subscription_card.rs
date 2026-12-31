@@ -207,10 +207,10 @@ pub(crate) fn format_welcome_benefits(
     let joined = match parts.len() {
         0 => return None,
         1 => parts.remove(0),
-        2 => format!("{} and {}", parts[0], parts[1]),
+        2 => dc_intl::msg!("t1DyC1", user1 = parts[0], user2 = parts[1]),
         _ => {
             let last = parts.pop().unwrap_or_default();
-            format!("{}, and {last}", parts.join(", "))
+            dc_intl::msg!("PIMweg", items = parts.join(", "), last = last)
         }
     };
     Some(dc_intl::format(
@@ -262,7 +262,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(dc_intl::t(header).to_uppercase()),
+                        .child(dc_intl::uppercase(dc_intl::t(header))),
                 )
                 .children(shown.iter().map(|b| {
                     let guild_id = self.role_subscription_modal.as_ref().map(|m| m.guild_id);
@@ -297,7 +297,11 @@ impl Root {
                                                     .child(icon(ic, 16., "--text-muted")),
                                             )
                                         })
-                                        .child(SharedString::from(display_name)),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .child(SharedString::from(display_name)),
+                                        ),
                                 )
                                 .when(!b.description.is_empty(), |col| {
                                     col.child(
@@ -561,7 +565,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(dc_intl::t("FJZmYx").to_uppercase()),
+                        .child(dc_intl::uppercase(dc_intl::t("FJZmYx"))),
                 )
                 .child(
                     div()
@@ -575,9 +579,10 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().size(px(10.)).rounded_full().bg(gpui::rgb(dot)))
+                        .child(div().flex_none().size(px(10.)).rounded_full().bg(gpui::rgb(dot)))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
@@ -599,7 +604,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--text-muted"))
-                        .child(header.to_uppercase()),
+                        .child(dc_intl::uppercase(&header)),
                 )
                 .child(
                     div()
@@ -658,6 +663,7 @@ impl Root {
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
@@ -821,6 +827,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))
@@ -828,6 +835,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("role-sub-close")
                                     .size(px(32.))
                                     .rounded(px(8.))

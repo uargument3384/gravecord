@@ -171,11 +171,20 @@ impl ChannelTabsState {
 
     /// Observe regular navigation, including back, forward and route changes
     /// that don't originate from a sidebar click (search, a link, a shortcut).
-    fn follow(&mut self, here: Route) {
+    /// A place that already has a tab is shown in that tab, and the one it was
+    /// opened from stays where it was. Back and forward stay in their own tab.
+    fn follow(&mut self, here: Route, live: &mut History) {
         let Some(i) = self.index(self.active) else {
             return;
         };
         if self.tabs[i].route == here {
+            return;
+        }
+        let known = self.tabs.iter().find(|tab| tab.route == here);
+        if let Some(id) = known.map(|tab| tab.id)
+            && live.unvisit(self.tabs[i].route)
+        {
+            self.select(id, live);
             return;
         }
         if self.tabs[i].pinned && self.tabs.len() < MAX_TABS {
@@ -441,7 +450,7 @@ impl Root {
             self.channel_tabs =
                 ChannelTabsState::restore(account, here, saved, |r| self.tab_route_available(r));
         }
-        self.channel_tabs.follow(here);
+        self.channel_tabs.follow(here, &mut self.history);
         self.save_desktop_tabs();
     }
 
@@ -505,7 +514,8 @@ impl Root {
     }
 
     /// Makes the middle button on `row` open its channel in a tab behind the open one (`onAuxClick` of the channel, DM,
-    /// thread and server rows, module 753502, as Ctrl+Click does). The press starts no autoscroll there (its `q`).
+    /// thread and server rows, module 753502, as Ctrl+Click does). A press held or dragged there autoscrolls the list
+    /// instead (`autoscroll::arm`).
     pub(super) fn middle_click_tab<E: gpui::StatefulInteractiveElement>(
         row: E,
         guild: Option<Id>,
@@ -518,15 +528,16 @@ impl Root {
         )
         .on_mouse_down(
             MouseButton::Middle,
-            cx.listener(|this, _, window, cx| {
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 if this.native_tabs_enabled() {
                     window.prevent_default();
                     cx.stop_propagation();
+                    super::autoscroll::arm(&this.autoscroll, event.position, window, cx);
                 }
             }),
         )
         .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-            if event.is_middle_click() {
+            if event.is_middle_click() && !super::autoscroll::press_taken() {
                 this.background_tab(guild, channel, cx);
             }
         }))
@@ -640,8 +651,25 @@ impl gpui::Render for DragLabel {
                     .truncate()
                     .text_size(px(13.))
                     .text_color(color("--text-default"))
-                    .child(self.0.clone()),
+                    .child(crate::emoji_font::name(self.0.clone())),
             )
+    }
+}
+
+/// The glyph of a channel's type, a thread's or a post's for one of those.
+pub(super) fn channel_glyph(guild: &dc_state::Guild, channel: Id) -> &'static str {
+    use dc_state::ChannelKind;
+    if guild.threads.iter().any(|thread| thread.id == channel) {
+        return "cp_thread";
+    }
+    let found = guild.channels.iter().find(|known| known.id == channel);
+    match found.map(|known| known.kind) {
+        Some(ChannelKind::Voice) => "clips_voice_on",
+        Some(ChannelKind::Other(5)) => "announcement_channel",
+        Some(ChannelKind::Other(13)) => "stage_channel",
+        Some(ChannelKind::Other(15)) => "forum_channel",
+        Some(ChannelKind::Other(16)) => "media_channel",
+        _ => "header_hash",
     }
 }
 
@@ -682,7 +710,7 @@ impl Root {
                         .items_center()
                         .justify_center()
                         .text_size(px(9.))
-                        .child(g.acronym())
+                        .child(crate::emoji_font::name(g.acronym()))
                         .into_any_element()
                 }
             };
@@ -700,19 +728,10 @@ impl Root {
                 if compact && !in_voice {
                     return (name, server());
                 }
-                let type_icon = if thread.is_some() {
-                    "cp_thread"
-                } else if in_voice || found.is_some_and(|c| c.kind == dc_state::ChannelKind::Voice)
-                {
+                let type_icon = if in_voice && thread.is_none() {
                     "clips_voice_on"
                 } else {
-                    match found.map(|c| c.kind) {
-                        Some(dc_state::ChannelKind::Other(5)) => "announcement_channel",
-                        Some(dc_state::ChannelKind::Other(13)) => "stage_channel",
-                        Some(dc_state::ChannelKind::Other(15)) => "forum_channel",
-                        Some(dc_state::ChannelKind::Other(16)) => "media_channel",
-                        _ => "header_hash",
-                    }
+                    channel_glyph(g, channel)
                 };
                 let glyph = icon(
                     type_icon,
@@ -761,19 +780,19 @@ impl Root {
             );
         }
         let label = if route.discover.is_some() {
-            "Discover"
+            dc_intl::tr("Discover")
         } else if route.shop {
-            "Shop"
+            dc_intl::tr("Shop")
         } else if route.nitro {
             "Nitro"
         } else if route.quests {
-            "Quests"
+            dc_intl::tr("Quests")
         } else if route.message_requests {
-            "Message Requests"
+            dc_intl::tr("Message Requests")
         } else if route.library {
-            "Library"
+            dc_intl::tr("Library")
         } else {
-            "Friends"
+            dc_intl::t("2C4YGg")
         };
         (dc_intl::tr(label).to_owned(), pict("home_friends"))
     }
@@ -957,7 +976,7 @@ impl Root {
                             } else {
                                 "--text-muted"
                             }))
-                            .child(label.clone()),
+                            .child(crate::emoji_font::name(label.clone())),
                     );
                 let content = if compact || label.chars().count() > 18 {
                     self.with_tip(
@@ -1195,7 +1214,7 @@ mod tests {
         assert_eq!(state.tabs[0].route, channel(11));
         assert_eq!(state.select(second, &mut live), Some(channel(21)));
         live.visit(channel(21), channel(22));
-        state.follow(channel(22));
+        state.follow(channel(22), &mut live);
         assert_eq!(state.select(first, &mut live), Some(channel(11)));
         assert!(live.can_go_back());
         assert_eq!(state.select(second, &mut live), Some(channel(22)));
@@ -1213,8 +1232,8 @@ mod tests {
         let first = state.active;
         state.pin(first, &live);
         live.visit(channel(11), channel(21));
-        state.follow(channel(21));
-        state.follow(channel(21));
+        state.follow(channel(21), &mut live);
+        state.follow(channel(21), &mut live);
         assert_eq!(state.tabs.len(), 2);
         assert_ne!(state.active, first);
         assert!(state.tabs[0].pinned);
@@ -1224,16 +1243,59 @@ mod tests {
     }
 
     #[test]
+    fn a_place_with_a_tab_opens_in_that_tab() {
+        for pinned in [true, false] {
+            let mut state = initial();
+            let mut live = History::default();
+            let first = state.active;
+            if pinned {
+                state.pin(first, &live);
+            }
+            let second = state.open(channel(21), &live).unwrap();
+            state.select(second, &mut live);
+            live.visit(channel(21), channel(22));
+            state.follow(channel(22), &mut live);
+            // A click on the channel of the first tab.
+            live.visit(channel(22), channel(11));
+            state.follow(channel(11), &mut live);
+            assert_eq!(state.active, first);
+            assert_eq!(state.tabs.len(), 2);
+            assert_eq!(state.tabs[0].pinned, pinned);
+            assert_eq!(state.tabs[1].route, channel(22));
+            assert!(!live.can_go_back());
+            // The second tab kept its place and its way back.
+            assert_eq!(state.select(second, &mut live), Some(channel(22)));
+            assert!(live.can_go_back());
+            assert!(live.unvisit(channel(21)) && live.unvisit(channel(11)));
+        }
+    }
+
+    #[test]
+    fn a_step_back_stays_in_its_tab() {
+        let mut state = initial();
+        let mut live = History::default();
+        live.visit(channel(11), channel(12));
+        state.follow(channel(12), &mut live);
+        state.open(channel(11), &live).unwrap();
+        let active = state.active;
+        // No visit is on record for the step.
+        let mut stepped = History::default();
+        state.follow(channel(11), &mut stepped);
+        assert_eq!(state.active, active);
+        assert_eq!(state.tabs[0].route, channel(11));
+    }
+
+    #[test]
     fn at_nine_tabs_pinned_navigation_unpins_without_evicting_another_tab() {
         let mut state = initial();
-        let live = History::default();
+        let mut live = History::default();
         for i in 0..8 {
             assert!(state.open(channel(20 + i), &live).is_some());
         }
         assert!(state.open(channel(101), &live).is_none());
         let first = state.active;
         state.pin(first, &live);
-        state.follow(channel(42));
+        state.follow(channel(42), &mut live);
         assert!(state.full());
         assert_eq!(state.active, first);
         assert_eq!(state.tabs[0].route, channel(42));
@@ -1333,7 +1395,7 @@ mod tests {
         state.open(channel(12), &History::default());
         state.open(channel(13), &History::default());
         state.discard_missing(|r| r == channel(13));
-        state.follow(channel(14));
+        state.follow(channel(14), &mut History::default());
         assert_eq!(state.active, active);
         assert_eq!(state.tabs.len(), 2);
         assert_eq!(state.tabs[0].route, channel(14));

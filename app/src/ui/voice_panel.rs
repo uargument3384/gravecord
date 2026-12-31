@@ -116,6 +116,13 @@ impl CallStats {
         first.iter().map(|ping| ping.value).sum::<f64>() / first.len() as f64
     }
 
+    /// The kept pings: when, ms since the epoch, and how long.
+    pub fn pings(&self) -> impl Iterator<Item = (u64, f64)> {
+        self.pings
+            .iter()
+            .map(|ping| (ping.time as u64, ping.value))
+    }
+
     pub fn last(&self) -> Option<f64> {
         self.pings.last().map(|ping| ping.value)
     }
@@ -463,6 +470,8 @@ pub(crate) enum Popout {
     Noise,
     Soundboard,
     ManageStreams,
+    /// The camera button's menu (a right click).
+    Camera,
 }
 
 #[derive(Default)]
@@ -487,6 +496,7 @@ fn same_kind(a: Popout, b: Popout) -> bool {
             | (Popout::Noise, Popout::Noise)
             | (Popout::Soundboard, Popout::Soundboard)
             | (Popout::ManageStreams, Popout::ManageStreams)
+            | (Popout::Camera, Popout::Camera)
     )
 }
 
@@ -511,6 +521,9 @@ impl Root {
             self.panel.ping_hover_x = None;
             if open == Popout::ManageStreams {
                 self.vv.quality_open = false;
+            }
+            if open == Popout::Camera {
+                self.vv.cameras_open = false;
             }
             cx.notify();
         }
@@ -556,6 +569,9 @@ impl Root {
         {
             self.close_panel_popout(cx);
         }
+        if self.panel.popout == Some(Popout::Camera) && !self.has_camera(cx) {
+            self.close_panel_popout(cx);
+        }
         let Some(popout) = self.panel.popout else {
             return Vec::new();
         };
@@ -566,6 +582,7 @@ impl Root {
                 return self.soundboard_picker(window, cx).into_iter().collect();
             }
             Popout::ManageStreams => return self.manage_streams_panel_menu(cx),
+            Popout::Camera => return self.camera_panel_menu(cx),
         };
         vec![deferred(body).with_priority(3).into_any_element()]
     }
@@ -834,6 +851,7 @@ impl Root {
                     .child(separator())
                     .child(
                         div()
+                            .flex_wrap()
                             .flex()
                             .gap(px(8.))
                             .when(developer, |this| {
@@ -1037,7 +1055,8 @@ impl Root {
             .p(px(15.))
             .rounded(px(12.))
             .border_1()
-            .border_color(color("--border-subtle"))
+            // `.custom-theme-background .container_TP1WMf` (module 926641).
+            .border_color(color(super::settings::client_theme::menu_border()))
             .bg(color("--background-surface-higher"))
             .shadow(vec![super::shadow_high()])
             .occlude()
@@ -1448,7 +1467,8 @@ impl Root {
         let shift = (progress / 100.) * METER;
         let notches = self.small_notches(METER as u32, 20);
         let button = secondary_button("voice-noise-test")
-            .w(px(60.))
+            .min_w(px(60.))
+            .px(px(8.))
             .flex_none()
             .cursor_pointer()
             .hover(|style| style.bg(color("--control-secondary-background-hover")))
@@ -1534,7 +1554,17 @@ impl Root {
         }
     }
 
-    /// Share Your Screen, call bar split button and overlay quick action: the Go Live picker; while our stream runs
+    /// A right click on the panel's camera button (module 375341 `TO`): its menu, none without a camera.
+    pub(super) fn voice_panel_camera_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.has_camera(cx) {
+            return;
+        }
+        self.clear_tip();
+        self.vv.cameras_open = false;
+        self.toggle_panel_popout(Popout::Camera, cx);
+    }
+
+    /// Share Your Screen, the call bar's split button: the Go Live picker; while our stream runs
     /// the click stops it.
     pub(super) fn voice_screen_clicked(&mut self, cx: &mut Context<Self>) {
         if self.own_stream().is_some() {
@@ -1612,15 +1642,7 @@ impl Root {
             .filter(|c| !c.is_empty());
         let copied = modal.copied;
         let copy_value = chunks.as_ref().map(|c| c.join(" "));
-        let (foot_before, foot_link, foot_after) = if dc_intl::has_key("H3+ktv") {
-            split_link_message("H3+ktv", &[("helpArticle", ENCRYPTION_ARTICLE.into())])
-        } else {
-            (
-                "A new code is generated when people join or leave this stream. ".to_owned(),
-                "Learn more about end-to-end encryption.".to_owned(),
-                String::new(),
-            )
-        };
+        let (foot_before, foot_link, foot_after) = split_link_message("H3+ktv", &[("helpArticle", ENCRYPTION_ARTICLE.into())]);
 
         let code_row = |slice: &[String]| {
             div()
@@ -1757,6 +1779,7 @@ impl Root {
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(600.))

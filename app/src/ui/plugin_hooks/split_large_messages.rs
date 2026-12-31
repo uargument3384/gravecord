@@ -104,7 +104,7 @@ impl Root {
             self.composer
                 .update(cx, |composer, _| composer.set_text(content));
             self.put_app_toast(
-                "Cannot split this message because of the channel's slowmode.".to_owned(),
+                dc_intl::tr("Cannot split this message because of the channel's slowmode.").to_owned(),
                 true,
                 cx,
             );
@@ -160,20 +160,25 @@ impl Root {
                 let total = chunks.len();
                 let _ = this.update(cx, |root, cx| {
                     if !unsent.is_empty() {
-                        if root.channel == Some(channel_id) {
-                            root.composer
-                                .update(cx, |composer, _| composer.set_text(&unsent));
-                        } else {
+                        let shown = root.in_chat_of(channel_id, |root| {
+                            let here = root.channel == Some(channel_id);
+                            if here {
+                                root.composer
+                                    .update(cx, |composer, _| composer.set_text(&unsent));
+                            }
+                            here
+                        });
+                        if shown != Some(true) {
                             cx.write_to_clipboard(ClipboardItem::new_string(unsent));
                             root.put_app_toast(
-                                "Unsent message parts copied to clipboard.".to_owned(),
+                                dc_intl::tr("Unsent message parts copied to clipboard.").to_owned(),
                                 false,
                                 cx,
                             );
                         }
                     }
                     root.put_app_toast(
-                        format!("Only {sent}/{total} message parts were sent."),
+                        dc_intl::msg!("plugin.split-large-messages.only-message-parts-were-sent", sent = sent, total = total),
                         true,
                         cx,
                     );

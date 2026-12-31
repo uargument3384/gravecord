@@ -148,20 +148,20 @@ impl State {
         let mut items = vec![Some(MenuItem::disabled("gravecord"))];
         let v = self.voice;
         if v.connected {
-            let mut mute = MenuItem::action("Mute", Action::Mute);
+            let mut mute = MenuItem::action(dc_intl::t("w4m945"), Action::Mute);
             mute.checked = v.self_mute || v.server_mute || v.suppressed;
             if v.suppressed || v.server_mute {
                 mute.label = if v.suppressed {
-                    "Suppressed"
+                    dc_intl::t("FJSZVM")
                 } else {
-                    "Server Muted"
+                    dc_intl::t("+JQCa/")
                 };
                 mute.enabled = false;
             }
-            let mut deaf = MenuItem::action("Deafen", Action::Deafen);
+            let mut deaf = MenuItem::action(dc_intl::tr("Deafen"), Action::Deafen);
             deaf.checked = v.self_deaf || v.server_deaf;
             if v.server_deaf {
-                deaf.label = "Server Deafened";
+                deaf.label = dc_intl::tr("Server Deafened");
                 deaf.enabled = false;
             }
             items.extend([
@@ -169,7 +169,7 @@ impl State {
                 Some(mute),
                 Some(deaf),
                 Some(MenuItem::action(
-                    "Open Voice && Video Settings",
+                    dc_intl::tr("Open Voice && Video Settings"),
                     Action::VoiceSettings,
                 )),
             ]);
@@ -178,18 +178,18 @@ impl State {
         // On Linux only an AppImage or a tarball install updates itself; the package manager updates the others.
         if has_updater() {
             items.push(Some(MenuItem::action(
-                "Check For Updates...",
+                dc_intl::tr("Check For Updates..."),
                 Action::CheckUpdates,
             )));
         }
         items.extend([
             Some(MenuItem::action(
-                "Acknowledgements",
+                dc_intl::tr("Acknowledgements"),
                 Action::Acknowledgements,
             )),
             None,
-            Some(MenuItem::action("Restart gravecord", Action::Restart)),
-            Some(MenuItem::action("Quit gravecord", Action::Quit)),
+            Some(MenuItem::action(dc_intl::tr("Restart gravecord"), Action::Restart)),
+            Some(MenuItem::action(dc_intl::tr("Quit gravecord"), Action::Quit)),
         ]);
         items
     }

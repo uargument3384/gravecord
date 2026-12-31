@@ -9,6 +9,12 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, prelude::*, px, rgb,
 };
 
+/// Module 125858: the trophy after the winner's name.
+const WINNER: (&str, &str) = (
+    "system:leaderboard-winner",
+    "https://cdn.discordapp.com/assets/content/8f5f221111fa3615d69d879043b508468a28555a8f79f1d8c2c72c02d341f6cd.png",
+);
+
 /// The hover group of a system message's row, for a theme that shows its time only under the pointer.
 fn system_row_group(id: dc_state::Id) -> SharedString {
     SharedString::from(format!("system-row-{id}"))
@@ -55,10 +61,14 @@ pub(super) fn wanted(messages: &[Message]) -> Vec<(String, String)> {
         if message_kinds::presentation(message) != message_kinds::Presentation::System {
             continue;
         }
-        if let Some(line) = message_kinds::system_line(message, &LineContext::default())
-            && let Some((key, url)) = icon_image(line.icon)
-        {
-            images.push((key.to_owned(), url.to_owned()));
+        if let Some(line) = message_kinds::system_line(message, &LineContext::default()) {
+            let winner = line.parts.contains(&Part::Winner).then_some(WINNER);
+            images.extend(
+                icon_image(line.icon)
+                    .into_iter()
+                    .chain(winner)
+                    .map(|(key, url)| (key.to_owned(), url.to_owned())),
+            );
         }
     }
     images
@@ -88,7 +98,18 @@ impl Root {
                     .any(|dm| dm.id == channel && dm.kind == 3),
             in_forum_post,
             me: self.stores.current_user.as_ref().map_or(0, |user| user.id),
+            hub_users: Vec::new(),
         }
+    }
+
+    /// The people a Server Hub message names, as far as they are known.
+    pub(super) fn hub_message_users(&self, message: &Message) -> Vec<dc_state::User> {
+        let data = message.extra.guild_space.as_ref();
+        data.map(|data| data.users())
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.stores.users.get(&id).cloned())
+            .collect()
     }
 
     /// The message a thread starter stands for: the one it references, as the server embedded it, else one already
@@ -134,7 +155,7 @@ impl Root {
                     .justify_center()
                     .child(icon("system_thread", 18., "--channels-default")),
             )
-            .child(text)
+            .child(div().min_w_0().child(text))
             .into_any_element()
     }
 
@@ -182,6 +203,11 @@ impl Root {
                 icon("system_game_controller", 18., "--channels-default").into_any_element()
             }
             LineIcon::Polls => icon("system_polls", 16., "--channels-default").into_any_element(),
+            LineIcon::Trophy => icon("inventory_trophy", 18., "--icon-muted").into_any_element(),
+            LineIcon::Music => icon("activity_music", 16., "--interactive-icon-default").into_any_element(),
+            LineIcon::Paintbrush => {
+                icon("system_paintbrush", 16., "--interactive-icon-default").into_any_element()
+            }
             // `BoostGemIcon` in `GUILD_BOOSTING_PINK`, 16px.
             LineIcon::Boost => svg_in("system_boost_gem", 16., rgb(0xff73fa)),
             _ => div().into_any_element(),
@@ -215,19 +241,16 @@ impl Root {
             message_kinds::PREMIUM_REFERRAL => Some(self.premium_dm_card(
                 format!("premium-referral-{}", message.id),
                 "gift",
-                content_or(format!(
-                    "{} invited you to try Discord Nitro",
-                    self.guild_display_name(&message.author)
-                )),
+                content_or(dc_intl::msg!("nitro.trial-from", name = self.guild_display_name(&message.author))),
                 "gift",
-                "Redeem Trial",
+                dc_intl::tr("Redeem Trial"),
                 |this, _, cx| this.open_nitro(cx),
                 cx,
             )),
             message_kinds::GIFTING_PROMPT => Some(self.premium_dm_card(
                 format!("gifting-prompt-{}", message.id),
                 "gift",
-                content_or("Celebrate with a Nitro gift!".to_owned()),
+                content_or(dc_intl::tr("Celebrate with a Nitro gift!").to_owned()),
                 "gift",
                 dc_intl::tr("Send Gift"),
                 |this, _, cx| this.open_purchase(true, cx),
@@ -236,12 +259,9 @@ impl Root {
             message_kinds::PREMIUM_GROUP_INVITE => Some(self.premium_dm_card(
                 format!("premium-group-invite-{}", message.id),
                 "nitro_wheel",
-                content_or(format!(
-                    "{} invited you to a Nitro Family Plan",
-                    self.guild_display_name(&message.author)
-                )),
+                content_or(dc_intl::msg!("nitro.family-from", name = self.guild_display_name(&message.author))),
                 "nitro_wheel",
-                "View Plan",
+                dc_intl::tr("View Plan"),
                 |this, _, cx| this.open_nitro(cx),
                 cx,
             )),
@@ -250,7 +270,11 @@ impl Root {
         if let Some(card) = card {
             return Some(card);
         }
-        let line = message_kinds::system_line(message, &self.line_context(message.channel_id))?;
+        let context = LineContext {
+            hub_users: self.hub_message_users(message),
+            ..self.line_context(message.channel_id)
+        };
+        let line = message_kinds::system_line(message, &context)?;
         // `.mentioned` (524434): the warning tint with a 2px warning bar, as on an ordinary message that mentions
         // this account (the poll-result line names its author).
         let mentioned = self.mentions_me(message);
@@ -333,7 +357,7 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--white"))
             .child(icon(button_icon, 16., "--white"))
-            .child(button_label)
+            .child(div().min_w_0().truncate().child(button_label))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         let card = div()
             .flex_grow(1.)
@@ -401,12 +425,11 @@ impl Root {
         let words = |text: &str, strong: bool| -> Vec<AnyElement> {
             text.split_inclusive(' ')
                 .map(|word| {
-                    div()
+                    super::dm::line_word(word.to_owned())
                         .when(strong, |this| {
                             this.font_weight(FontWeight(500.))
                                 .text_color(color("--interactive-text-active"))
                         })
-                        .child(word.to_owned())
                         .into_any_element()
                 })
                 .collect()
@@ -452,6 +475,20 @@ impl Root {
                             .into_any_element(),
                     );
                 }
+                Part::Winner => pieces.push(
+                    div()
+                        .ml(px(4.))
+                        .mt(px(4.))
+                        .size(px(16.))
+                        .flex_none()
+                        .children(
+                            self.images
+                                .get(WINNER.0)
+                                .cloned()
+                                .map(|image| img(image).size(px(16.))),
+                        )
+                        .into_any_element(),
+                ),
                 Part::User(user) => pieces.push(self.system_username(
                     format!("system-{}-{index}", message.id),
                     user,
@@ -518,6 +555,28 @@ impl Root {
                         )
                     }),
             )
+            .children(match line.action {
+                Some(LineAction::ServerHub(text)) => {
+                    let channel = message.channel_id;
+                    Some(
+                        div().ml(px(3.)).flex().child("\u{2014}").child(
+                            div()
+                                .id(SharedString::from(format!("system-hub-{}", message.id)))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-link"))
+                                .cursor_pointer()
+                                .hover(|style| style.underline())
+                                .child(text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(guild) = this.guild_of_channel(channel) {
+                                        this.open_server_hub(guild, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                }
+                _ => None,
+            })
             .child(
                 div()
                     .ml(px(4.))
@@ -528,7 +587,7 @@ impl Root {
                         this.opacity(0.)
                             .group_hover(system_row_group(message.id), |style| style.opacity(1.))
                     })
-                    .child(header_time(message.local_time(), chrono::Local::now())),
+                    .child(header_time(message.local_time(), dc_state::local_time::local_now())),
             )
             .into_any_element()
     }
@@ -547,8 +606,7 @@ impl Root {
         }
         let avatar = self.images.get(&self.guild_avatar_source(user).0).cloned();
         let (margin_left, spine_left, spine_width) = self.reply_spine_geometry(compact);
-        let hide_avatar = compact || self.is_blocked(user.id) || self.stores.is_ignored(user.id);
-        let lead: AnyElement = if hide_avatar {
+        let lead: AnyElement = if self.interaction_avatar_hidden(message, user.id, compact) {
             command_slash_badge()
         } else {
             self.profile_trigger(
@@ -666,7 +724,35 @@ impl Root {
         )
     }
 
-    /// `rg7U+C`'s runs: the name (`userHook`), the words, the command (`commandHook`), each 4px after a space.
+    /// `et`: whether the bar has the slash badge in place of the picture of `user`. A launched activity's line keeps the
+    /// picture in the compact view.
+    pub(super) fn interaction_avatar_hidden(
+        &self,
+        message: &Message,
+        user: dc_state::Id,
+        compact: bool,
+    ) -> bool {
+        (compact && !message.extra.activity_instance)
+            || self.is_blocked(user)
+            || self.stores.is_ignored(user)
+    }
+
+    /// The words of the bar: "{user} used {command}". For an activity another command than the entry point launched,
+    /// "{user} started an activity", whose last word opens the shelf in a channel this account can start one in.
+    pub(super) fn interaction_message(&self, message: &Message) -> &'static str {
+        let entry_point = Some(dc_state::message_kinds::COMMAND_TYPE_PRIMARY_ENTRY_POINT);
+        if !message.extra.activity_instance || message.extra.interaction_command_type == entry_point
+        {
+            "rg7U+C"
+        } else if self.activity_startable(message.channel_id) {
+            "kfV8WM"
+        } else {
+            "6FeSyT"
+        }
+    }
+
+    /// The runs of the bar's words: the name (`userHook`), the command (`commandHook`) or the word that opens the shelf
+    /// (`activityHook`), and the text between them, each 4px after a space.
     fn interaction_words(
         &self,
         message: &Message,
@@ -677,10 +763,11 @@ impl Root {
         let message_id = message.id;
         let channel_id = message.channel_id;
         let runs = dc_intl::format_runs(
-            "rg7U+C",
+            self.interaction_message(message),
             &[
                 ("userHook", dc_intl::Arg::from("user")),
                 ("commandHook", dc_intl::Arg::from("command")),
+                ("activityHook", dc_intl::Arg::from("activity")),
             ],
         );
         let mut gap = true;
@@ -706,6 +793,21 @@ impl Root {
                         self.channel,
                         cx,
                     ),
+                ),
+                Some("activityHook") => out.push(
+                    piece
+                        .id(SharedString::from(format!("activity-shelf-{message_id}")))
+                        .when(gap, |this| this.ml(px(4.)))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-link"))
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .child(dc_intl::t("YTgRvn"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_activity_shelf(window, cx);
+                        }))
+                        .into_any_element(),
                 ),
                 Some("commandHook") => match super::command_popout::trigger_kind(message) {
                     super::command_popout::CommandTriggerKind::DataPopout => {
@@ -1010,6 +1112,81 @@ impl Root {
             made.push(value);
         };
         match *set {
+            // Launched activities: ended, running, running with what it tells of, and this session's own. Of
+            // `activities-refused` none can be joined: the channel is the server's AFK channel.
+            "activities" | "activities-refused" => {
+                let me = self.stores.current_user.as_ref().map_or(0, |user| user.id);
+                let session = self.stores.session_id.clone().unwrap_or_default();
+                let guild = self.guild;
+                // Nothing is asked of the server: its refusal would end this session's own activity.
+                let (nowhere, _) = crate::net::request_channel();
+                let requests = std::mem::replace(&mut self.requests, nowhere);
+                let mut launched = |app: u64, name: &str, users: &[u64], activity: serde_json::Value| {
+                    push(
+                        20,
+                        "",
+                        json!({
+                            "author": {"id": (app + 1).to_string(), "username": name, "bot": true},
+                            "application_id": app.to_string(),
+                            "application": {"id": app.to_string(), "name": name},
+                            "activity_instance": {"id": format!("i-{app}")},
+                            "interaction": {
+                                "id": "8", "type": 2, "name": "launch", "user": author(900, "ada")
+                            },
+                            "interaction_metadata": {"id": "8", "type": 2, "command_type": 4},
+                        }),
+                    );
+                    self.activities.names.insert(app.to_string(), name.to_owned());
+                    let people: Vec<_> = users
+                        .iter()
+                        .map(|user| json!({"user_id": user.to_string(), "session_id": session}))
+                        .collect();
+                    for user in users.iter().filter(|user| **user != me) {
+                        let name = format!("player {}", user - 900);
+                        if let Some(user) = dc_state::User::from_value(&author(*user, &name)) {
+                            self.stores.users.insert(user.id, user);
+                        }
+                    }
+                    if let Some(first) = users.first().filter(|_| activity.is_object()) {
+                        self.stores.dispatch(
+                            "PRESENCE_UPDATE",
+                            &json!({
+                                "user": {"id": first.to_string()}, "status": "online",
+                                "guild_id": guild.map(|guild| guild.to_string()),
+                                "activities": [activity],
+                            }),
+                        );
+                    }
+                    let event = json!({
+                        "application_id": app.to_string(), "launch_id": format!("L-{app}"),
+                        "location": {
+                            "id": format!("loc-{app}"), "channel_id": channel.to_string(),
+                            "guild_id": guild.map(|guild| guild.to_string()),
+                        },
+                        "participants": people,
+                    });
+                    self.activity_dispatched("EMBEDDED_ACTIVITY_UPDATE_V2", &event, cx);
+                };
+                let start = now.timestamp_millis() - 754_000;
+                launched(8801, "Garden Chess", &[], json!(null));
+                launched(8803, "Card Table", &[901, 902, 903], json!(null));
+                launched(
+                    8805,
+                    "Paper Racers",
+                    &[911, 912, 913, 914, 915, 916, 917, 918],
+                    json!({
+                        "type": 0, "name": "Paper Racers", "application_id": "8805",
+                        "details": "Lap 3 of 5 on the long way round the harbour",
+                        "timestamps": {"start": start},
+                    }),
+                );
+                launched(8807, "Quiet Quiz", &[me], json!(null));
+                self.requests = requests;
+                self.activities.text_stage_minimized = true;
+                if let Some(guild) = guild.filter(|_| *set == "activities-refused") {
+                    self.stores.afk_channels.insert(guild, channel);
+                }
+            }
             "calls" => {
                 let me = self.stores.current_user.as_ref().map_or(0, |user| user.id);
                 let ended = (now - chrono::Duration::seconds(10)).to_rfc3339();

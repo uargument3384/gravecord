@@ -79,13 +79,14 @@ pub(in crate::ui) fn wrap_user_drag(
     })
 }
 
-pub(in crate::ui) fn attach_drop_handlers(el: Div, cx: &mut Context<Root>) -> Div {
-    el.on_drop(cx.listener(|this, drag: &DragifyUserDrag, _, cx| {
+pub(in crate::ui) fn attach_drop_handlers(root: &Root, el: Div, cx: &mut Context<Root>) -> Div {
+    el.on_drop(root.on_view(cx, |this, drag: &DragifyUserDrag, _, cx| {
         if on() {
             this.dragify_insert_user(drag.user_id, cx);
         }
     }))
-    .on_drop(cx.listener(
+    .on_drop(root.on_view(
+        cx,
         |this, drag: &super::super::voice_drag::VoiceUserDrag, _, cx| {
             if on() {
                 this.dragify_insert_user(drag.user, cx);
@@ -93,18 +94,20 @@ pub(in crate::ui) fn attach_drop_handlers(el: Div, cx: &mut Context<Root>) -> Di
         },
     ))
     .on_drop(
-        cx.listener(|this, drag: &channel_drag::ChannelDrag, _, cx| {
+        root.on_view(cx, |this, drag: &channel_drag::ChannelDrag, _, cx| {
             if on() {
                 this.dragify_insert_channel(drag.id, cx);
             }
         }),
     )
-    .on_drop(cx.listener(|this, drag: &rail_folders::RailDrag, _, cx| {
-        if on() && !drag.folder {
-            this.dragify_drop_guild(drag.id, cx);
-        }
-    }))
-    .on_drop(cx.listener(|this, raw: &String, _, cx| {
+    .on_drop(
+        root.on_view(cx, |this, drag: &rail_folders::RailDrag, _, cx| {
+            if on() && !drag.folder {
+                this.dragify_drop_guild(drag.id, cx);
+            }
+        }),
+    )
+    .on_drop(root.on_view(cx, |this, raw: &String, _, cx| {
         if on() {
             this.dragify_drop_text(raw, cx);
         }
@@ -199,7 +202,7 @@ impl Root {
             return;
         }
         let Some(channel_id) = self.dragify_resolve_invite_channel(guild_id) else {
-            self.put_app_toast("No channel available for invites.".to_owned(), false, cx);
+            self.put_app_toast(dc_intl::tr("No channel available for invites.").to_owned(), false, cx);
             return;
         };
         if reuse {
@@ -249,7 +252,7 @@ impl Root {
                 }
                 self.dragify_append_composer(&url, cx);
             } else {
-                self.put_app_toast("No reusable invite available.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("No reusable invite available.").to_owned(), false, cx);
             }
             return true;
         }
@@ -265,10 +268,10 @@ impl Root {
                 if guild_id != 0 {
                     store_invite(guild_id, entry);
                 }
-                self.show_success_toast("Invite created.".to_owned(), cx);
+                self.show_success_toast(dc_intl::tr("Invite created.").to_owned(), cx);
                 self.dragify_append_composer(&url, cx);
             } else {
-                self.put_app_toast("Unable to create invite.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Unable to create invite.").to_owned(), false, cx);
             }
             return true;
         }

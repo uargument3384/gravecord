@@ -64,7 +64,7 @@ fn saturation_text(value: f32) -> String {
 }
 
 fn seconds(value: f32) -> String {
-    format!("{value:.0}s")
+    dc_intl::format("pyvjRp", &[("seconds", dc_intl::Arg::Num(f64::from(value.round())))])
 }
 
 /// `x${e.toFixed(2)}`, module 158935 `formatValue`.
@@ -267,7 +267,7 @@ impl Root {
                 if this.speech.is_speaking() {
                     this.speech.stop();
                 } else {
-                    this.speech.speak(TTS_SAMPLE.to_owned(), this.speech_rate());
+                    this.speech.speak(dc_intl::tr(TTS_SAMPLE).to_owned(), this.speech_rate());
                 }
                 cx.notify();
             }))
@@ -418,7 +418,7 @@ impl Root {
         self.theme_switch_changed(key);
         if key == "appearance_ui_density" {
             super::super::set_ui_density(self.ui_density());
-            self.sidebar_window.set(Default::default());
+            *self.sidebar_window.borrow_mut() = Default::default();
             self.member_window.seen = None;
         }
         if key == "clips_allow_voice_recording_setting" {

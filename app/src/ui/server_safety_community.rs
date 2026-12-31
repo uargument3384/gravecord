@@ -17,8 +17,7 @@ use crate::ui::motion::Posed as _;
 use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, permissions};
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText,
-    deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, deferred, div, prelude::*, px, rgba,
 };
 use serde_json::json;
 
@@ -29,9 +28,7 @@ const PERMISSIONS_ART: &str = "https://discord.com/assets/b5d15eff2a0074e3.svg";
 const DISABLED_FEATURE: &str = "RAID_ALERTS_DISABLED";
 const PRUNE_FEATURE: &str = "PRUNE_REQUIRES_ADMIN";
 const ON_BY_DEFAULT: &str = "This feature is on by default";
-const VERIFY_INTRO: &str = "Members of the server must meet the following criteria before they can send messages in text channels or initiate a direct message conversation. If a member has an assigned role and server onboarding is not enabled, this does not apply. ";
-const VERIFY_BOLD: &str = "We recommend setting a verification level for a Community Server.";
-const MFA_TEXT: &str = "Moderators must have two-factor authentication enabled to ban, kick, or timeout members and delete messages. ";
+const MFA_TEXT: &str = "Moderators must have two-factor authentication enabled to ban, kick, or timeout members and delete messages.";
 
 /// `dR`, named as the dialog names them (`C`).
 const RISKY: [(u64, &str); 14] = [
@@ -73,7 +70,7 @@ fn risky_enabled(everyone: u64) -> Vec<&'static str> {
     RISKY
         .iter()
         .filter(|(bit, _)| everyone & bit != 0)
-        .map(|(_, name)| *name)
+        .map(|(_, name)| dc_intl::tr(name))
         .collect()
 }
 
@@ -166,7 +163,7 @@ impl Root {
                                     gpui::percentage(0.75),
                                 )),
                         )
-                        .child("Back")
+                        .child(dc_intl::tr("Back"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.go_safety_step(SafetyStep::Overview, cx);
                         })),
@@ -193,17 +190,17 @@ impl Root {
             prune,
             self.everyone_permissions(guild),
         );
-        let count = |on: usize, all: usize| format!("{on} of {all} enabled");
+        let count = |on: usize, all: usize| dc_intl::msg!("TG7NYK", enabled = on, total = all);
         let mut steps: Vec<(&'static str, &'static str, String, SafetyStep)> = vec![
             (
                 RAID_ART,
-                "Raid Protection and CAPTCHA",
+                dc_intl::tr("Raid Protection and CAPTCHA"),
                 count(2 + usize::from(raid_on), 3),
                 SafetyStep::Raid,
             ),
             (
                 DM_ART,
-                "DM and Spam Protection",
+                dc_intl::tr("DM and Spam Protection"),
                 count(5, 5),
                 SafetyStep::Dm,
             ),
@@ -211,14 +208,14 @@ impl Root {
         if can_manage {
             steps.push((
                 AUTOMOD_ART,
-                "AutoMod",
+                dc_intl::tr("AutoMod"),
                 count(enabled, total),
                 SafetyStep::AutoMod,
             ));
         }
         steps.push((
             PERMISSIONS_ART,
-            "Permissions",
+            dc_intl::tr("Permissions"),
             count(perms, 3),
             SafetyStep::Permissions,
         ));
@@ -249,7 +246,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Safety Setup"),
+                    .child(dc_intl::tr("Safety Setup")),
             )
             .children(guild_id.and_then(|gid| {
                 self.guild_raid_alert_banner(gid, "safety-setup", cx)
@@ -292,6 +289,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(16.))
@@ -328,7 +326,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-secondary-text-default"))
-                    .child("Edit")
+                    .child(dc_intl::t("bt75uw"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.go_safety_step(step, cx);
                     })),
@@ -409,7 +407,7 @@ impl Root {
             )
             .child(self.with_tip(
                 id,
-                Tip::text(ON_BY_DEFAULT, Side::Top),
+                Tip::text(dc_intl::tr(ON_BY_DEFAULT), Side::Top),
                 Self::safety_item_switch(true, true),
                 cx,
             ))
@@ -462,13 +460,13 @@ impl Root {
             }))
             .child(
                 Self::safety_item_column()
-                    .child(Self::safety_item_title("Activity Alerts"))
-                    .child(Self::safety_item_text().child("Receive notifications for DM or join activity that exceeds usual numbers for your server. Each notification will contain information about the activity, including time period and approximate number of joins or DMs."))
+                    .child(Self::safety_item_title(dc_intl::tr("Activity Alerts")))
+                    .child(Self::safety_item_text().child(dc_intl::tr("Receive notifications for DM or join activity that exceeds usual numbers for your server. Each notification will contain information about the activity, including time period and approximate number of joins or DMs.")))
                     .when(selected.is_none(), |this| {
                         this.child(
                             Self::safety_item_text()
                                 .text_color(color("--text-subtle"))
-                                .child("Select a channel to turn on Activity Alerts."),
+                                .child(dc_intl::tr("Select a channel to turn on Activity Alerts.")),
                         )
                     })
                     .when(!expanded && selected.is_some(), |this| {
@@ -506,7 +504,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child("Safety Notifications Channel"),
+                            .child(dc_intl::tr("Safety Notifications Channel")),
                     )
                     .child(
                         div()
@@ -530,6 +528,8 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .text_color(if name.is_some() {
@@ -538,7 +538,7 @@ impl Root {
                                         color("--input-placeholder-text-default")
                                     })
                                     .child(name.as_ref().map_or_else(
-                                        || "Select an option".to_owned(),
+                                        || dc_intl::t("Mh6DiM").trim_end_matches(['.', '。']).to_owned(),
                                         |name| format!("#{name}"),
                                     )),
                             )
@@ -564,14 +564,14 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-subtle"))
-                            .child("Anyone with access to this text channel will be able to see the notifications."),
+                            .child(dc_intl::t("1QxN9N")),
                     ),
             )
         });
         div()
             .flex()
             .flex_col()
-            .child(Self::safety_step_title("Raid Protection and CAPTCHA"))
+            .child(Self::safety_step_title(dc_intl::tr("Raid Protection and CAPTCHA")))
             .child(
                 div()
                     .mb(px(8.))
@@ -584,13 +584,13 @@ impl Root {
             )
             .child(self.safety_default_item(
                 "safety-captcha-suspicious",
-                "CAPTCHA suspicious accounts before they are able to join",
+                dc_intl::tr("CAPTCHA suspicious accounts before they are able to join"),
                 None,
                 cx,
             ))
             .child(self.safety_default_item(
                 "safety-captcha-raid",
-                "CAPTCHA all accounts before they can join during a suspected raid",
+                dc_intl::tr("CAPTCHA all accounts before they can join during a suspected raid"),
                 None,
                 cx,
             ))
@@ -613,7 +613,7 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--interactive-text-default"))
             .child(icon(glyph, size, "--interactive-text-default"))
-            .child(text)
+            .child(div().min_w_0().child(text))
     }
 
     /// `u3` and the rest of `u5`'s DM list.
@@ -623,10 +623,10 @@ impl Root {
             .as_ref()
             .map_or(0, |open| open.safety.verification);
         let label = match level {
-            1 => "Low",
-            2 => "Medium",
-            3 => "High",
-            4 => "Highest",
+            1 => dc_intl::tr("Low"),
+            2 => dc_intl::t("WwNoR4"),
+            3 => dc_intl::tr("High"),
+            4 => dc_intl::t("cJY8w9"),
             _ => "",
         };
         let glyph = if level == 4 {
@@ -637,7 +637,7 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .child(Self::safety_step_title("DM and Spam Protection"))
+            .child(Self::safety_step_title(dc_intl::tr("DM and Spam Protection")))
             .child(
                 Self::safety_item()
                     .id("safety-verification")
@@ -653,8 +653,8 @@ impl Root {
                     }))
                     .child(
                         Self::safety_item_column()
-                            .child(Self::safety_item_title("Verification Level"))
-                            .child(Self::safety_item_text().child("Members of the server must meet the following criteria before they can send messages. If a member has an assigned role and server onboarding is not enabled, this does not apply."))
+                            .child(Self::safety_item_title(dc_intl::tr("Verification Level")))
+                            .child(Self::safety_item_text().child(dc_intl::tr("Members of the server must meet the following criteria before they can send messages. If a member has an assigned role and server onboarding is not enabled, this does not apply.")))
                             .child(div().flex().child(Self::safety_pill(glyph, 16., label.to_owned()))),
                     )
                     .child(
@@ -670,25 +670,25 @@ impl Root {
             )
             .child(self.safety_default_item(
                 "safety-hide-dms",
-                "Hide DMs from suspicious users",
-                Some("Send suspicious DMs to a separate Spam Inbox. Members can send a scam report or move it back to Inbox."),
+                dc_intl::tr("Hide DMs from suspicious users"),
+                Some(dc_intl::tr("Send suspicious DMs to a separate Spam Inbox. Members can send a scam report or move it back to Inbox.")),
                 cx,
             ))
             .child(self.safety_default_item(
                 "safety-filter-dms",
-                "Filter DMs from unknown users",
-                Some("Filter DMs from unknown users to Message Requests Inbox. Members must approve the request before they are able to respond."),
+                dc_intl::tr("Filter DMs from unknown users"),
+                Some(dc_intl::tr("Filter DMs from unknown users to Message Requests Inbox. Members must approve the request before they are able to respond.")),
                 cx,
             ))
             .child(self.safety_default_item(
                 "safety-outbound",
-                "Warn members before they visit outbound links",
+                dc_intl::tr("Warn members before they visit outbound links"),
                 None,
                 cx,
             ))
             .child(self.safety_default_item(
                 "safety-spammers",
-                "Hide all messages from and delete suspected spammers",
+                dc_intl::tr("Hide all messages from and delete suspected spammers"),
                 None,
                 cx,
             ))
@@ -721,27 +721,22 @@ impl Root {
         let mut page = div()
             .flex()
             .flex_col()
-            .child(Self::safety_step_title("Permissions"));
+            .child(Self::safety_step_title(dc_intl::tr("Permissions")));
         if can_manage {
             let changeable = owner && mfa_account;
             let locked = !changeable || (mfa_level == 1 && discoverable);
             let text: AnyElement = if changeable {
-                Self::safety_item_text().child(MFA_TEXT).into_any_element()
+                Self::safety_item_text().child(dc_intl::tr(MFA_TEXT)).into_any_element()
             } else if owner {
                 Self::safety_item_text()
-                    .child(self.text_with_styled_link(
+                    .child(self.link_in_text(
                         "safety-community-mfa-link",
-                        (
-                            &format!(
-                                "{MFA_TEXT}To change this setting, first enable 2FA on your account "
-                            ),
-                            "here",
-                            ".",
-                        ),
-                        HighlightStyle {
-                            color: Some(color("--text-link").into()),
-                            ..Default::default()
+                        {
+                            let (before, link, after) =
+                                super::message_text::split_message("nFwNyR", &[], "$link");
+                            (format!("{} {before}", dc_intl::tr(MFA_TEXT)), link, after)
                         },
+                        super::message_text::link_style(),
                         cx,
                         |this, cx| this.open_settings(cx),
                     ))
@@ -749,16 +744,18 @@ impl Root {
             } else {
                 Self::safety_item_text()
                     .child(format!(
-                        "{MFA_TEXT}Only the server owner can change this setting if they have 2FA enabled."
+                        "{} {}",
+                        dc_intl::tr(MFA_TEXT),
+                        dc_intl::tr("Only the server owner can change this setting if they have 2FA enabled.")
                     ))
                     .into_any_element()
             };
             let reason = if discoverable {
-                "2FA is required while this server is in Server Discovery"
+                dc_intl::tr("2FA is required while this server is in Server Discovery")
             } else if owner {
-                "To change this setting, first enable 2FA on your account."
+                dc_intl::tr("To change this setting, first enable 2FA on your account.")
             } else {
-                "This setting can only be changed by a server owner with 2FA enabled on their account."
+                dc_intl::tr("This setting can only be changed by a server owner with 2FA enabled on their account.")
             };
             let switch = div()
                 .id("safety-community-mfa")
@@ -785,7 +782,7 @@ impl Root {
                 Self::safety_item()
                     .child(
                         Self::safety_item_column()
-                            .child(Self::safety_item_title("Require 2FA for moderator actions"))
+                            .child(Self::safety_item_title(dc_intl::tr("Require 2FA for moderator actions")))
                             .child(text),
                     )
                     .child(switch),
@@ -794,8 +791,8 @@ impl Root {
                 Self::safety_item()
                     .child(
                         Self::safety_item_column()
-                            .child(Self::safety_item_title("Restrict member prune to admins"))
-                            .child(Self::safety_item_text().child("Only administrators and the server owner can prune inactive members when this setting is enabled.")),
+                            .child(Self::safety_item_title(dc_intl::tr("Restrict member prune to admins")))
+                            .child(Self::safety_item_text().child(dc_intl::tr("Only administrators and the server owner can prune inactive members when this setting is enabled."))),
                     )
                     .child(
                         div()
@@ -817,11 +814,9 @@ impl Root {
             .child(
                 Self::safety_item_column()
                     .child(Self::safety_item_title(
-                        "Remove risky permissions from @everyone",
+                        dc_intl::tr("Remove risky permissions from @everyone"),
                     ))
-                    .child(Self::safety_item_text().child(format!(
-                        "@everyone currently has {count} risky permissions enabled"
-                    ))),
+                    .child(Self::safety_item_text().child(dc_intl::msg!("RXAtdO", numPerms = count))),
             )
             .child(if count > 0 {
                 icon("safety_warning", 24., "--status-warning")
@@ -841,7 +836,7 @@ impl Root {
             self.with_tip(
                 "safety-risky-tip",
                 Tip::text(
-                    "Cannot disable risky permissions because this would revoke your own permissions.",
+                    dc_intl::tr("Cannot disable risky permissions because this would revoke your own permissions."),
                     Side::Top,
                 ),
                 row,
@@ -911,20 +906,12 @@ impl Root {
                     })),
             );
         }
-        let text = format!("{VERIFY_INTRO}{VERIFY_BOLD}");
-        let bold = VERIFY_INTRO.len()..text.len();
-        let subtitle = StyledText::new(text).with_highlights(vec![(
-            bold,
-            HighlightStyle {
-                font_weight: Some(FontWeight(600.)),
-                ..Default::default()
-            },
-        )]);
+        let subtitle = super::message_text::bold_message("iuRk2j", &[]);
         let error = dialog.error.clone();
         Some(modal::render(
             modal::Spec {
                 id: "safety-verify-dialog",
-                title: "Verification Level".into(),
+                title: dc_intl::tr("Verification Level").into(),
                 subtitle: Some(subtitle.into_any_element()),
                 body: Some(
                     div()
@@ -942,7 +929,7 @@ impl Root {
                 buttons: vec![
                     modal::button(
                         "safety-verify-cancel",
-                        "Cancel",
+                        dc_intl::t("ETE/oC"),
                         Tone::Secondary,
                         |this, _, cx| {
                             if let Some(state) = this.safety_mut() {
@@ -953,7 +940,7 @@ impl Root {
                     ),
                     modal::button(
                         "safety-verify-save",
-                        "Save",
+                        dc_intl::t("R3BPH+"),
                         Tone::Primary,
                         move |this, _, cx| {
                             let choice = this
@@ -996,7 +983,7 @@ impl Root {
         let disabled: Vec<&'static str> = RISKY
             .iter()
             .filter(|(bit, _)| everyone & bit == 0)
-            .map(|(_, name)| *name)
+            .map(|(_, name)| dc_intl::tr(name))
             .collect();
         let acronym = known.acronym();
         let modal = div()
@@ -1029,7 +1016,7 @@ impl Root {
                     .when_some(icon_image.clone(), |this, image| {
                         this.child(gpui::img(image).size(px(120.)).rounded_full())
                     })
-                    .when(icon_image.is_none(), |this| this.child(acronym)),
+                    .when(icon_image.is_none(), |this| this.child(crate::emoji_font::name(acronym))),
             )
             .child(
                 div()
@@ -1045,7 +1032,7 @@ impl Root {
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Remove risky permissions"),
+                            .child(dc_intl::tr("Remove risky permissions")),
                     )
                     .child(
                         div()
@@ -1054,7 +1041,7 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-strong"))
-                            .child("With one easy click you can disable risky permissions for the @everyone role"),
+                            .child(dc_intl::tr("With one easy click you can disable risky permissions for the @everyone role")),
                     ),
             )
             .child(
@@ -1064,8 +1051,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(risky_table("Currently Enabled", &enabled, true))
-                    .child(risky_table("Currently Disabled", &disabled, false)),
+                    .child(risky_table(dc_intl::tr("Currently Enabled"), &enabled, true))
+                    .child(risky_table(dc_intl::tr("Currently Disabled"), &disabled, false)),
             )
             .child(
                 div()
@@ -1076,7 +1063,7 @@ impl Root {
                     .child(modal::footer_button(
                         modal::button(
                             "safety-risky-no",
-                            "No, thanks",
+                            dc_intl::tr("No, thanks"),
                             Tone::Secondary,
                             |this, _, cx| {
                                 if let Some(state) = this.safety_mut() {
@@ -1090,7 +1077,7 @@ impl Root {
                     .child(modal::footer_button(
                         modal::button(
                             "safety-risky-yes",
-                            "Yes, change the default",
+                            dc_intl::tr("Yes, change the default"),
                             Tone::Primary,
                             move |this, _, cx| {
                                 let now = this.everyone_permissions(guild);
@@ -1163,13 +1150,21 @@ fn risky_table(header: &'static str, names: &[&'static str], warning: bool) -> g
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().size(px(6.)).rounded_full().bg(if warning {
-                        color("--status-warning")
-                    } else {
-                        color("--background-mod-normal")
-                    }))
                     .child(
                         div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if warning {
+                                color("--status-warning")
+                            } else {
+                                color("--background-mod-normal")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(if warning {

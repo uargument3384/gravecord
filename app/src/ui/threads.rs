@@ -66,6 +66,8 @@ pub(super) fn measure_text(window: &Window, text: &str, size: f32, weight: f32) 
         return 0.;
     }
     let mut font = gpui::font(super::ui_font());
+    // The families the root's text style falls back to: letters gg sans has not are as wide as they are drawn.
+    font.fallbacks = Some(crate::intl::font_fallbacks());
     font.weight = FontWeight(weight);
     font.features = super::kerning();
     font.letter_spacing = super::ui_letter_spacing();
@@ -86,7 +88,8 @@ pub(super) fn measure_text(window: &Window, text: &str, size: f32, weight: f32) 
 }
 
 /// `-webkit-line-clamp: 1` of a thread row's message: the text itself when it fits `free` px, else its first line
-/// of whole words followed by an ellipsis, and `true` for "the box takes the whole free width".
+/// of whole words followed by an ellipsis (which takes the place of the last letters it needs), and `true` for "the box
+/// takes the whole free width".
 fn clamp_words(window: &mut Window, text: &str, size: f32, free: f32) -> (String, bool) {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if measure_text(window, &one_line, size, 400.) <= free {
@@ -104,7 +107,12 @@ fn clamp_words(window: &mut Window, text: &str, size: f32, free: f32) -> (String
         }
         fitted = next;
     }
-    (format!("{fitted} \u{2026}"), true)
+    let mut shown = format!("{fitted} \u{2026}");
+    while !fitted.is_empty() && measure_text(window, &shown, size, 400.) > free {
+        fitted.pop();
+        shown = format!("{}\u{2026}", fitted.trim_end());
+    }
+    (shown, true)
 }
 /// `aK` (module 469881) with its default strings: "1m ago" under a minute, then minutes, hours and days ("m ago",
 /// "h ago", "d ago"; string ids N9M4N1, p0KedC, gjK5av), ">30d ago" under a "year" of 12 thirty-day months and the
@@ -112,18 +120,18 @@ fn clamp_words(window: &mut Window, text: &str, size: f32, free: f32) -> (String
 pub(super) fn short_ago(milliseconds: i64) -> String {
     let seconds = (milliseconds / 1000).max(0);
     if seconds < 60 {
-        "1m ago".to_owned()
+        dc_intl::msg!("N9M4N1", count = 1)
     } else if seconds < 3600 {
-        format!("{}m ago", seconds / 60)
+        dc_intl::msg!("N9M4N1", count = seconds / 60)
     } else if seconds < 86_400 {
-        format!("{}h ago", seconds / 3600)
+        dc_intl::msg!("p0KedC", count = seconds / 3600)
     } else if seconds < 2_592_000 {
-        format!("{}d ago", seconds / 86_400)
+        dc_intl::msg!("gjK5av", count = seconds / 86_400)
     } else if seconds < 31_104_000 {
         dc_intl::t("kHo4Or").to_owned()
     } else {
         let then = chrono::Utc::now() - chrono::Duration::milliseconds(milliseconds);
-        then.format("%B %-d, %Y").to_string()
+        super::timestamps::date_words(then.date_naive(), "yMMMMd")
     }
 }
 
@@ -441,10 +449,10 @@ impl Root {
         let link_ml = 28. + space_xs;
         let row_width = self.sidebar_row_width() + 8.;
         let now = chrono::Utc::now();
-        let parent_nsfw = self
+        let parent_channel = self
             .current_guild()
-            .and_then(|g| g.channels.iter().find(|c| c.id == parent))
-            .is_some_and(|c| c.nsfw);
+            .and_then(|g| g.channels.iter().find(|c| c.id == parent));
+        let parent_nsfw = parent_channel.is_some_and(|c| c.nsfw);
         threads
             .into_iter()
             .enumerate()
@@ -534,7 +542,7 @@ impl Root {
                                         .flex_1()
                                         .min_w(px(0.))
                                         .truncate()
-                                        .child(thread.name.clone()),
+                                        .child(crate::emoji_font::name(thread.name.clone())),
                                 )
                                 .children(self.channel_badges_for_thread(&thread, parent_nsfw, cx))
                                 .children(
@@ -553,7 +561,11 @@ impl Root {
                                             mentions,
                                         )
                                     }),
-                                ),
+                                )
+                                // Not in the pinned client: TypingIndicator and FastDeleteChannels
+                                // (`plugin_hooks/typing_indicator.rs`, `plugin_hooks/fast_delete_channels.rs`).
+                                .children(self.typing_indicator(id, guild, cx))
+                                .children(self.fast_delete_channel_button(id, parent_channel, cx)),
                         ),
                     )
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
@@ -602,7 +614,7 @@ impl Root {
             style.caret = "--input-text-default".into();
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::search(style, cx);
-            editor.set_placeholder(dc_intl::tr("Search for Thread Name").to_owned());
+            editor.set_placeholder_message("Search for Thread Name");
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -919,18 +931,19 @@ impl Root {
         let Some(parent) = self.channel else {
             return;
         };
+        self.sync_beside(cx);
+        // `SIDEBAR_CREATE_THREAD` takes the place of the thread that stood there.
+        self.forget_thread_side();
         self.thread_browser = None;
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::tr("New Thread").to_owned());
+            editor.set_placeholder_message("New Thread");
             editor
         });
         let message = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
-            editor.set_placeholder(
-                dc_intl::tr("Enter a message to start the conversation!").to_owned(),
-            );
+            let mut editor = Editor::new(super::message_box_style(), cx);
+            editor.set_placeholder_message("Enter a message to start the conversation!");
             editor
         });
         let name_events = cx.subscribe(&name, |this, editor, event: &EditorEvent, cx| {
@@ -997,7 +1010,7 @@ impl Root {
             // As TRAFFIC/thread-from-message.json records it.
             Some(starter) => (
                 format!("/channels/{}/messages/{}/threads", form.parent, starter.id),
-                "Message",
+                dc_intl::t("BAB0yK"),
             ),
             None => (
                 format!("/channels/{}/threads", form.parent),
@@ -1126,16 +1139,18 @@ impl Root {
             // `subtext_yRVHqK` is a `body-sm/normal` flex row: 18px tall (the 16px avatar is shorter than the line).
             let mut row = line().h(px(18.));
             if let Some(owner) = owner {
+                let (before, after) =
+                    super::message_text::around_message("GFDmd/", owner.display_name(), "authorHook");
+                let before = before.trim_end();
                 row = row
                     .child(self.thread_avatar(&owner, 16., cx).mr(px(8.)))
                     // `GFDmd/` "Started by {authorHook}": the words stay `text-default`; the name is
                     // `startedByName_yRVHqK` (semibold, 4px in, at most 150px) in the member's role colour.
-                    .child(div().flex_none().child("Started by"))
+                    .when(!before.is_empty(), |row| row.child(div().flex_none().mr(px(4.)).child(before.to_owned())))
                     .child(
                         div()
                             .flex_none()
                             .max_w(px(150.))
-                            .ml(px(4.))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -1143,6 +1158,7 @@ impl Root {
                             .text_color(self.guild_author_color(owner.id, "--text-default"))
                             .child(self.role_named(&owner, owner.display_name().to_owned())),
                     )
+                    .when(!after.is_empty(), |row| row.child(div().flex_none().child(crate::emoji_font::name(after))))
                     // `.bullet_yRVHqK`: `--background-mod-muted`, 8px each side.
                     .child(
                         div()
@@ -1325,7 +1341,7 @@ impl Root {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(thread.name.clone()),
+                                    .child(crate::emoji_font::name(thread.name.clone())),
                             )
                             .children(parent_name.map(|name| {
                                 div()
@@ -1436,7 +1452,7 @@ impl Root {
                 .line_height(px(18.67))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-default"))
-                .child(text)
+                .child(div().min_w_0().truncate().child(text))
                 .into_any_element()
         };
         if !joined.is_empty() {
@@ -1602,6 +1618,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .mr(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
@@ -1610,6 +1627,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .mr(px(16.))
                             .w(px(1.))
                             .h(px(24.))
@@ -1619,8 +1637,7 @@ impl Root {
                         // `.wrapper_UcGqzv`: a 1px border, and `:has(input:focus)` adds the 2px inset outline in the same
                         // colour, so a focused box shows a 2px ring (`--input-border-active`); unfocused it is
                         // `--input-border-default`.
-                        div()
-                            .w(px(220.5))
+                        search_box()
                             .h(px(32.))
                             .when(search_focused, |this| this.pl(px(3.)).border_2())
                             .when(!search_focused, |this| this.pl(px(4.)).border_1())
@@ -1654,6 +1671,7 @@ impl Root {
                     .children(can_create_threads.then(|| {
                         div()
                             .id("threads-create")
+                            .flex_none()
                             .ml(px(8.))
                             .h(px(32.))
                             .px(px(11.))
@@ -1745,7 +1763,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child(dc_intl::tr("All Active Threads"))
+                    .child(div().min_w_0().child(dc_intl::tr("All Active Threads")))
                     // The X is a 14 px glyph centred at (850.5, 84.5) of the golden: a 40 px button 8 px from the
                     // right edge and 7.5 px from the top of the modal.
                     .child(
@@ -1867,9 +1885,10 @@ impl Root {
                         .items_center()
                         .child(
                             div()
+                                .min_w_0()
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child(message.author.display_name().to_owned()),
+                                .child(crate::emoji_font::name(message.author.display_name().to_owned())),
                         )
                         .child(
                             div()
@@ -1989,6 +2008,7 @@ impl Root {
                         }))
                         .child(
                             div()
+                                .flex_none()
                                 .size(px(20.))
                                 .rounded(px(4.))
                                 .border_1()
@@ -2011,6 +2031,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .line_height(px(20.))
                                 .text_color(color("--text-default"))
                                 .child(dc_intl::tr(
@@ -2272,5 +2293,53 @@ mod search_and_permission_tests {
             me,
             mask
         ));
+    }
+}
+
+/// The search box of the popout's header: 220.5px, less when a long title and a long Create button leave less.
+fn search_box() -> gpui::Div {
+    div().flex_initial().min_w_0().w(px(220.5))
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// The header's row is 448px wide; 49px of it are the icon and the divider.
+    #[gpui::test]
+    fn the_search_box_leaves_room_for_a_long_title(cx: &mut TestAppContext) {
+        for (title, create, search) in [(60., 70., 220.5), (140., 100., 151.)] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .w(px(448.))
+                    .flex()
+                    .child(div().flex_none().w(px(49. + title)).child("1"))
+                    .child(search_box().h(px(32.)).debug_selector(|| "search".into()))
+                    .child(div().flex_1())
+                    .child(div().flex_none().ml(px(8.)).w(px(create)))
+                    .into_any_element()
+            });
+            let width = cx.debug_bounds("search").expect("the search box").size.width;
+            assert!((width - px(search)).abs() <= px(0.5), "{width:?} {search}");
+        }
+    }
+
+    /// The ellipsis of a message that does not fit stays inside the row, whatever is left of it.
+    #[test]
+    fn a_clamped_message_ends_inside_its_width() {
+        let mut cx = TestAppContext::single();
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let words = "gravecord app thread message";
+            let whole = measure_text(window, words, 16., 400.);
+            assert!(whole > 100.);
+            assert_eq!(clamp_words(window, words, 16., whole), (words.to_owned(), false));
+            for free in (40..whole as i32).map(|free| free as f32) {
+                let (shown, boxed) = clamp_words(window, words, 16., free);
+                assert!(boxed && shown.ends_with('\u{2026}'));
+                assert!(measure_text(window, &shown, 16., 400.) <= free, "{shown} in {free}");
+            }
+        });
     }
 }

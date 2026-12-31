@@ -248,13 +248,12 @@ impl Root {
             .as_ref()
             .map(|m| m.free_text.clone())
             .unwrap_or_default();
-        let placeholder = dc_intl::t("bQrZIN").to_owned();
         let editor = cx.new(|cx| {
             let mut style = editor_style();
             // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
             style.line_height = 21.;
             let mut ed = crate::editor::Editor::new(style, cx);
-            ed.set_placeholder(placeholder);
+            ed.set_placeholder_key("bQrZIN");
             if !initial.is_empty() {
                 ed.set_text(&initial);
             }
@@ -430,6 +429,7 @@ impl Root {
                                         .gap(px(8.))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(14.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
@@ -625,6 +625,7 @@ impl Root {
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(18.))
                                     .rounded(px(9.))
                                     .border_2()
@@ -647,6 +648,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .text_size(px(14.))
                                     .line_height(px(20.))
@@ -1095,6 +1097,8 @@ impl Root {
         let dialog = div()
             .id("violation-appeal-modal")
             .occlude()
+            .min_h_0()
+            .overflow_y_scroll()
             .w(px(500.))
             .rounded(px(12.))
             .border_1()
@@ -1119,6 +1123,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_mouse_down(
@@ -1130,6 +1135,9 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })

@@ -461,7 +461,7 @@ impl Root {
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("BETA"),
+                        .child(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
                 )
                 .into_any_element()
         } else {
@@ -480,7 +480,7 @@ impl Root {
                         .text_size(px(10.))
                         .font_weight(FontWeight(700.))
                         .text_color(color("--control-primary-text-default"))
-                        .child("BETA"),
+                        .child(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
                 )
                 .child(
                     div()
@@ -610,11 +610,13 @@ impl Root {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(40.))
                                             .rounded(px(10.))
                                             .bg(color("--background-surface-higher"))
@@ -626,6 +628,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(

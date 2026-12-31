@@ -4,6 +4,7 @@
 //! `member-other-context`, `member-self-context`, `message-user-*-context`); which entries show for the account is
 //! decided by `*_items`, from plain facts, so the rules are unit tested.
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -14,7 +15,7 @@ use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, IntoElement, Pixels, Point, SharedString,
     Window, anchored, deferred, div, img, prelude::*, px,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// What was right-clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,13 @@ pub(super) enum Target {
     PinCategory(u16),
     /// Not in the pinned client: a GlobalBadges badge (`plugin_hooks/global_badges.rs` keeps which).
     PluginBadge,
+    /// Not in the pinned client: GameActivityToggle's button (`plugin_hooks/game_activity_toggle.rs`).
+    PluginGameActivity,
+    /// Not in the pinned client: the cover of MusicControls' player, Spotify's or Tidal's
+    /// (`plugin_hooks/music_controls.rs`).
+    MusicCover {
+        tidal: bool,
+    },
     /// Not in the pinned client: a decoration of Decor's Change Decoration (`plugin_hooks/decor.rs` keeps which).
     PluginDecoration,
     /// Not in the pinned client: an entry of PermissionsViewer's dialog, a role or a member
@@ -105,6 +113,8 @@ pub(super) enum Target {
     AppDirectory(Id),
     /// The "..." of an app's page in the App Launcher (`app-details-more-menu` of module 621377).
     LauncherApp(Id),
+    /// The order of the commands on an app's page of the launcher, in the chat the launcher is open in.
+    LauncherSort(Option<super::thread_side::SideKind>),
     /// The "..." of a game's profile (`game-profile-context` of module 581745).
     GameProfile(Id),
     /// The game profile's Add to Profile menu.
@@ -133,6 +143,11 @@ pub(super) enum Target {
         guild: Id,
         channel: Id,
     },
+    /// The soundboard button of the voice panel or the call bar, with the call's server (`SoundboardContextMenu`, module
+    /// 507773).
+    SoundboardButton(Option<Id>),
+    /// The User Settings button of the account panel (`settings-menu`, module 230016).
+    SettingsGear,
     /// A channel of an Audit Log entry (`channel-context` of module 194195, from module 989433's
     /// `onChannelContextMenu` and `onTargetContextMenu`).
     AuditChannel(Id),
@@ -191,11 +206,6 @@ pub(super) enum Target {
     OverlayVoiceChannel(Id),
     /// Overlay Guild Text channel context menu (`overlay-channel-context`, module 813407).
     OverlayChannel(Id),
-    /// Member Application context menu (`member-application-context-menu`, module 772063).
-    MemberApplication {
-        guild: Id,
-        user: Id,
-    },
     /// Channel Tab context menu (`channel-tab-context`, module 774448).
     #[allow(dead_code)]
     ChannelTab(u64),
@@ -233,6 +243,10 @@ pub(super) enum Target {
     ChannelChatPanelOverflow(Id),
     /// More under the version line of the User Settings sidebar (`settings-footer-more-menu`, module 276530).
     SettingsFooterMore,
+    /// Not in the pinned client: a tab of ChannelTabs, its bar, and a bookmark of a channel (`plugin_hooks/channel_tabs.rs`).
+    PluginTab(u64),
+    PluginTabBar,
+    PluginTabBookmark(Id),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,6 +476,11 @@ pub(super) enum Act {
     PluginPinDeleteCategory,
     /// Not in the pinned client: NewGuildSettings' row (`plugin_hooks/new_guild_settings.rs`).
     PluginApplyNewGuildSettings,
+    /// Not in the pinned client: FlattenCopyServerInfo's rows (`plugin_hooks/flatten_copy_server_info.rs`).
+    PluginCopyServerIcon,
+    PluginCopyServerBanner,
+    /// Not in the pinned client: EditUsers' row (`plugin_hooks/edit_users.rs`).
+    PluginEditUser,
     /// Not in the pinned client: GreetStickerPicker's rows: Message mode (true) or Greet, and a sticker by its place
     /// (`plugin_hooks/greet_sticker_picker.rs`).
     PluginGreetMode(bool),
@@ -475,6 +494,10 @@ pub(super) enum Act {
     PluginCopyBadgeLink,
     PluginDecorCopyHash,
     PluginDecorDelete,
+    /// Not in the pinned client: GameActivityToggle's "Share Spotify Activity", by the account's place.
+    PluginSpotifyActivity(usize),
+    /// EquiTweaks' Enable Autocorrect.
+    PluginAutoCorrect,
     /// Not in the pinned client: PermissionsViewer's View Permissions (`plugin_hooks/permissions_viewer.rs`).
     PluginViewPermissions,
     /// Not in the pinned client: MessageLogger's Clear Message Log (`plugin_hooks/message_logger.rs`).
@@ -486,13 +509,15 @@ pub(super) enum Act {
     PluginMakeGif,
     /// Not in the pinned client: ExpressionManager's rows (`plugin_hooks/expression_manager.rs`).
     PluginCloneSticker,
+    PluginCloneEmoji,
     PluginEditExpression,
     PluginDeleteExpression,
     PluginCopyStickerLink,
     PluginOpenStickerLink,
     PluginRemoveFromRecents,
-    /// Not in the pinned client: IgnoreCalls' "Ignore Calls" / "Unignore Calls" (`plugin_hooks/ignore_calls.rs`).
+    /// Not in the pinned client: IgnoreCalls' two check rows (`plugin_hooks/ignore_calls.rs`).
     PluginIgnoreCalls,
+    PluginIgnoreCallsForNow,
     /// Not in the pinned client: HideServers' "Hide Server" (`plugin_hooks/hide_servers.rs`).
     PluginHideServer,
     /// Not in the pinned client: ClientSideBlock's "Block Locally" / "Unblock Locally" (`plugin_hooks/client_side_block.rs`).
@@ -572,8 +597,6 @@ pub(super) enum Act {
     OpenLink,
     /// Module 468389 (`useActivityMenuItems`): Join / Ask to Join / Invite / Spotify / Embedded Activity.
     ActivityAction(usize),
-    /// Module 772063 (`121127.A`): "Open in Mod View" (`kj3tz2`).
-    OpenModView,
     /// Module 774448 (`channel-tab-context`): "Pin Tab" (`Aiucjd`) / "Unpin Tab" (`LvKSA8`).
     PinChannelTab,
     /// The individual and bulk close actions in the tab context menu.
@@ -618,6 +641,12 @@ pub(super) enum Act {
     PluginViewReviews,
     /// Not in the pinned client: ChannelTabs bookmark toggle (`plugin_hooks/channel_tabs.rs`).
     PluginBookmarkChannel,
+    /// Not in the pinned client: the menus of ChannelTabs' bar (`plugin_hooks/channel_tabs.rs`).
+    PluginTabCompact,
+    PluginTabsCloseLeft,
+    PluginTabReopen,
+    PluginBookmarkBar,
+    PluginBookmarkDelete,
     /// Not in the pinned client: GifCollections context menu actions (`plugin_hooks/gif_collections.rs`).
     PluginGcAddSub,
     PluginGcCopyUrl,
@@ -636,6 +665,8 @@ pub(super) enum Act {
     PluginRemixImage,
     /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
     PluginFileUpload,
+    /// Not in the pinned client: OpenInMpv (`plugin_hooks/open_in_mpv.rs`).
+    PluginOpenInMpv,
     /// Open a thread or forum post in Full View (`IxVmZi`).
     OpenThreadFullView,
     /// Open a thread or forum post in Split View (`bX7EaG`).
@@ -657,15 +688,20 @@ pub(super) enum Act {
     FooterAcknowledgements,
     FooterSupport,
     SortEmoji(super::picker::PickerSort),
+    SortLauncher { alphabetical: bool },
     /// A role's check box of `guild-moderation-roles` (module 180798): gives the member the role or takes it away.
     MemberRole(Id),
+    /// Not in the pinned client: ImageZoom's rows of the picture menu (`plugin_hooks/image_zoom.rs`).
+    PluginImageZoom(super::plugin_hooks::image_zoom::LensRow),
+    /// A page of User Settings in the settings button's menu (module 230016).
+    SettingsPage(super::settings::Page),
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 271] = [
+    pub(super) const ALL: [Act; 286] = [
         Act::InventoryAbout,
         Act::CopyApplicationId,
         Act::InventoryHide,
@@ -823,6 +859,9 @@ impl Act {
         Act::PluginPinCategoryDown,
         Act::PluginPinDeleteCategory,
         Act::PluginApplyNewGuildSettings,
+        Act::PluginCopyServerIcon,
+        Act::PluginCopyServerBanner,
+        Act::PluginEditUser,
         Act::PluginGreetMode(false),
         Act::PluginGreetSticker(0),
         Act::PluginStatusBypass,
@@ -831,16 +870,21 @@ impl Act {
         Act::PluginCopyBadgeLink,
         Act::PluginDecorCopyHash,
         Act::PluginDecorDelete,
+        Act::PluginSpotifyActivity(0),
+        Act::PluginAutoCorrect,
+        Act::PluginImageZoom(super::plugin_hooks::image_zoom::LensRow::Square),
         Act::PluginViewPermissions,
         Act::PluginClearMessageLog,
         Act::PluginMessageLogger,
         Act::PluginCloneSticker,
+        Act::PluginCloneEmoji,
         Act::PluginEditExpression,
         Act::PluginDeleteExpression,
         Act::PluginCopyStickerLink,
         Act::PluginOpenStickerLink,
         Act::PluginRemoveFromRecents,
         Act::PluginIgnoreCalls,
+        Act::PluginIgnoreCallsForNow,
         Act::PluginHideServer,
         Act::PluginClientSideBlock,
         Act::PluginCleanChannelNameIgnore,
@@ -884,7 +928,6 @@ impl Act {
         Act::SaveImage,
         Act::OpenLink,
         Act::ActivityAction(0),
-        Act::OpenModView,
         Act::PinChannelTab,
         Act::CloseChannelTab,
         Act::SetVoiceStatus,
@@ -921,6 +964,7 @@ impl Act {
         Act::PluginSidebarChatPopout,
         Act::PluginRemixImage,
         Act::PluginFileUpload,
+        Act::PluginOpenInMpv,
         Act::OpenThreadFullView,
         Act::OpenThreadSplitView,
         Act::ThreadSearch,
@@ -933,10 +977,17 @@ impl Act {
         Act::FooterAcknowledgements,
         Act::FooterSupport,
         Act::SortEmoji(super::picker::PickerSort::Default),
+        Act::SortLauncher { alphabetical: false },
         Act::CloseOtherChannelTabs,
         Act::CloseChannelTabsRight,
         Act::MemberRole(0),
+        Act::SettingsPage(super::settings::Page::Account),
         Act::PluginHideUserPresence,
+        Act::PluginTabCompact,
+        Act::PluginTabsCloseLeft,
+        Act::PluginTabReopen,
+        Act::PluginBookmarkBar,
+        Act::PluginBookmarkDelete,
     ];
 
     #[cfg(test)]
@@ -1094,6 +1145,9 @@ impl Act {
             Act::PluginPinCategoryDown => 149,
             Act::PluginPinDeleteCategory => 150,
             Act::PluginApplyNewGuildSettings => 151,
+            Act::PluginCopyServerIcon => 282,
+            Act::PluginCopyServerBanner => 283,
+            Act::PluginEditUser => 284,
             Act::PluginGreetMode(_) => 152,
             Act::PluginGreetSticker(_) => 153,
             Act::PluginStatusBypass => 154,
@@ -1103,6 +1157,7 @@ impl Act {
             Act::PluginViewPermissions => 158,
             Act::PluginClearMessageLog => 159,
             Act::PluginCloneSticker => 160,
+            Act::PluginCloneEmoji => 277,
             Act::PluginEditExpression => 161,
             Act::PluginDeleteExpression => 162,
             Act::PluginCopyStickerLink => 163,
@@ -1131,7 +1186,6 @@ impl Act {
             Act::OpenLink => 186,
             Act::ActivityAction(_) => 187,
             Act::OpenInNewTab => 188,
-            Act::OpenModView => 189,
             Act::PinChannelTab => 190,
             Act::CloseChannelTab => 191,
             Act::SetVoiceStatus => 192,
@@ -1144,11 +1198,15 @@ impl Act {
             Act::PluginMakeGif => 199,
             Act::PluginDecorCopyHash => 200,
             Act::PluginDecorDelete => 201,
+            Act::PluginSpotifyActivity(_) => 278,
+            Act::PluginAutoCorrect => 279,
+            Act::PluginImageZoom(_) => 280,
             Act::PluginMessageLogger => 202,
             Act::PluginSilentTyping => 203,
             Act::PluginCopyUserMention => 204,
             Act::PluginCopyEmojiMarkdown => 205,
             Act::PluginIgnoreCalls => 206,
+            Act::PluginIgnoreCallsForNow => 276,
             Act::PluginHideServer => 207,
             Act::PluginClientSideBlock => 208,
             Act::PluginCleanChannelNameIgnore => 209,
@@ -1196,6 +1254,7 @@ impl Act {
             Act::PluginSidebarChatPopout => 251,
             Act::PluginRemixImage => 252,
             Act::PluginFileUpload => 253,
+            Act::PluginOpenInMpv => 285,
             Act::OpenThreadFullView => 254,
             Act::OpenThreadSplitView => 255,
             Act::ThreadSearch => 256,
@@ -1212,7 +1271,14 @@ impl Act {
             Act::CloseOtherChannelTabs => 267,
             Act::CloseChannelTabsRight => 268,
             Act::MemberRole(_) => 269,
-            Act::PluginHideUserPresence => 270,
+            Act::PluginTabCompact => 270,
+            Act::PluginTabsCloseLeft => 271,
+            Act::PluginTabReopen => 272,
+            Act::PluginBookmarkBar => 273,
+            Act::PluginBookmarkDelete => 274,
+            Act::SortLauncher { .. } => 275,
+            Act::SettingsPage(_) => 281,
+            Act::PluginHideUserPresence => 189,
         }
     }
 }
@@ -1246,7 +1312,7 @@ pub(super) fn status(act: Act) -> Status {
         | Act::ShowAllChannels => Wired,
         Act::EditMainProfile | Act::EditGuildProfile => Wired,
         Act::CleanUpGdms | Act::GdmSortNewest | Act::GdmSortOldest => Wired,
-        Act::SortEmoji(_) => Wired,
+        Act::SortEmoji(_) | Act::SortLauncher { .. } | Act::SettingsPage(_) => Wired,
         Act::FooterChangelog | Act::FooterAcknowledgements | Act::FooterSupport => Wired,
         Act::EditTags | Act::CopyGifLink => Wired,
         Act::MarkAlertCompleted
@@ -1296,6 +1362,9 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginPinCategoryDown
         | Act::PluginPinDeleteCategory
         | Act::PluginApplyNewGuildSettings
+        | Act::PluginCopyServerIcon
+        | Act::PluginCopyServerBanner
+        | Act::PluginEditUser
         | Act::PluginGreetMode(_)
         | Act::PluginGreetSticker(_)
         | Act::PluginStatusBypass
@@ -1304,16 +1373,21 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginCopyBadgeLink
         | Act::PluginDecorCopyHash
         | Act::PluginDecorDelete
+        | Act::PluginSpotifyActivity(_)
+        | Act::PluginAutoCorrect
+        | Act::PluginImageZoom(_)
         | Act::PluginViewPermissions
         | Act::PluginClearMessageLog
         | Act::PluginMessageLogger
         | Act::PluginCloneSticker
+        | Act::PluginCloneEmoji
         | Act::PluginEditExpression
         | Act::PluginDeleteExpression
         | Act::PluginCopyStickerLink
         | Act::PluginOpenStickerLink
         | Act::PluginRemoveFromRecents
         | Act::PluginIgnoreCalls
+        | Act::PluginIgnoreCallsForNow
         | Act::PluginHideServer
         | Act::PluginClientSideBlock
         | Act::PluginCleanChannelNameIgnore
@@ -1350,6 +1424,11 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginVoiceChannelLog
         | Act::PluginViewReviews
         | Act::PluginBookmarkChannel
+        | Act::PluginTabCompact
+        | Act::PluginTabsCloseLeft
+        | Act::PluginTabReopen
+        | Act::PluginBookmarkBar
+        | Act::PluginBookmarkDelete
         | Act::PluginGcAddSub
         | Act::PluginGcCopyUrl
         | Act::PluginGcRenameCollection
@@ -1362,7 +1441,8 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginSidebarChatOpen
         | Act::PluginSidebarChatPopout
         | Act::PluginRemixImage
-        | Act::PluginFileUpload => Wired,
+        | Act::PluginFileUpload
+        | Act::PluginOpenInMpv => Wired,
         Act::InventoryAbout
         | Act::InventoryHide
         | Act::CopyApplicationId
@@ -1479,7 +1559,6 @@ pub(super) fn status(act: Act) -> Status {
         | Act::DownloadSound
         | Act::Noop
         | Act::ActivityAction(_)
-        | Act::OpenModView
         | Act::PinChannelTab
         | Act::CloseChannelTab
         | Act::CloseOtherChannelTabs
@@ -1648,7 +1727,9 @@ impl Row {
     /// Row heights measured in the captures: 34, 36 with an icon, caret or checkbox, 52 with a second line,
     /// 58 for the menu volume slider; Compact removes 8px of vertical padding (`labelContainer_M3qk4j`, min 32px).
     pub fn height(&self) -> f32 {
-        if matches!(self.act, Act::Volume | Act::InputVolume | Act::OutputVolume) {
+        if matches!(self.act, Act::Volume | Act::InputVolume | Act::OutputVolume)
+            || matches!(self.act, Act::PluginImageZoom(row) if row.slider())
+        {
             return 58.;
         }
         let base = if self.sub.is_some() {
@@ -2193,6 +2274,10 @@ pub(super) fn composer_items(menu: &ComposerMenu) -> Vec<Entry> {
         ));
     }
     spelling.push(Row::new(Act::Spellcheck, dc_intl::tr("Spellcheck")).check(menu.enabled));
+    // Not in the pinned client: EquiTweaks' `enableAutoCorrect`, right below Spellcheck.
+    if let Some(on) = super::plugin_hooks::equi_tweaks::auto_correct_row() {
+        spelling.push(Row::new(Act::PluginAutoCorrect, dc_intl::tr("Enable Autocorrect")).check(on));
+    }
     if menu.enabled {
         spelling.push(Row::new(Act::SpellLanguages, dc_intl::tr("Languages")));
     }
@@ -2601,19 +2686,21 @@ pub(super) fn menu_aria_label(target: Target) -> Option<&'static str> {
         Target::PermissionRow { role: true, .. } => Some(dc_intl::t("ltedOh")),
         Target::ProgressBar(_) => Some(dc_intl::t("m85s/h")),
         Target::RaidAlert(_) => Some(dc_intl::t("liqwPJ")),
+        Target::SoundboardButton(_) => Some(dc_intl::t("liqwPJ")),
         Target::BrowseChannels(_) => Some(dc_intl::t("ogxXGq")),
         Target::EditProfileMenu(_) => Some(dc_intl::t("AXIHpV")),
         Target::DmListMore => Some(dc_intl::t("/QQnjy")),
         Target::GdmCleanupSort => Some(dc_intl::t("yySzqH")),
         Target::PickerSort => Some(dc_intl::t("LxVjvJ")),
+        Target::LauncherSort(_) => Some(dc_intl::t("Ugo9ud")),
         Target::SettingsFooterMore => Some(dc_intl::t("6Ic4Ev")),
+        Target::SettingsGear => Some(dc_intl::t("opYYHn")),
         Target::OverlayModReportChannel(_) | Target::ModReportChannel(_) => {
             Some(dc_intl::t("zp+z/E"))
         }
         Target::OverlayVoiceChannel(_) | Target::OverlayChannel(_) => Some(dc_intl::t("Xm41aV")),
-        Target::MemberApplication { .. } => Some(dc_intl::t("liqwPJ")),
         Target::ModerationRoles { .. } => Some(dc_intl::t("liqwPJ")),
-        Target::ChannelTab(_) => Some(dc_intl::t("dd5Eyn")),
+        Target::ChannelTab(_) | Target::PluginTab(_) => Some(dc_intl::t("dd5Eyn")),
         Target::OverlayUser { .. } => Some(dc_intl::t("ogxXGq")),
         Target::GameMention(_) => Some(dc_intl::t("Hf9fuS")),
         Target::Image | Target::Link => Some(dc_intl::t("Zow2V5")),
@@ -2624,6 +2711,19 @@ pub(super) fn menu_aria_label(target: Target) -> Option<&'static str> {
         Target::ChannelChatPanelOverflow(_) => Some(dc_intl::t("ogxXGq")),
         _ => None,
     }
+}
+
+/// `SoundboardContextMenu` (module 507773): the volume slider, then Server Settings for one who may create and manage
+/// the server's expressions.
+pub(super) fn soundboard_button_items(manages: bool) -> Vec<Entry> {
+    let mut items = vec![Entry::Row(Row::new(Act::Volume, dc_intl::t("wQKOBb")))];
+    if manages {
+        items.push(Entry::Row(Row::new(
+            Act::ServerSettings,
+            dc_intl::t("154/bL"),
+        )));
+    }
+    items
 }
 
 /// `app-channel-chat-panel-overflow` (module 108926): single item `IxVmZi` ("Open in Full View").
@@ -2803,11 +2903,7 @@ pub(super) fn report_to_mod_channel_items(
 pub(super) fn activity_popout_overflow_items(show_device_permissions: bool) -> Vec<Entry> {
     let mut out = Vec::new();
     if show_device_permissions {
-        let label = if dc_intl::has_key("wum6n2") {
-            dc_intl::t("wum6n2")
-        } else {
-            dc_intl::tr("Device Permissions")
-        };
+        let label = dc_intl::t("wum6n2");
         group(
             &mut out,
             vec![Row::new(Act::DevicePermissions, label).icon("role_shield")],
@@ -3413,6 +3509,8 @@ pub(super) struct GuildFacts {
     pub can_create_events: bool,
     pub can_manage_guild: bool,
     pub hide_muted: bool,
+    /// Show All Channels (module 36942): whether it is ticked, `None` when the menu goes without it.
+    pub show_all: Option<bool>,
     pub owner: bool,
     pub developer: bool,
     /// The `server-lockdown` item of module 664967: `Some(lockdown)` when shown.
@@ -3429,16 +3527,18 @@ pub(super) fn guild_items(facts: GuildFacts, level: &str) -> Vec<Entry> {
             vec![Row::new(Act::Invite, dc_intl::tr("Invite to Server"))],
         );
     }
-    group(
-        &mut out,
-        vec![
-            Row::new(Act::Mute, dc_intl::tr("Mute Server")).caret(),
-            Row::new(Act::Notifications, dc_intl::tr("Notification Settings"))
-                .sub(level)
-                .caret(),
-            Row::new(Act::HideMuted, dc_intl::tr("Hide Muted Channels")).check(facts.hide_muted),
-        ],
-    );
+    let mut notifications = vec![
+        Row::new(Act::Mute, dc_intl::tr("Mute Server")).caret(),
+        Row::new(Act::Notifications, dc_intl::tr("Notification Settings"))
+            .sub(level)
+            .caret(),
+        Row::new(Act::HideMuted, dc_intl::tr("Hide Muted Channels")).check(facts.hide_muted),
+    ];
+    if let Some(checked) = facts.show_all {
+        notifications
+            .push(Row::new(Act::ShowAllChannels, dc_intl::t("FB2ZZV")).check(checked));
+    }
+    group(&mut out, notifications);
     let mut settings = Vec::new();
     if facts.can_manage_guild {
         settings.push(Row::new(Act::ServerSettings, dc_intl::tr("Server Settings")).caret());
@@ -3601,7 +3701,7 @@ pub(super) struct ServerVoice {
 }
 
 /// The width of a 14px medium label.
-fn label_width(window: &Window, text: &str) -> f32 {
+pub(super) fn label_width(window: &Window, text: &str) -> f32 {
     let style = window.text_style();
     let mut font = style.font();
     font.weight = FontWeight(500.);
@@ -3744,30 +3844,6 @@ pub(super) fn overlay_voice_channel_items(
             vec![Row::new(Act::CopyId, dc_intl::t("gFHI3k")).icon("menu_id")],
         );
     }
-    tidy(out)
-}
-
-/// Member Application context menu (`member-application-context-menu`, module 772063,
-/// `aria-label` `liqwPJ` "User Settings Actions"): Group 1 optional "Open in Mod View" (`kj3tz2`),
-/// Group 2 optional "Ban User" (`I+Cbum`, danger, HammerIcon) + always-shown "Copy User ID" (`/AXYnE`, IdIcon).
-pub(super) fn member_application_items(can_mod_view: bool, can_ban: bool) -> Vec<Entry> {
-    let mut out = Vec::new();
-    if can_mod_view {
-        group(
-            &mut out,
-            vec![Row::new(Act::OpenModView, dc_intl::t("kj3tz2"))],
-        );
-    }
-    let mut mod_group = Vec::new();
-    if can_ban {
-        mod_group.push(
-            Row::new(Act::Ban, dc_intl::t("I+Cbum"))
-                .icon("oauth_entry_hammer")
-                .danger(),
-        );
-    }
-    mod_group.push(Row::new(Act::CopyId, dc_intl::t("/AXYnE")).icon("menu_id"));
-    group(&mut out, mod_group);
     tidy(out)
 }
 
@@ -4115,7 +4191,7 @@ pub(super) fn overlay_user_items(facts: &UserFacts, has_guild_channel: bool) -> 
         if let Some(voice) = facts.server_voice {
             if voice.can_mute {
                 moderation.push(
-                    Row::new(Act::ServerMute, dc_intl::tr("Server Mute"))
+                    Row::new(Act::ServerMute, dc_intl::t("e9e9Ua"))
                         .check(voice.mute)
                         .danger(),
                 );
@@ -4367,7 +4443,7 @@ pub(super) fn user_items(facts: &UserFacts) -> Vec<Entry> {
             if let Some(voice) = facts.server_voice {
                 if voice.can_mute {
                     moderation.push(
-                        Row::new(Act::ServerMute, dc_intl::tr("Server Mute"))
+                        Row::new(Act::ServerMute, dc_intl::t("e9e9Ua"))
                             .check(voice.mute)
                             .danger(),
                     );
@@ -4496,8 +4572,11 @@ pub(super) struct State {
     pub picker_sound: Option<(super::soundboard::Sound, Option<Id>)>,
     /// The open menu was opened in the overlay window (its Chat widget's rail): it is drawn there, not in the app.
     pub in_overlay: bool,
-    /// The open menu was opened in the popped-out call window (its chat): it is drawn there, not in the app.
-    pub in_popout: bool,
+    /// The window with a chat of its own the open menu was opened in (`SideKind::window`): it is drawn there, not in
+    /// the app.
+    pub window: Option<super::thread_side::SideKind>,
+    /// The open menu was opened in the activity's own window: it is drawn there, not in the app.
+    pub in_activity_window: bool,
     /// The address and file name of the attachment chip whose menu is open.
     pub attachment_link: Option<(String, String)>,
     /// Standalone Image Actions target (`Target::Image`, module 177079): `(url, optional cache key)`.
@@ -4536,6 +4615,33 @@ const MUTE_FOR: [(i64, &str); 6] = [
 /// `message_notifications` values, with the labels of the notification submenu.
 const LEVELS: [(u64, &str); 3] = [(0, "All Messages"), (1, "Only @mentions"), (2, "Nothing")];
 const INHERIT: u64 = 3;
+
+/// The check boxes under a server's levels (module 587369, with Mute New Events from 568873), each with its field.
+const GUILD_SWITCHES: [(&str, &str); 5] = [
+    ("OWiWAp", "suppress_everyone"),
+    ("O/QdoD", "suppress_roles"),
+    ("gPuteJ", "notify_highlights"),
+    ("ONG3Yz", "mute_scheduled_events"),
+    ("h1DL66", "mobile_push"),
+];
+/// `NotifyHighlights.DISABLED` and `ENABLED`.
+const HIGHLIGHTS_OFF: u64 = 1;
+const HIGHLIGHTS_ON: u64 = 2;
+
+/// Whether the box of `field` is ticked, and what a press sends for it.
+fn guild_switch(settings: &dc_state::guild_settings::GuildSettings, field: &str) -> (bool, Value) {
+    let on = match field {
+        "suppress_everyone" => settings.suppress_everyone,
+        "suppress_roles" => settings.suppress_roles,
+        "mute_scheduled_events" => settings.mute_scheduled_events,
+        "mobile_push" => settings.mobile_push,
+        _ => {
+            let off = settings.notify_highlights == HIGHLIGHTS_OFF;
+            return (off, json!(if off { HIGHLIGHTS_ON } else { HIGHLIGHTS_OFF }));
+        }
+    };
+    (on, json!(!on))
+}
 /// `EU` (module 37411): a thread's levels as thread member flags.
 const THREAD_LEVELS: [(u64, &str); 3] = [
     (dc_state::THREAD_ALL_MESSAGES, "All Messages"),
@@ -4837,6 +4943,17 @@ impl Root {
     /// Whether our roles outrank everything the person holds, and they do not own the server: what
     /// `canManageUser` asks (module 576705).
     pub(super) fn outranks(&self, guild: Id, user: Id) -> bool {
+        let theirs = self
+            .stores
+            .members
+            .get(guild, user)
+            .map(|member| member.roles.clone())
+            .unwrap_or_default();
+        self.outranks_roles(guild, user, &theirs)
+    }
+
+    /// The same for somebody who holds `theirs`, which the member store may not have.
+    pub(super) fn outranks_roles(&self, guild: Id, user: Id, theirs: &[Id]) -> bool {
         let Some(me) = self.stores.current_user.as_ref().map(|me| me.id) else {
             return false;
         };
@@ -4846,12 +4963,6 @@ impl Root {
         if known.owner_id == Some(user) {
             return false;
         }
-        let theirs = self
-            .stores
-            .members
-            .get(guild, user)
-            .map(|member| member.roles.clone())
-            .unwrap_or_default();
         theirs.iter().all(|role| {
             *role == guild || permissions::role_is_higher(known, me, &known.my_roles, *role)
         })
@@ -5121,6 +5232,30 @@ impl Root {
                 ))
             })
             .unwrap_or(dc_state::THREAD_NO_MESSAGES)
+    }
+
+    /// Show All Channels of a server's menus (module 36942): in a Community server or for staff, ticked while opt-in
+    /// is off.
+    fn show_all_channels_item(&self, guild: &dc_state::Guild) -> Option<bool> {
+        let community = guild.features.iter().any(|feature| feature == "COMMUNITY");
+        let staff = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|user| user.has_flag(dc_state::USER_FLAG_STAFF));
+        let opt_in = self
+            .stores
+            .guild_settings
+            .guilds
+            .get(&guild.id)
+            .is_some_and(|settings| settings.flags & OPT_IN_CHANNELS_ON != 0);
+        (community || staff).then_some(!opt_in)
+    }
+
+    /// The server's own notification settings, or the ones of a server without any.
+    fn guild_settings_of(&self, guild: Id) -> dc_state::guild_settings::GuildSettings {
+        let known = self.stores.guild_settings.guilds.get(&guild).cloned();
+        known.unwrap_or_else(|| dc_state::guild_settings::GuildSettings::from_value(&json!({})))
     }
 
     fn channel_level(&self, guild: Id, channel: Id) -> u64 {
@@ -5477,7 +5612,7 @@ impl Root {
                         dc_intl::t!(
                             "j7h4AJ",
                             endTime = end
-                                .with_timezone(&chrono::Local)
+                                .to_local()
                                 .format("%-m/%-d, %-I:%M %p")
                                 .to_string()
                         )
@@ -5609,7 +5744,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.context.in_overlay = false;
-        self.context.in_popout = self.input_in_popout(cx);
+        self.context.window = self.input_window(cx);
+        self.context.in_activity_window = self.input_in_activity_window(cx);
         let developer = self.developer_mode();
         let from_voice_row = std::mem::take(&mut self.context.voice_row);
         let stage_channel_items = std::mem::take(&mut self.context.stage_channel_items);
@@ -5623,6 +5759,10 @@ impl Root {
             Target::Role { role, guild } => self.better_role_items(role, guild),
             Target::PinCategory(index) => self.pin_category_items(usize::from(index)),
             Target::PluginBadge => self.global_badge_items(),
+            Target::PluginGameActivity => self.game_activity_items(),
+            Target::MusicCover { .. } => {
+                vec![Entry::Row(Row::new(Act::Volume, dc_intl::tr("Volume")))]
+            }
             Target::PluginDecoration => self.decor_menu_items(),
             Target::PluginPermissionRole { role, guild } => self.permission_role_items(role, guild),
             Target::PluginPermissionUser(_) => self.permission_user_items(),
@@ -5685,6 +5825,16 @@ impl Root {
                 profile_widget_items(self.profile_widget_game(user, widget).is_some())
             }
             Target::RtcChannel { guild, channel } => self.rtc_channel_items(guild, channel),
+            Target::SoundboardButton(guild) => {
+                soundboard_button_items(guild.is_some_and(|guild| {
+                    [
+                        permissions::CREATE_GUILD_EXPRESSIONS,
+                        permissions::MANAGE_GUILD_EXPRESSIONS,
+                    ]
+                    .into_iter()
+                    .all(|bit| self.my_permission(guild, None, bit))
+                }))
+            }
             Target::Favorites => favorites_items(),
             Target::ChannelMention(_) => channel_mention_items(developer),
             Target::GameMention(_) => game_mention_items(developer),
@@ -5710,11 +5860,17 @@ impl Root {
                 let can_manage_nick =
                     self.my_permission(guild, None, permissions::MANAGE_NICKNAMES)
                         || cfg!(feature = "capture");
-                let can_kick = self.my_permission(guild, None, permissions::KICK_MEMBERS)
+                // `canManageUser` (module 576705): not oneself, and nobody whose roles are as high.
+                let manages = self.stores.current_user.as_ref().map(|me| me.id) != Some(user)
+                    && self.outranks(guild, user);
+                let can_kick = manages
+                    && self.my_permission(guild, None, permissions::KICK_MEMBERS)
                     || cfg!(feature = "capture");
-                let can_ban = self.my_permission(guild, None, permissions::BAN_MEMBERS)
+                let can_ban = manages && self.my_permission(guild, None, permissions::BAN_MEMBERS)
                     || cfg!(feature = "capture");
-                let can_timeout = self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
+                let can_timeout = manages
+                    && !self.member_is_admin(guild, user)
+                    && self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
                     || cfg!(feature = "capture");
                 let alert_completed = alert_id.and_then(|mid| {
                     let cid = channel?;
@@ -5786,7 +5942,12 @@ impl Root {
                 vec![Entry::Row(Row::new(Act::CleanUpGdms, dc_intl::t("RQbtb8")))]
             }
             Target::SettingsFooterMore => super::settings::footer::more_menu_items(),
+            Target::SettingsGear => self.settings_gear_items(),
+            Target::PluginTab(tab) => self.channel_tab_menu(tab),
+            Target::PluginTabBar => self.channel_tab_bar_menu(),
+            Target::PluginTabBookmark(channel) => self.channel_tab_bookmark_menu(channel),
             Target::PickerSort => self.picker_sort_menu(),
+            Target::LauncherSort(_) => self.launcher_sort_menu(),
             Target::GdmCleanupSort => {
                 let newest = self
                     .gdm_cleanup
@@ -5802,22 +5963,11 @@ impl Root {
                     return;
                 };
                 let community = known.features.iter().any(|feature| feature == "COMMUNITY");
-                let staff = self
-                    .stores
-                    .current_user
-                    .as_ref()
-                    .is_some_and(|user| user.has_flag(dc_state::USER_FLAG_STAFF));
-                let opt_in = self
-                    .stores
-                    .guild_settings
-                    .guilds
-                    .get(&guild)
-                    .is_some_and(|settings| settings.flags & OPT_IN_CHANNELS_ON != 0);
                 let items = browse_channels_items(
                     community
                         && self.my_permission(guild, None, permissions::MANAGE_GUILD)
                         && self.my_permission(guild, None, permissions::MANAGE_ROLES),
-                    (community || staff).then_some(!opt_in),
+                    self.show_all_channels_item(known),
                 );
                 if items.is_empty() {
                     return;
@@ -5886,9 +6036,9 @@ impl Root {
                         Row::new(
                             Act::PluginBlockSticker,
                             if blocked {
-                                "Unblock Sticker"
+                                dc_intl::tr("Unblock Sticker")
                             } else {
-                                "Block Sticker"
+                                dc_intl::tr("Block Sticker")
                             },
                         )
                         .icon(if blocked {
@@ -5982,6 +6132,7 @@ impl Root {
                             super::guild_menu::SETTINGS_ACCESS,
                         ),
                         hide_muted: self.hide_muted(guild),
+                        show_all: self.show_all_channels_item(known),
                         owner: known.owner_id == self.stores.current_user.as_ref().map(|me| me.id),
                         developer,
                         security_actions: self.security_actions_item(guild),
@@ -6055,7 +6206,7 @@ impl Root {
                             pos,
                             Entry::Row(Row::new(
                                 Act::PluginDuplicateCategory,
-                                "Duplicate Category",
+                                dc_intl::tr("Duplicate Category"),
                             )),
                         );
                     }
@@ -6229,7 +6380,10 @@ impl Root {
                 let Some((url, _)) = self.context.image_target.as_ref() else {
                     return;
                 };
-                image_context_items(url)
+                let mut items = image_context_items(url);
+                // Not in the pinned client: ImageZoom (`plugin_hooks/image_zoom.rs`).
+                items.extend(super::plugin_hooks::image_zoom::menu_rows());
+                items
             }
             Target::Link => {
                 let Some(href) = self.context.link_target.as_deref() else {
@@ -6261,7 +6415,7 @@ impl Root {
                                 crate::plugins::replace_google_search::SearchMenuMode::Submenu(
                                     _,
                                 ) => {
-                                    *row = Row::new(Act::PluginReplaceGoogleSearch, "Search Text")
+                                    *row = Row::new(Act::PluginReplaceGoogleSearch, dc_intl::tr("Search Text"))
                                         .icon("search")
                                         .caret();
                                 }
@@ -6385,11 +6539,6 @@ impl Root {
                     level,
                     developer,
                 )
-            }
-            Target::MemberApplication { guild, .. } => {
-                let can_mod = self.my_permission(guild, None, dc_state::permissions::MANAGE_GUILD);
-                let can_ban = self.my_permission(guild, None, dc_state::permissions::BAN_MEMBERS);
-                member_application_items(can_mod, can_ban)
             }
             Target::ChannelTab(tab_id) => {
                 let pinned = self
@@ -6583,7 +6732,7 @@ impl Root {
                 }
                 if super::plugin_hooks::custom_user_colors::is_enabled() {
                     items.push(Entry::Separator);
-                    items.push(Entry::Row(Row::new(Act::PluginSetCustomColor, "Set Color")));
+                    items.push(Entry::Row(Row::new(Act::PluginSetCustomColor, dc_intl::tr("Set Color"))));
                 }
                 if super::plugin_hooks::silence_users::is_enabled()
                     && let Some(uid) = self.dm_user(channel)
@@ -6598,9 +6747,9 @@ impl Root {
                         Row::new(
                             Act::PluginSilenceUser,
                             if silenced {
-                                "Unsilence User"
+                                dc_intl::tr("Unsilence User")
                             } else {
-                                "Silence User"
+                                dc_intl::tr("Silence User")
                             },
                         )
                         .check(silenced),
@@ -6609,7 +6758,7 @@ impl Root {
                 if super::plugin_hooks::timezones::on() {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSetTimezone,
-                        "Set Local Timezone",
+                        dc_intl::tr("Set Local Timezone"),
                     )));
                 }
                 items
@@ -6818,7 +6967,7 @@ impl Root {
                 if show_color || show_silence {
                     rows.push(Entry::Separator);
                     if show_color {
-                        rows.push(Entry::Row(Row::new(Act::PluginSetCustomColor, "Set Color")));
+                        rows.push(Entry::Row(Row::new(Act::PluginSetCustomColor, dc_intl::tr("Set Color"))));
                     }
                     if show_silence {
                         let silenced = super::plugin_hooks::silence_users::is_silenced(user);
@@ -6826,9 +6975,9 @@ impl Root {
                             Row::new(
                                 Act::PluginSilenceUser,
                                 if silenced {
-                                    "Unsilence User"
+                                    dc_intl::tr("Unsilence User")
                                 } else {
-                                    "Silence User"
+                                    dc_intl::tr("Silence User")
                                 },
                             )
                             .check(silenced),
@@ -6837,7 +6986,7 @@ impl Root {
                     if super::plugin_hooks::timezones::on() {
                         rows.push(Entry::Row(Row::new(
                             Act::PluginSetTimezone,
-                            "Set Local Timezone",
+                            dc_intl::tr("Set Local Timezone"),
                         )));
                     }
                 }
@@ -6898,6 +7047,8 @@ impl Root {
         let items = self.with_server_info_row(items, target);
         // Not in the pinned client: NewGuildSettings' row, before ServerInfo's (`plugin_hooks/new_guild_settings.rs`).
         let items = self.with_new_guild_settings_row(items, target);
+        // Not in the pinned client: FlattenCopyServerInfo's links (`plugin_hooks/flatten_copy_server_info.rs`).
+        let items = self.with_server_links(items, target);
         // Not in the pinned client: BiggerStreamPreview's row (`plugin_hooks/bigger_stream_preview.rs`).
         let items = self.with_stream_preview_row(items, target);
         // Not in the pinned client: PinDMs' "Pin DMs" row (`plugin_hooks/pin_dms.rs`).
@@ -6906,6 +7057,8 @@ impl Root {
         let items = self.with_bypass_status_row(items, target);
         // Not in the pinned client: UserPFP's Set Avatar, last (`plugin_hooks/userpfp.rs`).
         let items = self.with_userpfp_row(items, target);
+        // Not in the pinned client: EditUsers' Edit User, last (`plugin_hooks/edit_users.rs`).
+        let items = self.with_edit_user_row(items, target);
         // Not in the pinned client: PermissionsViewer's View Permissions (`plugin_hooks/permissions_viewer.rs`).
         let items = self.with_permissions_viewer_row(items, target);
         // Not in the pinned client: MessageLogger's Clear Message Log (`plugin_hooks/message_logger.rs`).
@@ -6918,8 +7071,8 @@ impl Root {
         let items = self.with_gif_maker_row(items, target);
         // Not in the pinned client: GifCollections' rows (`plugin_hooks/gif_collections.rs`).
         let items = self.with_gif_collections_rows(items, target);
-        // Not in the pinned client: IgnoreCalls' row (`plugin_hooks/ignore_calls.rs`).
-        let items = self.with_ignore_calls_row(items, target);
+        // Not in the pinned client: IgnoreCalls' rows (`plugin_hooks/ignore_calls.rs`).
+        let items = self.with_ignore_calls_rows(items, target);
         // Not in the pinned client: HideServers' row (`plugin_hooks/hide_servers.rs`).
         let items = self.with_hide_server_row(items, target);
         // Not in the pinned client: ClientSideBlock's row (`plugin_hooks/client_side_block.rs`).
@@ -6953,7 +7106,14 @@ impl Root {
         let at = if target == Target::SettingsFooterMore {
             at
         } else {
-            flip_above(at, menu_height(&items), self.viewport.1)
+            // This menu's group labels are the taller official ones.
+            let labels = if target == Target::SettingsGear {
+                let labels = items.iter().filter(|item| matches!(item, Entry::Heading(_)));
+                labels.count() as f32 * (super::settings::gear_menu::LABEL_HEIGHT - HEADING_HEIGHT)
+            } else {
+                0.
+            };
+            flip_above(at, menu_height(&items) + labels, self.viewport.1)
         };
         self.context.open = Some(Open {
             target,
@@ -6974,6 +7134,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.layer_views.text = self.view();
         let click = self
             .composer
             .update(cx, |composer, cx| composer.context_click(at, window, cx));
@@ -7267,7 +7428,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if target == Target::Composer && self.view() != self.layer_views.text {
+            let view = self.layer_views.text;
+            self.in_view(view, |this| this.run_context(act, target, window, cx));
+            return;
+        }
         match (act, target) {
+            // Not in the pinned client: ChannelTabs (`plugin_hooks/channel_tabs.rs`).
+            (
+                act,
+                target @ (Target::PluginTab(_)
+                | Target::PluginTabBar
+                | Target::PluginTabBookmark(_)),
+            ) => self.channel_tabs_menu_run(act, target, cx),
             // Not in the pinned client: AccountPanelServerProfile (`plugin_hooks/account_panel.rs`).
             (Act::PluginAlternateProfile, Target::AccountPanel) => {
                 self.account_panel_alternate(cx);
@@ -7281,6 +7454,12 @@ impl Root {
                 self.apply_new_guild_settings(guild);
                 cx.notify();
             }
+            // Not in the pinned client: FlattenCopyServerInfo (`plugin_hooks/flatten_copy_server_info.rs`).
+            (Act::PluginCopyServerIcon | Act::PluginCopyServerBanner, Target::Guild(guild)) => {
+                if let Some(link) = self.server_link(act, guild) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link));
+                }
+            }
             (Act::PluginServerInfo, Target::Guild(guild)) => {
                 self.server_info_open(guild, cx);
             }
@@ -7288,16 +7467,23 @@ impl Root {
             (Act::PluginStatusBypass, target) => self.bypass_status_toggle(target, cx),
             // Not in the pinned client: UserPFP (`plugin_hooks/userpfp.rs`).
             (Act::PluginSetAvatar, Target::User { user, .. }) => self.userpfp_open(user, cx),
+            // Not in the pinned client: EditUsers (`plugin_hooks/edit_users.rs`).
+            (Act::PluginEditUser, Target::User { user, .. }) => self.edit_user_open(user, cx),
             // Not in the pinned client: GlobalBadges (`plugin_hooks/global_badges.rs`).
             (Act::PluginCopyBadgeName, Target::PluginBadge) => self.global_badge_copy(false, cx),
             // Not in the pinned client: Decor (`plugin_hooks/decor.rs`).
             (Act::PluginDecorCopyHash, Target::PluginDecoration) => self.decor_menu_run(false, cx),
             (Act::PluginDecorDelete, Target::PluginDecoration) => self.decor_menu_run(true, cx),
+            // Not in the pinned client: GameActivityToggle (`plugin_hooks/game_activity_toggle.rs`).
+            (Act::PluginSpotifyActivity(index), Target::PluginGameActivity) => {
+                self.game_activity_spotify(index, cx);
+            }
             // Not in the pinned client: PermissionsViewer (`plugin_hooks/permissions_viewer.rs`).
             (Act::PluginViewPermissions, target) => self.permissions_viewer_open(target, cx),
             // Not in the pinned client: ExpressionManager (`plugin_hooks/expression_manager.rs`).
             (
                 Act::PluginCloneSticker
+                | Act::PluginCloneEmoji
                 | Act::PluginEditExpression
                 | Act::PluginDeleteExpression
                 | Act::PluginCopyStickerLink
@@ -7462,6 +7648,7 @@ impl Root {
             }
             // Not in the pinned client: IgnoreCalls (`plugin_hooks/ignore_calls.rs`).
             (Act::PluginIgnoreCalls, target) => self.ignore_calls_toggle(target, cx),
+            (Act::PluginIgnoreCallsForNow, target) => self.ignore_calls_for_now(target, cx),
             // Not in the pinned client: HideServers (`plugin_hooks/hide_servers.rs`).
             (Act::PluginHideServer, Target::Guild(guild)) => {
                 self.hide_server_action(guild, cx);
@@ -7528,7 +7715,7 @@ impl Root {
                         .iter()
                         .find(|dm| dm.id == channel)
                         .and_then(|dm| dm.name.clone())
-                        .unwrap_or_else(|| "Group DM".to_owned());
+                        .unwrap_or_else(|| dc_intl::tr("Group DM").to_owned());
                     self.open_set_custom_color(channel, label, window, cx);
                 }
             }
@@ -7715,14 +7902,18 @@ impl Root {
                     self.dismiss_hover_popout();
                     self.close_full_profile(cx);
                     self.open_settings_category(
-                        dc_intl::tr("Connected Apps"),
-                        dc_intl::tr("Connections"),
+                        "Connected Apps",
+                        "Connections",
                         cx,
                     );
                 }
             }
             (Act::SortEmoji(order), Target::PickerSort) => {
                 self.set_picker_sort(order, window, cx);
+            }
+            (Act::SettingsPage(page), _) => self.settings_gear_picked(page, cx),
+            (Act::SortLauncher { alphabetical }, Target::LauncherSort(view)) => {
+                self.in_view(view, |this| this.sort_launcher(alphabetical));
             }
             (Act::MemberRole(role), Target::ModerationRoles { guild, user }) => {
                 self.toggle_member_role(guild, user, role);
@@ -7752,7 +7943,7 @@ impl Root {
                     && let Some(text) = super::plugin_hooks::emoji_markdown(&item)
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.put_app_toast("Success! Copied emoji markdown.".to_owned(), true, cx);
+                    self.put_app_toast(dc_intl::tr("Success! Copied emoji markdown.").to_owned(), true, cx);
                 }
             }
             (Act::PluginToggleWhitelistEmoji, Target::PickerEmoji) => {
@@ -7851,8 +8042,8 @@ impl Root {
                 self.context.recent_entry = None;
                 self.close_full_profile(cx);
                 self.open_settings_category(
-                    dc_intl::tr("Connected Apps"),
-                    dc_intl::tr("Connections"),
+                    "Connected Apps",
+                    "Connections",
                     cx,
                 );
             }
@@ -7910,8 +8101,8 @@ impl Root {
                     self.open_settings_page("activity_privacy", cx);
                 } else {
                     self.open_settings_category(
-                        dc_intl::tr("Connected Apps"),
-                        dc_intl::tr("Connections"),
+                        "Connected Apps",
+                        "Connections",
                         cx,
                     );
                 }
@@ -7948,7 +8139,7 @@ impl Root {
                     .stores
                     .members
                     .get(guild, user)
-                    .and_then(|m| m.nick.clone());
+                    .and_then(|m| m.shown_nick().map(str::to_owned));
                 self.open_transfer_ownership_modal(guild, target_user, nick, cx);
             }
             (Act::ViewBadgeDetails, Target::BadgeCustomization { badge_id }) => {
@@ -8053,7 +8244,7 @@ impl Root {
                 }
             }
             (Act::ReportApp, Target::LauncherApp(app)) => {
-                self.slash.launcher = None;
+                self.close_launcher();
                 self.open_report_app(app, "app_launcher", cx);
             }
             (Act::ReportApp, Target::AppDirectory(app)) => {
@@ -8181,12 +8372,6 @@ impl Root {
                     self.open_invite_in(guild, Some(channel), cx);
                 }
             }
-            (Act::OpenModView, Target::MemberApplication { user, .. }) => {
-                self.open_full_profile(user, window, cx);
-            }
-            (Act::Ban, Target::MemberApplication { guild, user }) => {
-                self.open_member_action(super::member_actions::Kind::Ban, guild, user, window, cx);
-            }
             (Act::PinChannelTab, Target::ChannelTab(id)) => self.pin_desktop_tab(Some(id), cx),
             (Act::CloseChannelTab, Target::ChannelTab(id)) => {
                 self.close_desktop_tab(Some(id), super::desktop_tabs::Close::One, cx)
@@ -8236,8 +8421,14 @@ impl Root {
                 self.patch_guild_setting(guild, "hide_muted_channels", json!(hide));
             }
             (Act::ServerSettings, Target::Guild(guild)) => self.open_server_settings(guild, cx),
+            (Act::ServerSettings, Target::SoundboardButton(Some(guild))) => {
+                if self.panel.popout == Some(super::voice_panel::Popout::Soundboard) {
+                    self.close_panel_popout(cx);
+                }
+                self.open_server_settings_at(guild, super::server_settings::Page::Soundboard, cx);
+            }
             (Act::PrivacySettings, Target::Guild(_)) => {
-                self.open_settings_section(dc_intl::tr("Data & Privacy"), cx)
+                self.open_settings_section("Data & Privacy", cx)
             }
             (
                 Act::EditProfile,
@@ -8295,6 +8486,11 @@ impl Root {
             (Act::PluginFileUpload, Target::Image) => {
                 if let Some((url, _)) = self.context.image_target.take() {
                     self.file_upload_start_url(url, cx);
+                }
+            }
+            (Act::PluginOpenInMpv, Target::Image) => {
+                if let Some((url, _)) = self.context.image_target.take() {
+                    self.open_in_mpv(&url, cx);
                 }
             }
             (Act::PluginFileUpload, Target::AttachmentLink) => {
@@ -8429,7 +8625,6 @@ impl Root {
                     Target::User { user, .. }
                     | Target::OverlayUser { user, .. }
                     | Target::ModerationUser { user, .. }
-                    | Target::MemberApplication { user, .. }
                     | Target::InventoryAuthor { user }
                     | Target::SpotifyActivity { user, .. }
                     | Target::GameActivity { user, .. }
@@ -8454,7 +8649,12 @@ impl Root {
                     Target::PluginPermissionUser(user) => user,
                     Target::PinCategory(_)
                     | Target::Greet { .. }
+                    | Target::PluginTab(_)
+                    | Target::PluginTabBar
+                    | Target::PluginTabBookmark(_)
                     | Target::PluginBadge
+                    | Target::PluginGameActivity
+                    | Target::MusicCover { .. }
                     | Target::PluginDecoration => return,
                     Target::ProfileWidget { .. }
                     | Target::AttachmentLink
@@ -8467,10 +8667,13 @@ impl Root {
                     | Target::PickerEmoji
                     | Target::PickerGif
                     | Target::PickerSound
+                    | Target::SoundboardButton(_)
                     | Target::DmListMore
                     | Target::GdmCleanupSort
                     | Target::PickerSort
+                    | Target::LauncherSort(_)
                     | Target::SettingsFooterMore
+                    | Target::SettingsGear
                     | Target::BadgeCustomization { .. }
                     | Target::GameShopSku
                     | Target::Image
@@ -8596,9 +8799,7 @@ impl Root {
                     }
                     self.vv.chat_open.insert(channel);
                     self.select(guild, Some(channel));
-                    if !self.stores.messages.contains_key(&channel) {
-                        let _ = self.requests.send(Request::LoadMessages { channel });
-                    }
+                    self.load_unless_ready(channel);
                 }
             }
             // Modules 182061 (close / open), 707792 (lock / unlock) and 41402 (pin / unpin), as module 7909 sends them.
@@ -8710,7 +8911,7 @@ impl Root {
                     .stores
                     .guild(guild)
                     .map(|g| g.name.clone())
-                    .unwrap_or_else(|| format!("Server {guild}"));
+                    .unwrap_or_else(|| dc_intl::msg!("boosts.server", id = guild));
                 let subtitle = if started {
                     dc_intl::t("fJwWVt").to_owned()
                 } else {
@@ -8788,7 +8989,7 @@ impl Root {
             (Act::EditOnboarding, Target::BrowseChannels(guild)) => {
                 self.open_server_settings_at(guild, super::server_settings::Page::Onboarding, cx)
             }
-            (Act::ShowAllChannels, Target::BrowseChannels(guild)) => {
+            (Act::ShowAllChannels, Target::BrowseChannels(guild) | Target::Guild(guild)) => {
                 self.toggle_show_all_channels(guild)
             }
             (Act::ToggleProgressBar, Target::ProgressBar(guild)) => {
@@ -9279,6 +9480,12 @@ impl Root {
                 spellcheck::toggle();
                 self.refresh_spelling(cx);
             }
+            (Act::PluginAutoCorrect, Target::Composer | Target::TextArea) => {
+                super::plugin_hooks::equi_tweaks::toggle_auto_correct();
+            }
+            (Act::PluginImageZoom(row), Target::Image) => {
+                super::plugin_hooks::image_zoom::toggle(row);
+            }
             (Act::SpellLanguages, Target::Composer | Target::TextArea) => {
                 cx.open_url(SPELLCHECK_HELP)
             }
@@ -9302,8 +9509,10 @@ impl Root {
                     if target == Target::Composer {
                         return self.paste_clipboard_item(&item, cx);
                     }
-                    self.context_field(target)
-                        .is_some_and(|field| self.paste_into_post(&field, &item, cx))
+                    self.add_attachments_paste(&item, cx)
+                        || self
+                            .context_field(target)
+                            .is_some_and(|field| self.paste_into_post(&field, &item, cx))
                 });
                 if !attached && let Some(field) = self.context_field(target) {
                     field.update(cx, |field, cx| field.paste_clipboard(cx));
@@ -9517,7 +9726,7 @@ impl Root {
 
     /// The store changed: the composer draws its underlines again (a learned word is gone from them at once).
     fn refresh_spelling(&mut self, cx: &mut Context<Self>) {
-        self.composer.update(cx, |_, cx| cx.notify());
+        self.each_chat(|this| this.composer.update(cx, |_, cx| cx.notify()));
         if let Some(field) = self
             .context
             .text_area
@@ -9585,7 +9794,9 @@ impl Root {
         else {
             return;
         };
-        if field == self.composer {
+        if field == self.composer
+            || self.is_view_composer(&gpui::Focusable::focus_handle(field.read(cx), cx), cx)
+        {
             return;
         }
         let click = field.update(cx, |field, cx| field.context_click(at, window, cx));
@@ -9696,7 +9907,7 @@ impl Root {
                     .into_iter()
                     .map(|t| SubRow {
                         label: if busy.as_deref() == Some(t.name.as_str()) {
-                            format!("Applying {}", t.name)
+                            dc_intl::msg!("menu.applying", name = t.name)
                         } else {
                             t.name
                         },
@@ -9888,6 +10099,20 @@ impl Root {
                 );
                 for row in &mut rows[radio_start..] {
                     row.radio = true;
+                }
+                if let Target::Guild(guild) = target {
+                    let settings = self.guild_settings_of(guild);
+                    // `rX` groups: the levels, the suppressions with Mute New Events, then the mobile one.
+                    if let Some(last) = rows.last_mut() {
+                        last.divider_after = true;
+                    }
+                    rows.extend(GUILD_SWITCHES.iter().map(|(label, field)| SubRow {
+                        label: dc_intl::t(label).to_owned(),
+                        on: guild_switch(&settings, field).0,
+                        checkbox: true,
+                        divider_after: *field == "mute_scheduled_events",
+                        ..SubRow::default()
+                    }));
                 }
                 rows
             }
@@ -10132,6 +10357,11 @@ impl Root {
         index: usize,
         cx: &mut Context<Self>,
     ) {
+        if target == Target::Composer && self.view() != self.layer_views.text {
+            let view = self.layer_views.text;
+            self.in_view(view, |this| this.run_context_sub(act, target, index, cx));
+            return;
+        }
         let row = self.context_sub_rows(act, target).into_iter().nth(index);
         match act {
             // Not in the pinned client: PinDMs' submenu (`plugin_hooks/pin_dms.rs`).
@@ -10351,8 +10581,12 @@ impl Root {
                     }
                 }
                 Target::Guild(guild) => {
-                    let value = LEVELS[index].0;
-                    self.patch_guild_setting(guild, "message_notifications", json!(value));
+                    if let Some((value, _)) = LEVELS.get(index) {
+                        self.patch_guild_setting(guild, "message_notifications", json!(value));
+                    } else if let Some((_, field)) = GUILD_SWITCHES.get(index - LEVELS.len()) {
+                        let (_, value) = guild_switch(&self.guild_settings_of(guild), field);
+                        self.patch_guild_setting(guild, field, value);
+                    }
                 }
                 Target::Channel(id)
                 | Target::Category(id)
@@ -10425,6 +10659,9 @@ impl Root {
                         .into_any_element(),
                 ),
                 Entry::Row(row) => rows.push(self.context_row(index, row, target, cx)),
+                Entry::Heading(text) if target == Target::SettingsGear => {
+                    rows.push(super::go_live::group_label(text, color));
+                }
                 Entry::Heading(text) => rows.push(
                     div()
                         .h(px(HEADING_HEIGHT))
@@ -10533,6 +10770,9 @@ impl Root {
                 && let Target::User { user, guild } = target
             {
                 return Some(self.apps_user_submenu(user, guild, row, window, cx));
+            }
+            if let Act::SettingsPage(page) = act {
+                return Some(self.settings_gear_submenu(page, row, window, cx));
             }
             let labels = self.context_sub_rows(act, target);
             if labels.is_empty() {
@@ -10753,7 +10993,7 @@ impl Root {
                             .then(|| icon("checkbox_check", 16., "--text-link").into_any_element()),
                     };
                     let mut item = self
-                        .submenu_item(
+                        .submenu_row(
                             SharedString::from(format!("context-sub-{index}")),
                             leading,
                             label,
@@ -10783,7 +11023,7 @@ impl Root {
                                 .when(on, |d| d.child(icon("checkbox_check", 16., "--white"))),
                         );
                     }
-                    if act == Act::MoveTo {
+                    if matches!(act, Act::MoveTo | Act::PluginVoiceTools) {
                         item = item.on_hover(cx.listener(|this, inside: &bool, _, cx| {
                             if *inside {
                                 if let Some(open) = this.context.open.as_mut() {
@@ -10796,7 +11036,12 @@ impl Root {
                     if !plain && !disabled {
                         item = item.on_click(cx.listener(move |this, _, _, cx| {
                             this.run_context_sub(act, target, index, cx);
-                            this.close_context_menu(cx);
+                            // A `MenuCheckboxItem` leaves the menu open.
+                            if act == Act::Notifications && checkbox {
+                                cx.notify();
+                            } else {
+                                this.close_context_menu(cx);
+                            }
                         }));
                     }
                     let mut out = vec![(item.into_any_element(), height)];
@@ -10817,10 +11062,16 @@ impl Root {
             Some(self.submenu_frame_wide(rows, row, window, width.clamp(188., 320.)))
         });
         let nested = open.nested.and_then(|(_, row)| {
-            if open.sub.map(|(act, _)| act) != Some(Act::MoveTo) {
-                return None;
+            if target == Target::SettingsGear {
+                return Some(self.settings_gear_role_colors(row, menu_priority + 1, window, cx));
             }
-            let labels = self.category_rows(target);
+            let act = open.sub.map(|(act, _)| act)?;
+            let labels = match act {
+                Act::MoveTo => self.category_rows(target),
+                // Not in the pinned client: VoiceChatUtilities' "Move all".
+                Act::PluginVoiceTools => self.voice_tools_move_rows(target),
+                _ => return None,
+            };
             if labels.is_empty() {
                 return None;
             }
@@ -10835,7 +11086,7 @@ impl Root {
                 .map(|(index, sub)| {
                     let disabled = sub.disabled;
                     let mut item = self
-                        .submenu_item(
+                        .submenu_row(
                             SharedString::from(format!("context-nested-{index}")),
                             None,
                             sub.label,
@@ -10844,7 +11095,11 @@ impl Root {
                         .opacity(if disabled { 0.5 } else { 1. });
                     if !disabled {
                         item = item.on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_category_move(target, index);
+                            if act == Act::PluginVoiceTools {
+                                this.voice_tools_move(target, index, cx);
+                            } else {
+                                this.run_category_move(target, index);
+                            }
                             this.close_context_menu(cx);
                         }));
                     }
@@ -10852,42 +11107,7 @@ impl Root {
                 })
                 .collect();
             let height = 2. + 16. + 34. * rows.len() as f32;
-            let viewport = window.viewport_size();
-            let left = if f32::from(row.right()) + 4. + width <= f32::from(viewport.width) - 8. {
-                f32::from(row.right()) + 4.
-            } else {
-                f32::from(row.left()) - 4. - width
-            };
-            let top = (f32::from(row.top()) - 9.)
-                .min(f32::from(viewport.height) - 8. - height)
-                .max(8.);
-            Some(
-                deferred(
-                    div()
-                        .id("submenu2")
-                        .child(self.anchor_probe("submenu2"))
-                        .occlude()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(width))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(color(super::settings::client_theme::menu_border()))
-                        .bg(color("--background-surface-higher"))
-                        .when_some(
-                            super::theme_interactions::Popup::Menu.surface(),
-                            |menu, surface| surface.paint(menu),
-                        )
-                        .shadow(vec![super::shadow_high()])
-                        .p(px(8.))
-                        .flex()
-                        .flex_col()
-                        .children(rows),
-                )
-                .with_priority(menu_priority + 1)
-                .into_any_element(),
-            )
+            Some(self.nested_menu_frame(rows, row, (width, height), menu_priority + 1, window))
         });
         Some(
             div()
@@ -10902,8 +11122,78 @@ impl Root {
         )
     }
 
+    /// The menu of a submenu's row, beside that row: 4px to its right, or to its left with no room there.
+    pub(super) fn nested_menu_frame(
+        &self,
+        rows: Vec<AnyElement>,
+        row: gpui::Bounds<Pixels>,
+        (width, height): (f32, f32),
+        priority: usize,
+        window: &Window,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        // More rows than the window holds scroll.
+        let most = (f32::from(viewport.height) - 16.).max(120.);
+        let height = height.min(most);
+        let left = if f32::from(row.right()) + 4. + width <= f32::from(viewport.width) - 8. {
+            f32::from(row.right()) + 4.
+        } else {
+            f32::from(row.left()) - 4. - width
+        };
+        let top = (f32::from(row.top()) - 9.)
+            .min(f32::from(viewport.height) - 8. - height)
+            .max(8.);
+        deferred(
+            div()
+                .id("submenu2")
+                .child(self.anchor_probe("submenu2"))
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .max_h(px(most))
+                .overflow_y_scroll()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color(super::settings::client_theme::menu_border()))
+                .bg(color("--background-surface-higher"))
+                .when_some(
+                    super::theme_interactions::Popup::Menu.surface(),
+                    |menu, surface| surface.paint(menu),
+                )
+                .shadow(vec![super::shadow_high()])
+                .p(px(8.))
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
+        .with_priority(priority)
+        .into_any_element()
+    }
+
     /// User Volume: shared `58px` menu slider (`0..=200%` perceptual curve) with live `%` thumb bubble.
     fn volume_row(&self, row: &Row, target: Target, cx: &mut Context<Self>) -> AnyElement {
+        if let Target::MusicCover { tidal } = target {
+            return self.menu_slider_row(
+                super::menu_slider::MenuSliderConfig {
+                    id: "music-cover-volume".into(),
+                    label: row.label.clone(),
+                    min: 0,
+                    max: 100,
+                    value: u32::from(self.music_volume(tidal)),
+                    palette: super::menu_slider::ThemePalette::Default,
+                    format: super::menu_slider::percent_format(),
+                    on_change: std::rc::Rc::new(move |this, percent, cx| {
+                        this.set_music_volume(tidal, percent, cx);
+                    }),
+                },
+                cx,
+            );
+        }
+        if let Target::SoundboardButton(_) = target {
+            return self.soundboard_volume_slider("soundboard-button-volume", row.label.clone(), cx);
+        }
         let user = match target {
             Target::User { user, .. } | Target::OverlayUser { user, .. } => user,
             Target::Dm(channel) => match self.dm_user(channel) {
@@ -10945,6 +11235,11 @@ impl Root {
     ) -> AnyElement {
         if row.act == Act::Volume {
             return self.volume_row(row, target, cx);
+        }
+        if let Act::PluginImageZoom(lens) = row.act
+            && lens.slider()
+        {
+            return self.image_zoom_slider(lens, cx);
         }
         if let Some(side) = match row.act {
             Act::InputVolume => Some(super::audio_menu::Side::Input),
@@ -11050,7 +11345,10 @@ impl Root {
             if has_sub {
                 // Phoenix `871638`: "Server Settings" has both a submenu (`children`) and a direct click `action`
                 // that opens Server Settings immediately.
-                if matches!(act, Act::ServerSettings) && matches!(target, Target::Guild(_)) {
+                // A page of the settings button's menu opens too (`action` beside `children`, module 230016).
+                if matches!(act, Act::ServerSettings) && matches!(target, Target::Guild(_))
+                    || matches!(act, Act::SettingsPage(_))
+                {
                     this.close_context_menu(cx);
                     this.run_context(act, target, window, cx);
                     cx.notify();
@@ -11079,7 +11377,9 @@ impl Root {
                 cx.notify();
                 return;
             }
-            if !is_check {
+            // `closePopout` of module 621377 after the pick.
+            let closes = matches!(act, Act::SortLauncher { .. });
+            if !is_check || closes {
                 this.close_context_menu(cx);
             } else if is_radio {
                 // A radio item stays open and its group follows the pick.
@@ -11125,6 +11425,10 @@ impl Root {
         }))
         .children(row.icon.map(|name| {
             let group = row_group.clone();
+            let path = match act {
+                Act::SettingsPage(page) => super::settings::gear_menu::page_icon(page),
+                _ => None,
+            };
             div().mr(px(8.)).child(
                 icon(
                     name,
@@ -11138,6 +11442,7 @@ impl Root {
                         "--interactive-text-default"
                     },
                 )
+                .when_some(path, |svg, path| svg.path(path))
                 .when(!disabled, |svg| {
                     svg.group_hover(group, move |style| style.text_color(icon_hover_color))
                 }),
@@ -11270,7 +11575,7 @@ impl super::Root {
                     items.push(Entry::Separator);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSetExitSound,
-                        "Set as global exit sound",
+                        dc_intl::tr("Set as global exit sound"),
                     )));
                 }
             }
@@ -11286,23 +11591,19 @@ impl super::Root {
                     items.push(Entry::Separator);
                 }
                 if rdb {
-                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, "View Reviews")));
+                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, dc_intl::tr("View Reviews"))));
                 }
                 if sc {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let existing_dm = self.dm_channel_for_user(user);
                     let open =
                         existing_dm.is_some_and(super::plugin_hooks::sidebar_chat::has_popout_open);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open {
-                            "Close Popout Chat"
-                        } else {
-                            "Popout Chat"
-                        },
+                        super::plugin_hooks::sidebar_chat::popout_label(open),
                     )));
                 }
             }
@@ -11316,25 +11617,21 @@ impl super::Root {
                 if unghost {
                     items.push(Entry::Row(Row::new(
                         Act::PluginUnghostDm,
-                        "Mark as Not Ghosted",
+                        "unghost",
                     )));
                 }
                 if rdb_on {
-                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, "View Reviews")));
+                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, dc_intl::tr("View Reviews"))));
                 }
                 if sc_on {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open {
-                            "Close Popout Chat"
-                        } else {
-                            "Popout Chat"
-                        },
+                        super::plugin_hooks::sidebar_chat::popout_label(open),
                     )));
                 }
             }
@@ -11348,21 +11645,21 @@ impl super::Root {
                 if dump_on {
                     items.push(Entry::Row(Row::new(
                         Act::PluginDumpGuildEmojis,
-                        "Download Emojis",
+                        dc_intl::tr("Download Emojis"),
                     )));
                     items.push(Entry::Row(Row::new(
                         Act::PluginDumpGuildStickers,
-                        "Download Stickers",
+                        dc_intl::tr("Download Stickers"),
                     )));
                 }
                 if wl_on {
                     items.push(Entry::Row(Row::new(
                         Act::PluginWhitelistGuildEmojis,
-                        "Whitelist Server Emojis",
+                        dc_intl::tr("Whitelist Server Emojis"),
                     )));
                 }
                 if rdb_on {
-                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, "View Reviews")));
+                    items.push(Entry::Row(Row::new(Act::PluginViewReviews, dc_intl::tr("View Reviews"))));
                 }
             }
             Target::PickerEmoji => {
@@ -11373,9 +11670,9 @@ impl super::Root {
                         super::plugin_hooks::whitelisted_emojis::entry_for_picker_item(item);
                     let label =
                         if super::plugin_hooks::whitelisted_emojis::is_whitelisted(&entry.id) {
-                            "Remove from Emoji Whitelist"
+                            dc_intl::tr("Remove from Emoji Whitelist")
                         } else {
-                            "Whitelist Emoji"
+                            dc_intl::tr("Whitelist Emoji")
                         };
                     items.push(Entry::Separator);
                     items.push(Entry::Row(Row::new(Act::PluginToggleWhitelistEmoji, label)));
@@ -11397,53 +11694,45 @@ impl super::Root {
                 let vcl = is_voice && super::plugin_hooks::voice_channel_log::on();
                 let ct = self.desktop_tabs_enabled
                     && super::plugin_hooks::channel_tabs::config().is_some();
-                let sc = super::plugin_hooks::sidebar_chat::on();
+                let sc = self.sidebar_chat_takes(id);
                 if vcl || ct || sc {
                     items.push(Entry::Separator);
                 }
                 if vcl {
                     items.push(Entry::Row(Row::new(
                         Act::PluginVoiceChannelLog,
-                        "View Voice Channel Logs",
+                        dc_intl::tr("View Voice Channel Logs"),
                     )));
                 }
                 if ct {
                     items.push(Entry::Row(Row::new(
                         Act::PluginBookmarkChannel,
-                        "Open in Tab",
+                        dc_intl::tr("Open in Tab"),
                     )));
                 }
                 if sc {
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open {
-                            "Close Popout Chat"
-                        } else {
-                            "Popout Chat"
-                        },
+                        super::plugin_hooks::sidebar_chat::popout_label(open),
                     )));
                 }
             }
             Target::Thread(id) => {
-                if super::plugin_hooks::sidebar_chat::on() {
+                if self.sidebar_chat_takes(id) {
                     items.push(Entry::Separator);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatOpen,
-                        "Open Sidebar Chat",
+                        dc_intl::tr("Open Sidebar Chat"),
                     )));
                     let open = super::plugin_hooks::sidebar_chat::has_popout_open(id);
                     items.push(Entry::Row(Row::new(
                         Act::PluginSidebarChatPopout,
-                        if open {
-                            "Close Popout Chat"
-                        } else {
-                            "Popout Chat"
-                        },
+                        super::plugin_hooks::sidebar_chat::popout_label(open),
                     )));
                 }
             }
@@ -11452,16 +11741,28 @@ impl super::Root {
                 if super::plugin_hooks::remix_revived::on() {
                     items.push(Entry::Separator);
                     added_sep = true;
-                    items.push(Entry::Row(Row::new(Act::PluginRemixImage, "Remix")));
+                    items.push(Entry::Row(Row::new(Act::PluginRemixImage, dc_intl::tr("Remix"))));
                 }
                 if super::plugin_hooks::file_upload::on() && self.context.image_target.is_some() {
                     if !added_sep {
                         items.push(Entry::Separator);
+                        added_sep = true;
                     }
                     items.push(Entry::Row(Row::new(
                         Act::PluginFileUpload,
-                        "Re-Upload File",
+                        dc_intl::tr("Re-Upload File"),
                     )));
+                }
+                if let Some((url, _)) = self.context.image_target.as_ref()
+                    && super::plugin_hooks::open_in_mpv::for_picture(url)
+                {
+                    if !added_sep {
+                        items.push(Entry::Separator);
+                    }
+                    let label = dc_intl::t("plugin.open-in-mpv.open");
+                    items.push(Entry::Row(
+                        Row::new(Act::PluginOpenInMpv, label).icon("plugin_play_external"),
+                    ));
                 }
             }
             Target::AttachmentLink => {
@@ -11470,9 +11771,9 @@ impl super::Root {
                     && let Some((url, _)) = self.context.attachment_link.as_ref()
                 {
                     let label = if crate::plugins::favorite_anything::is_favorited(url) {
-                        "Unfavorite File"
+                        dc_intl::tr("Unfavorite File")
                     } else {
-                        "Favorite File"
+                        dc_intl::tr("Favorite File")
                     };
                     items.push(Entry::Separator);
                     added_sep = true;
@@ -11485,7 +11786,7 @@ impl super::Root {
                     }
                     items.push(Entry::Row(Row::new(
                         Act::PluginFileUpload,
-                        "Re-Upload File",
+                        dc_intl::tr("Re-Upload File"),
                     )));
                 }
             }
@@ -11563,6 +11864,18 @@ mod tests {
                 Entry::Heading(text) => format!("# {text}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_soundboard_buttons_menu_follows_module_507773() {
+        assert_eq!(
+            labels(&soundboard_button_items(true)),
+            ["Incoming Soundboard Volume", "Server Settings"]
+        );
+        assert_eq!(
+            labels(&soundboard_button_items(false)),
+            ["Incoming Soundboard Volume"]
+        );
     }
 
     #[test]
@@ -12297,6 +12610,52 @@ mod tests {
         ));
         assert!(shown.contains(&"Join Thread".to_owned()));
         assert!(!shown.contains(&"Pin Post".to_owned()));
+    }
+
+    #[test]
+    fn a_servers_notification_boxes_send_the_other_value() {
+        use dc_state::guild_settings::GuildSettings;
+        let settings = GuildSettings::from_value(&json!({
+            "suppress_everyone": true, "notify_highlights": 1, "mobile_push": true
+        }));
+        let sent: Vec<(bool, Value)> = GUILD_SWITCHES
+            .iter()
+            .map(|(_, field)| guild_switch(&settings, field))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (true, json!(false)),
+                (false, json!(true)),
+                (true, json!(HIGHLIGHTS_ON)),
+                (false, json!(true)),
+                (true, json!(false)),
+            ]
+        );
+        let unset = GuildSettings::from_value(&json!({}));
+        assert_eq!(
+            guild_switch(&unset, "notify_highlights"),
+            (false, json!(HIGHLIGHTS_OFF))
+        );
+        assert_eq!(dc_intl::t("OWiWAp"), "Suppress @everyone and @here");
+        for (label, _) in GUILD_SWITCHES {
+            assert!(!dc_intl::t(label).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn show_all_channels_is_in_a_community_servers_menu() {
+        let shown = |show_all| {
+            labels(&guild_items(
+                GuildFacts {
+                    show_all,
+                    ..GuildFacts::default()
+                },
+                "x",
+            ))
+        };
+        assert!(shown(Some(true)).contains(&"Show All Channels".to_owned()));
+        assert!(!shown(None).contains(&"Show All Channels".to_owned()));
     }
 
     #[test]
@@ -13237,7 +13596,7 @@ mod tests {
     }
 
     #[test]
-    fn phase3an_context_menus_769192_772063_774448() {
+    fn phase3an_context_menus_769192_774448() {
         // Module 769192: overlay voice/stage channel context menu (4 groups, aria-label Xm41aV).
         assert_eq!(
             menu_aria_label(Target::OverlayVoiceChannel(1)),
@@ -13260,19 +13619,6 @@ mod tests {
         assert!(voice_rows.iter().any(|l| l == "Set Channel Status"));
         assert!(voice_rows.iter().any(|l| l == "Unmute Channel"));
         assert!(!voice_rows.iter().any(|l| l == "Notification Settings"));
-
-        // Module 772063: member-application-context-menu.
-        assert_eq!(
-            menu_aria_label(Target::MemberApplication { guild: 1, user: 2 }),
-            Some("User Settings Actions")
-        );
-        let mod_rows = labels(&member_application_items(true, true));
-        assert_eq!(
-            mod_rows,
-            vec!["Open in Mod View", "-", "Ban User", "Copy User ID"]
-        );
-        let basic_rows = labels(&member_application_items(false, false));
-        assert_eq!(basic_rows, vec!["Copy User ID"]);
 
         // Module 774448: channel-tab-context.
         assert_eq!(menu_aria_label(Target::ChannelTab(1)), Some("Tab actions"));

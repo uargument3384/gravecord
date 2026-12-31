@@ -660,7 +660,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(one_line(20., 600., "--text-overlay-light").child(known.name.clone()))
+            .child(one_line(20., 600., "--text-overlay-light").child(crate::emoji_font::name(known.name.clone())))
             .child(self.server_hub_numbers(known));
         div()
             .w(px(width))
@@ -711,6 +711,7 @@ impl Root {
         let stat = |mark: AnyElement, words: String| {
             div().flex().items_center().gap(px(4.)).child(mark).child(
                 div()
+                    .min_w_0()
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))
@@ -771,7 +772,7 @@ impl Root {
                         .text_size(px(size))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-default"))
-                        .child(letters)
+                        .child(crate::emoji_font::name(letters))
                         .into_any_element(),
                 )
             }

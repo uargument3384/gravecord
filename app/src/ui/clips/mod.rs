@@ -18,6 +18,7 @@ mod widgets;
 
 use super::*;
 pub(in crate::ui) use actions::ShareClip;
+pub(in crate::ui) use editor_view::paint_corner_cut;
 pub(in crate::ui) use gallery::Facet;
 use gpui::deferred;
 pub(in crate::ui) use player::decode_keyframe;
@@ -663,17 +664,10 @@ impl Root {
                 "VfTZ7q",
                 "Set a keybind to save a Clip. Keybind can be customized anytime.",
             )
-        } else if dc_intl::has_key("qYS+JH") {
-            dc_intl::format(
-                "qYS+JH",
-                &[("keybind", state.keybind_label.as_str().into())],
-            )
-        } else {
-            format!(
-                "Press {} to save a Clip. Keybind can be customized anytime.",
-                state.keybind_label
-            )
-        };
+        } else { dc_intl::format(
+            "qYS+JH",
+            &[("keybind", state.keybind_label.as_str().into())],
+        ) };
         let mode_card = |id: &'static str,
                          target: ClipsCaptureMode,
                          glyph: &'static str,
@@ -808,7 +802,7 @@ impl Root {
                             .text_color(color("--text-feedback-critical"))
                             .child(clips_coach_intl(
                                 "YXeYlM",
-                                "We couldn't save your capture mode. Please try again.",
+                                "We couldn’t save your capture mode. Please try again.",
                             )),
                     )
                 })

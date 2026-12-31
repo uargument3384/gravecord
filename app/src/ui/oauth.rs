@@ -12,7 +12,7 @@
 //! sends an `authorize: true` POST, and does not post the Cancel button's `authorize: false` either; it answers the
 //! page as the close button does. `GRAVECORD_ALLOW_AUTHORIZE` lifts that for a deliberate run.
 
-use super::oauth_spec::{self as spec, P};
+use super::oauth_spec as spec;
 use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
@@ -33,6 +33,8 @@ pub(super) const GUILD_INSTALL: u64 = 0;
 pub(super) const CALLER: &str = "caller-";
 /// The nonce prefix of a flow opened from a clicked link (`next_link_nonce`).
 const LINK: &str = "link-";
+/// The nonce prefix of a flow a companion program asked for over the local RPC server: `rpc-<request>`.
+const RPC: &str = "rpc-";
 pub(super) const USER_INSTALL: u64 = 1;
 /// `APPLICATIONS_COMMANDS` and `BOT`, the scopes that need a server chosen in a guild install.
 const COMMANDS: &str = "applications.commands";
@@ -360,10 +362,10 @@ pub(super) fn cancel_reply() -> Result<Value, (u32, String)> {
 }
 
 /// Whether an activity's `AUTHORIZE` may use `nonce`: never the prefix of a flow the client opens itself (a link's
-/// `link-`, a caller's `caller-`), so a late POST answer of that flow can never be routed to the activity, nor the
-/// activity's answer to a caller.
+/// `link-`, a caller's `caller-`, a companion program's `rpc-`), so a late POST answer of that flow can never be routed
+/// to the activity, nor the activity's answer to a caller.
 pub(super) fn activity_nonce_allowed(nonce: &str) -> bool {
-    !nonce.starts_with(LINK) && !nonce.starts_with(CALLER)
+    !nonce.starts_with(LINK) && !nonce.starts_with(CALLER) && !nonce.starts_with(RPC)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -674,53 +676,37 @@ pub(super) enum Seg {
     Link(String, String),
 }
 
-fn flatten(parts: &[P], vars: &[(&str, String)]) -> String {
-    parts
+/// A catalog message with its variables, as runs of plain, bold and link text.
+pub(super) fn segs(key: &str, vars: &[(&str, String)]) -> Vec<Seg> {
+    let values: Vec<_> = vars
         .iter()
-        .map(|part| match part {
-            P::Text(text) => (*text).to_owned(),
-            P::Var(name) | P::Number(name) | P::Date(name) => vars
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
-                .unwrap_or_default(),
-            P::Bold(inner) | P::Link(inner, _) => flatten(inner, vars),
-        })
-        .collect()
-}
-
-/// An ICU message with its variables, as runs of plain, bold and link text.
-pub(super) fn segs(parts: &[P], vars: &[(&str, String)]) -> Vec<Seg> {
+        .map(|(name, value)| (*name, dc_intl::Arg::from(value)))
+        .collect();
     let mut out: Vec<Seg> = Vec::new();
-    let mut push = |seg: Seg| match (out.last_mut(), &seg) {
-        (Some(Seg::Text(last)), Seg::Text(more)) => last.push_str(more),
-        _ => out.push(seg),
-    };
-    for part in parts {
-        match part {
-            P::Bold(inner) => push(Seg::Bold(flatten(inner, vars))),
-            P::Link(inner, url) => {
-                let url = vars
-                    .iter()
-                    .find(|(key, _)| key == url)
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_default();
-                push(Seg::Link(flatten(inner, vars), url));
-            }
-            other => push(Seg::Text(flatten(std::slice::from_ref(other), vars))),
+    for (text, tag, url) in dc_intl::link_runs(key, &values) {
+        match (tag.as_deref(), out.last_mut()) {
+            (Some("$b"), _) => out.push(Seg::Bold(text)),
+            (Some("$link"), _) => out.push(Seg::Link(text, url.unwrap_or_default())),
+            (_, Some(Seg::Text(last))) => last.push_str(&text),
+            _ => out.push(Seg::Text(text)),
         }
     }
     out
 }
 
-pub(super) fn plain(parts: &[P], vars: &[(&str, String)]) -> String {
-    flatten(parts, vars)
+/// A catalog message with its variables as plain text.
+pub(super) fn plain(key: &str, vars: &[(&str, String)]) -> String {
+    let values: Vec<_> = vars
+        .iter()
+        .map(|(name, value)| (*name, dc_intl::Arg::from(value)))
+        .collect();
+    dc_intl::format(key, &values)
 }
 
 /// `rY` (647053): the lines one scope is listed as.
 pub(super) fn scope_lines(scope: &str, scopes: &[&str]) -> Vec<String> {
     let lines =
-        |parts: &[&[P]]| -> Vec<String> { parts.iter().map(|part| plain(part, &[])).collect() };
+        |keys: &[&str]| -> Vec<String> { keys.iter().map(|key| plain(key, &[])).collect() };
     match scope {
         "guilds.members.read" => {
             if scopes.contains(&"voice") {
@@ -755,7 +741,7 @@ pub(super) fn scope_lines(scope: &str, scopes: &[&str]) -> Vec<String> {
             spec::SIMPLE
                 .iter()
                 .find(|(name, _)| *name == other)
-                .map_or_else(|| other.to_owned(), |(_, text)| (*text).to_owned()),
+                .map_or_else(|| other.to_owned(), |(_, text)| dc_intl::tr(text).to_owned()),
         ],
     }
 }
@@ -790,7 +776,7 @@ pub(super) fn scope_rows(
         });
     }
     rows.push(ScopeRow {
-        text: spec::FAKE[fake % spec::FAKE.len()].to_owned(),
+        text: dc_intl::tr(spec::FAKE[fake % spec::FAKE.len()]).to_owned(),
         fake: true,
     });
     rows
@@ -807,7 +793,7 @@ pub(super) fn scopes_heading(application: &str, trusted: bool) -> String {
 }
 
 /// `i4`: what the application can do with messages.
-pub(super) fn messages_line(requested: &[String]) -> &'static [P] {
+pub(super) fn messages_line(requested: &[String]) -> &'static str {
     if requested
         .iter()
         .any(|scope| scope == "dm_channels.messages.write" || scope == "sdk.social_layer")
@@ -839,14 +825,13 @@ fn flags_of(application: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// A snowflake's creation time as `Feb 27, 2024` (`Intl` `date` default, en-US) in the time zone `zone`.
-fn snowflake_date_in<Z: chrono::TimeZone>(id: &str, zone: &Z) -> String
-where
-    Z::Offset: std::fmt::Display,
-{
+/// A snowflake's creation time as `Feb 27, 2024` (`Intl` `date` default) in the time zone `zone`.
+fn snowflake_date_in<Z: chrono::TimeZone>(id: &str, zone: &Z) -> String {
     let millis = (id.parse::<u64>().unwrap_or(0) >> 22) as i64 + 1_420_070_400_000;
     chrono::DateTime::from_timestamp_millis(millis)
-        .map(|time| time.with_timezone(zone).format("%b %-d, %Y").to_string())
+        .map(|time| {
+            super::timestamps::date_words(time.with_timezone(zone).date_naive(), "yMMMd")
+        })
         .unwrap_or_default()
 }
 
@@ -901,7 +886,7 @@ pub(super) fn details(
     if let Some(count) = guild_count.filter(|_| requested.iter().any(|scope| scope == BOT)) {
         out.push(Entry {
             icon: "oauth_entry_robot",
-            segs: segs(spec::USED_IN, &[("guildCount", group_digits(count))]),
+            segs: segs(spec::USED_IN, &[("guildCount", count.to_string())]),
         });
     }
     out.push(Entry {
@@ -920,18 +905,6 @@ pub(super) fn details(
             }),
             _ => {}
         }
-    }
-    out
-}
-
-fn group_digits(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
     }
     out
 }
@@ -1202,17 +1175,49 @@ impl Root {
             );
             return;
         }
-        let args = match parse_args(args) {
-            Ok(args) => args,
-            Err(error) => {
-                self.activity_reply("AUTHORIZE", &nonce, Err(error), cx);
-                return;
-            }
-        };
+        if let Err(error) = self.oauth_start(nonce.clone(), args, cx) {
+            self.activity_reply("AUTHORIZE", &nonce, Err(error), cx);
+        }
+    }
+
+    /// `AUTHORIZE` of the local RPC server: the same flow, whose end goes to `rpc_authorized`. Never while another
+    /// flow is open.
+    pub(super) fn oauth_begin_rpc(
+        &mut self,
+        id: u64,
+        args: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u32, String)> {
+        self.oauth_start(format!("{RPC}{id}"), args, cx)
+    }
+
+    /// Whether the open flow is the one of the RPC request `id`.
+    pub(super) fn oauth_is_rpc(&self, id: u64) -> bool {
+        self.activities.oauth.as_ref().is_some_and(|flow| {
+            flow.nonce
+                .strip_prefix(RPC)
+                .is_some_and(|asked| asked == id.to_string())
+        })
+    }
+
+    /// Closes the open flow without an answer: nobody waits for it any more.
+    pub(super) fn oauth_drop(&mut self, cx: &mut Context<Self>) {
+        self.activities.oauth = None;
+        self.drop_combobox();
+        cx.notify();
+    }
+
+    fn oauth_start(
+        &mut self,
+        nonce: String,
+        args: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u32, String)> {
+        let args = parse_args(args)?;
         tracing::info!(
             scopes = args.scopes.len(),
             prompt = args.prompt.as_deref().unwrap_or("-"),
-            "activity asked to authorize"
+            "asked to authorize"
         );
         let client = args.client_id.clone();
         let known = args.integration_type;
@@ -1231,6 +1236,7 @@ impl Root {
             }
         }
         cx.notify();
+        Ok(())
     }
 
     /// A grant asked for by the client itself (610056 with a `callback`): the application's install type decides the
@@ -1334,8 +1340,14 @@ impl Root {
                     .is_some_and(|flow| flow.default_install);
                 if default_install {
                     // `tl`: more than one install type asks which first (`SELECT_INSTALL_TYPE`); one is taken as it
-                    // is; none is a server install.
-                    let types = install_types(&body["body"]);
+                    // is; none is a server install. A type picked before is not asked for again.
+                    let picked = self
+                        .activities
+                        .oauth
+                        .as_ref()
+                        .and_then(|flow| flow.args.integration_type);
+                    let types = picked
+                        .map_or_else(|| install_types(&body["body"]), |integration| vec![integration]);
                     // The install type step shows the application's icon before any authorize GET.
                     if let (Some(id), Some(hash)) =
                         (body["body"]["id"].as_str(), body["body"]["icon"].as_str())
@@ -1366,7 +1378,7 @@ impl Root {
             }
             "oauth-get" | "oauth-disc" => {
                 if !ok {
-                    let why = failure_message(body).unwrap_or_else(|| "Unknown Error".to_owned());
+                    let why = failure_message(body).unwrap_or_else(|| dc_intl::tr("Unknown Error").to_owned());
                     self.oauth_finish(
                         Err((
                             sdk::code::OAUTH2_ERROR,
@@ -1456,6 +1468,10 @@ impl Root {
             Some(message) => View::Failed(message),
             None => View::Consent,
         };
+        // The program that asked has the focus, not this window.
+        if flow.nonce.starts_with(RPC) {
+            self.rpc_show_window();
+        }
         cx.notify();
     }
 
@@ -1528,7 +1544,7 @@ impl Root {
                 cx,
             ),
             (false, _, Some(Posting::Silent)) => {
-                let why = failure_message(body).unwrap_or_else(|| "Unknown Error".to_owned());
+                let why = failure_message(body).unwrap_or_else(|| dc_intl::tr("Unknown Error").to_owned());
                 self.oauth_finish(
                     Err((
                         sdk::code::OAUTH2_ERROR,
@@ -1583,6 +1599,12 @@ impl Root {
         if let Some(caller) = flow.nonce.strip_prefix(CALLER) {
             // Not in the pinned client: a plugin's sign-in to its service (`plugin_hooks/service_auth.rs`).
             self.service_auth_answered(caller, result, cx);
+            cx.notify();
+            return;
+        }
+        let rpc = flow.nonce.strip_prefix(RPC).and_then(|id| id.parse().ok());
+        if let Some(id) = rpc {
+            self.rpc_authorized(id, result);
             cx.notify();
             return;
         }
@@ -1727,13 +1749,29 @@ impl Root {
         let Some(args) = oauth_link_args(url) else {
             return false;
         };
+        tracing::info!("authorize link opened in the app");
+        let default_install = is_default_install(&args);
+        self.open_install(args, default_install, cx);
+        true
+    }
+
+    /// The install of an application with the type already picked (the app launcher's "Add to My Apps" and "Add to
+    /// Server" rows): its install params, without the step that asks for the type.
+    pub(super) fn open_app_install(&mut self, app: &str, integration: u64, cx: &mut Context<Self>) {
+        let url = format!(
+            "https://discord.com/oauth2/authorize?client_id={app}&integration_type={integration}"
+        );
+        if let Some(args) = oauth_link_args(&url) {
+            self.open_install(args, true, cx);
+        }
+    }
+
+    fn open_install(&mut self, args: Args, default_install: bool, cx: &mut Context<Self>) {
         if self.activities.oauth.is_some() {
             // One consent at a time: the open one stays.
-            return true;
+            return;
         }
-        tracing::info!("authorize link opened in the app");
         let client = args.client_id.clone();
-        let default_install = is_default_install(&args);
         let mut flow = Flow::new(next_link_nonce(), args);
         flow.standalone = true;
         flow.default_install = default_install;
@@ -1763,7 +1801,6 @@ impl Root {
             self.oauth_send_gets(integration);
         }
         cx.notify();
-        true
     }
 
     /// The install type of a default install link, picked or the only one: its install params become the request
@@ -2000,7 +2037,7 @@ impl Root {
             ("applicationName", application.to_owned()),
             ("guildName", guild.name.clone()),
         ];
-        let heading = |id: &'static str, parts: &[P], cx: &mut Context<Self>| {
+        let heading = |id: &'static str, key: &str, cx: &mut Context<Self>| {
             div()
                 .text_size(px(14.))
                 .line_height(px(18.))
@@ -2008,7 +2045,7 @@ impl Root {
                 .text_color(color("--text-default"))
                 .child(rich(
                     id,
-                    &segs(parts, &vars),
+                    &segs(key, &vars),
                     color("--text-link").into(),
                     cx,
                 ))
@@ -2360,6 +2397,7 @@ impl Root {
             .gap(px(8.))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(24.))
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
@@ -2514,6 +2552,7 @@ impl Root {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -3278,7 +3317,8 @@ impl Root {
                 }))
                 .child(modal.posed(pose)),
         )
-        .with_priority(1)
+        // Above the profile editor and the settings, which plugins open it from.
+        .with_priority(4)
         .into_any_element()
     }
 }
@@ -3458,6 +3498,7 @@ mod tests {
         assert!(!activity_nonce_allowed(&next_link_nonce()));
         assert!(!activity_nonce_allowed("link-7"));
         assert!(!activity_nonce_allowed("caller-plugin"));
+        assert!(!activity_nonce_allowed("rpc-3"));
         // Only the prefix counts.
         assert!(activity_nonce_allowed("my-link-7"));
     }

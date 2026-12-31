@@ -406,12 +406,12 @@ impl Root {
                                 m.picker_query.clear();
                                 m.picker_selected.clear();
                                 let placeholder = match picker_mode {
-                                    PickerMode::RolesAndMembers => dc_intl::t("wAfO5Y"),
-                                    PickerMode::Channels => dc_intl::t("TLQo/i"),
+                                    PickerMode::RolesAndMembers => "wAfO5Y",
+                                    PickerMode::Channels => "TLQo/i",
                                 };
                                 m.picker_search.update(cx, |ed, _| {
                                     ed.set_text("");
-                                    ed.set_placeholder(placeholder.to_owned());
+                                    ed.set_placeholder_key(placeholder);
                                 });
                                 Some(command_perm_request_members(m.guild_id, String::new()))
                             } else {
@@ -765,6 +765,7 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(15.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
@@ -1221,6 +1222,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .flex_wrap()
                                 .mt(px(6.))
                                 .flex()
                                 .justify_end()
@@ -1305,6 +1307,7 @@ impl Root {
                 .inset_0()
                 .bg(rgba(0x000000b3))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.close_command_permissions(cx)))
@@ -1342,6 +1345,7 @@ impl Root {
                                         .justify_between()
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(18.))
                                                 .font_weight(FontWeight(700.))
                                                 .text_color(color("--text-strong"))
@@ -1349,6 +1353,7 @@ impl Root {
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .id("cmd-perms-close")
                                                 .size(px(28.))
                                                 .rounded(px(6.))

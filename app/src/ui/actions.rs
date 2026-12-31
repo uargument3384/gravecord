@@ -222,7 +222,7 @@ impl Root {
                 if let Some(url) = self.menu_url() {
                     log_effect("Copy Link", "clipboard text", url.len());
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
-                    self.show_success_toast("Link Copied!".into(), cx);
+                    self.show_success_toast(dc_intl::tr("Link Copied!").into(), cx);
                 }
             }
             // `^(tel|sms|mailto):([^?;]+)`: what follows the scheme, up to a query or a parameter.
@@ -233,7 +233,7 @@ impl Root {
                     let address = rest.split(['?', ';']).next().unwrap_or(rest).to_owned();
                     log_effect("Copy Contact", "clipboard text", address.len());
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(address));
-                    self.show_success_toast("Link Copied!".into(), cx);
+                    self.show_success_toast(dc_intl::tr("Link Copied!").into(), cx);
                 }
             }
             Action::SendSms => {
@@ -273,7 +273,7 @@ impl Root {
                     }
                     self.copy_picture_with_source(key, url, image, cx);
                 } else {
-                    self.show_app_toast("Unable to copy image", cx);
+                    self.show_app_toast(dc_intl::tr("Unable to copy image"), cx);
                 }
             }
             Action::SaveImage => self.save_menu_image(cx),
@@ -319,21 +319,17 @@ impl Root {
             Action::Thread => self.open_new_thread_from(message, window, cx),
             Action::ViewReactions => self.open_view_reactions(message, cx),
             Action::AddReaction => {
-                if let Some(super::menu::OpenMenu { anchor, .. }) = self.last_menu {
+                if let Some(super::menu::OpenMenu { anchor, view, .. }) = self.last_menu {
                     let at = match anchor {
                         super::menu::Anchor::Pointer(at) | super::menu::Anchor::MoreButton(at) => {
                             at
                         }
                     };
-                    self.open_picker(
-                        super::picker::Target::Reaction {
-                            channel: message.channel_id,
-                            message: message.id,
-                        },
-                        at,
-                        window,
-                        cx,
-                    );
+                    let target = super::picker::Target::Reaction {
+                        channel: message.channel_id,
+                        message: message.id,
+                    };
+                    self.in_view(view, |this| this.open_picker(target, at, window, cx));
                 }
             }
             _ => {
@@ -376,10 +372,10 @@ impl Root {
                 }
             });
         match written {
-            Ok(()) => self.show_success_toast("Image Copied!".into(), cx),
+            Ok(()) => self.show_success_toast(dc_intl::tr("Image Copied!").into(), cx),
             Err(reason) => {
                 tracing::warn!(reason, "copy image failed");
-                self.show_app_toast("Unable to copy image", cx);
+                self.show_app_toast(dc_intl::tr("Unable to copy image"), cx);
             }
         }
     }
@@ -392,7 +388,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if picture.bytes().is_empty() {
-            self.show_app_toast("Unable to copy image", cx);
+            self.show_app_toast(dc_intl::tr("Unable to copy image"), cx);
             return;
         }
         let decode = cx
@@ -439,7 +435,7 @@ impl Root {
     }
 
     /// Where the picture shown under `key` is as it was uploaded, when what is shown is a copy of it.
-    fn original_source(&self, key: Option<&str>, url: Option<&str>) -> Option<String> {
+    pub(super) fn original_source(&self, key: Option<&str>, url: Option<&str>) -> Option<String> {
         super::media_image::original_url(key.and_then(|key| self.images.remembered_url(key)).or(url)?)
     }
 
@@ -457,7 +453,7 @@ impl Root {
             return;
         }
         let Some(source) = self.resolve_image_source(key.as_deref(), url) else {
-            self.show_app_toast("Unable to copy image", cx);
+            self.show_app_toast(dc_intl::tr("Unable to copy image"), cx);
             return;
         };
         let is_shop = key.as_deref().is_some_and(|k| k.starts_with("shop:img:"));
@@ -478,7 +474,7 @@ impl Root {
                     if let Some(key) = key {
                         this.refetch_image_key(key, source);
                     }
-                    this.show_app_toast("Unable to copy image", cx);
+                    this.show_app_toast(dc_intl::tr("Unable to copy image"), cx);
                 }
             });
         })
@@ -495,14 +491,14 @@ impl Root {
         }
     }
 
-    fn menu_media_source(&self) -> (Option<String>, Option<String>) {
+    pub(super) fn menu_media_source(&self) -> (Option<String>, Option<String>) {
         match self.menu_extra.hit.as_ref() {
             Some(super::menu::Hit::Media { key, url }) => (Some(key.clone()), Some(url.clone())),
             _ => (None, None),
         }
     }
 
-    fn resolve_image_source(&self, key: Option<&str>, url: Option<String>) -> Option<String> {
+    pub(super) fn resolve_image_source(&self, key: Option<&str>, url: Option<String>) -> Option<String> {
         key.and_then(|k| self.images.remembered_url(k))
             .map(str::to_owned)
             .or(url)
@@ -536,7 +532,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if image.bytes().is_empty() {
-            self.show_app_toast("Unable to save image", cx);
+            self.show_app_toast(dc_intl::tr("Unable to save image"), cx);
             return;
         }
         let name = image_save_name(url);
@@ -573,7 +569,7 @@ impl Root {
             return;
         }
         let Some(source) = self.resolve_image_source(key.as_deref(), Some(url.to_owned())) else {
-            self.show_app_toast("Unable to save image", cx);
+            self.show_app_toast(dc_intl::tr("Unable to save image"), cx);
             return;
         };
         let is_shop = key.as_deref().is_some_and(|k| k.starts_with("shop:img:"));
@@ -593,7 +589,7 @@ impl Root {
                     if let Some(key) = key {
                         this.refetch_image_key(key, source);
                     }
-                    this.show_app_toast("Unable to save image", cx);
+                    this.show_app_toast(dc_intl::tr("Unable to save image"), cx);
                 }
             });
         })

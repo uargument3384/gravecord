@@ -2,16 +2,18 @@
 //! 53006: `CHECKING_FOR_UPDATES`, `DOWNLOADING_UPDATES`, `INSTALLING_UPDATES`, `LAUNCHING`; a host update ends in
 //! `quitAndInstallUpdates`).
 //!
-//! Only an update that is already on this machine is installed here: a setup the background check downloaded in an
-//! earlier session, whose title bar button was never clicked. It outlives the session as its file in the data folder's
-//! `update` folder and a note beside it (`staged.json`). The note is only a hint: the file's path is rebuilt from the
-//! version, and the file is checked again from disk against the release key ([`super::verify_signed`]) before it runs.
-//! When the feed already has a newer version than the staged one, that one is downloaded behind the splash
-//! ([`crate::ui::update_splash`]) and installed instead.
+//! A setup the background check downloaded in an earlier session, whose title bar button was never clicked, is
+//! installed first. It outlives the session as its file in the data folder's `update` folder and a note beside it
+//! (`staged.json`). The note is only a hint: the file's path is rebuilt from the version, and the file is checked again
+//! from disk against the release key ([`super::verify_signed`]) before it runs. When the feed already has a newer
+//! version than the staged one, that one is downloaded behind the splash ([`crate::ui::update_splash`]) and installed
+//! instead.
 //!
-//! With nothing staged the main window opens at once and nothing is asked here. Not as the official host, which looks
-//! for updates before it opens: the background check downloads behind the open window and the title bar's button shows
-//! the result. A window that is already in use is never taken away for an update.
+//! With nothing staged the feed is asked before the main window opens. The question runs beside the rest of the start
+//! (the login's connection, the cache, the fonts) and nothing is shown for it: "nothing newer" opens the main window,
+//! an update opens the splash and is installed. Without an answer in [`CHECK_DEADLINE`] the main window opens, and the
+//! background check downloads behind it for the title bar's button and the next start. A window that is already in use
+//! is never taken away for an update.
 //!
 //! Safety: nothing runs from a capture run, a debug build or a copy that is not an install; only the process holding
 //! the single-instance claim may install; a version is tried at most once from a given version (`attempt.json`): when
@@ -31,8 +33,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long the splash waits for the feed's offer of a version newer than the staged one, before the app opens instead.
-const CHECK_DEADLINE: Duration = Duration::from_millis(4000);
+/// How long a start without a staged setup waits for the feed's answer before the main window opens. GitHub answers in
+/// about 0.2 s on a good line; a line that needs longer than this gets its update from the background check.
+const CHECK_DEADLINE: Duration = Duration::from_millis(1500);
+/// The same for a start to the tray at sign-in: nobody waits for a window, and the network may just be coming up.
+const HIDDEN_DEADLINE: Duration = Duration::from_millis(4000);
+/// How long the splash of a staged setup waits for the offer of a newer version, before the app opens instead.
+const NEWER_DEADLINE: Duration = Duration::from_millis(4000);
+/// What a waiting start allows on top of the deadline for the check's thread to say so.
+const ANSWER_GRACE: Duration = Duration::from_millis(500);
 
 /// The note a staged setup leaves beside it in the `update` folder.
 pub(super) const STAGED_RECORD: &str = "staged.json";
@@ -480,6 +489,8 @@ pub enum Phase {
 pub struct Progress {
     phase: Mutex<Phase>,
     skipped: AtomicBool,
+    /// Wakes [`Self::decided`].
+    changed: tokio::sync::Notify,
 }
 
 impl Progress {
@@ -498,6 +509,29 @@ impl Progress {
         if let Ok(mut current) = self.phase.lock() {
             *current = phase;
         }
+        self.changed.notify_one();
+    }
+
+    /// Waits until the feed was asked: the first phase after [`Phase::Checking`].
+    pub async fn decided(&self) -> Phase {
+        loop {
+            let phase = self.phase();
+            if phase != Phase::Checking {
+                return phase;
+            }
+            self.changed.notified().await;
+        }
+    }
+
+    /// Gives up on an answer that did not come. The phase to go on with: `Start`, or what the check reached meanwhile.
+    pub fn give_up(&self) -> Phase {
+        let Ok(mut current) = self.phase.lock() else {
+            return Phase::Start;
+        };
+        if *current == Phase::Checking {
+            *current = Phase::Start;
+        }
+        *current
     }
 
     /// Moves to `next` unless the start already gave up on the check (the phase is `Start`). True when it moved.
@@ -509,6 +543,8 @@ impl Progress {
             return false;
         }
         *current = next;
+        drop(current);
+        self.changed.notify_one();
         true
     }
 
@@ -534,12 +570,36 @@ pub enum Start {
     Installed,
     /// A staged setup is being checked and started: the splash shows it.
     Updating { progress: Arc<Progress> },
+    /// The feed is being asked: the main window or the splash opens with the answer, the main window after `limit`.
+    Checking {
+        progress: Arc<Progress>,
+        limit: Duration,
+    },
 }
 
 /// How long a launch with a staged setup waits to check whether an even newer build has already been published.
 /// Fast enough to stay invisible on healthy connections while letting offline launches install the staged build
 /// immediately.
 const STAGED_FRESHNESS_DEADLINE: Duration = Duration::from_millis(1500);
+/// The same for a setup staged longer ago than [`STAGED_IS_OLD`]: a newer one is likely by then, and installing the old
+/// one means a second update right after this one.
+const OLD_STAGED_FRESHNESS_DEADLINE: Duration = Duration::from_millis(5000);
+const STAGED_IS_OLD: Duration = Duration::from_secs(60 * 60);
+
+/// How long to wait for the feed when a setup was staged `age` ago (`None`: not known).
+pub(super) fn freshness_deadline(age: Option<Duration>) -> Duration {
+    if age.is_some_and(|age| age >= STAGED_IS_OLD) {
+        OLD_STAGED_FRESHNESS_DEADLINE
+    } else {
+        STAGED_FRESHNESS_DEADLINE
+    }
+}
+
+/// How long ago the setup in `dir` was staged.
+fn staged_age(dir: &Path) -> Option<Duration> {
+    let written = std::fs::metadata(dir.join(STAGED_RECORD)).ok()?.modified().ok()?;
+    written.elapsed().ok()
+}
 
 /// Checks whether the feed already advertises a build strictly newer than the staged setup on disk, bounded by
 /// `deadline`. Returning `true` lets launch download and install the latest build directly instead of installing
@@ -599,7 +659,7 @@ async fn staged_superseded_by_feed(dir: &Path, current: &Version, channel: Chann
         &client,
         &feed,
         Policy::STRICT,
-        STAGED_FRESHNESS_DEADLINE,
+        freshness_deadline(staged_age(dir)),
     )
     .await
 }
@@ -626,12 +686,14 @@ struct Launch {
 }
 
 impl Launch {
-    /// Starts a setup the way this launch was started: hidden or without the focus.
-    fn run(&self) -> impl Fn(&Path, &[OsString]) -> std::io::Result<()> {
+    /// Starts a setup the way this launch was started: hidden or without the focus. `downloaded`: the splash has just
+    /// shown its download.
+    fn run(&self, downloaded: bool) -> impl Fn(&Path, &[OsString]) -> std::io::Result<()> {
         let window = super::SetupWindow {
             hidden: self.carried.minimized,
             inactive: self.carried.inactive,
             app_in_use: false,
+            downloaded,
         };
         move |path, args| super::spawn_detached_launch(path, args, window)
     }
@@ -650,7 +712,7 @@ impl Launch {
 
     /// The staged step, with a setup that is kept put behind the button. Whether the setup was started.
     fn install_staged(&self) -> bool {
-        match staged_step(&self.env(&self.run())) {
+        match staged_step(&self.env(&self.run(false))) {
             StagedOutcome::Installed => return true,
             StagedOutcome::Kept(ready) => stage_for_button(&self.dir, *ready, self.channel),
             StagedOutcome::Nothing => {}
@@ -670,8 +732,11 @@ impl Launch {
                 self.channel,
             ))
         {
-            progress.advance(Phase::Checking);
-            return runtime.block_on(self.check_and_install(progress));
+            let phase = runtime.block_on(self.check_and_install(progress, NEWER_DEADLINE));
+            // The newer one did not come: the staged one is still better than none.
+            if phase != Phase::Start || progress.is_skipped() {
+                return phase;
+            }
         }
         if self.install_staged() {
             tracing::info!("launch update: staged setup started; holding splash for handover");
@@ -680,6 +745,28 @@ impl Launch {
             Phase::Start
         }
     }
+
+    /// What happens beside a start with nothing staged: the feed is asked, and an update it offers is installed.
+    fn beside_the_start(&self, progress: &Progress, deadline: Duration) -> Phase {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(self.check_and_install(progress, deadline)),
+            Err(error) => {
+                tracing::info!(%error, "launch update: skipped, no runtime");
+                Phase::Start
+            }
+        }
+    }
+}
+
+/// Whether this is the first start of a version an update at launch just installed: the feed was asked seconds ago.
+pub(super) fn just_updated(dir: &Path, current: &Version) -> bool {
+    read_json::<AttemptRecord>(&dir.join(ATTEMPT_RECORD))
+        .and_then(|attempt| Version::parse(&attempt.version).ok())
+        .as_ref()
+        == Some(current)
 }
 
 /// The start's update step. `primary` is whether this process holds the single-instance claim; `carried` are the
@@ -711,6 +798,7 @@ pub fn begin(primary: bool, carried: Carried) -> Start {
     if launch.carried.minimized
         || !has_installable_staged_hint(&launch.dir, &launch.current, launch.channel)
     {
+        let just_updated = just_updated(&launch.dir, &launch.current);
         // Nothing to show: the notes are read and tidied, and a minimized start hands over at once.
         if launch.install_staged() {
             tracing::info!(
@@ -718,10 +806,13 @@ pub fn begin(primary: bool, carried: Carried) -> Start {
             );
             return Start::Installed;
         }
-        return Start::Normal;
+        if just_updated {
+            tracing::info!("launch update: this version was just installed; not asking again");
+            return Start::Normal;
+        }
+        return ask_beside_the_start(launch);
     }
     let progress = Arc::new(Progress::default());
-    progress.set(Phase::Installing);
     let shown = progress.clone();
     let spawned = std::thread::Builder::new()
         .name("launch-update".into())
@@ -731,6 +822,33 @@ pub fn begin(primary: bool, carried: Carried) -> Start {
         });
     match spawned {
         Ok(_) => Start::Updating { progress: shown },
+        Err(error) => {
+            tracing::info!(%error, "launch update: skipped, its thread did not start");
+            Start::Normal
+        }
+    }
+}
+
+/// Asks the feed on a thread of its own while the start goes on.
+fn ask_beside_the_start(launch: Launch) -> Start {
+    let deadline = if launch.carried.minimized {
+        HIDDEN_DEADLINE
+    } else {
+        CHECK_DEADLINE
+    };
+    let progress = Arc::new(Progress::default());
+    let shown = progress.clone();
+    let spawned = std::thread::Builder::new()
+        .name("launch-update".into())
+        .spawn(move || {
+            let phase = launch.beside_the_start(&progress, deadline);
+            progress.set(phase);
+        });
+    match spawned {
+        Ok(_) => Start::Checking {
+            progress: shown,
+            limit: deadline + ANSWER_GRACE,
+        },
         Err(error) => {
             tracing::info!(%error, "launch update: skipped, its thread did not start");
             Start::Normal
@@ -752,8 +870,15 @@ pub fn scripted() -> Option<Start> {
     }
     let progress = Arc::new(Progress::default());
     let thread_progress = progress.clone();
+    // `nothing`: the feed answers that nothing is newer.
+    let nothing = script == "nothing";
     std::thread::spawn(move || {
         const TOTAL: u64 = 1 << 20;
+        std::thread::sleep(Duration::from_millis(200));
+        if nothing {
+            thread_progress.set(Phase::Start);
+            return;
+        }
         for step in 0..=10u64 {
             thread_progress.advance(Phase::Downloading {
                 done: TOTAL * step / 10,
@@ -766,7 +891,10 @@ pub fn scripted() -> Option<Start> {
         thread_progress.set(Phase::Start);
     });
     tracing::info!("launch update: scripted for a capture run; nothing is checked or installed");
-    Some(Start::Updating { progress })
+    Some(Start::Checking {
+        progress,
+        limit: CHECK_DEADLINE + ANSWER_GRACE,
+    })
 }
 
 /// Puts a verified setup behind the title bar's button, as a finished download does.
@@ -790,7 +918,7 @@ impl Drop for CheckSlot {
 }
 
 impl Launch {
-    async fn check_and_install(&self, progress: &Progress) -> Phase {
+    async fn check_and_install(&self, progress: &Progress, deadline: Duration) -> Phase {
         // Freed, with a kept setup staged, before the start hears the outcome: the worker the main window starts then
         // finds both.
         let Some(_slot) = CheckSlot::take() else {
@@ -824,8 +952,8 @@ impl Launch {
             kind: Asset::Setup,
             running: exe.as_deref(),
         };
-        let until = tokio::time::Instant::now() + CHECK_DEADLINE;
-        let run = self.run();
+        let until = tokio::time::Instant::now() + deadline;
+        let run = self.run(true);
         let (kept, phase) = run_check(
             &source,
             &self.env(&run),
@@ -835,6 +963,7 @@ impl Launch {
             progress,
         )
         .await;
+        super::answered_at_start(&feed);
         if let Some(ready) = kept {
             stage_for_button(&self.dir, ready, self.channel);
         }
@@ -928,7 +1057,7 @@ pub(super) async fn run_check(
     let ready = match result {
         None => {
             tracing::info!(
-                deadline_ms = CHECK_DEADLINE.as_millis() as u64,
+                ms = started.elapsed().as_millis() as u64,
                 "launch update: the check did not answer in time; starting normally"
             );
             return (None, Phase::Start);
@@ -941,6 +1070,7 @@ pub(super) async fn run_check(
             tracing::info!(
                 current = %env.current,
                 channel = env.channel.key(),
+                ms = started.elapsed().as_millis() as u64,
                 "launch update: nothing to install; starting normally"
             );
             return (None, Phase::Start);
@@ -1004,6 +1134,54 @@ mod start_tests {
         assert!(progress.is_skipped());
         assert!(!progress.advance(Phase::Installing));
         assert_eq!(progress.phase(), Phase::Start);
+    }
+
+    #[test]
+    fn giving_up_on_an_answer_never_drops_an_update_that_was_just_offered() {
+        let progress = Progress::default();
+        assert_eq!(progress.give_up(), Phase::Start);
+        assert!(!progress.advance(Phase::Downloading { done: 0, total: 10 }));
+        let offered = Progress::default();
+        let downloading = Phase::Downloading { done: 0, total: 10 };
+        assert!(offered.advance(downloading));
+        assert_eq!(offered.give_up(), downloading);
+        assert!(offered.advance(Phase::Installing));
+    }
+
+    #[tokio::test]
+    async fn a_waiting_start_wakes_with_the_answer() {
+        let progress = Arc::new(Progress::default());
+        // An answer that came before anyone waited is not missed.
+        progress.set(Phase::Start);
+        assert_eq!(progress.decided().await, Phase::Start);
+        let progress = Arc::new(Progress::default());
+        let thread = progress.clone();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            thread.advance(Phase::Downloading { done: 0, total: 4 })
+        });
+        let phase = tokio::time::timeout(Duration::from_secs(10), progress.decided())
+            .await
+            .expect("woken");
+        assert!(matches!(phase, Phase::Downloading { .. }));
+        assert!(answer.join().unwrap());
+    }
+
+    #[test]
+    fn a_setup_staged_long_ago_waits_longer_for_a_newer_one() {
+        let minutes = |minutes: u64| Some(Duration::from_secs(minutes * 60));
+        assert_eq!(freshness_deadline(None), STAGED_FRESHNESS_DEADLINE);
+        assert_eq!(freshness_deadline(minutes(59)), STAGED_FRESHNESS_DEADLINE);
+        assert_eq!(freshness_deadline(minutes(60)), OLD_STAGED_FRESHNESS_DEADLINE);
+        let dir = std::env::temp_dir().join(format!("gc-staged-age-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(staged_age(&dir), None);
+        let note = std::fs::File::create(dir.join(STAGED_RECORD)).unwrap();
+        assert_eq!(freshness_deadline(staged_age(&dir)), STAGED_FRESHNESS_DEADLINE);
+        note.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60)).unwrap();
+        assert_eq!(freshness_deadline(staged_age(&dir)), OLD_STAGED_FRESHNESS_DEADLINE);
+        drop(note);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

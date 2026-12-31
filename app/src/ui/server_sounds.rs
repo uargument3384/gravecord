@@ -351,7 +351,7 @@ impl Root {
         let name = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_scrolling_single_line();
-            editor.set_placeholder(dc_intl::t("NpJGaM").to_owned());
+            editor.set_placeholder_key("NpJGaM");
             editor
         });
         let events = cx.subscribe(&name, |this, editor, event: &EditorEvent, cx| {
@@ -1242,7 +1242,7 @@ impl Root {
                 .line_height(px(20.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-strong"))
-                .child(text)
+                .child(div().min_w_0().child(text))
                 .child(
                     div()
                         .font_weight(FontWeight(400.))
@@ -1299,7 +1299,7 @@ impl Root {
                 this.child(self.sound_preview(dialog, cx))
             })
             .when(!editing, |this| {
-                this.child(required("File"))
+                this.child(required(dc_intl::t("sSHaG7")))
                     .child(
                         div()
                             .id("sound-file")
@@ -1370,7 +1370,7 @@ impl Root {
                         div()
                             .w(px(266.))
                             .flex_none()
-                            .child(required("Sound Name"))
+                            .child(required(dc_intl::tr("Sound Name")))
                             .child(
                                 div()
                                     .h(px(40.))
@@ -1395,7 +1395,7 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(plain("Related Emoji"))
+                            .child(plain(dc_intl::tr("Related Emoji")))
                             .child(
                                 div()
                                     .id("sound-emoji")
@@ -1482,7 +1482,7 @@ impl Root {
                             .children(field_error(error.and_then(|error| error.field("emoji")))),
                     ),
             )
-            .child(div().mt(px(24.)).child(plain("Sound Volume")))
+            .child(div().mt(px(24.)).child(plain(dc_intl::tr("Sound Volume"))))
             .child(
                 div()
                     .id("sound-volume")
@@ -1820,6 +1820,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
@@ -1959,6 +1960,7 @@ impl Root {
                 .items_center()
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .pl(px(16.))
                         .flex()
@@ -2126,7 +2128,7 @@ impl Root {
                         ),
                     )
                 })
-                .child(slots_line);
+                .child(div().min_w_0().child(slots_line));
             page = page
                 .child(div().mt(px(16.)).flex().child(upload(cx)))
                 .child(
@@ -2142,9 +2144,9 @@ impl Root {
                     div()
                         .flex()
                         .gap(px(8.))
-                        .child(div().w(px(60.)).flex_none().child(head("Emoji")))
-                        .child(div().w(px(328.)).flex_none().child(head("Name")))
-                        .child(div().w(px(200.)).flex_none().child(head("Uploaded By"))),
+                        .child(div().w(px(60.)).flex_none().truncate().child(head(dc_intl::t("XBkDoA"))))
+                        .child(div().w(px(328.)).flex_none().truncate().child(head(dc_intl::t("lLFvlT"))))
+                        .child(div().w(px(200.)).flex_none().truncate().child(head(dc_intl::tr("Uploaded By")))),
                 )
                 .children(rows);
         }

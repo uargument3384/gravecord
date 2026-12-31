@@ -12,8 +12,8 @@ use crate::ui::nitro::{oklab, rgb};
 use crate::ui::{color, icon};
 use dc_state::Id;
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, InteractiveText, IntoElement, SharedString,
-    StyledText, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px, rgba,
 };
 
 /// `GUILD_BOOSTING_FAQ` of the help centre (module 652215): the article the "Learn more" link opens.
@@ -90,56 +90,34 @@ fn text(
         .child(value.into())
 }
 
-/// The Nitro banner's second line (`6UAu+f` with a count of 2).
-const BANNER_LINE: &str = "Nitro users get 2 Boosts included with their membership. Learn more";
-
-/// The byte range of the banner's "Learn more".
-fn banner_link() -> std::ops::Range<usize> {
-    BANNER_LINE.len() - "Learn more".len()..BANNER_LINE.len()
-}
-
 fn at(x: f32, y: f32) -> gpui::Div {
     div().absolute().left(px(x)).top(px(y))
 }
 
-/// A sentence whose `link` part opens the Boosting article (the help centre link of the official strings).
-fn article_line(
-    id: &'static str,
-    shown: &str,
-    link: std::ops::Range<usize>,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    let styled = StyledText::new(shown.to_owned()).with_highlights([(
-        link.clone(),
-        HighlightStyle {
-            color: Some(color("--text-link").into()),
-            ..HighlightStyle::default()
-        },
-    )]);
+/// A sentence whose `$link` part opens the Boosting article (the help centre link of the official strings).
+fn article_line(id: &'static str, key: &str, cx: &mut Context<Root>) -> AnyElement {
     let root = cx.weak_entity();
-    InteractiveText::new(id, styled)
-        .on_click(vec![link], move |_, _, cx| {
+    // `count`: the Boosts Nitro comes with (`6UAu+f`).
+    crate::ui::message_text::linked_message(
+        id,
+        key,
+        &[("count", dc_intl::Arg::Num(2.))],
+        move |_, _, cx| {
             let _ = root.update(cx, |this, cx| {
                 this.settings_open_url(BOOSTING_ARTICLE, cx);
                 cx.notify();
             });
-        })
-        .into_any_element()
+        },
+    )
+    .into_any_element()
 }
 
 /// The open FAQ item's answer; the second one ends in a link.
 fn faq_answer(index: usize, cx: &mut Context<Root>) -> AnyElement {
-    let answer = ANSWERS[index];
     if index == 1 {
-        let start = answer.find("in our Help Center").unwrap_or(0);
-        return article_line(
-            "boost-faq-help-center",
-            answer,
-            start..start + "in our Help Center".len(),
-            cx,
-        );
+        return article_line("boost-faq-help-center", "8zlqlD", cx);
     }
-    div().child(dc_intl::tr(answer)).into_any_element()
+    div().child(dc_intl::tr(ANSWERS[index])).into_any_element()
 }
 
 /// The lines a text of `chars` characters takes in the 670px answer column at 14px (about 100 characters a line).
@@ -174,6 +152,53 @@ impl Root {
         let icon_image = self.images.get(&format!("guild:{id}")).cloned();
         // `pob/cL`: "No Boosts", "1 Boost", "{n} Boosts".
         let count = dc_intl::t!("pob/cL", subscriptions = boosts);
+        let boosts_line = div()
+            .mt(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            // `mc` of module 158935: the gem is `GUILD_BOOSTING_PINK_REFRESH` (#ff4cd2), not the muted
+            // text.
+            .child(icon("boost_gem", 12., "--guild-boosting-pink-refresh"))
+            .child(text(count, 12., 16., 600., "--text-muted"))
+            .when(tier > 0, |this| {
+                this.child(div().size(px(4.)).rounded_full().bg(color("--text-muted")))
+                    .child(text(
+                        crate::ui::message_text::level_name(tier),
+                        12.,
+                        16.,
+                        600.,
+                        "--text-muted",
+                    ))
+            });
+        let boost_button = div()
+            .flex_none()
+            .mt(px(4.))
+            .id(SharedString::from(format!("boost-this-server-{id}")))
+            .cursor_pointer()
+            // The same flow as the server's own button (module 987144 `g` with this server).
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.boost_server_from(id, true, cx);
+            }))
+            .min_w(px(146.))
+            .px(px(1.))
+            .h(px(32.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(rgba(0x97979f1f))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .child(icon("boost_badge", 16., "--text-strong"))
+            .child(text(
+                dc_intl::tr("Boost this server"),
+                14.,
+                18.,
+                500.,
+                "--text-strong",
+            ));
         at(0., top)
             .w(px(696.))
             .h(px(66.))
@@ -197,52 +222,22 @@ impl Root {
                         this.child(text(acronym(name), 14., 40., 400., "--text-default"))
                     }),
             )
-            .child(at(65., 12.).child(text(name.to_owned(), 16., 20., 600., "--text-default")))
             .child(
-                at(65., 35.)
+                at(65., 12.)
+                    .right(px(11.))
                     .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    // `mc` of module 158935: the gem is `GUILD_BOOSTING_PINK_REFRESH` (#ff4cd2), not the muted text.
-                    .child(icon("boost_gem", 12., "--guild-boosting-pink-refresh"))
-                    .child(text(count, 12., 16., 600., "--text-muted"))
-                    .when(tier > 0, |this| {
-                        this.child(div().size(px(4.)).rounded_full().bg(color("--text-muted")))
-                            .child(text(
-                                format!("Level {tier}"),
-                                12.,
-                                16.,
-                                600.,
-                                "--text-muted",
-                            ))
-                    }),
-            )
-            .child(
-                at(537., 16.)
-                    .id(SharedString::from(format!("boost-this-server-{id}")))
-                    .cursor_pointer()
-                    // The same flow as the server's own button (module 987144 `g` with this server).
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.boost_server_from(id, true, cx);
-                    }))
-                    .w(px(146.))
-                    .h(px(32.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(rgba(0x97979f1f))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .items_start()
                     .gap(px(8.))
-                    .child(icon("boost_badge", 16., "--text-strong"))
-                    .child(text(
-                        dc_intl::tr("Boost this server"),
-                        14.,
-                        18.,
-                        500.,
-                        "--text-strong",
-                    )),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                text(name.to_owned(), 16., 20., 600., "--text-default").truncate(),
+                            )
+                            .child(boosts_line),
+                    )
+                    .child(boost_button),
             )
             .into_any_element()
     }
@@ -253,15 +248,16 @@ impl Root {
         let open_extra = self
             .settings_extra
             .boost_faq
-            .map_or(0., |index| 12. + 18. * answer_lines(ANSWERS[index].len()));
+            .map_or(0., |index| {
+                let answer = if index == 1 { dc_intl::t("8zlqlD") } else { dc_intl::tr(ANSWERS[index]) };
+                12. + 18. * answer_lines(answer.chars().count())
+            });
         let mut page = div().relative().w_full();
         page = page
             .child(at(0., 49.).child(icon("boost_gem", 24., "--text-strong")))
             .child(at(26., 49.).child(text(dc_intl::tr("Server Boosts"), 24., 32., 500., "--text-strong")))
             .child({
-                // "Learn more" is the link to the Boosting article (`helpDeskArticle`, module 440074).
-                let line = "Boosting a server unlocks perks for everyone in that server. You can manage your Boosts here (add, subtract, cancel \u{2014} just beware the 7 day cooldown). Learn more";
-                let start = line.len() - "Learn more".len();
+                // `TUHyoA`; "Learn more" is the link to the Boosting article (`helpDeskArticle`, module 440074).
                 at(0., 85.)
                     .w(px(349.))
                     .text_size(px(14.))
@@ -270,8 +266,7 @@ impl Root {
                     .text_color(color("--text-muted"))
                     .child(article_line(
                         "boost-header-learn-more",
-                        line,
-                        start..line.len(),
+                        "TUHyoA",
                         cx,
                     ))
             })
@@ -329,7 +324,7 @@ impl Root {
                             .child(icon("boost_gem", 24., "--white")),
                     )
                     .child(at(66., 13.).child(text(
-                        "Get 2 Boosts with Nitro!",
+                        dc_intl::format("Idh1Vs", &[("count", dc_intl::Arg::Num(2.))]),
                         16.,
                         20.,
                         600.,
@@ -350,16 +345,19 @@ impl Root {
                                     .text_color(color("--text-muted"))
                                     .child(article_line(
                                         "boost-banner-learn-more",
-                                        BANNER_LINE,
-                                        banner_link(),
+                                        "6UAu+f",
                                         cx,
                                     )),
                             ),
                     )
                     .child(
-                        at(584., 17.)
+                        div()
+                            .absolute()
+                            .right(px(12.))
+                            .top(px(17.))
                             .id("boost-get-nitro")
-                            .w(px(100.))
+                            .min_w(px(100.))
+                            .px(px(6.))
                             .h(px(32.))
                             .rounded(px(8.))
                             .bg(rgba(0xffffffff))
@@ -415,18 +413,18 @@ impl Root {
                             .iter()
                             .find(|g| g.id == gid)
                             .map(|g| g.name.clone())
-                            .unwrap_or_else(|| format!("Server {gid}")),
-                        None => "Available Boost".to_owned(),
+                            .unwrap_or_else(|| dc_intl::msg!("boosts.server", id = gid)),
+                        None => dc_intl::tr("Available Boost").to_owned(),
                     };
                     let status = if canceled {
-                        "Pending cancellation".to_owned()
+                        dc_intl::tr("Pending cancellation").to_owned()
                     } else if let Some(cd) = cooldown_iso {
                         let date = super::billing::medium_date(cd).unwrap_or_else(|| cd.to_owned());
                         dc_intl::t!("YJlswH", date = date)
                     } else if guild_id.is_some() {
-                        "Active Boost".to_owned()
+                        dc_intl::tr("Active Boost").to_owned()
                     } else {
-                        "Ready to apply".to_owned()
+                        dc_intl::tr("Ready to apply").to_owned()
                     };
                     Some(BoostSlotRow {
                         slot_id,
@@ -466,7 +464,7 @@ impl Root {
                             "--text-strong",
                         )))
                         .child(at(66., 36.).child(text(
-                            "No Server Boost slots active on this account.",
+                            dc_intl::tr("No Server Boost slots active on this account."),
                             12.,
                             16.,
                             400.,
@@ -487,7 +485,7 @@ impl Root {
                                 .items_center()
                                 .justify_center()
                                 .child(text(
-                                    "Buy Boosts",
+                                    dc_intl::tr("Buy Boosts"),
                                     13.,
                                     18.,
                                     600.,
@@ -658,19 +656,23 @@ impl Root {
                     .flex_col()
                     .items_center()
                     .child(text(
-                        format!("Level {}", level + 1),
+                        crate::ui::message_text::level_name(level as u64 + 1),
                         20.,
                         24.,
                         600.,
                         "--text-default",
                     ))
-                    .child(text(*boosts, 14., 18., 500., "--text-muted")),
+                    .child(text(crate::ui::message_text::filled(boosts), 14., 18., 500., "--text-muted")),
             );
         }
         let mut row = head + 75.;
         for (label, values, step) in TABLE {
-            page = page.child(at(16., row).w(px(135.)).child(text(
-                dc_intl::tr(label),
+            let label = dc_intl::tr(label);
+            // A row has room for two lines: a label longer than the English ones also takes the free
+            // space before the first level.
+            let label_width = if label.chars().count() > 24 { 180. } else { 135. };
+            page = page.child(at(16., row).w(px(label_width)).child(text(
+                label,
                 16.,
                 20.,
                 500.,
@@ -695,13 +697,18 @@ impl Root {
         }
         // Recognition cards and the FAQ follow the table.
         let cards_head = row + 16.;
-        page = page.child(at(0., cards_head).child(text(
-            dc_intl::tr("Give your community a Boost & be recognized"),
-            24.,
-            32.,
-            500.,
-            "--text-strong",
-        )));
+        page = page.child(
+            at(0., cards_head).w(px(696.)).child(
+                text(
+                    dc_intl::tr("Give your community a Boost & be recognized"),
+                    24.,
+                    32.,
+                    500.,
+                    "--text-strong",
+                )
+                .truncate(),
+            ),
+        );
         for (index, label) in CARDS.iter().enumerate() {
             let x = (index % 2) as f32 * 356.;
             let y = cards_head + 48. + (index / 2) as f32 * 110.;
@@ -713,13 +720,15 @@ impl Root {
                     .border_1()
                     .border_color(color("--border-subtle"))
                     .bg(solid("--background-surface-high"))
-                    .child(at(0., 62.).w(px(340.)).flex().justify_center().child(text(
-                        dc_intl::tr(label),
-                        14.,
-                        18.,
-                        500.,
-                        "--text-muted",
-                    ))),
+                    .child(
+                        text(dc_intl::tr(label), 14., 18., 500., "--text-muted")
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(12.))
+                            .px(px(12.))
+                            .text_center(),
+                    ),
             );
         }
         let faq_head = cards_head + 48. + 220. + 16.;
@@ -781,6 +790,7 @@ impl Root {
                                 div()
                                     .id(SharedString::from(format!("boost-faq-{index}-question")))
                                     .flex_1()
+                                    .min_w_0()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(600.))
@@ -832,7 +842,13 @@ mod tests {
 
     #[test]
     fn the_banner_link_is_its_learn_more() {
-        assert_eq!(&BANNER_LINE[banner_link()], "Learn more");
+        let (before, link, after) = crate::ui::message_text::split_message(
+            "6UAu+f",
+            &[("count", dc_intl::Arg::Num(2.))],
+            "$link",
+        );
+        assert_eq!(before, "Nitro users get 2 Boosts included with their membership. ");
+        assert_eq!((link.as_str(), after.as_str()), ("Learn more", ""));
         assert!(BOOSTING_ARTICLE.ends_with("/articles/360028038352"));
     }
 

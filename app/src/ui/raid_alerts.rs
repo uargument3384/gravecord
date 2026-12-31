@@ -5,6 +5,7 @@
 //! Security Actions confirmation modal (`PUT /guilds/{guildId}/incident-actions`) and
 //! false-alarm dismissal (`POST /guilds/{guildId}/auto-moderation/false-alarm`).
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::net::Request;
 use crate::ui::settings::client_theme::solid;
@@ -158,9 +159,15 @@ fn is_recent_incident(
 }
 
 fn format_local_time(dt: chrono::DateTime<chrono::Utc>) -> String {
-    dt.with_timezone(&chrono::Local)
-        .format("%b %d, %I:%M %p")
-        .to_string()
+    let local = dt.to_local();
+    if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
+        return local.format("%b %d, %I:%M %p").to_string();
+    }
+    format!(
+        "{}, {}",
+        super::timestamps::date_words(local.date_naive(), "MMMd"),
+        super::timestamps::time_words(local.time())
+    )
 }
 
 /// `PUT /guilds/{guildId}/incident-actions` (module 671576 / 731204).
@@ -590,7 +597,7 @@ impl Root {
                 } else {
                     color("--text-default")
                 })
-                .child(label)
+                .child(div().min_w_0().truncate().child(dc_intl::tr(label)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(m) = this.security_actions_modal.as_mut() {
                         m.duration_hours = hours;
@@ -646,11 +653,11 @@ impl Root {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(4.))
-                                    .child(if invites_disabled {
+                                    .child(div().min_w_0().child(if invites_disabled {
                                         dc_intl::t("9GPbsV")
                                     } else {
                                         dc_intl::t("qPJkZh")
-                                    })
+                                    }))
                                     .children(pause_forever_link),
                             ),
                     )
@@ -715,7 +722,7 @@ impl Root {
                                     .line_height(px(16.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-muted"))
-                                    .child(dc_intl::t("vKYZzc").to_uppercase()),
+                                    .child(dc_intl::uppercase(dc_intl::t("vKYZzc"))),
                             )
                             .child(
                                 div()
@@ -802,7 +809,7 @@ impl Root {
                                                 .text_size(px(13.))
                                                 .text_color(color("--text-muted"))
                                                 .truncate()
-                                                .child(modal.guild_name.clone()),
+                                                .child(crate::emoji_font::name(modal.guild_name.clone())),
                                         ),
                                 )
                                 .child(

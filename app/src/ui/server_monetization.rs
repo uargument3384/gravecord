@@ -431,6 +431,7 @@ impl Root {
                 .inset_0()
                 .bg(rgba(0x000000b3))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.close_monetization_eligibility(cx)))
@@ -464,7 +465,7 @@ impl Root {
                                         .line_height(px(22.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .child("Server Subscriptions Eligibility"),
+                                        .child(dc_intl::tr("Server Subscriptions Eligibility")),
                                 )
                                 .child(
                                     div()
@@ -616,9 +617,11 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .p(px(24.))
+                    .px(px(24.))
+                    .py(px(8.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.monetization_terms_modal = None;
                         cx.notify();
@@ -631,12 +634,14 @@ impl Root {
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .bg(solid("--background-surface-high"))
+                            .min_h_0()
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
+                                    .flex_none()
                                     .px(px(24.))
                                     .pt(px(20.))
                                     .pb(px(12.))
@@ -672,7 +677,11 @@ impl Root {
                                     ),
                             )
                             .child(
+                                // The texts scroll between the title and the buttons in a low window.
                                 div()
+                                    .id("monetization-terms-body")
+                                    .min_h_0()
+                                    .overflow_y_scroll()
                                     .px(px(24.))
                                     .pb(px(20.))
                                     .flex()
@@ -769,6 +778,8 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(14.))
                                     .bg(solid("--background-base-lower"))
@@ -799,6 +810,7 @@ impl Root {
                                     .child(
                                         div()
                                             .id("monetization-terms-accept")
+                                            .debug_selector(|| "monetization-terms-accept".into())
                                             .when(!busy, |d| d.cursor_pointer())
                                             .when(busy, |d| d.opacity(0.6))
                                             .px(px(20.))
@@ -1122,7 +1134,7 @@ impl Root {
                                                         .text_size(px(12.))
                                                         .font_weight(FontWeight(700.))
                                                         .text_color(color("--text-muted"))
-                                                        .child(dc_intl::t("QXf93A").to_uppercase()),
+                                                        .child(dc_intl::uppercase(dc_intl::t("QXf93A"))),
                                                 )
                                                 .child(
                                                     div()
@@ -1140,6 +1152,8 @@ impl Root {
                                                         .justify_between()
                                                         .child(
                                                             div()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_size(px(14.))
                                                                 .text_color(
                                                                     if modal.selected_team_id.is_some()
@@ -1553,7 +1567,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .text_color(color("--text-default"))
                                 .child(
-                                    "I accept the Server Monetization Terms and Creator Policy.",
+                                    dc_intl::tr("I accept the Server Monetization Terms and Creator Policy."),
                                 ),
                         ),
                 )
@@ -1622,7 +1636,7 @@ impl Root {
         } else {
             // State C2: rejected in V1 with appeal CTA (`YKw/NQ` -> `POST /enable-requests`).
             let notice = modal.appeal_notice.clone().unwrap_or_else(|| {
-                "Your previous request was not approved. You can submit an appeal for review."
+                dc_intl::tr("Your previous request was not approved. You can submit an appeal for review.")
                     .to_owned()
             });
             div()
@@ -1745,6 +1759,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(22.))
                                     .line_height(px(28.))
                                     .font_weight(FontWeight(700.))
@@ -1753,6 +1768,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("monetization-earn-close")
                                     .size(px(28.))
                                     .rounded(px(6.))

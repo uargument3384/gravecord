@@ -55,7 +55,7 @@ pub const PREVIEW_SPRING: SpringConfig = motion::presets::STIFF.clamp(true);
 pub const DRAG_SLOP_SQUARED: f32 = 9.;
 
 /// CSS 491899 `.colorable.disconnect`: `transition: background .15s ease-in-out`.
-const BUTTON_FILL: Css = motion::css(150., Ease::EaseInOut);
+pub(super) const BUTTON_FILL: Css = motion::css(150., Ease::EaseInOut);
 
 /// The laid-out size of each card, as the drag reads it.
 pub type Sizes = Rc<RefCell<HashMap<Id, (f32, f32)>>>;
@@ -341,6 +341,8 @@ impl Root {
     pub(super) fn ring_reconcile(&mut self, cx: &mut Context<Self>) {
         crate::sounds::set_current_user(self.stores.current_user.as_ref().map(|user| user.id));
         crate::sounds::prefetch_call_sounds();
+        // Not in the pinned client: IgnoreCalls (`plugin_hooks/ignore_calls.rs`).
+        self.ignore_calls_forget_ended();
         let inputs = self.ring_inputs();
         self.ring_audio.reconcile(ring_sound(inputs));
         if !self.dmc.incoming && inputs.incoming {
@@ -523,8 +525,7 @@ impl Root {
             };
             // 760571 `T`: the video card needs video support and at least one camera. A capture run has the
             // synthetic source standing in for one.
-            let can_video =
-                video_mode && (cfg!(feature = "capture") || !dc_voice::camera_devices().is_empty());
+            let can_video = video_mode && (cfg!(feature = "capture") || self.has_camera(cx));
             cards.push(Card {
                 channel: id,
                 caller: sender.id,
@@ -697,7 +698,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(gpui::FontWeight(600.))
                                 .text_color(dark("--text-strong"))
-                                .child(card.name.clone()),
+                                .child(crate::emoji_font::name(card.name.clone())),
                         )
                         .child(
                             div()
@@ -736,7 +737,7 @@ impl Root {
                         .line_height(px(24.))
                         .font_weight(gpui::FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child(card.name.clone()),
+                        .child(crate::emoji_font::name(card.name.clone())),
                 )
                 .child(
                     div()
@@ -984,12 +985,20 @@ impl Root {
             live,
             cx,
         );
-        let row = div().relative().flex().gap(px(8.));
+        // Not in the pinned client: IgnoreCalls' button after the others (`plugin_hooks/ignore_calls.rs`); on the
+        // narrow card with both join buttons all four give way a little.
+        let ignore = self.ignore_call_button(id, live, cx);
+        let row = div()
+            .relative()
+            .flex()
+            .gap(px(8.))
+            .when(ignore.is_some(), |row| row.max_w(px(VOICE_CARD.0 - 16.)));
         if !live {
             return row
                 .child(dismiss)
                 .children(video)
                 .child(join)
+                .children(ignore)
                 .into_any_element();
         }
         row.child(dismiss.on_click(cx.listener(move |this, _, _, cx| {
@@ -1016,6 +1025,7 @@ impl Root {
             }
             this.join_dm_call(id, false, cx);
         })))
+        .children(ignore)
         .into_any_element()
     }
 

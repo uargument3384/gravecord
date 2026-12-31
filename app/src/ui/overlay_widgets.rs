@@ -213,6 +213,8 @@ impl Root {
             .child(icon(name, 16., token("icon", "default")))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .letter_spacing(px(0.))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -474,7 +476,7 @@ impl Root {
                     .font_weight(FontWeight(600.))
                     .text_color(onyx("--text-strong"))
                     .whitespace_nowrap()
-                    .child(title),
+                    .child(div().min_w_0().truncate().child(title)),
             )
             // Settings opens the widget's menu at the pointer (modules 51444, 320490).
             .when_some(menu, |this, menu| {
@@ -810,7 +812,7 @@ fn keycap(key: String, first: bool) -> AnyElement {
         .text_size(px(10.))
         .line_height(px(14.))
         .font_weight(FontWeight(600.))
-        .child(key.to_uppercase())
+        .child(dc_intl::uppercase(&key))
         .into_any_element()
 }
 
@@ -1194,7 +1196,7 @@ impl Root {
             .font_weight(FontWeight(400.))
             .text_color(onyx("--interactive-text-default"))
             .when_some(lines, |this, lines| this.line_clamp(lines))
-            .child(gpui::StyledText::new(markdown.text.clone()).with_highlights(highlights))
+            .child(crate::emoji_font::name_with(markdown.text.clone(), highlights))
             .into_any_element()
     }
 
@@ -1230,7 +1232,7 @@ impl Root {
                 .font_weight(FontWeight(weight))
                 .text_color(tint)
                 .when_some(lines, |this, lines| this.line_clamp(lines))
-                .child(gpui::StyledText::new(text).with_highlights(highlights))
+                .child(crate::emoji_font::name_with(text, highlights))
                 .into_any_element();
         }
         let mut row = div()
@@ -1289,7 +1291,7 @@ impl Root {
                                     .text_color(onyx("--interactive-text-active"))
                             })
                             .whitespace_nowrap()
-                            .child(word.to_owned()),
+                            .child(crate::emoji_font::name(word.to_owned())),
                     );
                 }
             }

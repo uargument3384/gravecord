@@ -90,7 +90,7 @@ impl Root {
                         .text_size(px(12.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-link"))
-                        .child("Dismiss")
+                        .child(dc_intl::tr("Dismiss"))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             dismiss(msg_id);
                             cx.notify();

@@ -6,6 +6,7 @@
 //! and 33292); the sizes of the tag and of `OP` are the ones in `design/dom/channel/forum-fixture-posted-darker-cozy.json`
 //! and `pt-activity-feed-collapsed-darker-cozy.json`.
 
+use dc_state::local_time::ToLocal as _;
 use super::sticker_popout::{shell, small_button, text};
 use super::tooltip::{Body, Side, Tip};
 use super::{Root, color, icon};
@@ -110,7 +111,7 @@ pub(crate) fn resolve_author_popout(
 }
 
 /// Which app-style tag a message author gets (module 812299 `k`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AppTag {
     /// A bot's messages: `APP`, with the tick when the bot is verified (`isVerifiedBot`: public flag 1 << 16).
     App { verified: bool },
@@ -121,6 +122,27 @@ pub(super) enum AppTag {
     /// A message of the system account (`message.isSystemDM()`, module 383233: its author is `system`): `SYSTEM_DM`,
     /// drawn like `OFFICIAL` with the tick forced on (`OFFICIAL`, "Official Discord Message" on the tick).
     Official,
+    /// Not in the pinned client: a text EditUsers gives someone (`plugin_hooks/edit_users.rs`), in the box of `APP`.
+    Custom(SharedString),
+}
+
+impl AppTag {
+    /// `9RNkeF`, `fyE8sH`, `PuJGuM` and `lKQ7Wt`.
+    fn label(&self) -> SharedString {
+        match self {
+            Self::OriginalPoster => dc_intl::tr("OP").into(),
+            Self::Server => dc_intl::tr("SERVER").into(),
+            Self::App { .. } => {
+                if super::plugin_hooks::more_user_tags_replaces_app() {
+                    dc_intl::tr("BOT").into()
+                } else {
+                    dc_intl::tr("APP").into()
+                }
+            }
+            Self::Official => dc_intl::t("lKQ7Wt").into(),
+            Self::Custom(text) => text.clone(),
+        }
+    }
 }
 
 /// Module 943667: a plain message flagged `IS_CROSSPOST` that references another message and is not a forward.
@@ -202,10 +224,7 @@ pub(super) fn established(guild: Id) -> String {
         .map(|date| {
             dc_intl::t!(
                 "zb2Q56",
-                createdAtDate = date
-                    .with_timezone(&chrono::Local)
-                    .format("%b %Y")
-                    .to_string()
+                createdAtDate = super::timestamps::date_words(date.to_local().date_naive(), "yMMM")
             )
         })
         .unwrap_or_default()
@@ -425,19 +444,21 @@ impl Root {
             author.system,
             is_crosspost(referenced),
             app_tag(author.bot, author.flags | author.public_flags, false),
-        )
-        .filter(|kind| {
-            !(matches!(kind, AppTag::App { .. })
-                && super::plugin_hooks::more_user_tags_hides_bot_tag())
-        })
-        .map(|kind| {
-            // `.repliedMessage_2i8Bfm .botTag_2i8Bfm { top: 0 }`.
-            div()
-                .flex_none()
-                .mt(px(-1.6))
-                .child(self.app_tag_chip(kind, format!("reply-{row}"), cx.as_deref_mut()))
-                .into_any_element()
-        });
+        );
+        // Not in the pinned client: EditUsers' tag (`plugin_hooks/edit_users.rs`).
+        let app = super::plugin_hooks::edit_users::message_tag(author.id, app)
+            .filter(|kind| {
+                !(matches!(kind, AppTag::App { .. })
+                    && super::plugin_hooks::more_user_tags_hides_bot_tag())
+            })
+            .map(|kind| {
+                // `.repliedMessage_2i8Bfm .botTag_2i8Bfm { top: 0 }`.
+                div()
+                    .flex_none()
+                    .mt(px(-1.6))
+                    .child(self.app_tag_chip(kind, format!("reply-{row}"), cx.as_deref_mut()))
+                    .into_any_element()
+            });
         let server = self
             .author_tag_button(author, format!("reply-tag-{row}"), 12., cx)
             .map(|chip| {
@@ -532,6 +553,8 @@ impl Root {
             is_crosspost(message),
             app_tag(author.bot, author.flags | author.public_flags, forum_owner),
         );
+        // Not in the pinned client: EditUsers' tag (`plugin_hooks/edit_users.rs`).
+        let kind = super::plugin_hooks::edit_users::message_tag(author.id, kind);
         if let Some(kind) = kind
             && !(matches!(kind, AppTag::App { .. })
                 && super::plugin_hooks::more_user_tags_hides_bot_tag())
@@ -682,7 +705,7 @@ impl Root {
                     .child(
                         small_button("new-member-mention", "", true)
                             .child(SharedString::from(label))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(self.on_row(cx, move |this, _, window, cx| {
                                 // `INSERT_TEXT` with `<@id>` (module 448290 `C`).
                                 let mention = format!("<@{user}> ");
                                 this.composer
@@ -708,6 +731,7 @@ impl Root {
         let official = kind == AppTag::Official;
         let verified = official || matches!(kind, AppTag::App { verified: true });
         let tag = div()
+            .debug_selector(|| format!("message-app-tag-{message}"))
             .ml(px(4.))
             // `.botTag { top: .1rem }` and `.rem { margin-top: .2em }` / `.botTagOP { margin-top: .25em }` at 10px.
             .mt(px(if op { 4.1 } else { 3.6 }))
@@ -727,6 +751,7 @@ impl Root {
             .children(verified.then(|| {
                 // `botTagVerified`: a 16px tick, 3.2px into the tag's padding.
                 let tick = div()
+                    .flex_none()
                     .ml(px(-3.2))
                     .size(px(16.))
                     .child(icon("select_check", 16., "--white"));
@@ -754,22 +779,12 @@ impl Root {
             }))
             .child(
                 div()
+                    .flex_none()
                     .text_size(px(12.8))
                     .line_height(px(15.))
                     .font_weight(FontWeight(600.))
-                    // `9RNkeF`, `fyE8sH`, `PuJGuM` and `lKQ7Wt`.
-                    .child(match kind {
-                        AppTag::OriginalPoster => dc_intl::tr("OP"),
-                        AppTag::Server => dc_intl::tr("SERVER"),
-                        AppTag::App { .. } => {
-                            if super::plugin_hooks::more_user_tags_replaces_app() {
-                                "BOT"
-                            } else {
-                                dc_intl::tr("APP")
-                            }
-                        }
-                        AppTag::Official => dc_intl::t("lKQ7Wt"),
-                    }),
+                    .whitespace_nowrap()
+                    .child(crate::emoji_font::name(kind.label())),
             );
         if op && let Some(cx) = cx {
             // `uN6Emt`.
@@ -834,18 +849,7 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))
-                    .child(match kind {
-                        AppTag::Official => dc_intl::t("lKQ7Wt"),
-                        AppTag::OriginalPoster => dc_intl::tr("OP"),
-                        AppTag::Server => dc_intl::tr("SERVER"),
-                        AppTag::App { .. } => {
-                            if super::plugin_hooks::more_user_tags_replaces_app() {
-                                "BOT"
-                            } else {
-                                dc_intl::tr("APP")
-                            }
-                        }
-                    }),
+                    .child(kind.label()),
             )
     }
 
@@ -1106,6 +1110,7 @@ impl Root {
             .child(
                 div()
                     .mt(px(16.))
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1116,6 +1121,7 @@ impl Root {
                             Tip::text(dc_intl::t("oMx98L"), Side::Top),
                             div()
                                 .size(px(18.))
+                                .flex_none()
                                 .rounded(px(crate::ui::theme_radius(4.)))
                                 .bg(color("--control-primary-background-default"))
                                 .flex()
@@ -1127,6 +1133,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(15.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
@@ -1461,7 +1468,7 @@ impl Root {
                                             .size(px(64.))
                                             .rounded(px(crate::ui::theme_radius(16.)))
                                     }))
-                                    .when(icon_image.is_none(), |this| this.child(acronym)),
+                                    .when(icon_image.is_none(), |this| this.child(crate::emoji_font::name(acronym))),
                             ),
                     ),
                 )
@@ -1473,7 +1480,7 @@ impl Root {
                         .line_height(px(24.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(SharedString::from(fallback_name)),
+                        .child(crate::emoji_font::name(SharedString::from(fallback_name))),
                 )
                 .child(
                     div()
@@ -1489,6 +1496,7 @@ impl Root {
                         .child(icon("shop_circle_error", 16., "--text-feedback-warning"))
                         .child(
                             text(14., 18., 400., "--text-feedback-warning")
+                                .min_w_0()
                                 .child(dc_intl::tr("Unable to load server profile")),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1604,7 +1612,7 @@ impl Root {
                                         .size(px(64.))
                                         .rounded(px(crate::ui::theme_radius(16.)))
                                 }))
-                                .when(icon_image.is_none(), |this| this.child(acronym)),
+                                .when(icon_image.is_none(), |this| this.child(crate::emoji_font::name(acronym))),
                         ),
                 ),
             )
@@ -1874,9 +1882,15 @@ mod tests {
     #[test]
     fn the_system_account_is_official_before_a_crosspost_or_an_app() {
         let app = app_tag(true, 0, false);
-        assert_eq!(message_tag(true, true, app), Some(AppTag::Official));
-        assert_eq!(message_tag(false, true, app), Some(AppTag::Server));
-        assert_eq!(message_tag(false, false, app), app);
+        assert_eq!(
+            message_tag(true, true, app.clone()),
+            Some(AppTag::Official)
+        );
+        assert_eq!(
+            message_tag(false, true, app.clone()),
+            Some(AppTag::Server)
+        );
+        assert_eq!(message_tag(false, false, app.clone()), app);
         assert_eq!(message_tag(false, false, None), None);
     }
 

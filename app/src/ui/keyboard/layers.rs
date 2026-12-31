@@ -475,6 +475,11 @@ impl Root {
     }
 
     pub(in crate::ui) fn dismiss_layers_on_navigation(&mut self, cx: &mut Context<Self>) {
+        // The page is the main window's, also when a view beside the chat asks.
+        self.in_main(|this| this.dismiss_layers_of_old_route(cx));
+    }
+
+    fn dismiss_layers_of_old_route(&mut self, cx: &mut Context<Self>) {
         // Sidebar previews can change the displayed channel without adding a history entry.
         let route = (self.route(), self.channel);
         if self
@@ -843,6 +848,31 @@ pub(in crate::ui) fn outside<E: InteractiveElement>(
     cx: &mut Context<Root>,
 ) -> E {
     element.on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+        if this.press_outside_at(layer, event.position, cx) == Outside::Trapped
+            && event.button != gpui::MouseButton::Right
+        {
+            cx.stop_propagation();
+        }
+    }))
+}
+
+/// Where the submenu drawn outside a layer's card is, while there is one.
+pub(in crate::ui) type Beside = std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>;
+
+/// [`outside`] for a card with a submenu beside it: a press on the submenu is not one outside.
+pub(in crate::ui) fn outside_both<E: InteractiveElement>(
+    element: E,
+    beside: Beside,
+    layer: Layer,
+    cx: &mut Context<Root>,
+) -> E {
+    element.on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+        if beside
+            .get()
+            .is_some_and(|submenu| submenu.contains(&event.position))
+        {
+            return;
+        }
         if this.press_outside_at(layer, event.position, cx) == Outside::Trapped
             && event.button != gpui::MouseButton::Right
         {

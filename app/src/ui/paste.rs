@@ -233,6 +233,10 @@ impl Root {
         item: &ClipboardItem,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Not in the pinned client: AddAttachments (`plugin_hooks/add_attachments.rs`).
+        if self.add_attachments_paste(item, cx) {
+            return true;
+        }
         if super::plugin_hooks::better_image_editor::on()
             && let Some(purpose) = self
                 .image_crop
@@ -293,6 +297,7 @@ impl Root {
         if text.chars().count() <= self.max_message_length() {
             return false;
         }
+        self.layer_views.too_long = self.view();
         self.too_long = Some(text.to_owned());
         let held = text.to_owned();
         self.composer
@@ -303,6 +308,12 @@ impl Root {
 
     /// "Upload as File": the text goes up as `message.txt` and the field empties.
     pub(super) fn upload_text_as_file(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.in_view(self.layer_views.too_long, |this| {
+            this.upload_text_here(text, cx);
+        });
+    }
+
+    fn upload_text_here(&mut self, text: &str, cx: &mut Context<Self>) {
         self.too_long = None;
         if let Some(dir) = scratch_dir() {
             let path = dir.join(LONG_MESSAGE_FILE);
@@ -328,6 +339,7 @@ impl Root {
         )?;
         let remaining = counter.remaining;
         let hint = counter.upsell.then(|| {
+            let (before, link, after) = super::message_text::split_message("BNAIBU", &[], "$link");
             div()
                 .mt(px(8.))
                 .h(px(28.))
@@ -341,12 +353,13 @@ impl Root {
                 .line_height(px(18.))
                 .text_color(color("--text-default"))
                 .child(super::icon("nitro_mark", 18., "--text-link"))
-                .child("Send longer messages with ")
+                .child(before)
                 .child(
                     div()
                         .text_color(color("--text-link"))
-                        .child("Discord Nitro!"),
+                        .child(link),
                 )
+                .child(after)
         });
         Some(
             div()
@@ -388,38 +401,44 @@ impl Root {
         let text = self.too_long.clone()?;
         let max = self.max_message_length();
         let premium = max == MAX_LENGTH_PREMIUM;
-        let mut subtitle = div().flex().flex_col().gap(px(8.)).child(format!(
-            "You\u{2019}ve hit the {max} character count limit."
-        ));
+        let mut subtitle = div().flex().flex_col().gap(px(8.)).child(dc_intl::msg!("Fc1uVe", maxLength = max));
         if !premium {
+            // The second paragraph of `QhcEAL`, around its link.
+            let mut parts = [String::new(), String::new(), String::new()];
+            for (text, tag) in dc_intl::paragraph_runs("QhcEAL", &[]).into_iter().skip(1).flatten() {
+                let at = if tag.is_some() { 1 } else if parts[1].is_empty() { 0 } else { 2 };
+                parts[at].push_str(&text);
+            }
+            let [lead, more, tail] = parts;
             subtitle = subtitle.child(
                 div()
                     .font_weight(FontWeight(400.))
                     .text_color(color("--text-default"))
-                    .child("Speak your mind with 2x longer messages, send larger file uploads, ")
+                    .child(lead)
                     .child(
                         div()
                             .id("too-long-learn-more")
                             .cursor_pointer()
                             .text_color(color("--text-link"))
-                            .child("and more with Discord Nitro!")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .child(more)
+                            .on_click(self.on_view(cx, |this, _, _, cx| {
                                 this.too_long = None;
                                 this.open_nitro(cx);
                             })),
-                    ),
+                    )
+                    .child(tail),
             );
         }
         let mut buttons = vec![modal::button(
             "too-long-upload",
-            "Upload as File",
+            dc_intl::tr("Upload as File"),
             Tone::Secondary,
             move |this, _, cx| this.upload_text_as_file(&text, cx),
         )];
         if !premium {
             buttons.push(modal::button(
                 "too-long-nitro",
-                "Get Nitro",
+                dc_intl::t("x6rkDp"),
                 Tone::Primary,
                 |this, _, cx| {
                     this.too_long = None;
@@ -430,7 +449,7 @@ impl Root {
         Some(modal::render(
             Spec {
                 id: "too-long-modal",
-                title: "Your message is too long...".into(),
+                title: dc_intl::tr("Your message is too long...").into(),
                 subtitle: Some(subtitle.into_any_element()),
                 body: None,
                 buttons,

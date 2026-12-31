@@ -152,17 +152,9 @@ fn icon_url(community: &Community) -> Option<String> {
     })
 }
 
-/// `LC+S+m` and `zRl6XR` with the thousands grouped as en-US does.
+/// The number of `LC+S+m` and `zRl6XR`.
 fn grouped(count: u64) -> String {
-    let digits = count.to_string();
-    let mut out = String::new();
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+    dc_intl::count(count)
 }
 
 impl Root {
@@ -271,9 +263,10 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(div().size(px(8.)).rounded_full().bg(color(tint)))
+                .child(div().flex_none().size(px(8.)).rounded_full().bg(color(tint)))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .text_color(color("--text-muted"))
@@ -288,7 +281,7 @@ impl Root {
             .children(
                 community
                     .presence
-                    .map(|n| count("--icon-feedback-positive", format!("{} Online", grouped(n)))),
+                    .map(|n| count("--icon-feedback-positive", dc_intl::msg!("LC+S+m", membersOnline = grouped(n)))),
             )
             .children(community.members.map(|n| {
                 count(
@@ -296,7 +289,7 @@ impl Root {
                     format!(
                         "{} {}",
                         grouped(n),
-                        if n == 1 { "Member" } else { "Members" }
+                        if n == 1 { dc_intl::tr("Member") } else { dc_intl::tr("Members") }
                     ),
                 )
             }));
@@ -503,6 +496,7 @@ impl Root {
             .min_h(px(32.))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(20.))
                     .line_height(px(24.))
                     .font_weight(FontWeight(500.))
@@ -638,6 +632,8 @@ impl Root {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
@@ -646,6 +642,8 @@ impl Root {
                     )
                     .child(
                         div()
+                            .ml(px(8.))
+                            .flex_none()
                             .size(px(20.))
                             .rounded(px(4.))
                             .border_1()

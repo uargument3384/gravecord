@@ -150,7 +150,7 @@ pub fn resolve_right_panel_copy(quest: &Quest, premium: PremiumType) -> RightPan
         };
     }
     let cta = if quest.config.cta_button_label.is_empty() {
-        "Play Game".to_owned()
+        dc_intl::tr("Play Game").to_owned()
     } else {
         quest.config.cta_button_label.clone()
     };
@@ -192,7 +192,7 @@ pub fn checklist_step_labels(
         .get(task::ACHIEVEMENT_IN_GAME)
         .and_then(|t| t.task_title.as_deref())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Complete the quest objective");
+        .unwrap_or(dc_intl::tr("Complete the quest objective"));
     let reward_name = quest_copy::reward_name(quest, is_nitro, true);
     let step2_key = if has_already_linked && !quest.is_completed() && clickable_game_title {
         "GLZnbq"
@@ -511,6 +511,8 @@ impl Root {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(14.))
                                                 .text_color(color("--text-default"))
                                                 .child(current_label),
@@ -581,6 +583,7 @@ impl Root {
                                                 .child(icon(opt.icon_name(), 15., "--icon-subtle"))
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .text_size(px(13.))
                                                         .font_weight(FontWeight(500.))
                                                         .text_color(color("--text-default"))

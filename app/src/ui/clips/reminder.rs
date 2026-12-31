@@ -127,11 +127,7 @@ pub(super) fn slide_offset(ms: f64, rank: usize) -> f32 {
 
 /// `{count} new clip(s)` (`2rwMjL`).
 pub(super) fn count_text(count: usize) -> String {
-    if count == 1 {
-        "1 new clip".to_owned()
-    } else {
-        format!("{count} new clips")
-    }
+    dc_intl::format("2rwMjL", &[("count", dc_intl::Arg::Num(count as f64))])
 }
 
 /// Matches a clip or running game to a reminder session by application ID or custom-game name.
@@ -355,7 +351,9 @@ impl Root {
                 .relative()
                 .overflow_hidden()
                 .opacity(opacity)
-                .bg(color("--background-surface-high"))
+                .when_some(crate::ui::settings::client_theme::panel_fill(), |panel, fill| {
+                    panel.bg(fill)
+                })
                 .border_b_1()
                 .border_color(color("--border-muted"))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -485,7 +483,7 @@ impl Root {
                                 .child(
                                     super::widgets::button(
                                         SharedString::from("clips-reminder-review"),
-                                        "Review them",
+                                        dc_intl::tr("Review them"),
                                         None,
                                         super::widgets::Variant::Secondary,
                                         super::widgets::Size::Sm,

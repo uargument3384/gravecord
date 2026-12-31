@@ -308,7 +308,7 @@ impl Root {
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(400.))
                                 .text_color(strong)
-                                .child(role_name.clone()),
+                                .child(crate::emoji_font::name(role_name.clone())),
                         )
                         // `.roleIcon_xL50-d`: 12px, 4px after the name.
                         .children(role_icon.map(|art| div().flex_none().ml(px(4.)).child(art)))
@@ -466,11 +466,13 @@ impl Root {
             )
             .unwrap_or_else(|| self.guild_display_name(&user));
         let presence = self.stores.status(id).to_owned();
-        let banner = if palette.themed {
-            palette.top
-        } else {
-            self.banner_color(&user)
-        };
+        // Not in the pinned client: a banner colour of EditUsers goes before the theme's (`plugin_hooks/edit_users.rs`).
+        let banner =
+            if palette.themed && crate::plugins::edit_users::banner_color(user.id).is_none() {
+                palette.top
+            } else {
+                self.banner_color(&user)
+            };
         let for_guild = self.guild.is_some_and(|guild| {
             body.is_some_and(|body| {
                 body["guild_member_profile"].is_object()
@@ -492,6 +494,8 @@ impl Root {
             })
             .filter(|pronouns| !pronouns.is_empty())
             .map(str::to_owned);
+        // Not in the pinned client: EditUsers' pronouns (`plugin_hooks/edit_users.rs`).
+        let pronouns = crate::plugins::edit_users::pronouns(user.id).or(pronouns);
         let bio = body
             .and_then(|body| {
                 for_guild
@@ -538,12 +542,10 @@ impl Root {
                     .top(px(53.))
                     .size(px(92.))
                     .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                    .bg(palette.top)
+                    .bg(palette.ring(palette.top))
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded(px(crate::ui::theme_radii().avatar_or(46.)))
-                            .bg(palette.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -804,7 +806,7 @@ impl Root {
                                     .cursor_pointer()
                                     .text_size(px(11.))
                                     .text_color(super::color("--text-link"))
-                                    .child("Reviews")
+                                    .child(dc_intl::tr("Reviews"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.profile = None;
                                         this.open_review_db_modal(id, name.clone(), cx);
@@ -825,6 +827,12 @@ impl Root {
             .gap(px(12.))
             .children(self.profile_fetch_warning(id))
             .child(names)
+            .children(self.friend_request_notices(
+                &user,
+                super::relationship_write::location::USER_PROFILE_POPOUT,
+                &palette,
+                cx,
+            ))
             .when(!bot, |this| {
                 this.children(self.profile_mutuals("popout", id, &palette, cx))
             })
@@ -1170,13 +1178,20 @@ impl Root {
         )
     }
 
+    /// The server whose Mod View the popout of `user` offers.
+    pub(super) fn profile_mod_view_guild(&self, user: Id) -> Option<Id> {
+        // Not in the pinned client: ShowHiddenThings' showModView offers it on your own popout too
+        // (`plugin_hooks/show_hidden_things.rs`).
+        let own = self.stores.me().is_some_and(|me| me.id == user)
+            && !super::plugin_hooks::show_hidden_mod_view();
+        self.guild
+            .filter(|guild| !own && self.can_open_mod_view(*guild))
+    }
+
     /// Module 348434 `Z`: "Open in Mod View" first on the banner of a member of the server shown, for an account that
     /// may moderate it (985925 `q`), not on its own popout. It closes the popout.
     fn profile_mod_view_button(&self, user: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let own = self.stores.me().is_some_and(|me| me.id == user);
-        let guild = self
-            .guild
-            .filter(|guild| !own && self.can_open_mod_view(*guild))?;
+        let guild = self.profile_mod_view_guild(user)?;
         let palette = self.profile_palette(user, self.guild, false);
         let light = palette
             .theme

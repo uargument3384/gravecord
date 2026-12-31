@@ -16,8 +16,7 @@ use crate::ui::settings::model::Choice;
 use dc_state::Id;
 use dc_voice::devices::{ConnectedDevices, InUse, Kind, Suggestion};
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText, div,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, IntoElement, SharedString, div, prelude::*, px,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -58,9 +57,6 @@ const STREAM_INFO_OVERLAY_STORED: &str = "audio.stream_info_overlay";
 /// "Always preview video": the camera button opens the preview modal first (`voice_and_video.always_preview_video`, 5.5).
 pub(in crate::ui) const PREVIEW_PREFERENCE: &str = "camera_preview_preference";
 const ALWAYS_PREVIEW: &str = "audio.always_preview_video";
-/// The preview modal's body scrolls past this height so the dialog stays inside a 720px window (the official modal
-/// scrolls its content too; its exact height was not captured).
-const PREVIEW_BODY_MAX_HEIGHT: f32 = 476.; // 460px form plus the modal's 16px top inset.
 
 /// `MediaEngineStore`'s part of these settings, in storage.json next to the other `audio.*` keys.
 const SILENCE_STORED: &str = "audio.silence_warning";
@@ -405,20 +401,6 @@ fn handler(
     Box::new(run)
 }
 
-fn bold_run(before: &str, bold: &str, after: &str) -> AnyElement {
-    let text = format!("{before}{bold}{after}");
-    let range = before.len()..before.len() + bold.len();
-    StyledText::new(text)
-        .with_highlights([(
-            range,
-            HighlightStyle {
-                font_weight: Some(FontWeight(600.)),
-                ..Default::default()
-            },
-        )])
-        .into_any_element()
-}
-
 fn plain(text: &str) -> AnyElement {
     div()
         .child(SharedString::from(text.to_owned()))
@@ -652,7 +634,10 @@ impl Root {
                 .items_center()
                 .justify_center()
                 .child(
-                    dc_intl::tr("Well, it looks like Discord is not detecting any input from your mic. Let's fix that!"),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(dc_intl::tr("Well, it looks like Discord is not detecting any input from your mic. Let's fix that!")),
                 )
                 .child(
                     div()
@@ -677,7 +662,7 @@ impl Root {
                         .cursor_pointer()
                         .hover(|style| style.bg(color("--background-mod-subtle")))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings_section(dc_intl::tr("Voice & Video"), cx);
+                            this.open_settings_section("Voice & Video", cx);
                         }))
                         .child(dc_intl::tr("Visit Settings")),
                 )
@@ -944,10 +929,16 @@ impl Root {
             return;
         }
         self.voice.extra.polling = true;
-        // Starts the listing thread and records what is plugged in now.
-        let first = dc_voice::devices::watch().latest();
-        self.voice.extra.devices.update(&first, false);
+        // Starts the listing thread and records what is plugged in now. The first list takes tens of milliseconds, so
+        // another thread makes it.
+        let first = cx
+            .background_executor()
+            .spawn(async { dc_voice::devices::watch().latest() });
         cx.spawn(async move |this, cx| {
+            let first = first.await;
+            let _ = this.update(cx, |this, _| {
+                this.voice.extra.devices.update(&first, false);
+            });
             loop {
                 cx.background_executor()
                     .timer(dc_voice::devices::POLL)
@@ -1215,7 +1206,7 @@ impl Root {
                 close: handler(|this, _, cx| this.close_voice_dialog(cx)),
             },
             input,
-            PREVIEW_BODY_MAX_HEIGHT,
+            self.viewport.1,
             cx,
         )
     }
@@ -1292,11 +1283,13 @@ impl Root {
                     modal::Spec {
                         id: "voice-switch-channel",
                         title: dc_intl::tr("You sure?").into(),
-                        subtitle: Some(bold_run(
-                            "Looks like you're in another voice channel. Are you sure you want to switch to ",
-                            &name,
-                            "?",
-                        )),
+                        subtitle: Some(
+                            crate::ui::message_text::bold_message(
+                                "vA+uEs",
+                                &[("channel", name.as_str().into())],
+                            )
+                            .into_any_element(),
+                        ),
                         body: None,
                         buttons: vec![
                             cancel(),
@@ -1466,6 +1459,7 @@ impl Root {
             .child(crate::ui::server_games::checkbox(checked))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
@@ -1482,20 +1476,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name = suggestion.display_name.clone();
-        let (before, after) = match suggestion.kind {
-            Kind::Input => (
-                "Discord has detected a new audio input device named ",
-                "! Do you want to switch to it?",
-            ),
-            Kind::Output => (
-                "Discord has detected a new audio output device named ",
-                "! Do you want to switch to it?",
-            ),
-            Kind::InputAndOutput => (
-                "Discord has detected a new audio device named ",
-                "! Do you want to switch to it?",
-            ),
-        };
+        let question = crate::ui::message_text::bold_message(
+            match suggestion.kind {
+                Kind::Input => "stSaRi",
+                Kind::Output => "jyhYp1",
+                Kind::InputAndOutput => "Z7XQcr",
+            },
+            &[("name", name.as_str().into())],
+        );
         let both = suggestion.kind == Kind::InputAndOutput;
         let body = both.then(|| {
             let option = |label: &'static str, value: Kind, index: usize| {
@@ -1515,6 +1503,8 @@ impl Root {
                     .child(crate::ui::settings::render::radio_dot(choice == value))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-default"))
@@ -1555,7 +1545,7 @@ impl Root {
             modal::Spec {
                 id: "voice-device-dialog",
                 title: dc_intl::tr("New Audio Device Detected").into(),
-                subtitle: Some(bold_run(before, &name, after)),
+                subtitle: Some(question.into_any_element()),
                 body,
                 buttons: vec![
                     modal::button(

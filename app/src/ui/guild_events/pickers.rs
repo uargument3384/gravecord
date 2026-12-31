@@ -81,13 +81,16 @@ pub(in super::super) fn dropdown(
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-strong"))
-                .child(div().flex_1().child(label))
+                .child(div().min_w_0().truncate().flex_1().child(label))
                 .when(picked == Some(index), |row| {
-                    row.child(div().w(px(24.)).flex().justify_center().child(icon(
-                        "select_check",
-                        20.,
-                        "--text-strong",
-                    )))
+                    row.child(
+                        div()
+                            .flex_none()
+                            .w(px(24.))
+                            .flex()
+                            .justify_center()
+                            .child(icon("select_check", 20., "--text-strong")),
+                    )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     pick(this, index, window, cx);
@@ -263,14 +266,14 @@ pub(in super::super) fn calendar(
             div().flex().h(px(40.)).children(cells).into_any_element()
         })
         .collect();
-    let names: Vec<AnyElement> = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"]
+    let names: Vec<AnyElement> = crate::ui::timestamps::weekday_heads()
         .into_iter()
         .map(|name| {
             div()
                 .w(px(40.))
                 .flex_none()
                 .text_center()
-                .child(name)
+                .child(crate::emoji_font::name(name))
                 .into_any_element()
         })
         .collect();
@@ -315,7 +318,7 @@ pub(in super::super) fn calendar(
                         .text_color(color("--text-strong"))
                         .text_center()
                         .child(SharedString::from(
-                            month.format("%B %Y").to_string().to_uppercase(),
+                            dc_intl::uppercase(&crate::ui::timestamps::date_words(month, "yMMMM")),
                         )),
                 )
                 // The header's rule: 1px at 0.2 of the darkest background, 20px under the month name.

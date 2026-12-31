@@ -217,7 +217,7 @@ impl Root {
                 .first()
                 .map(|r| r.name.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Quest Reward".to_owned());
+                .unwrap_or_else(|| dc_intl::tr("Quest Reward").to_owned());
             let is_in_game_reward = quest.config.has_reward(dc_state::quests::reward::IN_GAME);
             let collectible_reward = quest
                 .config
@@ -370,6 +370,7 @@ impl Root {
                                 .gap(px(12.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(20.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--text-strong"))
@@ -377,6 +378,7 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
                                         .id("quest-code-instructions-close")
                                         .size(px(30.))
                                         .rounded(px(6.))
@@ -415,7 +417,7 @@ impl Root {
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight(700.))
                                                 .text_color(color("--text-muted"))
-                                                .child(dc_intl::t("srzsU2").to_uppercase()),
+                                                .child(dc_intl::uppercase(dc_intl::t("srzsU2"))),
                                         )
                                         .child(
                                             div()
@@ -1250,9 +1252,7 @@ impl Root {
                                                         this.quest_code_instructions_modal =
                                                             Some(QuestCodeInstructionsModal {
                                                                 reward_code: code_for_instr.clone(),
-                                                                instructions: format!(
-                                                                    "Open the redemption portal and paste your code to claim {reward_title_copy}."
-                                                                ),
+                                                                instructions: dc_intl::msg!("quest.redeem-code", name = reward_title_copy),
                                                                 redemption_link: (!cta_for_instr
                                                                     .is_empty())
                                                                 .then(|| cta_for_instr.clone()),
@@ -1491,7 +1491,7 @@ impl Root {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))
-                                    .child(badge.to_uppercase())
+                                    .child(dc_intl::uppercase(badge))
                             }))
                             .child(
                                 div()
@@ -1603,7 +1603,7 @@ impl Root {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(color("--text-muted"))
-                                            .child(format!("{percent}% complete")),
+                                            .child(dc_intl::msg!("quest.percent", percent = percent)),
                                     ),
                             )
                         }

@@ -6,6 +6,7 @@
 //! Activity cards follow module 506326: a played game shows its icon, name, the time since (`aJ` over the entry's
 //! snowflake) and "New Player" on a first session; a listening session shows the track's art, title and artist.
 
+use dc_state::local_time::ToLocal as _;
 use super::friends::{RELATIONSHIP_FRIEND, RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING};
 use super::profile_editor::save::{PersonalSection, WidgetData, parse_widgets};
 use super::profile_editor::widgets::widget_data_title;
@@ -303,13 +304,13 @@ fn profile_route(user: Id, guild: Option<Id>) -> String {
 pub(in crate::ui) fn profile_date(value: &str) -> Option<String> {
     let local = chrono::DateTime::parse_from_rfc3339(value)
         .ok()
-        .map(|date| date.with_timezone(&chrono::Local).date_naive())
+        .map(|date| date.to_local().date_naive())
         .or_else(|| {
             chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
                 .ok()
                 .map(|date| date.date())
         })?;
-    Some(local.format("%b %-d, %Y").to_string())
+    Some(super::timestamps::date_words(local, "yMMMd"))
 }
 
 fn encode_uri_segment(input: &str) -> String {
@@ -655,8 +656,10 @@ fn metadata_flag(value: &Value) -> bool {
 fn metadata_count(count: f64) -> String {
     if count < 1e6 {
         dc_intl::number(count)
-    } else {
+    } else if dc_intl::locale() == dc_intl::DEFAULT_LOCALE {
         format!("{:.1}M", count / 1e6)
+    } else {
+        dc_intl::compact_in(dc_intl::locale(), count, Some(1))
     }
 }
 
@@ -907,7 +910,8 @@ fn connection_url(kind: &str, id: &str, name: &str) -> Option<String> {
         "letterboxd" => format!("https://letterboxd.com/{name}/"),
         "mastodon" => id.to_owned(),
         "domain" => format!("https://{id}/"),
-        _ => return None,
+        // Not in the pinned client: EquiTweaks links Xbox and Epic Games accounts.
+        _ => return super::plugin_hooks::equi_tweaks::platform_url(kind, &enc_id, &name),
     })
 }
 
@@ -1072,7 +1076,7 @@ impl Root {
                         .text_size(px(16.))
                         .font_weight(FontWeight(500.))
                         .text_color(strong)
-                        .child("No Mutual Groups"),
+                        .child(dc_intl::tr("No Mutual Groups")),
                 )
                 .into_any_element();
         }
@@ -1328,7 +1332,7 @@ impl Root {
                 ..super::editor_style()
             };
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder(dc_intl::t!("VBhOe2").to_owned());
+            editor.set_placeholder_key("VBhOe2");
             editor
         });
         let events = cx.subscribe(&note, |this, editor, event: &EditorEvent, cx| {
@@ -1686,7 +1690,7 @@ impl Root {
                         .rounded(px(super::theme_radii().xs_or(4.)))
                 }))
                 .when(!guild_has_icon, |d| {
-                    d.text_size(px(8.)).text_color(strong).child(guild_acronym)
+                    d.text_size(px(8.)).text_color(strong).child(crate::emoji_font::name(guild_acronym))
                 }),
             cx,
         );
@@ -2479,13 +2483,15 @@ impl Root {
                         } else {
                             games.len().min(limit)
                         };
-                        let (_, gap) = super::profile_board::game_grid(content_width);
+                        let (columns, gap) = super::profile_board::game_grid(content_width);
                         let (cover, _) = super::profile_board::cover_size(content_width);
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(div().flex().flex_wrap().gap(px(gap)).children(
+                            .child(super::tile_rows::tile_rows(
+                                columns,
+                                gap,
                                 games.iter().take(shown).map(|entry| {
                                     self.board_game_cover_link(
                                         &key,
@@ -2712,6 +2718,8 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(500.))
@@ -3095,6 +3103,7 @@ impl Root {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(subtle)
@@ -3338,7 +3347,7 @@ impl Root {
             .flatten()
             .filter_map(super::dm_profile::mutual_user)
             .collect();
-        let mut servers: Vec<(Id, Option<String>)> = body
+        let servers: Vec<(Id, Option<String>)> = body
             .and_then(|body| body["mutual_guilds"].as_array())
             .into_iter()
             .flatten()
@@ -3349,14 +3358,6 @@ impl Root {
                 ))
             })
             .collect();
-        // Module 913453: mutual servers in the order of the server list (`getFlattenedGuildIds`), unknown ones last.
-        servers.sort_by_key(|(guild, _)| {
-            self.stores
-                .guilds
-                .iter()
-                .position(|known| known.id == *guild)
-                .unwrap_or(usize::MAX)
-        });
         let (friend_count, server_count) = mutual_counts(body);
         let display_name = self
             .smyn_first_name(
@@ -3367,7 +3368,7 @@ impl Root {
             .unwrap_or_else(|| {
                 open_guild
                     .and_then(|guild| self.stores.members.get(guild, id))
-                    .and_then(|member| member.nick.as_deref())
+                    .and_then(|member| member.shown_nick())
                     .filter(|nick| !nick.is_empty())
                     .map_or_else(|| user.display_name().to_owned(), str::to_owned)
             });
@@ -3396,6 +3397,8 @@ impl Root {
             })
             .filter(|pronouns| !pronouns.is_empty())
             .map(str::to_owned);
+        // Not in the pinned client: EditUsers' pronouns (`plugin_hooks/edit_users.rs`).
+        let pronouns = crate::plugins::edit_users::pronouns(id).or(pronouns);
         let bio = body
             .and_then(|body| {
                 for_guild
@@ -3475,8 +3478,7 @@ impl Root {
                         .top(px(72.))
                         .size(px(136.))
                         .rounded_full()
-                        .bg(card_bg)
-                        .child(div().size_full().rounded_full().bg(palette.overlay)),
+                        .bg(palette.ring(card_bg)),
                 )
             })
             .child(
@@ -3670,7 +3672,8 @@ impl Root {
                     )
                     .into_any_element(),
             ),
-            Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING | RELATIONSHIP_OUTGOING) => Some(
+            // A request that came in is answered in its own box under the names (957383 has no clock button for it).
+            Some(RELATIONSHIP_FRIEND | RELATIONSHIP_OUTGOING) => Some(
                 div()
                     .relative()
                     .child(self.anchor_probe("full-profile-friend"))
@@ -3702,12 +3705,24 @@ impl Root {
             ),
             _ => None,
         };
+        // Message is the first button for a friend and for a request either way.
+        let message_first = !me
+            && matches!(
+                relationship,
+                Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING | RELATIONSHIP_OUTGOING)
+            );
+        let friend_requests = self.friend_request_notices(
+            &user,
+            super::relationship_write::location::USER_PROFILE_MODAL_V2,
+            &palette,
+            cx,
+        );
         let buttons = div()
             .parity("full-profile-buttons")
             .h(px(32.))
             .flex()
             .gap(px(8.))
-            .when(relationship == Some(RELATIONSHIP_FRIEND) && !me, |d| {
+            .when(message_first, |d| {
                 d.child(
                     div()
                         .id("full-profile-message-primary")
@@ -3799,7 +3814,7 @@ impl Root {
                 ))
             })
             .children(primary)
-            .when(!me && relationship != Some(RELATIONSHIP_FRIEND), |this| {
+            .when(!me && !message_first, |this| {
                 this.child(
                     secondary_button("full-profile-message", "chat_bubble").on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -3924,6 +3939,7 @@ impl Root {
                                     .flex_col()
                                     .gap(px(24.))
                                     .child(bot_names.unwrap_or_else(|| names.into_any_element()))
+                            .children(friend_requests)
                             .when(private_profile, |this| {
                                 this.child(super::profile_board::private_notice(
                                     &private_name,
@@ -4008,6 +4024,7 @@ impl Root {
                 .id(SharedString::from(format!("full-profile-tab-{label}")))
                 .debug_selector(move || format!("full-profile-tab-{which:?}"))
                 .relative()
+                .min_w_0()
                 .h(px(30.))
                 .mb(px(-1.))
                 .cursor_pointer()
@@ -4015,7 +4032,7 @@ impl Root {
                 .line_height(px(14.))
                 .font_weight(FontWeight(600.))
                 .text_color(if selected { strong } else { subtle })
-                .child(label)
+                .child(div().h(px(28.)).truncate().child(label))
                 .when(selected, |this| {
                     this.child(
                         div()
@@ -4074,7 +4091,7 @@ impl Root {
                 this.child(tab_item(Tab::GitHub, "GitHub".to_owned()))
             })
             .when(tab_list.contains(&Tab::SongSpotlight), |this| {
-                this.child(tab_item(Tab::SongSpotlight, "Song Spotlight".to_owned()))
+                this.child(tab_item(Tab::SongSpotlight, dc_intl::tr("Song Spotlight").to_owned()))
             });
         // `sn`: the empty tab's heading (`heading-sm/medium` `text-strong`) over one line (`body-sm/normal`), centred,
         // at most 320px wide (`empty_7q_A1n`, `textContainer_7q_A1n`), in the panel scroller's 20px top padding
@@ -4184,7 +4201,12 @@ impl Root {
                                 .size(px(40.))
                                 .rounded(px(radii.avatar_or(20.)))
                         }))
-                        .child(super::status_dot_40_mobile(&status, mobile, dot_cutout))
+                        .child(super::status_dot_40_mobile(
+                            &status,
+                            mobile,
+                            dot_cutout,
+                            radii.avatar_or(20.),
+                        ))
                         .into_any_element();
                     let friend_id = friend.id;
                     let friend_user = friend.clone();
@@ -4258,7 +4280,7 @@ impl Root {
                         .when_some(picture, |this, picture| {
                             this.child(img(picture).size(px(40.)).rounded(px(radii.md_or(12.))))
                         })
-                        .when(known.icon.is_none(), |this| this.child(known.acronym()))
+                        .when(known.icon.is_none(), |this| this.child(crate::emoji_font::name(known.acronym())))
                         .into_any_element();
                     let details =
                         self.mutual_server_details("full-profile", guild, id, subtle, default, cx);
@@ -4276,7 +4298,7 @@ impl Root {
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(subtle)
-                                .child(nick)
+                                .child(crate::emoji_font::name(nick))
                         }))
                         .children(details)
                         .on_click(cx.listener(move |this, _, _, cx| {

@@ -53,14 +53,14 @@ pub(super) fn kind(attachment: &Attachment) -> Kind {
 pub(super) fn format_size(bytes: u64) -> String {
     let kilobytes = bytes as f64 / 1000.;
     if kilobytes / 1000. < 1. {
-        return format!("{} KB", kilobytes.ceil() as u64);
+        return dc_intl::msg!("bTzRR6", size = kilobytes.ceil() as u64);
     }
     let megabytes = (kilobytes / 1000.).ceil();
     if megabytes < 1000. {
-        return format!("{} MB", megabytes as u64);
+        return dc_intl::msg!("cS889N", size = megabytes as u64);
     }
     let gigabytes = (megabytes / 1000. * 10.).round() / 10.;
-    format!("{gigabytes} GB")
+    dc_intl::msg!("yhEXX7", size = gigabytes)
 }
 
 pub(super) fn text_key(attachment: &Attachment) -> String {
@@ -464,8 +464,12 @@ impl Root {
             .rounded(px(super::theme_radii().sm_or(8.)))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
-            .shadow(vec![super::hover_bar::popover_shadow(0.)])
+            .bg(color(super::settings::client_theme::card_fill()))
+            // CSS keeps a box's shadow out of the box; here it is painted under it too, and would darken the
+            // see-through fill of a colour theme.
+            .when(super::settings::client_theme::active().is_none(), |card| {
+                card.shadow(vec![super::hover_bar::popover_shadow(0.)])
+            })
             .flex()
             .items_center()
             .child(
@@ -486,11 +490,15 @@ impl Root {
                     .flex()
                     .flex_col()
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
+                        self.middle_click_link(
+                            div().id(SharedString::from(format!(
                                 "file-card-name-{}",
                                 attachment.id
-                            )))
+                            ))),
+                            attachment.url.as_str(),
+                            name.as_str(),
+                            cx,
+                        )
                             .parity("attachment-file-name")
                             .text_size(px(16.))
                             .line_height(px(20.))
@@ -593,7 +601,7 @@ impl Root {
                 }));
             buttons = buttons.child(self.with_tip(
                 format!("file-edit-tip-{}", attachment.id),
-                Tip::text("Modify Attachment", Side::Top),
+                Tip::text(dc_intl::tr("Modify Attachment"), Side::Top),
                 target,
                 cx,
             ));
@@ -608,7 +616,7 @@ impl Root {
             ));
             buttons = buttons.child(self.with_tip(
                 format!("file-remove-tip-{}", attachment.id),
-                Tip::text("Remove Message Attachment", Side::Top),
+                Tip::text(dc_intl::tr("Remove Message Attachment"), Side::Top),
                 target,
                 cx,
             ));
@@ -622,7 +630,7 @@ impl Root {
             }));
         buttons = buttons.child(self.with_tip(
             format!("file-download-tip-{}", attachment.id),
-            Tip::text("Download", Side::Top),
+            Tip::text(dc_intl::tr("Download"), Side::Top),
             target,
             cx,
         ));
@@ -790,7 +798,7 @@ mod tests {
     #[test]
     fn sizes_round_up_in_decimal_units() {
         assert_eq!(format_size(25), "1 KB");
-        assert_eq!(format_size(999_999), "1000 KB");
+        assert_eq!(format_size(999_999), "1,000 KB");
         assert_eq!(format_size(1_500_000), "2 MB");
         assert_eq!(format_size(2_340_000_000), "2.3 GB");
     }

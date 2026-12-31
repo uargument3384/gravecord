@@ -683,6 +683,7 @@ impl Root {
                         radius: px(3.),
                         text_line_height: px(20.),
                         text_top: px(0.),
+                        name: true,
                         ..BoxStyle::default()
                     });
                     let hover = user_id.map(|_| (hsla("--brand-500"), hsla("--white")));
@@ -745,6 +746,7 @@ impl Root {
                 .line_height(px(20.))
                 .child(
                     div()
+                        .min_w_0()
                         .text_color(color("--text-muted"))
                         .child(SharedString::from(dc_intl::t("O1iRT8"))),
                 )

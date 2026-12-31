@@ -340,6 +340,7 @@ impl Root {
                 .cursor_pointer()
                 .child(
                     div()
+                        .min_w_0()
                         .flex_1()
                         .text_size(px(16.))
                         .line_height(px(20.))
@@ -378,7 +379,7 @@ impl Root {
                 let picture =
                     known_user.and_then(|known| self.images.get(&avatar_source(known).0).cloned());
                 let name = member
-                    .and_then(|member| member.nick.clone())
+                    .and_then(|member| member.shown_nick().map(str::to_owned))
                     .or_else(|| known_user.map(|known| known.display_name().to_owned()))
                     .unwrap_or_default();
                 let joined = member
@@ -445,7 +446,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(500.))
                                             .text_color(color("--text-strong"))
-                                            .child(name),
+                                            .child(crate::emoji_font::name(name)),
                                     )
                                     .child(
                                         div()
@@ -680,6 +681,7 @@ impl Root {
                 .child(img("icons/stage_boost_badge.svg").size(px(36.)))
                 .child(
                     div()
+                        .min_w_0()
                         .ml(px(10.))
                         .flex()
                         .flex_col()

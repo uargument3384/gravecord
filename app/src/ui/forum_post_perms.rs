@@ -253,9 +253,9 @@ impl Root {
             .unwrap_or_default();
         if roles.is_empty() && cfg!(feature = "capture") {
             roles = vec![
-                (8001, "Moderators".to_owned(), rgba(0x57f287ff)),
-                (8002, "Contributors".to_owned(), rgba(0xfee75cff)),
-                (8003, "Members".to_owned(), rgba(0x5865f2ff)),
+                (8001, dc_intl::tr("Moderators").to_owned(), rgba(0x57f287ff)),
+                (8002, dc_intl::tr("Contributors").to_owned(), rgba(0xfee75cff)),
+                (8003, dc_intl::tr("Members").to_owned(), rgba(0x5865f2ff)),
             ];
         }
 
@@ -299,12 +299,14 @@ impl Root {
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(10.))
                                             .child(icon("forum_channel", 20., "--icon-strong"))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(20.))
                                                     .line_height(px(24.))
                                                     .font_weight(FontWeight(700.))
@@ -382,12 +384,15 @@ impl Root {
                                                                 .gap(px(8.))
                                                                 .child(
                                                                     div()
+                                                                        .flex_none()
                                                                         .size(px(8.))
                                                                         .rounded_full()
                                                                         .bg(col),
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .min_w_0()
+                                                                        .truncate()
                                                                         .text_size(px(14.))
                                                                         .text_color(color(
                                                                             "--text-strong",

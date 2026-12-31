@@ -1,5 +1,6 @@
 //! Uploaded image formats, native animation state (619517/652215), and sent-attachment spoiler / sensitive-content
 //! obscuring (`ObscureWrapper`, module 302031 + `880150.css`).
+use dc_state::local_time::ToLocal as _;
 use super::{Root, Side, Tip, color, icon, menu};
 use crate::parity::Parity;
 use dc_state::{Attachment, Id, Message};
@@ -328,7 +329,7 @@ pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
             .font_weight(FontWeight(600.))
             .text_color(color("--primary-200"))
             .group_hover(group, |style| style.text_color(color("--white")))
-            .child(dc_intl::t!("F+x38C").to_uppercase()),
+            .child(dc_intl::uppercase(dc_intl::t("F+x38C"))),
     )
 }
 
@@ -541,8 +542,8 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
         return base.trim_end_matches(['?', '&']).to_owned();
     }
     let path = url.path().to_ascii_lowercase();
+    let is_gif = path.ends_with(".gif");
     let is_webp = path.ends_with(".webp");
-    let is_avif = path.ends_with(".avif");
     let lossless = !animated && wants_lossless_webp(&url);
     // A proxy URL may already describe a thumbnail. Replace its sizing parameters instead of sending two
     // widths (the proxy can keep the first), while retaining the attachment's signed query.
@@ -566,13 +567,14 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
                 query.append_pair("quality", "lossless");
             }
         } else {
-            // Module 776231 `AE`: animated WebP/AVIF on the media proxy need `animated=true`
-            // (otherwise the proxy returns a static single-frame WebP), and AVIF converts to WebP.
-            if is_webp || is_avif {
+            // Module 776231 `AE` with `Go` and `mp` of 373570: any moving picture but a GIF needs `animated=true`
+            // (otherwise the proxy returns a static single-frame WebP), and one that is no WebP either, or whose
+            // address does not tell, converts to WebP.
+            if !is_gif {
                 query.append_pair("animated", "true");
-            }
-            if is_avif {
-                query.append_pair("format", "webp");
+                if !is_webp {
+                    query.append_pair("format", "webp");
+                }
             }
         }
         query
@@ -870,7 +872,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .child(icon("circle_info", 18., "--white"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(self.on_row(cx, move |this, _, _, cx| {
                         this.tip = None;
                         let cid = this.channel.unwrap_or(1);
                         this.open_sensitive_media_modal(
@@ -934,7 +936,7 @@ impl Root {
                             .justify_center()
                             .gap(px(8.))
                             .px(px(16.))
-                            .child(icon("warning", 24., "--interactive-icon-default"))
+                            .child(icon("emoji_error_file_warning", 24., "--interactive-icon-default"))
                             .when(wrapper.single_mosaic_item, |this| {
                                 this.child(
                                     div()
@@ -1172,6 +1174,9 @@ impl Root {
                             ));
                         }),
                     )
+            })
+            .when(!hidden && attachment.is_image(), |this| {
+                self.middle_click_media(this, attachment.url.as_str(), cx)
             })
             .children(wrapper.and_then(|wrapper| self.attachment_obscure_overlay(wrapper, cx)));
         if !hidden
@@ -1415,9 +1420,7 @@ pub(crate) fn clip_overflow_label(extra: usize) -> String {
 fn format_clip_date(raw: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%b %-d, %Y")
-                .to_string()
+            super::timestamps::date_words(dt.to_local().date_naive(), "yMMMd")
         })
         .unwrap_or_else(|_| raw.to_owned())
 }
@@ -1726,7 +1729,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.clip_participants_popout = None;
@@ -1943,7 +1946,8 @@ mod tests {
                 .any(|(key, value)| key == "hm" && value == "def")
         );
         let animated = image_url(&result, true, 960, 480);
-        assert!(!animated.contains("format="));
+        assert_eq!(animated.matches("format=").count(), 1);
+        assert!(animated.contains("animated=true"));
         assert!(!animated.contains("quality="));
         let cdn_avatar = "https://cdn.discordapp.com/avatars/1/abc.webp?size=1024";
         assert_eq!(image_url(cdn_avatar, false, 512, 512), cdn_avatar);

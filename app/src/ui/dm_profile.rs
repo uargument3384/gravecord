@@ -123,10 +123,10 @@ const MARKER_SPACE: f32 = 3.09375;
 /// The most blank lines a bio keeps in a row.
 const BIO_BLANK_LINES: usize = 2;
 
-/// Whether a line shows nothing: spaces, and the characters people use as blank text (Hangul fillers, the empty
-/// Braille cell, zero-width and other format characters, tags).
-fn blank_line(line: &str) -> bool {
-    line.chars().all(|ch| {
+/// Whether text shows nothing: spaces, and the characters people use as blank text (Hangul fillers, the empty
+/// Braille cell, zero-width and other format characters, the empty note head, tags).
+fn blank_text(text: &str) -> bool {
+    text.chars().all(|ch| {
         ch.is_whitespace()
             || matches!(
                 ch as u32,
@@ -145,8 +145,37 @@ fn blank_line(line: &str) -> bool {
                     | 0xfe00..=0xfe0f
                     | 0xfeff
                     | 0xffa0
+                    | 0xfff9..=0xfffb
+                    | 0x16fe4
+                    | 0x1bca0..=0x1bca3
+                    | 0x1d159
+                    | 0x1d173..=0x1d17a
                     | 0xe0000..=0xe0fff
             )
+    })
+}
+
+/// [`blank_text`] once the markdown is read: `_ _`, `** **` and a heading of a filler draw nothing either. Bullets,
+/// quote bars, spoilers, underlines and strikes do.
+fn draws_nothing(source: &str) -> bool {
+    use dc_markdown::{Block, Kind};
+    if blank_text(source) {
+        return true;
+    }
+    let marks = |ch: char| matches!(ch, '*' | '_' | '#' | '-');
+    if !source.split(marks).all(blank_text) {
+        return false;
+    }
+    dc_markdown::parse(source).iter().all(|block| match block {
+        Block::Paragraph(spans) | Block::Heading { spans, .. } | Block::Subtext(spans) => {
+            spans.iter().all(|span| {
+                let style = span.style;
+                span.kind == Kind::Text
+                    && !(style.underline || style.strike || style.code || style.spoiler)
+                    && blank_text(&span.text)
+            })
+        }
+        _ => false,
     })
 }
 
@@ -157,7 +186,7 @@ fn tidy_bio(bio: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let mut blank = 0;
     for line in bio.split('\n') {
-        if blank_line(line) {
+        if draws_nothing(line) {
             blank += 1;
             continue;
         }
@@ -177,7 +206,8 @@ pub(super) fn shown_bio(user: Id, bio: Option<String>) -> Option<String> {
     if user != super::blocked::CHANGELOG_USER {
         return bio
             .map(|s| tidy_bio(&super::plugin_hooks::fake_profile_themes::visible_bio(&s)))
-            .filter(|bio| !bio.is_empty());
+            // Bold or italics around nothing may span the lines.
+            .filter(|bio| !draws_nothing(bio));
     }
     let mut catch_up = String::new();
     for (text, tag) in dc_intl::format_runs("RCYeBL", &[]) {
@@ -238,6 +268,25 @@ pub(super) struct Palette {
 }
 
 impl Palette {
+    /// The card's own colour round an avatar on the banner: `base` under the overlay in one fill. Two discs over each
+    /// other leave a lighter line on their edge, where the smoothing lets the lower one through.
+    pub(super) fn ring(&self, base: Rgba) -> Rgba {
+        let over: Rgba = self.overlay.into();
+        let alpha = over.a + base.a * (1. - over.a);
+        if alpha <= 0. {
+            return base;
+        }
+        let mix = |over_part: f32, base_part: f32| {
+            (over_part * over.a + base_part * base.a * (1. - over.a)) / alpha
+        };
+        Rgba {
+            r: mix(over.r, base.r),
+            g: mix(over.g, base.g),
+            b: mix(over.b, base.b),
+            a: alpha,
+        }
+    }
+
     /// A token inside the card: the profile theme's resolution, or the client's own.
     pub(super) fn token(&self, name: &str) -> Rgba {
         match &self.theme {
@@ -702,6 +751,10 @@ impl Root {
     /// The banner's fill (module 915614): `primaryColor` (`themeColors[0] ?? accentColor`), else the avatar's first
     /// palette colour, `PRIMARY_800` while that loads.
     pub(super) fn profile_banner_fill(&self, user: &User, guild: Option<Id>) -> Rgba {
+        // Not in the pinned client: EditUsers' banner colour (`plugin_hooks/edit_users.rs`).
+        if let Some(edited) = crate::plugins::edit_users::banner_color(user.id) {
+            return gpui::rgb(edited);
+        }
         let body = self.fetched.get(&format!("profile:{}", user.id));
         let no_themes = super::plugin_hooks::no_profile_themes::blocks(
             user.id,
@@ -1251,7 +1304,7 @@ impl Root {
                                     .object_fit(gpui::ObjectFit::Cover)
                             }))
                             .when(!self.images.contains_key(&format!("guild:{}", spec.id)), |this| {
-                                this.child(spec.acronym)
+                                this.child(crate::emoji_font::name(spec.acronym))
                             }),
                     )
             }))
@@ -1454,6 +1507,8 @@ impl Root {
             })
             .filter(|pronouns| !pronouns.is_empty())
             .map(str::to_owned);
+        // Not in the pinned client: EditUsers' pronouns (`plugin_hooks/edit_users.rs`).
+        let pronouns = crate::plugins::edit_users::pronouns(user_id).or(pronouns);
         let has_pronouns = pronouns.is_some();
         // Not in the pinned client: UserVoiceShow (`plugin_hooks/user_voice_show.rs`).
         let voice =
@@ -1536,6 +1591,7 @@ impl Root {
         } else {
             None
         };
+        let has_tag = tag_kind.is_some();
         let strong = palette.token("--text-strong");
         let default = palette.token("--text-default");
         div()
@@ -1589,13 +1645,13 @@ impl Root {
             )
             .child(
                 div()
-                    .when(tag_kind.is_some(), |this| this.mt(px(8.)))
+                    .when(has_tag, |this| this.mt(px(8.)))
                     .min_h(px(24.))
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_y(px(if large { 4. } else { 2. }))
-                    .gap_x(px(if has_pronouns || tag_kind.is_some() {
+                    .gap_x(px(if has_pronouns || has_tag {
                         6.
                     } else {
                         9.33
@@ -1799,6 +1855,7 @@ impl Root {
                         }))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(strong)
@@ -1843,7 +1900,9 @@ impl Root {
                             .relative()
                             .size(px(32.))
                             .children(picture.map(|pic| img(pic).size(px(32.)).rounded_full()))
-                            .child(super::status_dot_40_mobile(&status, mobile, dot_cutout))
+                            .child(super::status_dot_40_mobile(
+                                &status, mobile, dot_cutout, 16.,
+                            ))
                             .into_any_element();
                         let friend_id = friend.id;
                         let friend_user = friend.clone();
@@ -1907,6 +1966,7 @@ impl Root {
                         }))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(strong)
@@ -2524,8 +2584,7 @@ impl Root {
             .top(px(top - 6.))
             .size(px(92.))
             .rounded_full()
-            .bg(palette.top)
-            .child(div().size_full().rounded_full().bg(palette.overlay));
+            .bg(palette.ring(palette.top));
         let avatar = div()
             .id("dm-profile-avatar")
             .map(super::plugin_hooks::over_banner)
@@ -2850,7 +2909,12 @@ impl Root {
             cx,
         );
         let wishlist = self.wishlist_breadcrumb("dm-profile", user_id, palette, window, cx);
-        let requests = self.friend_request_notices(user, palette, cx);
+        let requests = self.friend_request_notices(
+            user,
+            super::relationship_write::location::USER_PROFILE_SIDEBAR,
+            palette,
+            cx,
+        );
         let game_friends = self.game_friends_section(user_id, palette);
         let commands = self.profile_commands_section(user_id, palette, cx);
         SidebarParts {
@@ -3684,6 +3748,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_ring_round_an_avatar_is_the_card_in_one_fill() {
+        let palette = |overlay: Rgba| Palette {
+            theme: None,
+            top: Rgba { r: 0., g: 1., b: 0.8, a: 1. },
+            bottom: Rgba { r: 0., g: 0., b: 0., a: 1. },
+            overlay: overlay.into(),
+            text: Hsla::default(),
+            subtle: Hsla::default(),
+            themed: true,
+        };
+        let dark = palette(Rgba { r: 0., g: 0., b: 0., a: 0.6 });
+        let ring = dark.ring(dark.top);
+        assert!(ring.r.abs() < 0.01 && (ring.g - 0.4).abs() < 0.01 && (ring.b - 0.32).abs() < 0.01);
+        assert_eq!(ring.a, 1.);
+        // Without an overlay it is the card's colour, see-through where the card is.
+        let plain = palette(Rgba { r: 0., g: 0., b: 0., a: 0. });
+        let glass = plain.ring(Rgba { a: 0.5, ..plain.top });
+        assert!((glass.g - 1.).abs() < 0.01 && (glass.a - 0.5).abs() < 0.01);
+    }
+
+    #[test]
     fn a_games_record_names_its_icon_in_media_only() {
         // The shape `GET /games` answers with (TRAFFIC/game-fortnite.json): `icon_hash` and `media.icon`, no top-level
         // `icon`. Module 744700 reads `media.icon` alone.
@@ -3994,7 +4079,24 @@ mod tests {
         assert_eq!(shown_bio(7, None), None);
         // Nothing but blank lines, plain or made of invisible characters, is no bio.
         assert_eq!(shown_bio(7, Some("\n".repeat(190))), None);
-        assert_eq!(shown_bio(7, Some("\u{3164}\n\u{2800} \n\u{200b}".to_owned())), None);
+        for nothing in [
+            "\u{3164}\n\u{2800} \n\u{200b}",
+            "\u{1d159}\n\n\n\u{1d159}",
+            "_ _\n\n\n_ _",
+            "** **\n\n\n** **",
+            "# \u{3164}\n-# \u{2800}",
+            "** \n\n\n **",
+        ] {
+            assert_eq!(shown_bio(7, Some(nothing.to_owned())), None, "{nothing:?}");
+        }
+        // What a person can see stays: separators, a bullet, a quote bar, a spoiler, an underline.
+        for seen in ["____", "---", "***", "- \u{3164}", "> \u{3164}", "||\u{3164}||", "__ __"] {
+            assert_eq!(shown_bio(7, Some(seen.to_owned())).as_deref(), Some(seen));
+        }
+        assert_eq!(
+            shown_bio(7, Some("one\n_ _\n_ _\n_ _\n_ _\ntwo".to_owned())).as_deref(),
+            Some("one\n\n\ntwo"),
+        );
         assert_eq!(
             shown_bio(7, Some(format!("\n\n one\n\ntwo{}three  \n\n", "\n".repeat(100)))).as_deref(),
             Some(" one\n\ntwo\n\n\nthree  "),

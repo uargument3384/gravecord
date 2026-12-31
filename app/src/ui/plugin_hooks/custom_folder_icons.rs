@@ -5,7 +5,7 @@ use super::super::{Root, color, editor_style};
 use super::plugin_modal;
 use crate::editor::{Editor, EditorEvent};
 use crate::plugins::State;
-use crate::plugins::custom_folder_icons::FolderIconsMap;
+use crate::plugins::custom_folder_icons::{FolderIconsMap, MAX_SIZE, MIN_SIZE, data_image};
 use gpui::{
     AnyElement, Context, Entity, Image, ImageFormat, ParentElement, PathPromptOptions,
     StatefulInteractiveElement, Styled, Subscription, div, prelude::*, px,
@@ -47,6 +47,10 @@ thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
+pub(super) fn is_open() -> bool {
+    CACHE.with_borrow(|cache| cache.dialog.is_some())
+}
+
 fn read_solid(state: &State) -> Option<bool> {
     if !state.is_on(ID) {
         return None;
@@ -73,8 +77,28 @@ fn persist(map: &FolderIconsMap) {
     crate::storage::set(STORAGE_KEY, serde_json::Value::String(map.to_json_string()));
 }
 
+/// The icons an Equicord backup brought.
+pub(in crate::ui) fn import_icons(icons: &serde_json::Value) {
+    CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        ensure_loaded(&mut st);
+        st.map.import(icons);
+        persist(&st.map);
+    });
+}
+
 pub(in crate::ui) fn close_modal() -> bool {
     CACHE.with(|c| c.borrow_mut().dialog.take().is_some())
+}
+
+fn format_for_type(kind: &str) -> ImageFormat {
+    match kind {
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        "image/svg+xml" => ImageFormat::Svg,
+        _ => ImageFormat::Png,
+    }
 }
 
 fn format_for_path(path: &str) -> ImageFormat {
@@ -128,9 +152,14 @@ impl Root {
                 if let Some(cached) = st.local_images.get(&src) {
                     return cached.clone();
                 }
-                let loaded = std::fs::read(&src)
-                    .ok()
-                    .map(|bytes| Arc::new(Image::from_bytes(format_for_path(&src), bytes)));
+                let loaded = if src.starts_with("data:") {
+                    data_image(&src).map(|(kind, bytes)| (format_for_type(kind), bytes))
+                } else {
+                    std::fs::read(&src)
+                        .ok()
+                        .map(|bytes| (format_for_path(&src), bytes))
+                }
+                .map(|(format, bytes)| Arc::new(Image::from_bytes(format, bytes)));
                 st.local_images.insert(src, loaded.clone());
                 loaded
             })
@@ -153,9 +182,10 @@ impl Root {
         });
         let url_ed = cx.new(|cx| {
             let mut e = Editor::new(editor_style(), cx);
+            e.set_keeps_text(true);
             e.set_single_line(true);
             e.set_text(&existing_url);
-            e.set_placeholder("Local file path or HTTPS image URL...".to_owned());
+            e.set_placeholder(dc_intl::tr("Local file path or HTTPS image URL...").to_owned());
             e
         });
         let sub = cx.subscribe(&url_ed, |this, _, event: &EditorEvent, cx| {
@@ -198,7 +228,7 @@ impl Root {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Select Folder Icon".into()),
+                prompt: Some(dc_intl::tr("Select Folder Icon").into()),
             },
             IMAGE_FILTERS,
             cx,
@@ -235,8 +265,8 @@ impl Root {
             let folder_id = dlg.folder_id;
             let card = plugin_modal::shell("custom-folder-icon-modal", 420.)
                 .child(plugin_modal::header(
-                    "Custom Folder Icon",
-                    Some("Pick a local PNG/GIF/WebP or enter an image URL.".to_owned()),
+                    dc_intl::tr("Set a New Icon."),
+                    Some(dc_intl::tr("Pick a local PNG/GIF/WebP or enter an image URL.").to_owned()),
                     cx.listener(|_, _, _, cx| {
                         close_modal();
                         cx.notify();
@@ -266,7 +296,7 @@ impl Root {
                                         .child(url_ed),
                                 )
                                 .child(
-                                    super::action_chip("cfi-browse", "Browse", false, false)
+                                    super::action_chip("cfi-browse", dc_intl::tr("Browse"), false, false)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pick_custom_folder_icon_file(cx);
                                         })),
@@ -281,7 +311,7 @@ impl Root {
                                     div()
                                         .text_size(px(13.))
                                         .text_color(color("--text-default"))
-                                        .child(format!("Icon Size: {size_pct}%")),
+                                        .child(dc_intl::msg!("plugin.custom-folder-icons.icon-size", percent = size_pct)),
                                 )
                                 .child(
                                     div()
@@ -297,8 +327,8 @@ impl Root {
                                                         {
                                                             d.size_pct = d
                                                                 .size_pct
-                                                                .saturating_sub(10)
-                                                                .max(20);
+                                                                .saturating_sub(5)
+                                                                .max(MIN_SIZE);
                                                         }
                                                     });
                                                     cx.notify();
@@ -311,7 +341,8 @@ impl Root {
                                                         if let Some(d) =
                                                             cell.borrow_mut().dialog.as_mut()
                                                         {
-                                                            d.size_pct = (d.size_pct + 10).min(100);
+                                                            d.size_pct =
+                                                                (d.size_pct + 5).min(MAX_SIZE);
                                                         }
                                                     });
                                                     cx.notify();
@@ -323,7 +354,7 @@ impl Root {
                 .child(plugin_modal::footer(vec![
                     plugin_modal::secondary_button(
                         "cfi-clear",
-                        "Remove Icon",
+                        dc_intl::tr("Remove Icon"),
                         cx.listener(move |_, _, _, cx| {
                             CACHE.with(|cell| {
                                 let mut st = cell.borrow_mut();
@@ -337,7 +368,7 @@ impl Root {
                     ),
                     plugin_modal::primary_button(
                         "cfi-save",
-                        "Save",
+                        dc_intl::tr("Save"),
                         cx.listener(|this, _, _, cx| {
                             this.save_custom_folder_icon_modal(cx);
                         }),

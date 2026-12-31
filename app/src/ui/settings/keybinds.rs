@@ -670,8 +670,8 @@ pub(in crate::ui) struct State {
     presses: HashMap<String, Press>,
     /// The one-edge keybinds that fired in the last [`SUPERSEDE`]s (`x` of module 532624), oldest first.
     fired: Vec<String>,
-    /// `PUSH_TO_MUTE` is held.
-    pub temp_mute: bool,
+    /// The Push to Mute keybinds held down.
+    muting: HashSet<String>,
     /// The Push to Talk keybinds held down (`held` of `CC` in module 596339).
     talking: HashSet<String>,
 }
@@ -967,6 +967,11 @@ impl Root {
             super::voice::set_push_to_talk_held(super::voice::Talk::Keybind, any);
             self.ptt_held_changed();
         }
+        // So does a Push to Mute one: the microphone never stays closed after its key is up.
+        if !down && self.settings_extra.kb.muting.contains(id) {
+            let any = talk_held(&mut self.settings_extra.kb.muting, id, false);
+            self.set_temporary_mute(any, cx);
+        }
         let Some(keybind) = load().into_iter().find(|keybind| keybind.id == id) else {
             return;
         };
@@ -989,6 +994,9 @@ impl Root {
             let effect = match effect {
                 Effect::Talk(held) => {
                     Effect::Talk(talk_held(&mut self.settings_extra.kb.talking, id, held))
+                }
+                Effect::PushToMute(held) => {
+                    Effect::PushToMute(talk_held(&mut self.settings_extra.kb.muting, id, held))
                 }
                 other => other,
             };
@@ -1097,13 +1105,7 @@ impl Root {
                 super::voice::set_push_to_talk_held(super::voice::Talk::Keybind, held);
                 self.ptt_held_changed();
             }
-            Effect::PushToMute(held) => {
-                self.settings_extra.kb.temp_mute = held;
-                if let Some(call) = &self.call {
-                    call.controls
-                        .set_self_mute(held || self.self_mute || self.self_deaf);
-                }
-            }
+            Effect::PushToMute(held) => self.set_temporary_mute(held, cx),
             Effect::ToggleOverlayLock => self.overlay_toggle_lock(cx),
             Effect::SoundboardHold(down) => self.soundboard_hold_keybind(down, cx),
             Effect::SoundboardToggle => self.soundboard_toggle_keybind(cx),
@@ -1413,6 +1415,8 @@ impl Root {
             ))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
@@ -1472,6 +1476,7 @@ impl Root {
                     )))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-strong"))
@@ -1639,7 +1644,7 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .whitespace_nowrap()
+                            .truncate()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .text_color(color("--text-strong"))
@@ -1822,8 +1827,7 @@ impl Root {
                     .line_height(px(22.))
                     .font_weight(FontWeight(weight))
                     .text_color(text_color)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
+                    .truncate()
                     .child(text),
             )
             .child(div().flex_none().p(px(4.)).child(button))
@@ -1882,6 +1886,7 @@ impl Root {
                                 .justify_between()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(16.))
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(500.))
@@ -1908,14 +1913,9 @@ impl Root {
                 )
                 .into_any_element()
         }
-        let mut all = sections();
-        let mut order: Vec<Section> = Vec::new();
-        order.extend(pick_remove(&mut all, dc_intl::tr("Messages")));
-        order.extend(pick_remove(&mut all, dc_intl::tr("Navigation")));
-        order.push(dnd());
-        order.extend(pick_remove(&mut all, dc_intl::tr("Chat")));
-        order.extend(pick_remove(&mut all, dc_intl::tr("Voice and Video")));
-        order.extend(pick_remove(&mut all, dc_intl::tr("Miscellaneous")));
+        // By place, not by title: two titles of one English text can differ in another language.
+        let [messages, navigation, voice, chat, miscellaneous] = sections();
+        let order = [messages, navigation, dnd(), chat, voice, miscellaneous];
         // `baseSettingWrapper_4Z2WJy`: 8px above and below the groups (`system-darker-cozy`: 929..4580 around
         // 937..4572).
         let mut page = div()
@@ -1932,7 +1932,7 @@ impl Root {
                 .items
                 .into_iter()
                 // `.filter(e => e.description !== HnNtEI)`: the easter egg is not listed.
-                .filter(|item| item.description != "Raging Demon")
+                .filter(|item| item.description != dc_intl::tr("Raging Demon"))
                 .map(|item| (item.description, item.binds))
                 .collect();
             page = page.child(
@@ -1971,11 +1971,6 @@ impl Root {
 fn with_alpha(mut value: gpui::Rgba, alpha: f32) -> gpui::Rgba {
     value.a = alpha;
     value
-}
-
-fn pick_remove(all: &mut Vec<Section>, title: &str) -> Option<Section> {
-    let at = all.iter().position(|section| section.title == title)?;
-    Some(all.remove(at))
 }
 
 #[cfg(test)]

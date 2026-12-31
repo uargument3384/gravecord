@@ -51,7 +51,7 @@ fn first_form_error(errors: &Value) -> Option<(Option<&str>, Option<&str>)> {
 /// Module 964363 `wy`: returns `(command_error_text, invalidate_command_index)` for a non-2xx `POST /interactions`.
 pub(super) fn classify_interaction_error(status: u64, body: &Value) -> (Option<String>, bool) {
     if status == 429 {
-        return (Some(TOO_FAST.to_owned()), false);
+        return (Some(dc_intl::tr(TOO_FAST).to_owned()), false);
     }
     if !(400..500).contains(&status) || !body.is_object() {
         return (None, false);
@@ -101,10 +101,11 @@ pub(super) fn failure_line(message: Option<&str>, _reason: Option<u64>) -> AnyEl
         )
         .child(
             div()
+                .min_w_0()
                 .text_size(px(16.))
                 .line_height(px(20.))
                 .text_color(color("--text-feedback-critical"))
-                .child(message.unwrap_or(FAILED).to_owned()),
+                .child(message.unwrap_or(dc_intl::tr(FAILED)).to_owned()),
         )
         .into_any_element()
 }
@@ -157,13 +158,13 @@ fn find_message(
 }
 
 impl Root {
-    /// A message whose components can be used: in the open channel or in the thread of the side panel, where the
-    /// official client's buttons and selects work as well.
+    /// A message whose components can be used: in the open channel or in a chat beside it, where the official client's
+    /// buttons and selects work as well.
     fn message_by_id(&self, id: Id) -> Option<Message> {
-        let side = self.thread_side.as_ref().map(|side| side.channel);
+        let beside = self.side_views().map(|side| side.channel);
         find_message(
             &self.stores.messages,
-            self.channel.into_iter().chain(side),
+            self.main_channel().into_iter().chain(beside),
             id,
         )
         .cloned()
@@ -288,6 +289,7 @@ impl Root {
             return;
         }
         if body["ok"] == true {
+            self.interaction_modal_posted(nonce, cx);
             return;
         }
         let status = body["status"].as_u64().unwrap_or(0);
@@ -316,7 +318,7 @@ impl Root {
             }
         }
         // Component controls show the generic line except on rate limit.
-        let shown = (status == 429).then(|| TOO_FAST.to_owned());
+        let shown = (status == 429).then(|| dc_intl::tr(TOO_FAST).to_owned());
         let code = body["body"]["code"].as_u64();
         self.stores.interactions.fail(nonce, code, shown, None);
         self.interaction_ended(nonce, command_error, cx);
@@ -356,20 +358,24 @@ impl Root {
                     .and_then(|id| id.parse::<Id>().ok())
                 {
                     self.invalidate_command_index(Some(guild), None, None);
-                    if self.guild == Some(guild)
-                        && (self.slash.list.is_some() || self.slash.launcher.is_some())
-                    {
-                        self.request_command_index();
-                    }
+                    self.each_chat(|this| {
+                        if this.guild == Some(guild)
+                            && (this.slash.list.is_some() || this.slash.launcher.is_some())
+                        {
+                            this.request_command_index();
+                        }
+                    });
                     self.load_command_mentions();
                 }
             }
             "USER_APPLICATION_UPDATE" | "USER_APPLICATION_REMOVE" => {
                 // Module 264322 `Q`: user-installed app added, updated, or removed.
                 self.invalidate_user_command_index();
-                if self.slash.list.is_some() || self.slash.launcher.is_some() {
-                    self.request_user_command_index();
-                }
+                self.each_chat(|this| {
+                    if this.slash.list.is_some() || this.slash.launcher.is_some() {
+                        this.request_user_command_index();
+                    }
+                });
                 self.load_command_mentions();
                 cx.notify();
             }
@@ -379,7 +385,7 @@ impl Root {
                 }
             }
             "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => {
-                self.slash_autocomplete_response(data, cx);
+                self.each_chat(|this| this.slash_autocomplete_response(data, cx));
             }
             _ => {}
         }
@@ -566,9 +572,10 @@ impl Root {
                 None => "interaction: no command waiting".to_owned(),
             };
         }
-        if words == ["modal"] {
+        if let ["modal", kind @ ..] = words {
             let channel = self.channel.unwrap_or(0);
-            let data = super::interaction_modal::sample_modal(channel);
+            let kind = kind.first().copied().unwrap_or_default();
+            let data = super::interaction_modal::sample_modal(channel, kind);
             self.stores.dispatch("INTERACTION_MODAL_CREATE", &data);
             self.interaction_dispatched("INTERACTION_MODAL_CREATE", &data, cx);
             return "interaction: sample form opened".to_owned();
@@ -588,6 +595,15 @@ impl Root {
                 }
                 None => "interaction: nothing submitted".to_owned(),
             };
+        }
+        if let ["give", field, paths @ ..] = words {
+            let paths = paths.iter().map(std::path::PathBuf::from).collect();
+            self.add_form_files(field, paths, cx);
+            return format!("interaction: files given to {field}");
+        }
+        if words == ["submit"] {
+            self.submit_interaction_modal(cx);
+            return "interaction: form submitted".to_owned();
         }
         if words == ["fill"] {
             return self.fill_interaction_modal(cx);

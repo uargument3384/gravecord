@@ -42,16 +42,16 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child(format!("Startup Phase Breakdown ({} phases)", rows.len())),
+                            .child(dc_intl::msg!("plugin.startup-timings.startup-phase-breakdown-phases", rows = rows.len())),
                     )
                     .child(
-                        super::action_chip("startup-timings-copy", "Copy Report", false, false)
+                        super::action_chip("startup-timings-copy", dc_intl::tr("Copy Report"), false, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     summary_text.clone(),
                                 ));
                                 this.put_app_toast(
-                                    "Copied startup timings to clipboard.".to_owned(),
+                                    dc_intl::tr("Copied startup timings to clipboard.").to_owned(),
                                     true,
                                     cx,
                                 );
@@ -74,6 +74,7 @@ impl Root {
                             .text_size(px(12.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .w(px(64.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
@@ -87,6 +88,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex_1()
                                     .text_color(color("--text-default"))
                                     .child(r.label),

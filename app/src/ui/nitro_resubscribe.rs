@@ -55,7 +55,7 @@ impl NitroResubscribeModal {
     ) -> Self {
         Self {
             subscription_id,
-            discounted_price: "$0.00".to_owned(),
+            discounted_price: dc_state::premium::format_currency(0, 2, "usd"),
             price,
             renewal_date,
             billing_period,
@@ -273,6 +273,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_wrap()
                         .px(px(24.))
                         .py(px(16.))
                         .bg(color("--background-base-lower"))

@@ -2,6 +2,7 @@
 
 mod account_panel;
 pub(in crate::ui) mod add_attachments;
+pub(in crate::ui) mod advanced_permissions;
 mod alt_krisp_switch;
 pub(in crate::ui) use alt_krisp_switch::noise_popout_off;
 pub(in crate::ui) use super_reaction_tweaks::super_reaction_limit;
@@ -44,11 +45,14 @@ mod dataset_cache;
 pub(in crate::ui) mod dearrow;
 pub(in crate::ui) mod declutter;
 pub(in crate::ui) mod decode_base64;
+pub(in crate::ui) mod dialogs;
 pub(in crate::ui) mod discord_dev_banner;
+pub(in crate::ui) mod dont_control_me;
 pub(in crate::ui) mod drag_favorite_emotes;
 pub(in crate::ui) mod draft_navigator;
 pub(in crate::ui) mod dragify;
 pub(in crate::ui) mod duplicate_category;
+pub(in crate::ui) mod edit_users;
 pub(in crate::ui) mod equi_tweaks;
 pub(in crate::ui) mod equicord_toolbox;
 pub(in crate::ui) mod equissant;
@@ -173,7 +177,7 @@ pub(in crate::ui) mod view_raw;
 pub(crate) use equi_tweaks::{
     disable_holiday_notifications as equi_tweaks_disable_holiday,
     json_gateway as equi_tweaks_json_gateway,
-    maybe_auto_correct_after_insert,
+    maybe_auto_correct_after_insert, no_bullet_points_send,
 };
 pub(crate) use font_loader::active_code_font;
 pub(in crate::ui) mod voice_channel_log;
@@ -221,9 +225,12 @@ mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
 pub(in crate::ui) mod fake_nitro;
+pub(in crate::ui) use expression_manager::on as expression_manager_on;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
 pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
+mod flatten_copy_server_info;
+mod folder_notification_settings;
 pub(in crate::ui) use fix_youtube_embeds::{
     VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
 };
@@ -247,7 +254,7 @@ pub(in crate::ui) mod jump_to;
 pub(in crate::ui) use image_filename::image_filename_tip;
 mod image_link;
 pub(in crate::ui) use image_link::image_link_keeps_url;
-mod image_zoom;
+pub(in crate::ui) mod image_zoom;
 mod instant_screenshare;
 pub(in crate::ui) use instant_screenshare::instant_screenshare_keybind_on;
 mod jump_to_top;
@@ -262,6 +269,7 @@ pub(in crate::ui) use limitless_screenshare::{
 mod member_count;
 mod message_clicks;
 pub(in crate::ui) mod message_colors;
+mod message_diff;
 mod message_logger;
 pub(in crate::ui) use message_logger::{
     message_logger_attachment_gray, message_logger_deleted, message_logger_highlight,
@@ -270,11 +278,13 @@ pub(in crate::ui) use message_logger::{
 };
 pub(in crate::ui) mod message_logger_enhanced;
 pub(in crate::ui) use message_logger_enhanced::{
-    IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
+    IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on,
 };
 mod message_peek;
 pub(in crate::ui) mod message_pronouns;
 mod message_tags;
+mod middle_click_tweaks;
+pub(in crate::ui) use middle_click_tweaks::{Anchor, middle_click_opens};
 mod more_quick_reactions;
 pub(in crate::ui) use more_quick_reactions::{
     grid as more_quick_grid, menu_width as more_quick_menu_width,
@@ -295,6 +305,7 @@ mod notification_title;
 mod notification_volume;
 pub(crate) use notification_volume::notification_volume_factor;
 mod open_in_app;
+pub(in crate::ui) mod open_in_mpv;
 pub(in crate::ui) mod pause_invites_forever;
 pub(in crate::ui) mod permissions_viewer;
 pub(in crate::ui) use permissions_viewer::{permissions_viewer, permissions_viewer_popout_open};
@@ -309,7 +320,7 @@ mod read_all;
 mod relationship_notifier;
 mod reply_ping_control;
 mod reply_timestamp;
-pub(in crate::ui) use relationship_notifier::relationship_removed_by_you;
+pub(in crate::ui) use relationship_notifier::{relationship_removed_by_you, relationship_roles_set};
 pub(in crate::ui) use reply_timestamp::reply_timestamp;
 mod role_color_everywhere;
 mod screen_recorder;
@@ -349,6 +360,8 @@ mod streaks;
 mod streaming_codec_disabler;
 pub(in crate::ui) use streaming_codec_disabler::sync_streaming_codecs;
 mod super_reaction_tweaks;
+#[cfg(all(test, feature = "capture"))]
+mod test_root;
 mod text_replace;
 pub(crate) mod title;
 pub(in crate::ui) mod tone_indicators;
@@ -407,10 +420,12 @@ pub(in crate::ui) use always_animate::{
 };
 pub(in crate::ui) use download_all::{DOWNLOAD_ALL, download_all};
 
+pub(in crate::ui) use custom_folder_icons::import_icons as import_folder_icons;
 pub(super) use message_clicks::follow as follow_message_clicks;
 pub(super) use message_peek::Peek;
 pub(in crate::ui) use pin_dms::{
     Category as PinCategory, DEFAULT_COLOR as PIN_DEFAULT_COLOR, PinCategoryDraft,
+    import_categories as import_pinned_categories,
 };
 pub(super) use platform_indicators::{Place as PlatformPlace, mobile_status};
 pub(in crate::ui) use preview_message::File as PreviewFile;
@@ -522,7 +537,7 @@ pub(super) fn with_user_url_row(
         items.push(super::context_menu::Entry::Row(
             super::context_menu::Row::new(
                 super::context_menu::Act::CopyLink,
-                "Copy User URL".to_owned(),
+                dc_intl::tr("Copy User URL").to_owned(),
             )
             .icon("menu_copy_message_link"),
         ));
@@ -620,7 +635,7 @@ pub(super) fn with_copy_emoji_markdown_row(
         items.push(super::context_menu::Entry::Row(
             super::context_menu::Row::new(
                 super::context_menu::Act::PluginCopyEmojiMarkdown,
-                "Copy Emoji Markdown".to_owned(),
+                dc_intl::tr("Copy Emoji Markdown").to_owned(),
             )
             .icon("menu_copy_text"),
         ));
@@ -673,7 +688,7 @@ pub(super) fn with_user_mention_row(
     if user.is_some() && !crate::plugins::bypassed() && crate::plugin_on!("CopyUserMention") {
         let mut row = super::context_menu::Row::new(
             super::context_menu::Act::PluginCopyUserMention,
-            "Copy User Mention".to_owned(),
+            dc_intl::tr("Copy User Mention").to_owned(),
         )
         .icon("plugin_mention");
         row.trailing = Some("plugin_mention");
@@ -849,7 +864,7 @@ pub(in crate::ui) fn anonymised_name(name: &str, choice: Option<bool>) -> Option
     if crate::plugins::bypassed() {
         return None;
     }
-    let now = chrono::Local::now();
+    let now = dc_state::local_time::local_now();
     crate::plugins::with(|state| {
         anonymised_name_in(state, name, choice, now, |count| {
             rand::random_range(0..count.max(1))
@@ -1435,7 +1450,7 @@ impl super::Root {
                 gpui::div()
                     .text_size(gpui::px(14.))
                     .text_color(gpui::white())
-                    .child(search_fix::NOTE)
+                    .child(dc_intl::tr(search_fix::NOTE))
                     .into_any_element(),
             ),
             "ClipsEnhancements" => Some(
@@ -1452,7 +1467,7 @@ impl super::Root {
                     .hover(|style| style.bg(super::color("--control-primary-background-hover")))
                     .text_size(gpui::px(14.))
                     .text_color(super::color("--control-primary-text-default"))
-                    .child("Change FPS and duration options in Clips settings!")
+                    .child(dc_intl::tr("Change FPS and duration options in Clips settings!"))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings_section("Clips", cx)))
                     .into_any_element(),
             ),
@@ -1465,6 +1480,7 @@ impl super::Root {
 pub(in crate::ui) fn batch_d_editors() -> Vec<gpui::Entity<crate::editor::Editor>> {
     let mut out = command_palette::editors();
     out.extend(draft_navigator::editors());
+    out.extend(edit_users::editors());
     out.extend(font_loader::editors());
     out.extend(gif_collections::editors());
     out.extend(keyboard_navigation::editors());
@@ -1473,7 +1489,6 @@ pub(in crate::ui) fn batch_d_editors() -> Vec<gpui::Entity<crate::editor::Editor
     out.extend(review_db::editors());
     out.extend(favorite_anything::editors());
     out.extend(more_stickers::editors());
-    out.extend(sidebar_chat::editors());
     out.extend(login_with_qr::editors());
     out.extend(sekai_stickers::editors());
     out.extend(song_spotlight::editors());

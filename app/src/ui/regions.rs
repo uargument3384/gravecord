@@ -8,7 +8,7 @@
 //! state redraws everything exactly as before; only the animations that name the view they are drawn in
 //! (`note_drawn`, `wake`, the region driver of `motion`) leave the other regions alone.
 
-use super::{Root, motion};
+use super::{Root, motion, sidebar_window};
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, EntityId, IntoElement,
     ParentElement, Render, StyleRefinement, Styled, Subscription, WeakEntity, Window, div, list,
@@ -52,7 +52,6 @@ const ALL: [Kind; KINDS] = [
     Kind::UserPanel,
     Kind::ShopHeader,
 ];
-#[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) const NAMES: [&str; KINDS] = [
     "titlebar",
     "rail",
@@ -118,6 +117,9 @@ thread_local! {
     /// The regions (`reader_bit`) redrawn for a change since they were last built: the main view was notified, or
     /// `wake_kinds` named them.
     static CHANGED: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// The main view was notified since its last render, so that render draws every region again.
+    #[cfg(feature = "capture")]
+    static ALL_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See `only_moves`.
     static ONLY_MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -142,6 +144,21 @@ fn take_changed(kind: Kind) -> bool {
     let changed = CHANGED.get();
     CHANGED.set(changed & !reader_bit(kind));
     changed & reader_bit(kind) != 0
+}
+
+/// Capture only: counts a render of the main view under the line that asked for it first, as `draw_all` when it draws
+/// every region again and as `draw_some` when it leaves the others alone. `perf ticks` lists them.
+#[cfg(feature = "capture")]
+pub(crate) fn name_draw(window: &Window) {
+    let what = if ALL_ASKED.replace(false) {
+        "draw_all"
+    } else {
+        "draw_some"
+    };
+    match window.became_dirty_by() {
+        Some(at) => crate::perf::tally_at(what, at),
+        None => crate::perf::tally(what),
+    }
 }
 
 /// Starts a render of the main view: computes which cached regions mounted in the previous frame reused their
@@ -230,6 +247,18 @@ pub(crate) fn place_for_tests(views: &[EntityId]) {
     MOUNTED.with(|mounted| *mounted.borrow_mut() = views.iter().copied().collect());
 }
 
+/// What `view` is called in a log: a region by its name in `NAMES`, the main view, or some other view.
+pub(crate) fn name_of(view: EntityId) -> &'static str {
+    IDS.with(|ids| {
+        let ids = ids.borrow();
+        if ids.0 == Some(view) {
+            return "main";
+        }
+        let index = ids.1.iter().position(|region| *region == view);
+        index.map_or("other", |index| NAMES[index])
+    })
+}
+
 /// Whether the window with this id shows the main view's regions.
 pub(crate) fn is_main_window(window_id: u64) -> bool {
     MAIN_WINDOW.get() == Some(window_id)
@@ -266,6 +295,20 @@ pub(crate) fn move_kinds(cx: &mut App, kinds: &[Kind]) -> bool {
     }
     wake_views(cx, &views);
     true
+}
+
+/// Redraws `view` alone: for a listener set while painting it (`Window::current_view`), of something only that view
+/// shows, such as its scrollbar. The main view leaves its regions as they are.
+#[track_caller]
+pub(crate) fn wake_painted(cx: &mut App, view: EntityId) {
+    wake_views(cx, &[view]);
+}
+
+/// [`wake_painted`] for `views` that read something that changed.
+#[track_caller]
+pub(crate) fn wake_changed(cx: &mut App, views: &[EntityId]) {
+    CHANGED.set(u32::MAX);
+    wake_views(cx, views);
 }
 
 /// The view of the region named in `NAMES`, or the main view for `root`.
@@ -327,6 +370,14 @@ impl Root {
             return;
         }
         wake_main(cx);
+    }
+
+    /// Redraws the channel list of the main window for a change that shows on nothing else (the row the pointer is on).
+    #[track_caller]
+    pub(super) fn wake_sidebar(&self, cx: &mut Context<Self>) {
+        if !wake_kinds(cx, &[Kind::Sidebar]) {
+            cx.notify();
+        }
     }
 
     /// Redraws the tooltips, which the main view draws over its regions; every window with another one open, where
@@ -443,6 +494,8 @@ impl Region {
             // Whatever the main view notifies, every region redraws.
             _observing: cx.observe(root, move |_, _, cx| {
                 CHANGED.set(CHANGED.get() | reader_bit(kind));
+                #[cfg(feature = "capture")]
+                ALL_ASKED.set(true);
                 cx.notify();
             }),
         }
@@ -455,6 +508,7 @@ impl Render for Region {
             kind: self.kind,
             started: std::time::Instant::now(),
         };
+        let _step = gpui::turns::step("render", gpui::turns::Detail::None);
         let cached = enabled(self.kind);
         let entity_id = cx.entity_id();
         crate::latency::region_rendered();
@@ -520,6 +574,9 @@ impl Regions {
         if !self.views.is_empty() {
             return;
         }
+        // Each draw knows who asked for it (`name_draw`).
+        #[cfg(feature = "capture")]
+        gpui::set_dirty_stamps(true);
         self.views = ALL
             .iter()
             .map(|kind| cx.new(|cx| Region::new(root, *kind, cx)))
@@ -538,6 +595,8 @@ impl Regions {
         std::rc::Rc<[std::cell::Cell<u32>; KINDS + 1]>,
         Vec<Subscription>,
     ) {
+        WATCHED.set(true);
+        LOOK.set(None);
         let counts: std::rc::Rc<[std::cell::Cell<u32>; KINDS + 1]> = Default::default();
         let count = |index: usize| {
             let counts = counts.clone();
@@ -731,7 +790,13 @@ impl Root {
             Kind::Titlebar => self.titlebar(cx).into_any_element(),
             Kind::Rail => self.rail(cx).into_any_element(),
             Kind::Sidebar if self.in_favorites() => self.favorites_sidebar(cx).into_any_element(),
-            Kind::Sidebar if self.guild.is_some() => self.sidebar(cx).into_any_element(),
+            Kind::Sidebar if self.guild.is_some() => {
+                self.sidebar_window.borrow_mut().look(
+                    sidebar_window::Grid::new(window.scale_factor()),
+                    window.mouse_position(),
+                );
+                self.sidebar(cx).into_any_element()
+            }
             Kind::Sidebar => self.home_sidebar(cx).into_any_element(),
             Kind::Header => self.header(cx).into_any_element(),
             Kind::Members => self.member_panel(cx).into_any_element(),
@@ -1060,6 +1125,22 @@ thread_local! {
     static LOOK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "capture"))]
+thread_local! {
+    /// A test counts what this thread's window draws again (`watch_for_tests`).
+    static WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A counter of the whole process as a part of the key of [`sync_look`]. The tests that run beside a watched window
+/// move the same counters, so its key leaves them out.
+pub(crate) fn shared_look(counter: u64) -> u64 {
+    #[cfg(all(test, feature = "capture"))]
+    if WATCHED.get() {
+        return 0;
+    }
+    counter
+}
+
 /// Called each render of the main view with a key of the globals the regions read (theme, saturation, zoom, motion
 /// preference, window activity, high contrast, the client theme). A key that differs from the last redraws every
 /// region on the next frame, so a global that changed without a notify of the main view is never left stale.
@@ -1172,5 +1253,60 @@ mod fade_tests {
         assert_eq!(super::chat_fade_extent(false, false), (16., 16.));
         assert_eq!(super::chat_fade_extent(true, true), (32., 8.));
         assert_eq!(super::chat_fade_extent(true, false), (96., 72.));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod named_draw_tests {
+    use super::super::settings::client_theme;
+    use super::super::watched::{frame, in_a_guild, one_channel};
+    use super::wake_main;
+
+    /// A test beside this one that shows a custom theme moves the count of the whole process: this window keeps the
+    /// areas it has.
+    #[test]
+    fn a_theme_shown_by_another_test_redraws_no_area_here() {
+        in_a_guild(one_channel(), |_, cx, watch| {
+            for _ in 0..2 {
+                frame(cx, 16);
+            }
+            watch.take();
+            client_theme::count_change_for_test();
+            cx.update(|_, cx| wake_main(cx));
+            for _ in 0..3 {
+                frame(cx, 16);
+            }
+            watch.main_alone("the theme of another test");
+        });
+    }
+
+    /// Every draw is counted under the line that asked for it, and one of the whole window apart from one of a part.
+    #[test]
+    fn a_draw_is_counted_under_the_line_that_asked_for_it() {
+        in_a_guild(one_channel(), |root, cx, _| {
+            let count = |what: &str, line: u32| {
+                let name = format!("{what}@regions.rs:{line}");
+                crate::perf::tallies().get(name.as_str()).copied().unwrap_or(0)
+            };
+            let line = std::cell::Cell::new(0);
+            for _ in 0..3 {
+                root.update(cx, |_, cx| {
+                    line.set(line!() + 1);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            assert_eq!((count("draw_all", line.get()), count("draw_some", line.get())), (3, 0));
+            for _ in 0..2 {
+                root.update(cx, |_, cx| wake_main(cx));
+                cx.run_until_parked();
+            }
+            let pulses: u64 = crate::perf::tallies()
+                .iter()
+                .filter(|(name, _)| name.starts_with("draw_some@regions.rs"))
+                .map(|(_, count)| count)
+                .sum();
+            assert!(pulses >= 2, "the main view alone: {pulses}");
+        });
     }
 }

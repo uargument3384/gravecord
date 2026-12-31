@@ -264,7 +264,7 @@ impl Root {
                             .text_color(color("--text-default"));
                         match image {
                             Some(image) => tile.child(img(image).size(px(24.)).rounded(px(crate::ui::theme_radius(4.)))),
-                            None => tile.child(acronym),
+                            None => tile.child(crate::emoji_font::name(acronym)),
                         }
                         .into_any_element()
                     }
@@ -274,7 +274,7 @@ impl Root {
                     .line_height(px(20.))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(choice.label);
+                    .child(crate::emoji_font::name(choice.label));
                 let nick = choice.nick.filter(|nick| !nick.is_empty()).map(|nick| {
                     text(nick, 12., 16., 400., "--text-subtle")
                         .overflow_hidden()
@@ -480,7 +480,7 @@ impl Root {
                 16.,
                 "--control-connected-text-default",
             ))
-            .child(dc_intl::tr(cta.text))
+            .child(div().min_w_0().truncate().child(dc_intl::tr(cta.text)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if disabled {
                     return;
@@ -675,9 +675,7 @@ impl Root {
                     .line_height(px(16.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-default"))
-                    .child(
-                        "Go beyond name and pronouns. Give each server unique banners, themes, decorations, and more with ",
-                    )
+                    .child(crate::ui::message_text::split_message("3PujdE", &[], "$link").0)
                     .child(
                         div()
                             .id("profile-editor-server-nitro-link")
@@ -685,7 +683,8 @@ impl Root {
                             .text_color(color("--text-link"))
                             .child(dc_intl::tr("Nitro"))
                             .on_click(cx.listener(|this, _, _, cx| this.open_nitro(cx))),
-                    ),
+                    )
+                    .child(crate::ui::message_text::split_message("3PujdE", &[], "$link").2),
             );
         let unlock = div()
             .id("profile-editor-server-unlock")
@@ -760,10 +759,11 @@ pub(super) fn nitro_label(title: &'static str, disabled: bool) -> Div {
         ("--text-strong", "--icon-default")
     };
     div()
+        .min_w_0()
         .flex()
         .items_center()
         .gap(px(4.))
-        .child(text(title, 14., 18., 500., tint))
+        .child(text(title, 14., 18., 500., tint).min_w_0())
         .child(icon("settings_nitro", 16., mark))
 }
 

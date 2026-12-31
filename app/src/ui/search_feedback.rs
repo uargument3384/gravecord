@@ -135,7 +135,7 @@ impl Root {
                 // `.textArea_uI0xjn` keeps `line-height: normal`: 21px for gg sans at 16px.
                 style.line_height = 21.;
                 let mut ed = Editor::new(style, cx);
-                ed.set_placeholder(dc_intl::t("oV10fv").to_owned());
+                ed.set_placeholder_key("oV10fv");
                 ed
             });
             let sub = cx.subscribe_in(&freeform, window, |_, _, _: &EditorEvent, _, cx| {
@@ -259,6 +259,7 @@ impl Root {
             .id("search-feedback-modal")
             .occlude()
             .w(px(500.))
+            .min_h_0()
             .max_h(px(650.))
             .rounded(px(12.))
             .border_1()
@@ -283,6 +284,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(24.))
                             .font_weight(FontWeight(600.))
@@ -291,6 +293,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("search-fb-close")
                             .size(px(32.))
                             .rounded(px(8.))
@@ -344,6 +347,7 @@ impl Root {
                                     .justify_between()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(15.))
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
@@ -375,6 +379,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
@@ -459,6 +464,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {

@@ -463,7 +463,13 @@ impl Root {
     /// activity.
     pub(super) fn rpc_event(&mut self, event: dc_rpc::Event, cx: &mut Context<Self>) {
         let changed = match event {
-            dc_rpc::Event::Connected { .. } => false,
+            event @ (dc_rpc::Event::Connected { .. }
+            | dc_rpc::Event::Ask { .. }
+            | dc_rpc::Event::Withdrawn { .. }
+            | dc_rpc::Event::Subscribed { .. }) => {
+                self.rpc_client_event(event, cx);
+                false
+            }
             dc_rpc::Event::Activity {
                 socket,
                 pid,
@@ -501,6 +507,16 @@ impl Root {
             self.sync_quest_heartbeats(cx);
             self.refresh_own_presence();
             cx.notify();
+        }
+    }
+
+    /// `SelfPresenceStore.getStatus` (module 894768): the status the account shows, which is `idle` while an online
+    /// account is idle. `stores.status` is the chosen one.
+    pub(super) fn live_status(&self) -> &str {
+        if self.stores.status == "online" && self.detect.idle.since() > 0 {
+            "idle"
+        } else {
+            &self.stores.status
         }
     }
 
@@ -831,10 +847,7 @@ impl Root {
                             ),
                             Some(game) => this
                                 .child(name_line(
-                                    &format!(
-                                        "Is {} a game?",
-                                        game.name.as_deref().unwrap_or_default()
-                                    ),
+                                    &dc_intl::msg!("media.is-game", name = game.name.as_deref().unwrap_or_default()),
                                     "--interactive-text-active",
                                 ))
                                 .child(
@@ -843,7 +856,7 @@ impl Root {
                                         .line_height(px(18.))
                                         .text_color(color("--text-muted"))
                                         .child(
-                                            "It is not on the game list. Add it to show it in your status and record clips of it.",
+                                            dc_intl::tr("It is not on the game list. Add it to show it in your status and record clips of it."),
                                         ),
                                 ),
                         })
@@ -930,6 +943,7 @@ impl Root {
             ))
             .child(
                 div()
+                    .flex_wrap()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -971,7 +985,7 @@ impl Root {
             .text_size(px(14.))
             .line_height(px(14.))
             .text_color(color("--text-muted"))
-            .child(div().child(dc_intl::tr("Not seeing your game?")))
+            .child(div().min_w_0().child(dc_intl::tr("Not seeing your game?")))
             .child(
                 div()
                     .id("registered-games-add-it")
@@ -1256,7 +1270,7 @@ impl Root {
                                             .hover(|style| {
                                                 style.bg(color("--background-mod-normal"))
                                             })
-                                            .child("Enable Activity")
+                                            .child(dc_intl::tr("Enable Activity"))
                                             .child(super::context_menu::menu_check_box(checked))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.ignore_activities_toggle(&check_game, cx);
@@ -1594,5 +1608,33 @@ mod tests {
         assert_eq!(NO_GAMES[0].0, "No games added");
         assert_eq!(IGDB.len(), 3);
         assert!(IGDB[1].1);
+    }
+
+    /// The account's own dot turns with the idle state, and a chosen status stays as it is.
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_own_status_reads_idle_while_an_online_account_is_idle() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, _| {
+                    root.stores.status = "online".to_owned();
+                    assert_eq!(root.live_status(), "online");
+                    root.detect.idle.since_ms = Some(1);
+                    assert_eq!(root.live_status(), "idle");
+                    root.stores.status = "dnd".to_owned();
+                    assert_eq!(root.live_status(), "dnd");
+                    root.stores.status = "online".to_owned();
+                    root.detect.idle.since_ms = None;
+                    assert_eq!(root.live_status(), "online");
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

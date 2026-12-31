@@ -142,7 +142,7 @@ impl Root {
             Err(error) => {
                 INSTALLING.store(false, Ordering::Release);
                 tracing::warn!(error = %format!("{error:#}"), "the update could not be started");
-                self.put_app_toast("The update could not be started.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("The update could not be started.").to_owned(), false, cx);
             }
         }
     }
@@ -193,22 +193,20 @@ impl Root {
         Some(modal::render(
             modal::Spec {
                 id: "update-confirm",
-                title: "Briefly leave voice?".into(),
+                title: dc_intl::tr("Briefly leave voice?").into(),
                 subtitle: Some(
                     div()
-                        .child(SharedString::from(
-                            "Updating gravecord while in a voice channel will cause you to leave briefly. You're probably going to update anyway but, you know, just warning you.",
-                        ))
+                        .child(SharedString::from(dc_intl::t("update.leaves-voice")))
                         .into_any_element(),
                 ),
                 body: None,
                 buttons: vec![
-                    modal::button("update-cancel", "Cancel", Tone::Secondary, |_, _, _| {
+                    modal::button("update-cancel", dc_intl::t("ETE/oC"), Tone::Secondary, |_, _, _| {
                         CONFIRMING.store(false, Ordering::Relaxed);
                     }),
                     modal::button(
                         "update-anyway",
-                        "Update anyway!",
+                        dc_intl::tr("Update anyway!"),
                         Tone::Critical,
                         |this, _, cx| this.update_install(cx),
                     ),

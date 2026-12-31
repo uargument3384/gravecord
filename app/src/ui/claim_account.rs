@@ -350,7 +350,7 @@ impl Root {
                                     } else {
                                         color("--text-subtle")
                                     })
-                                    .child(dc_intl::t("dI4d4S").to_uppercase()),
+                                    .child(dc_intl::uppercase(dc_intl::t("dI4d4S"))),
                             )
                             .child(
                                 div()
@@ -398,7 +398,7 @@ impl Root {
                                     } else {
                                         color("--text-subtle")
                                     })
-                                    .child(dc_intl::t("CIGa+7").to_uppercase()),
+                                    .child(dc_intl::uppercase(dc_intl::t("CIGa+7"))),
                             )
                             .child(
                                 div()
@@ -446,9 +446,9 @@ impl Root {
                                                 }
                                             }))
                                             .child(if modal.show_password {
-                                                "Hide"
+                                                dc_intl::tr("Hide")
                                             } else {
-                                                "Show"
+                                                dc_intl::tr("Show")
                                             }),
                                     ),
                             )
@@ -672,6 +672,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(20.))
                             .line_height(px(26.))
                             .font_weight(FontWeight(700.))
@@ -680,6 +681,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .id("claim-before-purchase-close")
                             .size(px(28.))
                             .rounded(px(6.))
@@ -727,6 +729,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .border_t_1()

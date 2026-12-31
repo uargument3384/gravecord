@@ -189,6 +189,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
@@ -237,6 +238,7 @@ impl Root {
                     .child(div().flex().flex_col().gap(px(8.)).children(rows))
                     .child(
                         div()
+                            .flex_wrap()
                             .mt(px(4.))
                             .flex()
                             .justify_end()
@@ -288,17 +290,17 @@ impl Root {
                 let title = if cleared {
                     conjure_intl("vVnbEq", "Your app passed review")
                 } else {
-                    conjure_intl("ebqlWe", "This app can't be published")
+                    conjure_intl("ebqlWe", "This app can’t be published")
                 };
                 let subtitle = if cleared {
                     conjure_intl(
                         "qY/RLI",
-                        "It's no longer on hold, so you can publish it again.",
+                        "It’s no longer on hold, so you can publish it again.",
                     )
                 } else {
                     conjure_intl(
                         "UOr0cK",
-                        "It breaks Discord's rules, so it can't be published, previewed or remixed. Remove what breaks the rules, then request a review.",
+                        "It breaks Discord’s rules, so it can’t be published, previewed or remixed. Remove what breaks the rules, then request a review.",
                     )
                 };
                 let notice: Option<(u32, &'static str, String)> = match status {
@@ -308,14 +310,10 @@ impl Root {
                         conjure_intl("HsOGKK", "Reviewing your app. This can take a minute."),
                     )),
                     ConjureSafetyStatus::Held(reason) => {
-                        let msg = if dc_intl::has_key("t8GlRz") {
-                            dc_intl::format(
-                                "t8GlRz",
-                                &[("reason", Arg::Str(Cow::Borrowed(reason)))],
-                            )
-                        } else {
-                            format!("Your app is still on hold: {reason}")
-                        };
+                        let msg = dc_intl::format(
+                            "t8GlRz",
+                            &[("reason", Arg::Str(Cow::Borrowed(reason)))],
+                        );
                         Some((0xda373c22, "--text-feedback-critical", msg))
                     }
                     ConjureSafetyStatus::Limited { daily } => Some((
@@ -324,7 +322,7 @@ impl Root {
                         if *daily {
                             conjure_intl(
                                 "TtE+rz",
-                                "This app has used all of today's reviews. Try again tomorrow.",
+                                "This app has used all of today’s reviews. Try again tomorrow.",
                             )
                         } else {
                             conjure_intl(
@@ -338,7 +336,7 @@ impl Root {
                         "--text-feedback-warning",
                         conjure_intl(
                             "FxilA2",
-                            "The review couldn't run right now. Try again in a bit.",
+                            "The review couldn’t run right now. Try again in a bit.",
                         ),
                     )),
                     ConjureSafetyStatus::Idle | ConjureSafetyStatus::Cleared => None,
@@ -387,6 +385,7 @@ impl Root {
                     })
                     .child(
                         div()
+                            .flex_wrap()
                             .mt(px(8.))
                             .flex()
                             .justify_end()
@@ -563,7 +562,7 @@ impl Root {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.conjure_actions = None;
-                    this.put_app_toast("Published project.".to_owned(), true, cx);
+                    this.put_app_toast(dc_intl::tr("Published project.").to_owned(), true, cx);
                 })),
             )
             .child(sep())
@@ -1338,14 +1337,10 @@ impl Root {
                             .children(modal.fields.iter().map(|f| {
                                 let hosts_line = (!f.hosts.is_empty()).then(|| {
                                     let joined = f.hosts.join(", ");
-                                    if dc_intl::has_key("Ww9HFO") {
-                                        dc_intl::format(
-                                            "Ww9HFO",
-                                            &[("hosts", Arg::Str(Cow::Owned(joined)))],
-                                        )
-                                    } else {
-                                        format!("Only these sites will get it: {joined}")
-                                    }
+                                    dc_intl::format(
+                                        "Ww9HFO",
+                                        &[("hosts", Arg::Str(Cow::Owned(joined)))],
+                                    )
                                 });
                                 div()
                                     .flex()
@@ -1477,7 +1472,7 @@ impl Root {
         if secrets.is_empty() {
             modal.error = Some(conjure_intl(
                 "IrMuew",
-                "Those didn't save. Check the values and try again.",
+                "Those didn’t save. Check the values and try again.",
             ));
             cx.notify();
             return;

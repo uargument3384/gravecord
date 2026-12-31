@@ -261,7 +261,7 @@ impl Root {
                 Some(error) => (
                     error
                         .clone()
-                        .unwrap_or_else(|| "This interaction failed".to_owned()),
+                        .unwrap_or_else(|| dc_intl::tr("This interaction failed").to_owned()),
                     false,
                     true,
                 ),
@@ -274,9 +274,9 @@ impl Root {
                         .and_then(|(nonce, _)| self.stores.interactions.get(nonce))
                         .is_some_and(|known| known.state == dc_state::interactions::State::Created);
                     if created {
-                        (format!("{} is thinking...", local.app_name), true, false)
+                        (dc_intl::msg!("7ePV4t", applicationName = local.app_name), true, false)
                     } else {
-                        ("Sending command...".to_owned(), true, false)
+                        (dc_intl::tr("Sending command...").to_owned(), true, false)
                     }
                 }
             },
@@ -288,10 +288,10 @@ impl Root {
                 }
                 let sent_at = (message.id >> 22) as i64 + DISCORD_EPOCH_MS;
                 if chrono::Utc::now().timestamp_millis() > sent_at + REPLY_TIMEOUT_MS {
-                    ("The application did not respond".to_owned(), false, true)
+                    (dc_intl::tr("The application did not respond").to_owned(), false, true)
                 } else {
                     (
-                        format!("{} is thinking...", message.author.display_name()),
+                        dc_intl::msg!("7ePV4t", applicationName = message.author.display_name()),
                         true,
                         false,
                     )
@@ -310,6 +310,7 @@ impl Root {
                 }))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .text_color(color(if failed {
@@ -448,14 +449,14 @@ impl Root {
                                     16.,
                                     "--text-muted",
                                 )))
-                                .child("Only you can see this \u{2022} ")
+                                .child(super::message_text::split_message("vgUjKR", &[], "$link").0)
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("automod-dismiss-{id}")))
                                         .cursor_pointer()
                                         .text_color(color("--text-link"))
                                         .hover(|style| style.underline())
-                                        .child("Dismiss message")
+                                        .child(super::message_text::split_message("vgUjKR", &[], "$link").1)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismiss_automod_blocked(channel, id, cx);
                                         })),

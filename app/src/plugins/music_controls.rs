@@ -224,12 +224,12 @@ pub(crate) fn parse_tidal_update(msg: &Value, prev: &TidalSnapshot) -> Option<Ti
                 .unwrap_or_else(|| "0".to_owned());
             next.name = track["title"]
                 .as_str()
-                .unwrap_or("Unknown Title")
+                .unwrap_or(dc_intl::tr("Unknown Title"))
                 .to_owned();
             next.artist = track["artist"]["name"]
                 .as_str()
                 .or_else(|| track["artists"][0]["name"].as_str())
-                .unwrap_or("Unknown Artist")
+                .unwrap_or(dc_intl::tr("Unknown Artist"))
                 .to_owned();
             next.album = track["album"]["title"]
                 .as_str()

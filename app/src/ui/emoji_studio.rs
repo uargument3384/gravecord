@@ -679,6 +679,8 @@ impl Root {
         // For an emoji uploaded elsewhere or no longer cached only the CDN
         // image is available. It cannot reconstruct any previously cropped area.
         let generation = self.emoji_studio_generation;
+        // ExpressionManager's Edit Emoji opens it from the emoji picker as well.
+        let in_settings = self.server_settings.is_some();
         let url = format!(
             "https://cdn.discordapp.com/emojis/{original}.{ext}?size=4096&quality=lossless"
         );
@@ -690,15 +692,16 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 if this.emoji_studio_generation != generation
                     || this.emoji_studio.is_some()
-                    || this
-                        .server_settings
-                        .as_ref()
-                        .is_none_or(|open| open.guild != guild || open.emoji.is_none())
+                    || (in_settings
+                        && this
+                            .server_settings
+                            .as_ref()
+                            .is_none_or(|open| open.guild != guild || open.emoji.is_none()))
                 {
                     return;
                 }
                 let Ok((bytes, _)) = result else {
-                    this.put_critical_toast("Could not load the original emoji.".to_owned(), cx);
+                    this.put_critical_toast(dc_intl::tr("Could not load the original emoji.").to_owned(), cx);
                     return;
                 };
                 this.open_existing_emoji(guild, original, filename, bytes, cx);
@@ -744,7 +747,7 @@ impl Root {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_scrolling_single_line();
             editor.set_max_utf16(32);
-            editor.set_placeholder(dc_intl::t("U2JFHZ").to_owned());
+            editor.set_placeholder_key("U2JFHZ");
             editor.set_text(&initial_name);
             editor
         });
@@ -1050,13 +1053,13 @@ impl Root {
                 if answer["ok"] != true {
                     self.emoji_studio = None;
                     self.request_emojis(guild);
-                    self.put_critical_toast("New emoji uploaded, but the original could not be replaced. Check both entries.".to_owned(), cx);
+                    self.put_critical_toast(dc_intl::tr("New emoji uploaded, but the original could not be replaced. Check both entries.").to_owned(), cx);
                     return;
                 }
                 self.emoji_originals.remove(guild, original);
                 self.emoji_studio = None;
                 self.request_emojis(guild);
-                self.put_app_toast(format!("Updated :{name}:"), true, cx);
+                self.put_app_toast(dc_intl::msg!("media.emoji-updated", name = name), true, cx);
                 return;
             }
             if answer["ok"] == true {
@@ -1064,7 +1067,7 @@ impl Root {
                     self.emoji_studio = None;
                     self.request_emojis(guild);
                     self.put_critical_toast(
-                        "Could not verify the new emoji. The original was kept.".to_owned(),
+                        dc_intl::tr("Could not verify the new emoji. The original was kept.").to_owned(),
                         cx,
                     );
                     return;
@@ -1083,7 +1086,7 @@ impl Root {
                     .is_err()
                 {
                     self.emoji_studio = None;
-                    self.put_critical_toast("New emoji uploaded, but the original could not be replaced. Check both entries.".to_owned(), cx);
+                    self.put_critical_toast(dc_intl::tr("New emoji uploaded, but the original could not be replaced. Check both entries.").to_owned(), cx);
                 }
                 return;
             }
@@ -1916,7 +1919,7 @@ impl Root {
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(color("--text-strong"))
-                                    .child(server.name.clone()),
+                                    .child(crate::emoji_font::name(server.name.clone())),
                             )
                             .children(slots_text.map(|slots| {
                                 div()
@@ -1995,7 +1998,7 @@ impl Root {
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-default"))
-                                        .child(trigger_text),
+                                        .child(crate::emoji_font::name(trigger_text)),
                                 )
                                 .children(trigger_slots.map(|slots| {
                                     div()

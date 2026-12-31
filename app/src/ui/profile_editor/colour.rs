@@ -401,14 +401,7 @@ impl Root {
                 )
                 .when(!role, |this| {
                     // `suggestedColors_BorJ2C`: wrapped, centred, 12px apart.
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap(px(12.))
-                            .children(swatches),
-                    )
+                    this.child(crate::ui::tile_rows::tile_rows(5, 12., swatches).items_center())
                 }),
         )
     }
@@ -469,7 +462,7 @@ impl Root {
                     tracing::warn!("eyedropper: {error}");
                     this.upload_error = Some(crate::ui::upload_error::UploadError::Plain {
                         title: dc_intl::t("0egKg3"),
-                        help: "This screen's colors can't be read here.".to_owned(),
+                        help: dc_intl::tr("This screen's colors can't be read here.").to_owned(),
                     });
                     cx.notify();
                 }

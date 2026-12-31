@@ -126,7 +126,7 @@ impl Root {
                         .account
                         .email
                         .clone()
-                        .unwrap_or_else(|| "your email".to_owned());
+                        .unwrap_or_else(|| dc_intl::tr("your email").to_owned());
                     self.verify_email_modal = Some(VerifyEmailModal {
                         email: email.clone(),
                         password: String::new(),
@@ -232,6 +232,7 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight(700.))
                                     .text_color(color("--text-strong"))
@@ -239,6 +240,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("verify-purchase-gate-close")
                                     .size(px(28.))
                                     .cursor_pointer()
@@ -284,6 +286,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(24.))
                             .py(px(14.))
                             .bg(color("--background-base-lower"))
@@ -410,6 +413,7 @@ impl Root {
                                 })
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(20.))
                                         .font_weight(FontWeight(700.))
                                         .text_color(color("--text-strong"))
@@ -590,7 +594,7 @@ impl Root {
                                                 .font_weight(FontWeight(700.))
                                                 .text_color(color("--text-muted"))
                                                 .child(SharedString::from(
-                                                    dc_intl::t("dI4d4S").to_uppercase(),
+                                                    dc_intl::uppercase(dc_intl::t("dI4d4S")),
                                                 )),
                                         )
                                         .child(
@@ -609,12 +613,14 @@ impl Root {
                                                 .items_center()
                                                 .text_size(px(14.))
                                                 .text_color(color("--text-default"))
-                                                .child(SharedString::from(
-                                                    if modal.email.is_empty() {
-                                                        "you@example.com".into()
-                                                    } else {
-                                                        modal.email.clone()
-                                                    },
+                                                .child(div().min_w_0().truncate().child(
+                                                    SharedString::from(
+                                                        if modal.email.is_empty() {
+                                                            "you@example.com".into()
+                                                        } else {
+                                                            modal.email.clone()
+                                                        },
+                                                    ),
                                                 )),
                                         )
                                         .when_some(modal.email_error.clone(), |f, err| {
@@ -637,7 +643,7 @@ impl Root {
                                                 .font_weight(FontWeight(700.))
                                                 .text_color(color("--text-muted"))
                                                 .child(SharedString::from(
-                                                    dc_intl::t("CIGa+7").to_uppercase(),
+                                                    dc_intl::uppercase(dc_intl::t("CIGa+7")),
                                                 )),
                                         )
                                         .child(
@@ -679,6 +685,7 @@ impl Root {
             // Footer
             .child(
                 div()
+                    .flex_wrap()
                     .px(px(24.))
                     .py(px(16.))
                     .bg(color("--background-base-lower"))

@@ -7,6 +7,7 @@
 //! A choice is written to the account's proto settings (`status`, message 11): the whole message goes in the PATCH
 //! (`dc_proto::settings::set_status`), as `updateStatus` in module 827827 does.
 
+use dc_state::local_time::ToLocal as _;
 use super::modal::{self, Tone};
 use super::motion::{PopKind, PopSide, Popout as _};
 use super::{Root, avatar_source, color, icon, status_dot_large};
@@ -280,8 +281,8 @@ fn custom_status_to_save(
 
 /// The clock reading of a moment `after` milliseconds from now, as the clear-after labels write it.
 fn clear_time(after: u64) -> (String, bool) {
-    let then = chrono::Local::now() + chrono::Duration::milliseconds(after as i64);
-    let same_day = then.date_naive() == chrono::Local::now().date_naive();
+    let then = dc_state::local_time::local_now() + chrono::Duration::milliseconds(after as i64);
+    let same_day = then.date_naive() == dc_state::local_time::local_now().date_naive();
     (super::settings::prefs::clock(&then), same_day)
 }
 
@@ -577,8 +578,8 @@ impl Root {
                 let same_day = custom.expires_at_ms != 0
                     && chrono::DateTime::from_timestamp_millis(custom.expires_at_ms as i64)
                         .is_some_and(|then| {
-                            then.with_timezone(&chrono::Local).date_naive()
-                                == chrono::Local::now().date_naive()
+                            then.to_local().date_naive()
+                                == dc_state::local_time::local_now().date_naive()
                         });
                 ClearAfter::from_expiry(custom.expires_at_ms, now, same_day)
             }
@@ -718,7 +719,7 @@ impl Root {
     }
 
     fn status_row_label(&self) -> &'static str {
-        status_label_and_detail(&self.stores.status).0
+        status_label_and_detail(self.live_status()).0
     }
 
     /// One row of the popout's menus: icon, label, and a chevron when it opens something.
@@ -817,13 +818,15 @@ impl Root {
         let strong: Hsla = palette.text;
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.subtle;
-        let banner = if palette.themed {
-            palette.top
-        } else {
-            self.banner_color(&user)
-        };
+        // Not in the pinned client: a banner colour of EditUsers goes before the theme's (`plugin_hooks/edit_users.rs`).
+        let banner =
+            if palette.themed && crate::plugins::edit_users::banner_color(user.id).is_none() {
+                palette.top
+            } else {
+                self.banner_color(&user)
+            };
         let custom_status = self.resolve_custom_status(user.id);
-        let status = self.stores.status.clone();
+        let status = self.live_status().to_owned();
         let icon_default: Hsla = palette.token("--interactive-text-default").into();
         let icon_muted: Hsla = palette.token("--interactive-icon-default").into();
         let menu_bg = palette.token(if themed {
@@ -893,12 +896,10 @@ impl Root {
                     .top(px(53.))
                     .size(px(92.))
                     .rounded_full()
-                    .bg(palette.top)
+                    .bg(palette.ring(palette.top))
                     .child(
                         div()
                             .size(px(92.))
-                            .rounded_full()
-                            .bg(palette.overlay)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1481,8 +1482,8 @@ impl Root {
             .hover(|style| style.opacity(1.))
             .children(
                 [
-                    ("edit-custom-status", "msg_edit", "Edit Status"),
-                    ("clear-custom-status", "msg_trash", "Clear Status"),
+                    ("edit-custom-status", "msg_edit", dc_intl::tr("Edit Status")),
+                    ("clear-custom-status", "msg_trash", dc_intl::tr("Clear Status")),
                 ]
                 .map(|(id, glyph, label)| {
                     self.with_tip(
@@ -1811,7 +1812,8 @@ impl Root {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .w(px(188.))
+            .min_w(px(188.))
+            .max_w(px(super::menu::FLEXIBLE_MAX_WIDTH))
             .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
@@ -1840,7 +1842,7 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
                             .hover(|style| style.bg(color("--interactive-background-hover")))
-                            .child(choice.label)
+                            .child(div().min_w_0().truncate().child(choice.label))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.choose_status(key, duration, cx);
                                 cx.stop_propagation();
@@ -1870,7 +1872,7 @@ impl Root {
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
                                 .hover(|style| style.bg(color("--interactive-background-hover")))
-                                .child(duration_label(position))
+                                .child(div().min_w_0().truncate().child(duration_label(position)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if key == QUIET_MODE {
                                         this.choose_focus_mode(
@@ -1906,7 +1908,7 @@ impl Root {
         let user = self.stores.current_user.clone().unwrap_or_default();
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let banner = self.banner_color(&user);
-        let status = self.stores.status.clone();
+        let status = self.live_status().to_owned();
         let palette = self.profile_palette(user.id, None, false);
         let profile = self.fetched.get(&format!("profile:{}", user.id));
         let pronouns = profile
@@ -2018,7 +2020,7 @@ impl Root {
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(palette.token("--text-strong"))
-                                .child(user.display_name().to_owned()),
+                                .child(crate::emoji_font::name(user.display_name().to_owned())),
                         )
                         .child(
                             div()
@@ -2166,11 +2168,11 @@ impl Root {
                 .map(|c| {
                     (
                         match c {
-                            ClearAfter::Today => "Today",
-                            ClearAfter::Hours4 => "For 4 Hours",
-                            ClearAfter::Hour1 => "For 1 Hour",
-                            ClearAfter::Minutes30 => "For 30 Minutes",
-                            ClearAfter::Never => "Don't clear",
+                            ClearAfter::Today => dc_intl::tr("Today"),
+                            ClearAfter::Hours4 => dc_intl::tr("For 4 Hours"),
+                            ClearAfter::Hour1 => dc_intl::tr("For 1 Hour"),
+                            ClearAfter::Minutes30 => dc_intl::tr("For 30 Minutes"),
+                            ClearAfter::Never => dc_intl::tr("Don't clear"),
                         },
                         c.millis(),
                     )
@@ -2190,7 +2192,7 @@ impl Root {
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
-            .child(trigger_label)
+            .child(div().min_w_0().truncate().child(trigger_label))
             .child(icon("chevron_down", 16., "--interactive-icon-default"))
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(open) = this.custom_status.as_mut() {
@@ -2256,7 +2258,12 @@ impl Root {
                                                         .bg(color("--interactive-background-hover"))
                                                         .text_color(color("--text-strong"))
                                                 })
-                                                .child(choice.label)
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(choice.label),
+                                                )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(open) = this.custom_status.as_mut()
                                                     {
@@ -2328,7 +2335,7 @@ impl Root {
                 0,
                 modal::button(
                     "custom-status-keep",
-                    "Keep",
+                    dc_intl::tr("Keep"),
                     Tone::Secondary,
                     |this, _, cx| {
                         this.keep_status_preset(cx);

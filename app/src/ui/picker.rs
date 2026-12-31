@@ -27,7 +27,7 @@ use gpui::{
     ListOffset, ListState, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window,
     deferred, div, img, list, prelude::*, px, svg,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const COLUMNS: usize = 9;
 const CELL: f32 = 48.;
@@ -137,12 +137,7 @@ impl Item {
             Item::Unicode(index) => {
                 let base = &EMOJIS[usize::from(*index)];
                 let emoji = toned(base, tone);
-                // Tone variants live on the diversity sheet with their base.
-                match emoji.sprite {
-                    Some(sprite) if base.has_diversity => format!("dsprite:{sprite}"),
-                    Some(sprite) => format!("sprite:{sprite}"),
-                    None => format!("emoji:{}", emoji.surrogates),
-                }
+                emoji_key(emoji, base.has_diversity)
             }
             Item::Custom { id, .. } => format!("custom:{id}"),
         }
@@ -157,6 +152,19 @@ impl Item {
             } if play && focused && !reduced => Some((*id, format!("custom-animated:{id}"))),
             _ => None,
         }
+    }
+}
+
+/// Where the picture of `emoji` comes from. Tone variants live on the diversity sheet with their base. One with another
+/// picture (`emoji_sets`) is a cell of its own, and one that is on no sheet a file.
+fn emoji_key(emoji: &dc_tokens::emoji_data::Emoji, diversity: bool) -> String {
+    match emoji.sprite {
+        _ if super::emoji_sets::replaces(emoji.surrogates) => {
+            super::emoji_sets::cell_key(emoji.surrogates)
+        }
+        Some(sprite) if diversity => format!("dsprite:{sprite}"),
+        Some(sprite) => format!("sprite:{sprite}"),
+        None => format!("emoji:{}", emoji.surrogates),
     }
 }
 
@@ -212,21 +220,32 @@ const CELL_LOOKAHEAD_BEFORE: usize = 1;
 const CELL_LOOKAHEAD_AFTER: usize = 2;
 const DEFAULT_LIST_VIEWPORT_HEIGHT: f32 = 460.;
 
-fn is_emoji_cell_key(key: &str) -> bool {
-    key.starts_with("sprite:") || key.starts_with("dsprite:")
+pub(super) fn is_emoji_cell_key(key: &str) -> bool {
+    key.starts_with("sprite:")
+        || key.starts_with("dsprite:")
+        || key.starts_with(super::emoji_sets::CELL_PREFIX)
 }
+
+/// How long a cell of another set is waited for before it is asked for again: none came, from the set or from Discord.
+const CELL_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Tracks readiness of the `GVCELLS2` emoji cell packs and which visible cell keys are in flight.
 #[derive(Default)]
 pub(super) struct CellLoadState {
     pub(super) ready: bool,
-    pending: HashSet<String>,
+    pending: HashMap<String, std::time::Instant>,
 }
 
 impl CellLoadState {
     pub(super) fn reset(&mut self) {
         self.ready = false;
         self.pending.clear();
+    }
+
+    /// Another look has cells of its own.
+    pub(super) fn forget_other(&mut self) {
+        self.pending
+            .retain(|key, _| !key.starts_with(super::emoji_sets::CELL_PREFIX));
     }
 
     pub(super) fn mark_ready(&mut self) {
@@ -237,22 +256,28 @@ impl CellLoadState {
         self.pending.remove(key);
     }
 
-    /// Returns unique missing `sprite:` / `dsprite:` keys from `candidates` and records them as
-    /// pending. Returns empty while the pack index is not ready.
+    /// Returns unique missing cell keys from `candidates` and records them as pending. The sheets' own are left out
+    /// while the pack index is not ready.
     pub(super) fn take_missing(
         &mut self,
         candidates: impl IntoIterator<Item = String>,
         has_image: impl Fn(&str) -> bool,
     ) -> Vec<String> {
-        if !self.ready {
-            return Vec::new();
-        }
+        let now = std::time::Instant::now();
         let mut missing = Vec::new();
         for key in candidates {
-            if !is_emoji_cell_key(&key) || has_image(&key) || !self.pending.insert(key.clone()) {
+            let other = key.starts_with(super::emoji_sets::CELL_PREFIX);
+            if !(other || self.ready && is_emoji_cell_key(&key)) || has_image(&key) {
                 continue;
             }
-            missing.push(key);
+            let waiting = self
+                .pending
+                .get(&key)
+                .is_some_and(|asked| !other || now.duration_since(*asked) < CELL_PATIENCE);
+            if !waiting {
+                self.pending.insert(key.clone(), now);
+                missing.push(key);
+            }
         }
         missing
     }
@@ -294,7 +319,7 @@ impl Root {
         }
     }
 
-    /// Batches missing visible `sprite:` / `dsprite:` cells into a single `Request::EmojiCells`.
+    /// Batches missing visible cells into a single `Request::EmojiCells`.
     pub(super) fn request_emoji_cells(&mut self, candidates: impl IntoIterator<Item = String>) {
         let images = &self.images;
         let missing = self
@@ -364,8 +389,9 @@ impl Root {
         }
         if let Some(clap) = dc_tokens::emoji_by_name("clap") {
             let clap = toned(clap, tone);
-            if let Some(sprite) = clap.sprite {
-                candidates.push(format!("dsprite:{sprite}"));
+            let key = emoji_key(clap, true);
+            if is_emoji_cell_key(&key) {
+                candidates.push(key);
             } else if !self
                 .images
                 .contains_key(&format!("emoji:{}", clap.surrogates))
@@ -376,9 +402,7 @@ impl Root {
         for (key, url) in images {
             self.request_image(key, url);
         }
-        if self.emoji_cells.ready {
-            self.request_emoji_cells(candidates);
-        }
+        self.request_emoji_cells(candidates);
     }
 
     /// Requests missing cells for the emoji picker's currently visible rows plus lookahead.
@@ -644,14 +668,14 @@ fn match_rank(name: &str, query: &str) -> Option<u8> {
 /// `Nu` in module 822123.
 fn category_label(category: &str) -> &'static str {
     match category {
-        "people" => "People",
-        "nature" => "Nature",
-        "food" => "Food",
-        "activity" => "Activities",
-        "travel" => "Travel",
-        "objects" => "Objects",
-        "symbols" => "Symbols",
-        "flags" => "Flags",
+        "people" => dc_intl::t("GX594D"),
+        "nature" => dc_intl::t("egIBDH"),
+        "food" => dc_intl::tr("Food"),
+        "activity" => dc_intl::t("O783tR"),
+        "travel" => dc_intl::tr("Travel"),
+        "objects" => dc_intl::tr("Objects"),
+        "symbols" => dc_intl::tr("Symbols"),
+        "flags" => dc_intl::t("vvaizu"),
         _ => "",
     }
 }
@@ -1126,7 +1150,7 @@ impl Root {
                 sections.push(Section {
                     availability: Default::default(),
                     key: "top_guild_emoji".to_owned(),
-                    label: format!("Top Emoji in {name}"),
+                    label: dc_intl::msg!("W6Wi1X", guildName = name),
                     icon: SectionIcon::Category("top_guild_emoji"),
                     items,
                 });
@@ -1197,7 +1221,7 @@ impl Root {
                 sections.push(Section {
                     availability: Default::default(),
                     key: (*category).to_owned(),
-                    label: dc_intl::tr(category_label(category)).to_owned(),
+                    label: category_label(category).to_owned(),
                     icon: SectionIcon::Category(category),
                     items,
                 });
@@ -1231,11 +1255,14 @@ impl Root {
             .picker
             .as_ref()
             .is_some_and(|open| open.target == target)
+            && self.layer_views.picker == self.view()
         {
             self.picker = None;
             cx.notify();
             return;
         }
+        let view = self.view();
+        self.layer_views.picker = view;
         // Module 31498 `shouldShow`: opening the expression picker hides autocomplete.
         self.clear_autocomplete_state();
         self.ensure_emoji_sheet();
@@ -1253,8 +1280,8 @@ impl Root {
             editor.set_placeholder(search_placeholder(target));
             editor
         });
-        let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
-            match event {
+        let events = cx.subscribe(&search, move |this, editor, event: &EditorEvent, cx| {
+            this.in_view(view, |this| match event {
                 EditorEvent::Edited => {
                     let query = editor.read(cx).text().to_owned();
                     if let Some(picker) = this.picker.as_mut() {
@@ -1264,7 +1291,7 @@ impl Root {
                 }
                 EditorEvent::Submit(_) => this.pick_highlighted_emoji(Default::default(), cx),
                 EditorEvent::Cancel => this.picker = None,
-            }
+            });
             cx.notify();
         });
         if nitro_packs::experiment_enabled(self) && nitro_packs::intention_allows_packs(target) {
@@ -1337,6 +1364,7 @@ impl Root {
     ) {
         if let Some(picker) = self.picker.as_ref()
             && picker.target == Target::Composer
+            && self.layer_views.picker == self.view()
         {
             if picker.tab == tab {
                 self.picker = None;
@@ -1544,6 +1572,10 @@ impl Root {
 
     /// A click on an emoji: into the composer, or onto the message. Shift keeps the picker open.
     fn choose_emoji(&mut self, item: Item, keep_open: bool, cx: &mut Context<Self>) {
+        self.in_picker_view(|this| this.choose_emoji_here(item, keep_open, cx));
+    }
+
+    fn choose_emoji_here(&mut self, item: Item, keep_open: bool, cx: &mut Context<Self>) {
         let Some((target, burst)) = self
             .picker
             .as_ref()
@@ -1746,7 +1778,10 @@ impl Root {
             self.picker = None;
         }
         if refocus_composer_after_emoji(target, keep_open) {
-            self.keys.pending_composer_focus = true;
+            match self.view() {
+                None => self.keys.pending_composer_focus = true,
+                view => self.keys.pending_view_focus = view,
+            }
         }
         cx.notify();
     }
@@ -1773,7 +1808,7 @@ impl Root {
             .line_height(px(size))
             .font_weight(FontWeight(600.))
             .text_color(color("--text-default"))
-            .child(acronym)
+            .child(crate::emoji_font::name(acronym))
             .into_any_element()
     }
 
@@ -2496,7 +2531,7 @@ impl Root {
                                     .text_color(color("--text-subtle"))
                                     .child(self.picker_guild_icon(guild.id, &guild.name, 14.))
                                     .child(
-                                        div().min_w(px(0.)).truncate().child(guild.name.clone()),
+                                        div().min_w(px(0.)).truncate().child(crate::emoji_font::name(guild.name.clone())),
                                     ),
                             )
                             .into_any_element()
@@ -2637,7 +2672,7 @@ impl Root {
         let right = self
             .tip_anchors
             .borrow()
-            .get("composer-box")
+            .get(self.view_key("composer-box"))
             .map_or(f32::from(viewport.width) - 8., |bounds| {
                 f32::from(bounds.right()) + 1.
             })
@@ -2813,10 +2848,11 @@ impl Root {
                 })
                 .child(label)
         };
-        let mut tabs = vec![
-            tab("picker-tab-gifs", "GIFs", Tab::Gifs),
-            tab("picker-tab-stickers", "Stickers", Tab::Stickers),
-        ];
+        let mut tabs: Vec<_> = super::plugin_hooks::favorite_anything::first_tabs()
+            .iter()
+            .map(|&(id, label, which)| tab(id, label, which))
+            .collect();
+        tabs.push(tab("picker-tab-stickers", dc_intl::tr("Stickers"), Tab::Stickers));
         if super::plugin_hooks::more_stickers::on() {
             tabs.push(tab(
                 "picker-tab-more-stickers",
@@ -2824,10 +2860,7 @@ impl Root {
                 Tab::MoreStickers,
             ));
         }
-        tabs.push(tab("picker-tab-emoji", "Emoji", Tab::Emoji));
-        if super::plugin_hooks::favorite_anything::on() {
-            tabs.push(tab("picker-tab-files", "Files", Tab::Files));
-        }
+        tabs.push(tab("picker-tab-emoji", dc_intl::t("XBkDoA"), Tab::Emoji));
         let show_sort = matches!(picker.target, Target::Composer | Target::Reaction { .. })
             && current == Tab::Emoji
             && !viewing_packs;
@@ -2958,13 +2991,7 @@ impl Root {
                 // The bare clap is a diversity sheet cell; its tones load as files (`emoji:` keys).
                 let tone_image = |tone: u8| {
                     let emoji = clap.map(|emoji| toned(emoji, tone))?;
-                    match emoji.sprite {
-                        Some(sprite) => self.images.get(&format!("dsprite:{sprite}")).cloned(),
-                        None => self
-                            .images
-                            .get(&format!("emoji:{}", emoji.surrogates))
-                            .cloned(),
-                    }
+                    self.images.get(&emoji_key(emoji, true)).cloned()
                 };
                 let open = self.skin_menu;
                 div()
@@ -2979,7 +3006,12 @@ impl Root {
                         window.blur(cx);
                         this.skin_menu = !this.skin_menu;
                         if let Some(clap) = dc_tokens::emoji_by_name("clap") {
-                            for tone in 1..=5u8 {
+                            let keys = (0..=5u8).map(|tone| emoji_key(toned(clap, tone), true));
+                            this.request_emoji_cells(keys.collect::<Vec<_>>());
+                            for tone in 0..=5u8 {
+                                if is_emoji_cell_key(&emoji_key(toned(clap, tone), true)) {
+                                    continue;
+                                }
                                 let surrogates = toned(clap, tone).surrogates;
                                 if let Some(file) = dc_tokens::emoji_file(surrogates) {
                                     this.request_image(
@@ -3072,13 +3104,13 @@ impl Root {
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(600.))
-                                .child("Add emoji confetti"),
+                                .child(dc_intl::tr("Add emoji confetti")),
                         )
                         .child(
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
-                                .child("This will play when your friend opens their gift"),
+                                .child(dc_intl::tr("This will play when your friend opens their gift")),
                         ),
                 )
                 .child(
@@ -3138,7 +3170,10 @@ impl Root {
             .children(sticky.map(|section| {
                 div()
                     .absolute()
-                    .top_0()
+                    // A pixel over the list's edge, which a scaled display can round to the row above.
+                    .top(px(-1.))
+                    .pt(px(1.))
+                    .bg(super::settings::client_theme::solid("--background-surface-high"))
                     .left_0()
                     .right(px(8.))
                     .block_mouse_except_scroll()
@@ -3214,18 +3249,19 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    .on_mouse_down_out(self.on_view(cx, |this, event: &MouseDownEvent, _, cx| {
                         // A press on the composer's own buttons is their toggle (the popout ignores its reference
                         // element), not a dismissal followed by a click that opens it again.
-                        let on_tools =
-                            event.button == gpui::MouseButton::Left
-                                && matches!(
-                                    this.picker.as_ref().map(|picker| &picker.target),
-                                    Some(Target::Composer)
-                                )
-                                && this.tip_anchors.borrow().get("composer-box").is_some_and(
-                                    |bounds| on_composer_tools(*bounds, event.position),
-                                );
+                        let on_tools = event.button == gpui::MouseButton::Left
+                            && matches!(
+                                this.picker.as_ref().map(|picker| &picker.target),
+                                Some(Target::Composer)
+                            )
+                            && this
+                                .tip_anchors
+                                .borrow()
+                                .get(this.view_key("composer-box"))
+                                .is_some_and(|bounds| on_composer_tools(*bounds, event.position));
                         // The closing press goes no further for non-right presses; right-clicks retarget in one click.
                         if !on_tools
                             && this.press_outside(super::keyboard::Layer::Picker, cx)
@@ -3631,6 +3667,29 @@ mod tests {
     use super::{EMOJIS, favorite_key, resolve_tone, tone_surrogate, unicode_matches};
     use crate::ui::emoji_popout::Kind;
 
+    /// An emoji with another picture leaves the cells of Discord's sheets, its skin tones too, and comes back to them.
+    /// Its cell is another one after each change of the look.
+    #[test]
+    fn an_emoji_of_another_set_is_no_cell_of_the_sheets() {
+        use super::Item;
+        use super::super::emoji_sets::{self, tests::Shown};
+        let clap = EMOJIS.iter().position(|emoji| emoji.names[0] == "clap").unwrap();
+        let clap = Item::Unicode(clap as u16);
+        assert!(clap.image_key(0).starts_with("dsprite:"));
+        {
+            let _shown = Shown::new("apple");
+            let cell = |text: &str| format!("cell:{}:{text}", emoji_sets::generation());
+            assert_eq!(clap.image_key(0), cell("\u{1f44f}"));
+            assert_eq!(clap.image_key(1), cell("\u{1f44f}\u{1f3fb}"));
+            let place = emoji_sets::cell_emoji(&clap.image_key(1)).unwrap();
+            assert_eq!(EMOJIS[usize::from(place)].surrogates, "\u{1f44f}\u{1f3fb}");
+            let before = clap.image_key(0);
+            let _shown = Shown::new("google");
+            assert_ne!(clap.image_key(0), before);
+        }
+        assert!(clap.image_key(0).starts_with("dsprite:"));
+    }
+
     #[test]
     fn a_cached_poster_does_not_replace_animated_picker_cells() {
         use super::Item;
@@ -3741,9 +3800,7 @@ impl Root {
             title: dc_intl::tr("Oh no!").into(),
             subtitle: Some(
                 div()
-                    .child(format!(
-                        "You cannot have more than {FAVORITES_MAX} favorites."
-                    ))
+                    .child(dc_intl::msg!("JaIyFi", count = FAVORITES_MAX))
                     .into_any_element(),
             ),
             body: None,
@@ -3975,6 +4032,19 @@ mod toggle_tests {
         );
     }
 
+    /// The cells of another set need no sheet of Discord's, and go out as one batch.
+    #[test]
+    fn cells_of_another_set_wait_for_no_sheet() {
+        let mut state = super::CellLoadState::default();
+        let keys = ["cell:1:a", "sprite:0", "cell:1:b", "cell:1:a"].map(str::to_owned);
+        let mut ask = |held: &str| state.take_missing(keys.clone(), |key| key == held);
+        assert_eq!(ask("cell:1:b"), ["cell:1:a"]);
+        assert_eq!(ask(""), ["cell:1:b"]);
+        assert!(ask("").is_empty(), "both are on their way");
+        state.mark_loaded("cell:1:a");
+        assert_eq!(state.take_missing(keys, |_| false), ["cell:1:a"]);
+    }
+
     #[test]
     fn visible_row_range_includes_lookahead_and_clamps() {
         assert_eq!(super::visible_row_range(&[], 0, 0., 340.), 0..0);
@@ -3998,5 +4068,32 @@ mod toggle_tests {
         assert_eq!(super::visible_row_range(&rows, 4, 0., 150.), 3..10);
         // Near the end: clamped to rows.len().
         assert_eq!(super::visible_row_range(&rows, 10, 0., 150.), 9..12);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod cell_draw_tests {
+    use super::super::watched::{frame, in_a_guild, one_channel};
+    use crate::net::Update;
+
+    /// Emoji that arrive for the picker redraw the main view, which draws it, and leave the messages and the lists.
+    #[test]
+    fn cells_that_arrive_redraw_no_area() {
+        in_a_guild(one_channel(), |root, cx, watch| {
+            for (key, what) in [("sprite:0", "a cell of Discord's sheet"), ("cell:1:a", "a cell of another set")] {
+                for _ in 0..2 {
+                    frame(cx, 16);
+                }
+                watch.take();
+                root.update(cx, |root, cx| {
+                    root.apply_update(Update::Images(vec![(key.to_owned(), b"BM".to_vec())]), cx);
+                });
+                for _ in 0..3 {
+                    frame(cx, 16);
+                }
+                watch.main_alone(what);
+                assert!(root.read_with(cx, |root, _| root.images.contains_key(key)));
+            }
+        });
     }
 }

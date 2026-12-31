@@ -10,7 +10,9 @@
 
 use super::client_theme::solid;
 use super::{Root, color, panel_nudge};
-use crate::ui::{avatar_source, desaturated, format_timestamp, name_styles, saturation, scrollbar};
+use crate::ui::{
+    avatar_source, desaturated, format_timestamp, name_styles, saturation, scrollbar, status_ring,
+};
 use dc_intl::Arg;
 use dc_state::User;
 use gpui::{
@@ -289,6 +291,7 @@ impl Root {
             .size(px(32.))
             .flex_none()
             .children(image.map(|image| img(image).size(px(32.)).rounded_full()))
+            .children((status == "mobile").then(|| status_ring::around("online", 10.)).flatten())
             .child(if status == "mobile" {
                 mobile_status_32(surface).into_any_element()
             } else {
@@ -334,6 +337,7 @@ impl Root {
             })
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(22.))
                     .font_weight(FontWeight(500.))
@@ -390,6 +394,7 @@ impl Root {
         };
         let pill = |glyph: &'static str, count: &'static str, me: bool| {
             let image = self.images.get(&format!("emoji:{glyph}")).cloned();
+            let themed = super::client_theme::reaction_look(me);
             div()
                 .h(px(30.))
                 .px(px(6.))
@@ -398,11 +403,12 @@ impl Root {
                 .flex_none()
                 .items_center()
                 .border_1()
-                .when(me, |this| {
+                .when_some(themed, |this, (fill, border)| this.bg(fill).border_color(border))
+                .when(me && themed.is_none(), |this| {
                     this.bg(color("--reaction-background-reacted-default"))
                         .border_color(color("--reaction-border-reacted-default"))
                 })
-                .when(!me, |this| {
+                .when(!me && themed.is_none(), |this| {
                     this.bg(color("--reaction-background-default"))
                         // `17256`: `.high-contrast-mode .reaction_MmKct8 { border-color: var(--border-subtle) }`.
                         .border_color(if super::client_theme::high_contrast_enabled() {
@@ -426,7 +432,7 @@ impl Root {
                         .line_height(px(16.))
                         .font_weight(FontWeight(600.))
                         .text_color(if me {
-                            color("--reaction-text-reacted-default")
+                            super::client_theme::own_reaction_count()
                         } else {
                             color("--text-subtle")
                         })

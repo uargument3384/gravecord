@@ -421,7 +421,7 @@ impl Root {
                     .into_any_element(),
                 );
             }
-            let name_arg = guild_name.unwrap_or("this server");
+            let name_arg = guild_name.unwrap_or(dc_intl::tr("this server"));
             let subtitle_runs = match kind {
                 JoinConfirmKind::Withdraw => {
                     format_bold_runs("9ZezpN", &[("name", Arg::Str(Cow::Borrowed(name_arg)))])
@@ -459,6 +459,7 @@ impl Root {
                         .text_color(color("--text-default"))
                         .children(subtitle_runs.into_iter().map(|(chunk, bold)| {
                             div()
+                                .min_w_0()
                                 .when(bold, |d| {
                                     d.font_weight(FontWeight(700.))
                                         .text_color(color("--text-strong"))
@@ -685,6 +686,7 @@ impl Root {
                             .into_any_element()
                     });
                 let btns = div()
+                    .flex_wrap()
                     .w_full()
                     .flex()
                     .items_center()

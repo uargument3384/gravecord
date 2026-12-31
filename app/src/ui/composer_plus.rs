@@ -139,6 +139,25 @@ pub(super) fn poll_body_with_emojis(
     }))
 }
 
+/// What a press of the "+" button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlusPress {
+    Menu,
+    PickFiles,
+    Nothing,
+}
+
+/// Module 316576: a click opens the menu, and a double click the file picker where files can be sent. `on_click`:
+/// BetterUploadButton picks files on the first click already.
+fn plus_press(clicks: usize, can_pick: bool, on_click: bool) -> PlusPress {
+    match (can_pick, on_click) {
+        (true, true) if clicks > 1 => PlusPress::Nothing,
+        (true, true) => PlusPress::PickFiles,
+        (true, false) if clicks == 2 => PlusPress::PickFiles,
+        _ => PlusPress::Menu,
+    }
+}
+
 /// `text` cut to `max` characters, or `None` when it already fits.
 fn clipped(text: &str, max: usize) -> Option<String> {
     (text.chars().count() > max).then(|| text.chars().take(max).collect())
@@ -177,6 +196,14 @@ impl Root {
         ))
     }
 
+    /// Whether the account has all of `permission` in a server's channel or thread (whose parent then decides), as
+    /// `PermissionStore.can` answers for either; `None` in a DM.
+    pub(super) fn can_in_chat(&self, channel: Id, permission: u64) -> Option<bool> {
+        let guild = self.guild_of_channel(channel)?;
+        let input = self.chat_input_for(guild, channel)?;
+        Some(input.permissions & permission == permission)
+    }
+
     /// The open guild channel's or thread's text area (module 989161 `nS`); `None` in a DM, where it is never
     /// disabled.
     pub(super) fn chat_input(&self) -> Option<permissions::ChatInput> {
@@ -188,8 +215,24 @@ impl Root {
         self.chat_input().is_some_and(|input| input.disabled)
     }
 
+    pub(super) fn press_plus(&mut self, clicks: usize, cx: &mut Context<Self>) {
+        let on_click = super::plugin_hooks::better_upload_button();
+        match plus_press(clicks, self.can_pick_files(), on_click) {
+            PlusPress::Menu => self.toggle_plus_menu(cx),
+            PlusPress::PickFiles => {
+                self.plus_menu = false;
+                self.pick_files(cx);
+                cx.notify();
+            }
+            PlusPress::Nothing => {}
+        }
+    }
+
     pub(super) fn toggle_plus_menu(&mut self, cx: &mut Context<Self>) {
-        self.plus_menu = !self.plus_menu;
+        let view = self.view();
+        // The button of another chat moves the menu there.
+        self.plus_menu = !self.plus_menu || self.layer_views.plus != view;
+        self.layer_views.plus = view;
         self.schedule.submenu = false;
         cx.notify();
     }
@@ -310,6 +353,7 @@ impl Root {
             self.answer_editor(cx, &mut events),
         ];
         window.focus(&question.read(cx).focus_handle(cx), cx);
+        self.layer_views.poll = self.view();
         self.poll = Some(PollForm {
             question,
             answers,
@@ -381,6 +425,10 @@ impl Root {
     }
 
     pub(super) fn post_poll(&mut self, cx: &mut Context<Self>) {
+        self.in_view(self.layer_views.poll, |this| this.post_poll_here(cx));
+    }
+
+    fn post_poll_here(&mut self, cx: &mut Context<Self>) {
         let (Some(channel), Some(form)) = (self.channel, self.poll.as_mut()) else {
             return;
         };
@@ -400,9 +448,9 @@ impl Root {
         let Some(body) = poll_body_with_emojis(&question, &paired, form.multiple, form.duration)
         else {
             form.error = Some(if question.trim().is_empty() {
-                "Please enter a question."
+                dc_intl::tr("Please enter a question.")
             } else {
-                "Please enter at least one answer."
+                dc_intl::tr("Please enter at least one answer.")
             });
             cx.notify();
             return;
@@ -427,7 +475,11 @@ impl Root {
     /// message request's panel, which sits on the window's right edge. A drawn composer says it itself, since a voice
     /// channel's chat sits at the right of the call.
     pub(super) fn composer_column_left(&self) -> f32 {
-        let composer = self.tip_anchors.borrow().get("composer-box").copied();
+        let composer = self
+            .tip_anchors
+            .borrow()
+            .get(self.view_key("composer-box"))
+            .copied();
         if let Some(composer) = composer {
             column_left_of(f32::from(composer.left()), self.ui_density().space_xs())
         } else if self.message_requests_active() && self.channel.is_some() {
@@ -560,7 +612,7 @@ impl Root {
                     this.child(icon("pm_chevron", 20., "--interactive-icon-default"))
                 })
                 // The submenu follows the pointer: the Schedule Message row opens it, any other row closes it.
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                .on_hover(self.on_view(cx, move |this, hovered: &bool, _, cx| {
                     let open = !disabled && entry == Some(Plus::Schedule);
                     if *hovered && this.schedule.submenu != open {
                         this.schedule.submenu = open;
@@ -568,7 +620,7 @@ impl Root {
                     }
                 }))
                 .when(!disabled, |this| {
-                    this.on_click(cx.listener(move |this, _, window, cx| {
+                    this.on_click(self.on_view(cx, move |this, _, window, cx| {
                         match entry {
                             Some(entry) => this.run_plus(entry, window, cx),
                             None => this.plus_menu = false,
@@ -731,7 +783,7 @@ impl Root {
             .size_full()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     if this.press_outside(super::keyboard::Layer::PlusMenu, cx) {
                         cx.stop_propagation();
                     }
@@ -739,7 +791,7 @@ impl Root {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     if this.press_outside(super::keyboard::Layer::PlusMenu, cx) {
                         cx.stop_propagation();
                     }
@@ -747,7 +799,7 @@ impl Root {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     this.press_outside(super::keyboard::Layer::PlusMenu, cx);
                 }),
             )
@@ -847,7 +899,8 @@ impl Root {
                             .cursor_pointer()
                             .text_color(color("--interactive-text-default"))
                             .hover(|this| this.text_color(color("--interactive-text-active")))
-                            .on_click(cx.listener(
+                            .on_click(self.on_view(
+                                cx,
                                 move |this, event: &gpui::ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.open_picker(
@@ -860,7 +913,7 @@ impl Root {
                             ))
                             .on_mouse_up(
                                 MouseButton::Right,
-                                cx.listener(move |this, _, _, cx| {
+                                self.on_view(cx, move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_poll_answer_emoji(index, None, cx);
                                 }),
@@ -888,7 +941,7 @@ impl Root {
                                 .justify_center()
                                 .cursor_pointer()
                                 .child(icon("ob_trash", 16., "--icon-strong"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_view(cx, move |this, _, _, cx| {
                                     this.remove_poll_answer(index, cx)
                                 })),
                         )
@@ -896,10 +949,9 @@ impl Root {
                     .into_any_element()
             })
             .collect();
-        let duration_label = DURATIONS
-            .iter()
-            .find(|(hours, _)| *hours == form.duration)
-            .map_or(dc_intl::tr("24 hours"), |(_, label)| dc_intl::tr(label));
+        let duration_label = super::message_text::filled(
+            DURATIONS.iter().find(|(hours, _)| *hours == form.duration).map_or("24 hours", |(_, label)| *label),
+        );
         let poll_trigger_bounds = self.tip_anchors.borrow().get("poll-duration").copied();
         let list = form.duration_open.then(|| {
             gpui::deferred(
@@ -919,7 +971,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(cx.listener(
+                    .on_mouse_down_out(self.on_view(
+                        cx,
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
                             if poll_trigger_bounds.is_none_or(|b| !b.contains(&event.position))
                                 && let Some(form) = this.poll.as_mut()
@@ -942,8 +995,8 @@ impl Root {
                             .hover(|this| this.bg(color("--background-mod-subtle")))
                             .text_size(px(14.))
                             .text_color(color("--text-default"))
-                            .child(dc_intl::tr(text))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .child(div().min_w_0().truncate().child(super::message_text::filled(text)))
+                            .on_click(self.on_view(cx, move |this, _, _, cx| {
                                 if let Some(form) = this.poll.as_mut() {
                                     form.duration = hours;
                                     form.duration_open = false;
@@ -1005,7 +1058,7 @@ impl Root {
                             .text_color(color("--control-secondary-text-default"))
                             .child(icon("plus_small", 16., "--control-secondary-text-default"))
                             .child(dc_intl::tr("Add another answer"))
-                            .on_click(cx.listener(|this, _, _, cx| this.add_poll_answer(cx))),
+                            .on_click(self.on_view(cx, |this, _, _, cx| this.add_poll_answer(cx))),
                     ),
                 )
             })
@@ -1030,17 +1083,18 @@ impl Root {
                             .cursor_pointer()
                             .text_size(px(16.))
                             .text_color(color("--text-strong"))
-                            .child(div().flex_1().child(duration_label))
+                            .child(div().min_w_0().truncate().flex_1().child(duration_label))
                             // `.chevronButton_vWC4bk`: 36px wide with `padding-inline: 0 var(--space-4)`.
                             .child(
                                 div()
+                                    .flex_none()
                                     .w(px(36.))
                                     .pr(px(4.))
                                     .flex()
                                     .justify_center()
                                     .child(icon("select_chevron", 20., "--icon-strong")),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(self.on_view(cx, |this, _, _, cx| {
                                 if let Some(form) = this.poll.as_mut() {
                                     form.duration_open = !form.duration_open;
                                 }
@@ -1058,6 +1112,7 @@ impl Root {
             .cursor_pointer()
             .child(
                 div()
+                    .flex_none()
                     .size(px(20.))
                     .rounded(px(4.))
                     .border_2()
@@ -1076,12 +1131,13 @@ impl Root {
             )
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
                     .child(dc_intl::tr("Allow Multiple Answers")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(self.on_view(cx, |this, _, _, cx| {
                 if let Some(form) = this.poll.as_mut() {
                     form.multiple = !form.multiple;
                 }
@@ -1142,6 +1198,18 @@ mod tests {
 
     fn texts(items: &[&str]) -> Vec<String> {
         items.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_double_click_on_the_plus_button_picks_files() {
+        assert_eq!(plus_press(1, true, false), PlusPress::Menu);
+        assert_eq!(plus_press(2, true, false), PlusPress::PickFiles);
+        assert_eq!(plus_press(3, true, false), PlusPress::Menu, "the picker opens once");
+        assert_eq!(plus_press(2, false, false), PlusPress::Menu, "no files may be sent here");
+        // BetterUploadButton has the picker open from the first click.
+        assert_eq!(plus_press(1, true, true), PlusPress::PickFiles);
+        assert_eq!(plus_press(2, true, true), PlusPress::Nothing);
+        assert_eq!(plus_press(1, false, true), PlusPress::Menu);
     }
 
     #[test]

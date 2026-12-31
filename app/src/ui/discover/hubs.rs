@@ -12,8 +12,8 @@ use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
 use crate::ui::{color, editor_style, icon};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, HighlightStyle, InteractiveText, IntoElement,
-    SharedString, StyledText, Subscription, Window, deferred, div, prelude::*, px, rgba,
+    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
+    deferred, div, prelude::*, px, rgba,
 };
 use serde_json::{Value, json};
 
@@ -83,7 +83,8 @@ impl Root {
     pub(in crate::ui) fn hub_dialog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let email = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_placeholder("name@school.edu".to_owned());
+            editor.set_keeps_text(true);
+            editor.set_placeholder_key("ImAOh5");
             editor.set_scrolling_single_line();
             editor
         });
@@ -167,14 +168,14 @@ impl Root {
                 text(20., 24., 600., "--text-strong")
                     .mt(px(16.))
                     .h(px(48.))
-                    .child("Find study groups, clubs, and friends in the Student Hub for your school!"),
+                    .child(dc_intl::tr("Find study groups, clubs, and friends in the Student Hub for your school!")),
             )
             .child(
                 text(14., 18., 400., "--text-default")
                     .mt(px(16.))
                     .h(px(36.))
                     .child(
-                        "Meet classmates from your school, discover communities, and share your servers, all in one place.",
+                        dc_intl::tr("Meet classmates from your school, discover communities, and share your servers, all in one place."),
                     ),
             )
             .child(div().flex_1())
@@ -197,7 +198,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-connected-text-default"))
-                    .child("Join Hub")
+                    .child(dc_intl::tr("Join Hub"))
                     .on_click(cx.listener(|this, _, window, cx| this.hub_dialog_open(window, cx))),
             );
         let hub_cards: Vec<AnyElement> = self
@@ -304,11 +305,11 @@ impl Root {
                     .child(
                         text(14., 18., 500., "--text-default")
                             .w(px(400.))
-                            .child("Hubs are not affiliated with or managed by schools."),
+                            .child(dc_intl::tr("Hubs are not affiliated with or managed by schools.")),
                     )
                     .child(
                         text(14., 18., 500., "--text-default").w(px(400.)).child(
-                            "Servers listed in the school\u{2019}s Student Hub are run by students. Users do not need to be a member of a Student Hub to be invited to join a server listed there.",
+                            dc_intl::tr("Servers listed in the school\u{2019}s Student Hub are run by students. Users do not need to be a member of a Student Hub to be invited to join a server listed there."),
                         ),
                     ),
             )
@@ -374,7 +375,7 @@ impl Root {
                             .flex_none()
                             .w(px(394.))
                             .child(
-                                "Find study groups, clubs, and friends in the Student Hub for your school!",
+                                dc_intl::tr("Find study groups, clubs, and friends in the Student Hub for your school!"),
                             ),
                     )
                     .child(
@@ -408,7 +409,7 @@ impl Root {
                         text(16., 20., 500., "--text-strong")
                             .h(px(20.))
                             .mb(px(8.))
-                            .child("Your Student Email"),
+                            .child(dc_intl::tr("Your Student Email")),
                     )
                     .child(field)
                     .children(error.map(|message| {
@@ -451,7 +452,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--control-primary-text-default"))
-                            .child("Join Hub")
+                            .child(dc_intl::tr("Join Hub"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hub_dialog_submit(cx);
                                 cx.notify();
@@ -495,43 +496,12 @@ impl Root {
 
 /// `cgT481`: the data notice with its two links.
 fn terms_text() -> AnyElement {
-    let parts: [(&str, Option<&'static str>); 5] = [
-        ("Review Discord's ", None),
-        ("Terms of Service", Some(TERMS)),
-        (" and ", None),
-        ("Privacy Policy", Some(PRIVACY)),
-        (
-            " to learn more about how we use your data. Hubs are not affiliated with or managed by schools. Servers listed in the school's Student Hub are run by students. Users do not need to be a member of a Student Hub to be invited to join a server listed there.",
-            None,
-        ),
-    ];
-    let mut text = String::new();
-    let mut highlights = Vec::new();
-    let mut links: Vec<(std::ops::Range<usize>, &'static str)> = Vec::new();
-    for (part, link) in parts {
-        let start = text.len();
-        text.push_str(part);
-        if let Some(url) = link {
-            highlights.push((
-                start..text.len(),
-                HighlightStyle {
-                    color: Some(color("--text-link").into()),
-                    ..Default::default()
-                },
-            ));
-            links.push((start..text.len(), url));
-        }
-    }
-    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
-    InteractiveText::new(
-        SharedString::from("discover-hub-terms"),
-        StyledText::new(text).with_highlights(highlights),
+    crate::ui::message_text::linked_message(
+        "discover-hub-terms",
+        "cgT481",
+        &[("termsURL", TERMS.into()), ("privacyURL", PRIVACY.into())],
+        |url, _, cx| cx.open_url(url),
     )
-    .on_click(ranges, move |at, _, cx| {
-        if let Some((_, url)) = links.get(at) {
-            cx.open_url(url);
-        }
-    })
     .into_any_element()
 }
 
@@ -738,5 +708,35 @@ mod tests {
         for key in ["K50GHd", "emRpdS", "MJQOuJ"] {
             assert!(!dc_intl::t(key).is_empty(), "missing 814255 key {key}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod window_tests {
+    use super::*;
+    use crate::ui::jump::first_page_tests::{root, with_window};
+
+    #[test]
+    fn enter_looks_up_the_typed_address() {
+        with_window(|cx| {
+            let (root, mut queue, cx) = root(cx);
+            cx.update(|window, cx| root.update(cx, |root, cx| root.hub_dialog_open(window, cx)));
+            while queue.try_recv().is_some() {}
+            let email = root.read_with(cx, |root, _| {
+                root.discover.servers.hub.as_ref().unwrap().email.clone()
+            });
+            email.update(cx, |email, cx| {
+                email.set_text("name@school.edu");
+                email.submit(cx);
+            });
+            cx.run_until_parked();
+            let sent = std::iter::from_fn(|| queue.try_recv())
+                .find_map(|request| match request {
+                    Request::Rest { route, body, .. } if route == LOOKUP_ROUTE => body,
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(sent["email"], "name@school.edu");
+        });
     }
 }

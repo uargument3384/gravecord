@@ -22,6 +22,7 @@ mod update_ui;
 #[cfg(windows)]
 mod winsys;
 pub mod wording;
+pub mod words;
 
 #[cfg(windows)]
 use paths::Options;
@@ -34,7 +35,7 @@ pub fn run() -> i32 {
     let options = match paths::parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {
-            dialog::error(None, "gravecord setup", &message);
+            dialog::error(None, words::tr("gravecord setup"), &message);
             return 2;
         }
     };
@@ -63,12 +64,12 @@ pub fn run() -> i32 {
     match outcome {
         Ok(code) => code,
         Err(error) => {
-            let message = format!("{error:#}");
-            log_failure(&message);
+            let failure = words::Failure::of(&error);
+            log_failure(&failure.english);
             if silent {
-                eprintln!("{message}");
+                eprintln!("{}", failure.english);
             } else {
-                dialog::error(None, "gravecord setup", &message);
+                dialog::error(None, words::tr("gravecord setup"), &failure.shown);
             }
             1
         }
@@ -93,7 +94,7 @@ fn setup(options: Options, exe: &Path) -> anyhow::Result<i32> {
         )
     {
         let err = (page == paths::ShotPage::UpdateSplashError).then(|| {
-            "Could not replace gravecord.exe: Access is denied. Close gravecord and retry."
+            "Could not replace gravecord.exe: Access is denied. (os error 5). Nothing was changed; close gravecord and run setup again."
                 .to_owned()
         });
         let ok = update_ui::screenshot(
@@ -194,7 +195,8 @@ fn uninstall(options: &Options, exe: &Path) -> anyhow::Result<i32> {
         },
     )?;
     if !options.silent {
-        dialog::info(None, "Uninstall gravecord", "gravecord was removed.");
+        let done = dialog::removed();
+        dialog::info(None, &done.title, &done.text);
     }
     // This exe is the last file in the folder; it can only be deleted once it has exited. The helper is started
     // only now, after the dialog is gone, and waits for this process by id.
@@ -211,7 +213,7 @@ fn uninstall(options: &Options, exe: &Path) -> anyhow::Result<i32> {
 fn close_running(exe: &Path, silent: bool) -> anyhow::Result<()> {
     if silent {
         anyhow::ensure!(
-            winsys::ask_to_close(exe, std::time::Duration::from_secs(8)),
+            winsys::close_or_end(exe, std::time::Duration::from_secs(8)),
             "gravecord is still running; close it and run setup again."
         );
         Ok(())

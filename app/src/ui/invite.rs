@@ -212,7 +212,7 @@ pub(super) fn invite_target_copy(
 ) -> (String, &'static str) {
     match target {
         InviteTarget::Server => (
-            format!("Invite friends to {guild_name}"),
+            dc_intl::msg!("NvVBJU", name = guild_name),
             dc_intl::t("MLkj7N"),
         ),
         InviteTarget::Stream { .. } => (dc_intl::t("6VQaqd").to_owned(), dc_intl::t("1b9neu")),
@@ -377,7 +377,7 @@ impl Root {
     ) {
         let search = cx.new(|cx| {
             let mut editor = Editor::search(editor_style(), cx);
-            editor.set_placeholder(dc_intl::t("CmSHYx").to_owned());
+            editor.set_placeholder_key("CmSHYx");
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -403,7 +403,7 @@ impl Root {
         });
         let role_search = cx.new(|cx| {
             let mut editor = Editor::search(editor_style(), cx);
-            editor.set_placeholder(dc_intl::t("/djIh7").to_owned());
+            editor.set_placeholder_key("/djIh7");
             editor
         });
         let role_events = cx.subscribe(&role_search, |this, editor, event: &EditorEvent, cx| {
@@ -672,7 +672,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-default"))
-                            .child(user.display_name().to_owned()),
+                            .child(crate::emoji_font::name(self.picker_name(user))),
                     )
                     .child(
                         div()
@@ -704,7 +704,7 @@ impl Root {
                             this.send_invite(id, cx);
                         }
                     }))
-                    .child(if sent { "Sent" } else { "Invite" }),
+                    .child(if sent { dc_intl::t("dVT149") } else { dc_intl::t("jYnGPG") }),
             )
             .into_any_element()
     }
@@ -730,29 +730,11 @@ impl Root {
             InviteError::TooMany if !manage => line.child(dc_intl::t("/FxH6G")).into_any_element(),
             InviteError::TooMany => {
                 // `H/RUY1` with its two hooks.
-                let lead = "The maximum number of server invites have been generated. ";
-                let list = "View invites for this server.";
-                let help = "Learn more";
-                let text =
-                    format!("{lead}{list} {help} about how server invitations work on Discord!");
-                let list_at = lead.len()..lead.len() + list.len();
-                let help_at = list_at.end + 1..list_at.end + 1 + help.len();
-                let link = gpui::HighlightStyle {
-                    color: Some(color("--text-link").into()),
-                    ..Default::default()
-                };
                 let root = cx.entity().downgrade();
                 let guild = self.invite_guild().map(|guild| guild.id).or(self.guild);
                 line.child(
-                    gpui::InteractiveText::new(
-                        "invite-error",
-                        gpui::StyledText::new(text).with_highlights(vec![
-                            (list_at.clone(), link),
-                            (help_at.clone(), link),
-                        ]),
-                    )
-                    .on_click(vec![list_at, help_at], move |at, _, cx| {
-                        if at == 1 {
+                    super::message_text::linked_message("invite-error", "H/RUY1", &[], move |hook, _, cx| {
+                        if hook == "inviteHelpHook" {
                             cx.open_url(INVITES_HELP);
                             return;
                         }
@@ -936,13 +918,16 @@ impl Root {
                         .child(self.invite_role_dot(role))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(14.))
                                 .line_height(px(18.))
                                 .text_color(color("--control-secondary-text-default"))
-                                .child(self.invite_role_name(role)),
+                                .child(crate::emoji_font::name(self.invite_role_name(role))),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .id(SharedString::from(format!("invite-tag-{role}")))
                                 .size(px(18.))
                                 .rounded(px(4.))
@@ -1164,6 +1149,8 @@ impl Root {
                             .items_center()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .flex_1()
                                     .text_size(px(16.))
                                     .line_height(px(20.))
@@ -1244,6 +1231,7 @@ impl Root {
                                 .items_center()
                                 .child(
                                     div()
+                                        .flex_none()
                                         .w(px(32.))
                                         .mr(px(4.))
                                         .flex()
@@ -1252,11 +1240,13 @@ impl Root {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .flex_1()
                                         .text_size(px(16.))
                                         .line_height(px(20.))
                                         .text_color(color("--text-strong"))
-                                        .child(self.invite_role_name(role)),
+                                        .child(crate::emoji_font::name(self.invite_role_name(role))),
                                 )
                                 .child(
                                     div()
@@ -1379,7 +1369,7 @@ impl Root {
                 people.push(user.clone());
             }
         }
-        people.sort_by_key(|user| user.display_name().to_lowercase());
+        people.sort_by_cached_key(|user| self.picker_name(user).to_lowercase());
         // Module 137811 / 520006: omit users already connected to the target voice/Stage channel.
         if matches!(
             invite.target,
@@ -1394,11 +1384,7 @@ impl Root {
                 .collect();
             people.retain(|user| !in_channel.contains(&user.id));
         }
-        people.retain(|user| {
-            query.is_empty()
-                || user.display_name().to_lowercase().contains(&query)
-                || user.username.to_lowercase().contains(&query)
-        });
+        people.retain(|user| query.is_empty() || self.picker_finds(user, &query));
         people
     }
 
@@ -1450,6 +1436,8 @@ impl Root {
             .items_center()
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .flex_1()
                     .pl(px(10.))
                     .line_height(px(20.))
@@ -1477,10 +1465,10 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !copy_link.is_empty() {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_link.clone()));
-                            this.show_app_toast("Copied!", cx);
+                            this.show_app_toast(dc_intl::tr("Copied!"), cx);
                         }
                     }))
-                    .child("Copy"),
+                    .child(dc_intl::tr("Copy")),
             );
 
         let body = if !has_suggestions {
@@ -1530,6 +1518,7 @@ impl Root {
                                 .child(super::server_onboarding::checkbox(never_expires, false))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .text_color(color("--text-default"))
@@ -1727,10 +1716,15 @@ impl Root {
                                 .flex()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
-                                .child(div().text_color(color("--text-muted")).child(format!(
-                                    "{}\u{a0}",
-                                    expiry_line(invite.max_age, invite.max_uses)
-                                )))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_color(color("--text-muted"))
+                                        .child(format!(
+                                            "{}\u{a0}",
+                                            expiry_line(invite.max_age, invite.max_uses)
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .id("invite-edit-link")
@@ -1767,7 +1761,7 @@ impl Root {
                         .items_center()
                         .gap(px(4.))
                         .child(icon("voice_channel", 16., "--text-subtle"))
-                        .child(channel_name),
+                        .child(div().min_w_0().child(crate::emoji_font::name(channel_name))),
                 )
                 .child(
                     div()
@@ -1782,30 +1776,35 @@ impl Root {
                 .items_center()
                 .gap(px(4.))
                 .child(icon("voice_channel", 16., "--text-subtle"))
-                .child(channel_name)
+                .child(div().min_w_0().child(crate::emoji_font::name(channel_name)))
                 .into_any_element(),
             InviteTarget::Stage => div()
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .child(icon("stage_channel", 16., "--text-subtle"))
-                .child(channel_name)
+                .child(div().min_w_0().child(crate::emoji_font::name(channel_name)))
                 .into_any_element(),
             InviteTarget::Event { .. } => div()
                 .text_color(color("--text-subtle"))
                 .child(dc_intl::t("ueCrHB"))
                 .into_any_element(),
-            InviteTarget::Server => div()
-                .flex()
-                .items_center()
-                .child("Recipients will land in\u{a0}")
-                .child(div().ml(px(2.)).mr(px(2.)).child(icon(
-                    "text_channel",
-                    16.,
-                    "--text-subtle",
-                )))
-                .child(channel_name)
-                .into_any_element(),
+            InviteTarget::Server => {
+                let (before, _, after) =
+                    super::message_text::split_message("MkSwTR", &[], "channelNameHook");
+                div()
+                    .flex()
+                    .items_center()
+                    .child(before)
+                    .child(div().ml(px(2.)).mr(px(2.)).child(icon(
+                        "text_channel",
+                        16.,
+                        "--text-subtle",
+                    )))
+                    .child(div().min_w_0().child(crate::emoji_font::name(channel_name)))
+                    .children((!after.is_empty()).then_some(after))
+                    .into_any_element()
+            }
         };
         Some(modal::render(
             modal::Spec {
@@ -1855,6 +1854,8 @@ impl Root {
                 ))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(13.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--control-secondary-text-default"))

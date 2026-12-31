@@ -50,6 +50,8 @@ pub(super) struct TransformEditor {
 #[derive(Default)]
 pub(super) struct ComposerAi {
     pub busy: Option<Busy>,
+    /// The chat beside the main one whose text is being worked on.
+    pub view: Option<super::thread_side::SideKind>,
     pub manage_open: bool,
     pub editor: Option<TransformEditor>,
 }
@@ -132,15 +134,16 @@ impl Root {
             return;
         }
         let (toast, key) = match &busy {
-            Busy::Grammar => ("Fixing Grammar".to_owned(), "grammar".to_owned()),
+            Busy::Grammar => (dc_intl::tr("Fixing Grammar").to_owned(), "grammar".to_owned()),
             Busy::Translate(name) => (
-                format!("Translating to {name}"),
+                dc_intl::msg!("Znl8Z8", targetLanguage = name),
                 format!("translate:{name}"),
             ),
-            Busy::Transform(name) => (format!("Applying {name}"), format!("transform:{name}")),
+            Busy::Transform(name) => (dc_intl::msg!("menu.applying", name = name), format!("transform:{name}")),
         };
         self.show_app_toast_owned(toast, cx);
         self.composer_ai.busy = Some(busy);
+        self.composer_ai.view = self.view();
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("{KEY_PREFIX}{key}")),
             method: reqwest::Method::POST,
@@ -204,11 +207,14 @@ impl Root {
             && let Some(content) = body["body"]["content"].as_str()
         {
             let content = content.to_owned();
-            self.composer
-                .update(cx, |composer, cx| composer.insert(&content, cx));
+            let view = self.composer_ai.view;
+            self.in_view(view, |this| {
+                this.composer
+                    .update(cx, |composer, cx| composer.insert(&content, cx));
+            });
             let done = match busy {
-                Some(Busy::Grammar) => "Grammar Fixed".to_owned(),
-                Some(Busy::Translate(name)) => format!("Translated to {name}"),
+                Some(Busy::Grammar) => dc_intl::tr("Grammar Fixed").to_owned(),
+                Some(Busy::Translate(name)) => dc_intl::msg!("FtVUqm", targetLanguage = name),
                 Some(Busy::Transform(name)) => name,
                 None => return,
             };
@@ -372,7 +378,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .child(Self::transform_field("Name", open.name.clone(), false))
+                        .child(Self::transform_field(dc_intl::t("2sob7O"), open.name.clone(), false))
                         .child(Self::transform_field("Prompt", open.prompt.clone(), true))
                         .into_any_element(),
                 ),

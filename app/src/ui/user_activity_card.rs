@@ -103,7 +103,7 @@ pub(crate) fn render_stage_activity_delegate(
                 .text_size(px(11.))
                 .font_weight(FontWeight(700.))
                 .text_color(color("--text-muted"))
-                .child(stage_activity_header_subtitle().to_uppercase()),
+                .child(dc_intl::uppercase(stage_activity_header_subtitle())),
         )
         .child(
             div()
@@ -383,8 +383,8 @@ pub(crate) fn format_activity_header(data: &UserActivityCardData) -> String {
         && let Some(platform) = data.platform.as_deref()
     {
         let label = match platform.to_ascii_lowercase().as_str() {
-            "ps4" => Some("PS4"),
-            "ps5" => Some("PS5"),
+            "ps4" => Some(dc_intl::t("fJyyQn")),
+            "ps5" => Some(dc_intl::t("oElqN5")),
             "xbox" => Some("Xbox"),
             "samsung" => Some("Samsung Galaxy"),
             _ => None,
@@ -774,6 +774,8 @@ pub(crate) fn render_user_activity_actions(
                     .child(icon(ico, 16., "--icon-strong"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))

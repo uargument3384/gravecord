@@ -8,7 +8,7 @@ mod account_panels;
 mod mfa;
 pub(in crate::ui) use account_dialogs::FORM_KEY as ACCOUNT_FORM_KEY;
 pub(in crate::ui) use account_dialogs::USERNAME_KEY as ACCOUNT_USERNAME_KEY;
-pub(in crate::ui) use account_nested::SAFETY_HUB_KEY;
+pub(in crate::ui) use account_nested::{SAFETY_HUB_KEY, Standing, standing_of, standing_request};
 pub(in crate::ui) use account_panels::LOGOUT_KEY as SESSIONS_LOGOUT_KEY;
 pub(in crate::ui) use mfa::{CREDENTIALS_KEY as MFA_CREDENTIALS_KEY, MFA_KEY};
 mod actions;
@@ -23,8 +23,11 @@ mod connections;
 mod content_filters;
 mod controls;
 mod custom_theme;
+mod emoji_style;
 pub(in crate::ui) mod footer;
+pub(in crate::ui) mod gear_menu;
 pub(in crate::ui) mod gift_inventory_page;
+
 pub(in crate::ui) mod gift_redeem;
 mod keybinds;
 mod languages;
@@ -51,8 +54,8 @@ pub(super) mod streamer;
 mod streamer_cover;
 mod tester;
 pub(in crate::ui) use actions::{CONSENT_KEY, CONSENT_ROUTE};
-pub(in crate::ui) use render::plain_switch_with;
-pub(crate) use render::radio_dot;
+pub(in crate::ui) use render::{measure_text, plain_switch_with, wrapped_rows};
+pub(crate) use render::{radio_dot, row_radio_dot};
 mod high_contrast_tokens;
 mod swatches;
 mod system;
@@ -61,6 +64,7 @@ mod theme_state;
 mod themes;
 pub(in crate::ui) mod typing_indicator;
 mod violations;
+pub(in crate::ui) use themes::dark_title_bar;
 #[cfg(target_os = "windows")]
 pub(in crate::ui) use themes::sync_opaque_window;
 mod voice;
@@ -146,6 +150,7 @@ pub(super) const ALL_PAGES: &[Page] = &[
     Page::GameOverlay,
     Page::ConnectedApps,
     Page::Developer,
+    Page::Gravecord,
 ];
 
 struct Entry {
@@ -321,6 +326,8 @@ impl Pane {
 impl gpui::Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::begin_view(cx.entity_id());
+        // While the dialog scales, this pane is painted again at each scale (`motion::modal_pose`).
+        motion::modal_pose("settings");
         let kind = self.kind;
         let content = match self.root.upgrade() {
             Some(root) => root.update(cx, |root, cx| {
@@ -506,14 +513,14 @@ const ACCOUNT_KEYS: [&str; 4] = [
 
 /// Where the scroll-spy puts a clicked category's marker below the top of the view. The bundle scrolls the target
 /// to `padding: 16 + r` below the top (module 397274 `scrollIntoView({..., padding: 16 + r})`, `r` the bottom of
-/// the sticky decoration, 0 on this page); the reference frame (`account-status-darker-cozy`) has the heading
-/// 24px under the top, so the category's box starts 8px above its heading. Our marker is the spacer under the
-/// heading (32px line + 20px padding = 52px below the heading's top).
-const ACCOUNT_SCROLL_MARGIN: f32 = 16. + 8. + 52.;
+/// the sticky decoration, which only the Accessibility page has); the reference frame (`account-status-darker-cozy`)
+/// has the heading 24px under the top, so the category's box starts 8px above its heading. Our marker is the spacer
+/// under the heading (32px line + 20px padding = 52px below the heading's top).
+const CATEGORY_SCROLL_MARGIN: f32 = 16. + 8. + 52.;
 
-/// The NEW badges on Account Status (subnav entry and Age Group row) go once the category has been in view
-/// (`account-status-darker-cozy` shows neither).
-static ACCOUNT_STATUS_SEEN: AtomicBool = AtomicBool::new(false);
+/// `TINY_BRONCO_SETTINGS` of module 554146: the content behind the NEW badges of Account Status, on its subnav entry and
+/// on the Age Group row (`getDismissibleBadges`, module 565133).
+const AGE_GROUP_BADGE: u16 = 820;
 
 /// `TINY_BRONCO_NOTICE` of module 554146: the age group notice over Account Status, gone once dismissed
 /// (`onDismiss` of `ACCOUNT_STANDING_CATEGORY`, module 158935).
@@ -556,17 +563,21 @@ impl Root {
         !self.stores.content_dismissed(HIGH_CONTRAST_BADGE)
     }
 
-    /// `markAsDismissed` of module 466448: leaving the sidebar item the badge sits on, or closing settings, dismisses
+    /// Only for an account the age group notice is for, until its content is dismissed.
+    fn account_status_badge(&self) -> bool {
+        self.stores.account.age_group_notice_eligible()
+            && !self.stores.content_dismissed(AGE_GROUP_BADGE)
+    }
+
+    /// `markAsDismissed` of module 466448: leaving the sidebar item a badge sits on, or closing settings, dismisses
     /// the content.
-    fn dismiss_high_contrast_badge_on_leave(&mut self) {
-        let on_page = self
-            .settings
-            .as_ref()
-            .is_some_and(|open| open.page == Page::Accessibility);
-        if !on_page || self.stores.content_dismissed(HIGH_CONTRAST_BADGE) {
-            return;
-        }
-        let patch = self.stores.dismiss_content(HIGH_CONTRAST_BADGE);
+    fn dismiss_new_badge_on_leave(&mut self) {
+        let content = match self.settings.as_ref().map(|open| open.page) {
+            Some(Page::Accessibility) if self.high_contrast_badge() => HIGH_CONTRAST_BADGE,
+            Some(Page::Account) if self.account_status_badge() => AGE_GROUP_BADGE,
+            _ => return,
+        };
+        let patch = self.stores.dismiss_content(content);
         if !patch.is_empty() && !crate::storage::settings_writes_blocked() {
             self.send_proto_patch(patch);
         }
@@ -615,22 +626,10 @@ fn anchors_of(entry: &Entry, typing: bool) -> Vec<Anchor> {
         .collect()
 }
 
-/// Lines a subnav label takes in its 184px column, wrapping between words.
+/// Lines a subnav label takes in its 184px column.
 fn wrapped_lines(window: &mut Window, label: &str, badge: bool) -> usize {
     let column = if badge { 184. - 8. - 41.6 } else { 184. };
-    let space = f32::from(render::measure_text(window, " ", 16., 400.));
-    let mut lines = 1;
-    let mut used = 0.;
-    for word in label.split_whitespace() {
-        let width = f32::from(render::measure_text(window, word, 16., 400.));
-        if used > 0. && used + space + width > column {
-            lines += 1;
-            used = width;
-        } else {
-            used += if used > 0. { space + width } else { width };
-        }
-    }
-    lines
+    render::wrapped_rows(window, label, 16., 400., column)
 }
 
 /// "Voice & Video" becomes "voice-video".
@@ -658,7 +657,7 @@ pub(super) fn mask_email(email: &str) -> String {
 
 /// `G7zwOk`: "{count} device" or "{count} devices".
 fn devices(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "device" } else { "devices" })
+    dc_intl::msg!("G7zwOk", count = count)
 }
 
 /// The add-game popout's buttons (module 158935 `fv`): the settings button, secondary or primary.
@@ -786,22 +785,30 @@ fn noticed(parts: &[(&str, bool)], base: &str) -> impl IntoElement {
     )
 }
 
-/// The text of the runs and the byte ranges of its link runs.
-fn run_ranges(parts: &[(&str, bool)]) -> (String, Vec<std::ops::Range<usize>>) {
+/// The text of the runs in the interface's language, the byte ranges of its link runs, and each one's place among the
+/// links of `parts`.
+fn run_ranges(parts: &[(&str, bool)]) -> (String, Vec<std::ops::Range<usize>>, Vec<usize>) {
+    use dc_intl::parts::Style;
+    let parts: Vec<(&str, Style)> = parts
+        .iter()
+        .map(|(part, link)| (*part, if *link { Style::Link } else { Style::Plain }))
+        .collect();
     let mut text = String::new();
     let mut links = Vec::new();
-    for (part, link) in parts {
+    let mut places = Vec::new();
+    for (part, style, place) in dc_intl::parts::linked(&parts) {
         let start = text.len();
-        text.push_str(part);
-        if *link {
+        text.push_str(&part);
+        if style == Style::Link {
             links.push(start..text.len());
+            places.push(place);
         }
     }
-    (text, links)
+    (text, links, places)
 }
 
 fn styled_runs(parts: &[(&str, bool)], base: &str, link_style: HighlightStyle) -> impl IntoElement {
-    let (text, links) = run_ranges(parts);
+    let (text, links, _) = run_ranges(parts);
     div()
         .text_size(px(14.))
         .line_height(px(18.))
@@ -887,7 +894,7 @@ fn linked_runs_styled(
     link_style: HighlightStyle,
     press: LinkPress,
 ) -> impl IntoElement + use<> {
-    let (text, links) = run_ranges(parts);
+    let (text, links, places) = run_ranges(parts);
     let styled = StyledText::new(text)
         .with_highlights(links.iter().map(|range| (range.clone(), link_style)));
     div()
@@ -899,7 +906,7 @@ fn linked_runs_styled(
                 // `e.stopPropagation()`: a link in a pressable row does not also press the row.
                 .on_click(links, move |index, _, cx| {
                     cx.stop_propagation();
-                    press(index, cx);
+                    press(places[index], cx);
                 }),
         )
 }
@@ -956,14 +963,19 @@ impl Row {
     }
 
     /// A clickable row ends in its value and a chevron, 12px apart.
-    fn link(mut self, value_text: Option<String>) -> Self {
+    fn link(self, value_text: Option<String>) -> Self {
+        self.link_with(value_text.map(|text| value(text).into_any_element()))
+    }
+
+    /// [`Row::link`] with an element where the value goes.
+    fn link_with(mut self, shown: Option<AnyElement>) -> Self {
         self.clickable = true;
         self.trailing = Some(
             div()
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .children(value_text.map(value))
+                .children(shown)
                 .child(mask_icon(
                     "settings_chevron",
                     24.,
@@ -991,6 +1003,7 @@ impl Row {
             .gap(px(8.))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
@@ -1041,11 +1054,11 @@ pub(super) fn new_badge() -> impl IntoElement {
 
 /// The BETA pill.
 pub(super) fn beta_badge() -> impl IntoElement {
-    badge("BETA")
+    badge(dc_intl::uppercase(dc_intl::t("oW0eUd")))
 }
 
 /// `badge_...`: a pill beside a title, NEW or BETA.
-fn badge(text: &'static str) -> impl IntoElement {
+fn badge(text: impl IntoElement) -> impl IntoElement {
     div()
         .flex_none()
         .h(px(16.))
@@ -1056,6 +1069,8 @@ fn badge(text: &'static str) -> impl IntoElement {
         .line_height(px(16.))
         .font_weight(FontWeight(600.))
         .text_color(color("--badge-primary-text"))
+        // One word on a tile narrower than it: it goes on past the edge instead of breaking.
+        .whitespace_nowrap()
         .child(text)
 }
 
@@ -1072,13 +1087,38 @@ fn tile(icon_name: &str, background: &str, tint: &str) -> impl IntoElement {
 }
 
 /// `heading-xl/medium` with its note 4px under it, 20px of space, then a 1px spacer before the rows. `beta` puts the
-/// BETA pill after the title.
+/// BETA pill after the title. The buttons of `useHeaderDecoration` stand 24px after the text and centred on it (`eN` of
+/// module 528689); the text wraps before it reaches them.
 fn category_header(
     title: &'static str,
     beta: bool,
     description: Runs,
     marker: Option<AnyElement>,
+    decoration: Option<AnyElement>,
 ) -> impl IntoElement {
+    let words = div()
+        .debug_selector(|| "settings-header-words".to_owned())
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(24.))
+                .line_height(px(32.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .child(div().min_w_0().child(dc_intl::tr(title)))
+                .when(beta, |this| this.child(beta_badge())),
+        )
+        .when(!description.is_empty(), |this| {
+            // `runs_text` takes the link presses for the category `link_owner` named (Profile Privacy's Learn more).
+            this.child(render::runs_text(description, "--text-subtle"))
+        });
     div()
         .flex()
         .flex_col()
@@ -1086,25 +1126,10 @@ fn category_header(
             div()
                 .pb(px(20.))
                 .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(24.))
-                        .line_height(px(32.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-strong"))
-                        .child(dc_intl::tr(title))
-                        .when(beta, |this| this.child(beta_badge())),
-                )
-                .when(!description.is_empty(), |this| {
-                    // `runs_text` takes the link presses for the category `link_owner` named (Profile Privacy's
-                    // Learn more).
-                    this.child(render::runs_text(description, "--text-subtle"))
-                }),
+                .items_center()
+                .gap(px(24.))
+                .child(words)
+                .children(decoration.map(|buttons| div().flex_none().child(buttons))),
         )
         // The spacer carries `data-settings-category-key`: the scroll-spy watches it.
         .child(div().relative().h(px(1.)).children(marker))
@@ -1115,7 +1140,7 @@ fn category(title: Option<&'static str>, rows: Vec<Row>) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .children(title.map(|title| category_header(title, false, &[], None)))
+        .children(title.map(|title| category_header(title, false, &[], None, None)))
         .child(
             div()
                 .flex()
@@ -1131,7 +1156,7 @@ fn category_marked(title: &'static str, marker: AnyElement, rows: Vec<Row>) -> A
     div()
         .flex()
         .flex_col()
-        .child(category_header(title, false, &[], Some(marker)))
+        .child(category_header(title, false, &[], Some(marker), None))
         .child(
             div()
                 .flex()
@@ -1270,7 +1295,7 @@ impl Root {
     }
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_high_contrast_badge_on_leave();
+        self.dismiss_new_badge_on_leave();
         self.full_profile = None;
         self.profile_editor = None;
         self.profile = None;
@@ -1289,6 +1314,14 @@ impl Root {
             route: "/auth/sessions".to_owned(),
         });
         self.settings_pages_opened();
+        cx.notify();
+    }
+
+    /// Opens settings on this page (`openUserSettings` with the sidebar item's key).
+    fn open_page_from_menu(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.open_settings(cx);
+        self.settings = Some(Open::new(page));
+        self.sync_gravecord_memory_timer(motion::window_visible(), cx);
         cx.notify();
     }
 
@@ -1352,6 +1385,17 @@ impl Root {
         }
         self.sync_gravecord_memory_timer(motion::window_visible(), cx);
         cx.notify();
+    }
+
+    /// The open page and the category its sidebar lights, by their labels.
+    #[cfg(all(test, feature = "capture"))]
+    pub(super) fn settings_place(&self) -> Option<(&'static str, &'static str)> {
+        let open = self.settings.as_ref()?;
+        let entry = sections()
+            .flat_map(|(_, entries)| entries.iter())
+            .find(|entry| entry.page == open.page)?;
+        let anchors = anchors_of(entry, self.typing_style_settable());
+        Some((entry.label, anchors.get(open.anchor.get())?.label))
     }
 
     /// Opens settings on the page whose label, lower case with dashes, is `slug`: "data-privacy", "voice-video",
@@ -1436,7 +1480,9 @@ impl Root {
     /// Closes settings. The layer's exit (opacity to 0, scale to 1.1) is drawn from a copy of its last frame by
     /// `motion::driver`.
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_high_contrast_badge_on_leave();
+        // Not in the pinned client: BetterSessions' NEW badges have been seen.
+        self.better_sessions_settings_closed();
+        self.dismiss_new_badge_on_leave();
         self.typing_settings_left();
         self.settings = None;
         self.settings_extra.panel = None;
@@ -1460,8 +1506,8 @@ impl Root {
         if page != Page::Gravecord {
             self.settings_extra.memory.stop();
         }
-        if page != Page::Accessibility {
-            self.dismiss_high_contrast_badge_on_leave();
+        if self.settings.as_ref().is_some_and(|open| open.page != page) {
+            self.dismiss_new_badge_on_leave();
         }
         if page != Page::Appearance {
             self.typing_settings_left();
@@ -1777,11 +1823,11 @@ impl Root {
 
     /// The height of a page's category list: its rows, the 16px between them and 8px above and under.
     fn settings_subnav_height(&self, anchors: &[Anchor], window: &mut Window) -> f32 {
-        let seen = ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed);
+        let badge = self.account_status_badge();
         let rows: f32 = anchors
             .iter()
             .map(|anchor| {
-                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && !seen) as f32
+                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && badge) as f32
             })
             .sum();
         rows + 16. * anchors.len().saturating_sub(1) as f32 + 16.
@@ -1804,14 +1850,11 @@ impl Root {
         } else {
             usize::MAX
         };
-        if anchors.get(current).and_then(|anchor| anchor.key) == Some(ACCOUNT_KEYS[2]) {
-            ACCOUNT_STATUS_SEEN.store(true, Ordering::Relaxed);
-        }
-        let seen = ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed);
+        let badge = self.account_status_badge();
         let heights: Vec<f32> = anchors
             .iter()
             .map(|anchor| {
-                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && !seen) as f32
+                20. * wrapped_lines(window, dc_intl::tr(anchor.label), anchor.badge && badge) as f32
             })
             .collect();
         let total = heights.iter().sum::<f32>() + 16. * heights.len().saturating_sub(1) as f32;
@@ -1892,7 +1935,7 @@ impl Root {
                         cx.notify();
                     }))
                     .child(div().min_w(px(0.)).child(dc_intl::tr(anchor.label)))
-                    .when(anchor.badge && !seen, |this| this.child(new_badge()))
+                    .when(anchor.badge && badge, |this| this.child(new_badge()))
                     .into_any_element()
             })
             .collect();
@@ -1967,7 +2010,9 @@ impl Root {
         .when(focused, |this| this.child(super::keyboard::hollow_ring(8.)))
         .child(
             div()
+                .debug_selector(|| "settings-avatar".into())
                 .size(px(48.))
+                .flex_none()
                 .rounded(px(radii.avatar_or(24.)))
                 .overflow_hidden()
                 .children(avatar.map(|image| {
@@ -1978,16 +2023,18 @@ impl Root {
         )
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
                         .text_color(color("--text-strong"))
-                        .child(user.display_name().to_owned()),
+                        .child(crate::emoji_font::name(user.display_name().to_owned())),
                 )
                 .child(
                     div()
@@ -1996,9 +2043,10 @@ impl Root {
                         .gap(px(4.))
                         .text_size(px(14.))
                         .line_height(px(18.))
-                        .child(dc_intl::tr("Edit Profiles"))
+                        .child(div().min_w_0().truncate().child(dc_intl::tr("Edit Profiles")))
                         .child(
                             mask_icon("settings_edit_pencil", 12., "--text-muted")
+                                .flex_none()
                                 .text_color(profile_muted)
                                 .group_hover("settings-edit-profiles", |style| {
                                     style.text_color(color("--text-strong"))
@@ -2122,8 +2170,11 @@ impl Root {
             t
         } else {
             // Module 276530 `eJ` + 206845: "Click to copy version" (`9Al4Qd`), 500ms delay.
-            super::tooltip::Tip::text(dc_intl::t("9Al4Qd"), super::tooltip::Side::Top)
-                .after(super::copy_combo::DEFAULT_DELAY_MS)
+            super::tooltip::Tip::body(
+                super::tooltip::Body::Legacy(dc_intl::t("9Al4Qd").into()),
+                super::tooltip::Side::Top,
+            )
+            .after(super::copy_combo::DEFAULT_DELAY_MS)
         };
         let version_row = div()
             .id(VERSION_KEY)
@@ -2296,7 +2347,8 @@ impl Root {
         let kept = |entry: &&Entry| {
             (entry.page != Page::Clips || self.clips_listed())
                 && (search::page_matches(entry.page, entry.label, &query)
-                    || (typing && typing_indicator::matches(entry.page, &query)))
+                    || (typing && typing_indicator::matches(entry.page, &query))
+                    || emoji_style::matches(entry.page, &query))
         };
         let visible: Vec<_> = sections()
             .filter(|(label, entries)| {
@@ -2697,6 +2749,7 @@ impl Root {
                 .gap(px(16.))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -2788,25 +2841,13 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(24.))
                             .line_height(px(32.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
                             .child(dc_intl::tr("Account Status")),
                     )
-                    .when(super::plugin_hooks::equi_tweaks::account_standing_button(), |hdr| {
-                        hdr.child(
-                            super::plugin_hooks::action_chip(
-                                "equitweaks-account-standing-btn",
-                                dc_intl::tr("Account Standing"),
-                                false,
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.account_panel_open(account_panels::Panel::Standing, cx);
-                            })),
-                        )
-                    }),
             )
             .child(div().relative().h(px(1.)).child(marker(2)))
             .child(
@@ -2834,7 +2875,7 @@ impl Root {
                     }))
                     .child(
                         Row::new(dc_intl::tr("Age Group"))
-                            .badge_if(notice_eligible && !ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed))
+                            .badge_if(self.account_status_badge())
                             .leading(tile(
                                 age_icon,
                                 "--background-mod-subtle",
@@ -2886,7 +2927,7 @@ impl Root {
                                 )
                                 .into_any_element(),
                                 None => described(
-                                    &[(dc_intl::tr("Loading your account standing..."), false)],
+                                    &[("Loading your account standing...", false)],
                                     "--text-subtle",
                                 )
                                 .into_any_element(),
@@ -2913,7 +2954,7 @@ impl Root {
                 Row::new(dc_intl::tr("Set up Family Center"))
                     .description(described(
                         &[(
-                            dc_intl::tr("Connect with a parent or guardian so they can stay in the loop. Your messages stay private and you\u{2019}ll always see exactly what they see."),
+                            "Connect with a parent or guardian so they can stay in the loop. Your messages stay private and you\u{2019}ll always see exactly what they see.",
                             false,
                         )],
                         "--text-subtle",
@@ -2932,7 +2973,7 @@ impl Root {
             vec![
                 Row::new(dc_intl::tr("Disable your account"))
                     .description(described(
-                        &[(dc_intl::tr("Temporarily disable your account."), false)],
+                        &[("Temporarily disable your account.", false)],
                         "--text-subtle",
                     ))
                     .trailing(opens(
@@ -2944,7 +2985,7 @@ impl Root {
                     )),
                 Row::new(dc_intl::tr("Close your account"))
                     .description(described(
-                        &[(dc_intl::tr("Permanently close your account."), false)],
+                        &[("Permanently close your account.", false)],
                         "--text-subtle",
                     ))
                     .trailing(opens(
@@ -3033,7 +3074,7 @@ impl Root {
                 Page::Experiments => self.experiments_page(cx),
                 Page::Gravecord => match nested_subpage {
                     Some(actions::Subpage::ReportBug) => self.report_bug_page(cx),
-                    _ => self.gravecord_page(cx),
+                    _ => self.gravecord_page(panel_width, window, cx),
                 },
                 Page::Plugins => match nested_subpage {
                     Some(actions::Subpage::BackupRestore) => self.backup_page(cx),
@@ -3211,12 +3252,10 @@ impl Root {
                             })
                             .collect()
                     },
-                    if page == Page::Account {
-                        ACCOUNT_SCROLL_MARGIN
-                    } else if page == Page::Accessibility {
+                    if page == Page::Accessibility {
                         self.accessibility_scroll_margin(window)
                     } else {
-                        0.
+                        CATEGORY_SCROLL_MARGIN
                     },
                     sidebar_view,
                 ))
@@ -3249,13 +3288,14 @@ impl Root {
                         self.nested_header(panel.title(), cx)
                     } else if let Some(subpage) = nested_subpage {
                         self.nested_header_with_parent(
-                            subpage.parent_label(),
-                            subpage.title(),
+                            dc_intl::tr(subpage.parent_label()),
+                            dc_intl::tr(subpage.title()),
                             false,
                             cx,
                         )
                     } else {
                         div()
+                            .min_w_0()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
@@ -3265,6 +3305,7 @@ impl Root {
                     })
                     .child(
                         div()
+                            .flex_none()
                             .id("settings-close")
                             .size(px(32.))
                             .rounded(px(super::theme_radii().sm_or(8.)))
@@ -3295,7 +3336,7 @@ impl Root {
         let (sidebar_view, content_view) = self.settings_views.ensure(&root, window, cx);
         // User Settings is a modal (`layer-modal`, module 521489), not a layer of the layer stack: the scrim and the
         // dialog enter on the modal spring (module 150591, `scale(.9)` to 1).
-        let pose = motion::modal_pose_around_views("settings");
+        let pose = motion::modal_pose("settings");
         let mut scrim = color("--background-scrim");
         scrim.a *= pose.scrim;
         // At 1080 CSS pixels and under the modal fills the window (`modal__F9ieB`): no margin, border, radius or
@@ -3804,7 +3845,7 @@ mod tests {
             age_gated_article(stores.location_metadata.get_country_code())
                 .ends_with("38860612202775-Age-Assurance-for-Brazilian-Users")
         );
-        let (text, links) = run_ranges(&[("see ", false), ("blog", true), (".", false)]);
+        let (text, links, _) = run_ranges(&[("see ", false), ("blog", true), (".", false)]);
         assert_eq!(&text[links[0].clone()], "blog");
     }
 
@@ -3994,6 +4035,152 @@ mod gravecord_gpui_tests {
         );
     }
 
+    /// The NEW pill on a 48px tile is one line in every language, wider than the tile or not.
+    #[gpui::test]
+    fn a_long_badge_on_a_tile_does_not_break(cx: &mut gpui::TestAppContext) {
+        struct Tile;
+        impl Render for Tile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let at = |name: &'static str| div().absolute().left(px(2.)).debug_selector(move || name.to_owned());
+                div()
+                    .size_full()
+                    .child(div().relative().size(px(48.)).child(at("on-tile").child(badge("WWWWWWWWWW"))))
+                    .child(div().relative().size(px(480.)).child(at("free").child(badge("WWWWWWWWWW"))))
+            }
+        }
+        let (_view, cx) = cx.add_window_view(|_, _| Tile);
+        cx.run_until_parked();
+        let free = cx.debug_bounds("free").unwrap().size;
+        assert!(free.width > px(48.), "{free:?}");
+        assert_eq!(cx.debug_bounds("on-tile").unwrap().size, free);
+    }
+
+    /// A header's text wraps before the buttons beside it.
+    #[gpui::test]
+    fn a_long_header_stops_before_its_buttons(cx: &mut gpui::TestAppContext) {
+        struct Header;
+        impl Render for Header {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let buttons = div()
+                    .debug_selector(|| "header-buttons".to_owned())
+                    .w(px(300.))
+                    .h(px(40.));
+                let words = "Keybinds are custom shortcuts that let you do certain actions within Discord without having to navigate menus.";
+                let description: Runs = Box::leak(Box::new([(words, false)]));
+                div().w(px(696.)).child(category_header(
+                    "Custom Keybinds",
+                    false,
+                    description,
+                    None,
+                    Some(buttons.into_any_element()),
+                ))
+            }
+        }
+        let (_view, cx) = cx.add_window_view(|_, _| Header);
+        cx.run_until_parked();
+        let words = cx.debug_bounds("settings-header-words").unwrap();
+        let buttons = cx.debug_bounds("header-buttons").unwrap();
+        assert_eq!(buttons.right(), px(696.));
+        assert_eq!(words.right() + px(24.), buttons.left());
+        // The title, the space and at least two lines of the description.
+        assert!(words.size.height >= px(32. + 4. + 36.), "{words:?}");
+        assert_eq!(words.center().y, buttons.center().y);
+    }
+
+    /// The card is 220px wide: a long name ends in an ellipsis and leaves the avatar whole.
+    #[gpui::test]
+    fn a_long_name_leaves_the_settings_avatar_its_size(cx: &mut gpui::TestAppContext) {
+        struct Card(Entity<Root>);
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let card = self.0.update(cx, |root, cx| root.settings_profile(cx));
+                div().w(px(220.)).child(card)
+            }
+        }
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let root = cx.new(|cx| Root::new(requests, updates, cx));
+            root.update(cx, |root, _| {
+                let name = "a name of thirty two letters abc";
+                let me = serde_json::json!({"user": {"id": "1", "username": name}, "user_settings_proto": ""});
+                root.stores.dispatch("READY", &me);
+            });
+            Card(root)
+        });
+        cx.run_until_parked();
+        let avatar = cx.debug_bounds("settings-avatar").expect("the avatar");
+        assert_eq!(avatar.size.width, px(48.));
+        let faults = crate::harness::overflow::faults(cx);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[gpui::test]
+    fn a_sentence_without_spaces_is_not_one_long_word(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let mut wide = |text: &str| render::longest_word(window, text, 14., 400.);
+            assert_eq!(wide("Discordをあなただけの特別なテーマに"), wide("Discord"));
+            assert_eq!(wide("a longer sentence"), wide("sentence"));
+        });
+    }
+
+    /// A label without spaces and a word wider than the 184px column take the rows they are drawn on, so the height
+    /// of the list holds its last entry.
+    #[gpui::test]
+    fn a_category_label_counts_the_rows_it_is_drawn_on(cx: &mut gpui::TestAppContext) {
+        struct Label(&'static str);
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().items_start().child(
+                    div()
+                        .w(px(184.))
+                        .debug_selector(|| "label".into())
+                        .font_family(super::super::ui_font())
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .child(self.0),
+                )
+            }
+        }
+        for (label, least) in [
+            ("Voice", 1),
+            ("Direct Message Requests Here", 2),
+            ("ボイスチャットのエンドツーエンド暗号化を利用する方法", 2),
+            ("Datenschutzgrundverordnungseinstellungen", 2),
+        ] {
+            let (_, cx) = cx.add_window_view(|_, _| Label(label));
+            cx.run_until_parked();
+            let drawn = cx.debug_bounds("label").expect("the label").size.height;
+            let rows = cx.update(|window, _| wrapped_lines(window, label, false));
+            assert!(rows >= least, "{label}: {rows}");
+            assert_eq!(px(20. * rows as f32), drawn, "{label}");
+        }
+    }
+
+    /// Module 466448: the badge of Account Status goes for good once its page has been left.
+    #[gpui::test]
+    fn the_account_status_badge_is_dismissed_on_the_account(cx: &mut gpui::TestAppContext) {
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update(cx, |root, cx| {
+            let me = serde_json::json!({"user": {"id": "1", "username": "me"}, "user_settings_proto": ""});
+            root.stores.dispatch("READY", &me);
+            assert!(!root.account_status_badge(), "only an account the notice is for");
+            root.stores.account.age_gated_features = dc_state::Account::AGE_GATE_NOTICE;
+            root.stores.account.age_verification_status = Some(1);
+            assert!(root.account_status_badge());
+            root.open_settings_page("account", cx);
+            assert!(root.account_status_badge(), "it stays while the page is open");
+            root.settings_nav_clicked(Page::Plugins, "plugins");
+            assert!(!root.account_status_badge());
+            assert!(root.stores.content_dismissed(AGE_GROUP_BADGE));
+            root.close_settings(cx);
+        });
+    }
+
     #[gpui::test]
     fn gravecord_memory_refresh_stops_when_page_closes_or_hides(cx: &mut gpui::TestAppContext) {
         let (requests, _queue) = crate::net::request_channel();
@@ -4038,6 +4225,46 @@ mod gravecord_gpui_tests {
             assert_eq!(root.settings_extra.memory.is_running(), supported);
             root.close_settings(cx);
             assert!(!root.settings_extra.memory.is_running());
+        });
+    }
+
+    /// The dialog scales over the app: the frames of its entrance are the main view's and the two panes', and the
+    /// server behind it keeps the frame it has.
+    #[test]
+    fn the_app_behind_the_settings_is_not_drawn_again_while_they_open() {
+        use crate::ui::watched::{frame, in_a_guild, one_channel};
+        in_a_guild(one_channel(), |root, cx, watch| {
+            motion::step_clock();
+            root.update(cx, |root, cx| root.open_settings_page("appearance", cx));
+            cx.run_until_parked();
+            // On a slow computer the page takes longer to come than the whole entrance.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let panes = Rc::new(Cell::new(0));
+            let _watching: Vec<_> = root.update(cx, |root, cx| {
+                let views = &root.settings_views;
+                [views.sidebar.clone(), views.content.clone()]
+                    .into_iter()
+                    .flatten()
+                    .map(|pane| {
+                        let panes = panes.clone();
+                        cx.observe(&pane, move |_, _, _| panes.set(panes.get() + 1))
+                    })
+                    .collect()
+            });
+            // The display's next frame is enough: no timer has to run out first. The page that has just opened may
+            // have all drawn once more in it.
+            assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+            cx.run_until_parked();
+            watch.take();
+            for _ in 0..6 {
+                frame(cx, 16);
+            }
+            watch.main_alone("the entrance");
+            assert!(
+                panes.get() >= 2,
+                "both panes follow the scale: {}",
+                panes.get()
+            );
         });
     }
 

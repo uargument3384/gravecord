@@ -69,7 +69,7 @@ fn format_codec_backend(codec: &str, implementation: Option<&str>) -> Option<Str
 
 fn format_packet_loss_pct(transferred: u64, lost: u64) -> Option<String> {
     let total = transferred.saturating_add(lost);
-    (total > 0).then(|| format!("Loss: {:.1}%", (lost as f64) * 100.0 / (total as f64)))
+    (total > 0).then(|| dc_intl::msg!("stream-stats.loss", percent = dc_intl::fixed((lost as f64) * 100.0 / (total as f64), 1)))
 }
 
 /// Real live telemetry lines for `voice_and_video_stream_info_overlay` (module 158935 `rg`).
@@ -106,7 +106,7 @@ fn stream_info_overlay_lines(
                     lines.push(format_bitrate_bps(bps));
                 }
                 if let Some(rate) = stream.outbound_loss_rate {
-                    lines.push(format!("Loss: {rate:.1}%"));
+                    lines.push(dc_intl::msg!("stream-stats.loss", percent = dc_intl::fixed(f64::from(rate), 1)));
                 } else if let Some(line) =
                     format_packet_loss_pct(video.packets_sent, video.packets_lost)
                 {
@@ -234,6 +234,66 @@ pub(super) const CHAT_WIDTH: f32 = 450.;
 /// Minimum width the call grid keeps beside a docked voice chat panel (`maxSidebarWidth: o - 550` in module 540462).
 const CALL_MIN_BESIDE_CHAT: f32 = 550.;
 const MORE_WIDTH: f32 = 239.6;
+/// `.flexible_M3qk4j`: how wide a call menu grows for a long label or a longer language. Past it the label ends in "…".
+pub(super) const MENU_MAX_WIDTH: f32 = 320.;
+
+/// Lets a menu panel grow from its own width to `MENU_MAX_WIDTH`. Goes inside `menu_slot`.
+fn flexible_menu(panel: gpui::Div, width: f32) -> gpui::Div {
+    panel
+        .w_auto()
+        .flex_none()
+        .min_w(px(width))
+        .max_w(px(MENU_MAX_WIDTH))
+}
+
+/// The room a flexible menu grows in, `MENU_MAX_WIDTH` wide with its corner at `left`, `top`. It draws nothing.
+pub(super) fn menu_slot(left: f32, top: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(MENU_MAX_WIDTH))
+        .flex()
+        .items_start()
+}
+
+/// `.label_M3qk4j`: takes the row's room and gives way to the icon or checkbox after it.
+fn menu_label(label: SharedString, tone: Rgba) -> gpui::Div {
+    div()
+        .flex_auto()
+        .min_w_0()
+        .truncate()
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(500.))
+        .text_color(tone)
+        .child(label)
+}
+
+fn menu_checkbox(on: bool) -> gpui::Div {
+    div()
+        .ml(px(8.))
+        .flex_none()
+        .size(px(20.))
+        .rounded(px(crate::ui::theme_radius(4.)))
+        .border_1()
+        .border_color(if on {
+            color("--checkbox-border-selected-default")
+        } else {
+            color("--checkbox-border-default")
+        })
+        .bg(if on {
+            color("--checkbox-background-selected-default")
+        } else {
+            color("--checkbox-background-default")
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |this| {
+            this.child(icon("checkbox_check", 18., "--white"))
+        })
+}
 
 /// `(chat_room, panel_width)` for a voice/stage call area `container_width` wide when chat is open.
 ///
@@ -306,7 +366,7 @@ fn double_click_toggles_selection(fullscreen: bool, selected_after_first_press: 
 
 /// The glyph of the call bar's Full Screen button: `FullscreenExitIcon` while the call is full screen,
 /// `FullscreenEnterIcon` otherwise (module 423562).
-fn fullscreen_glyph(fullscreen: bool) -> &'static str {
+pub(super) fn fullscreen_glyph(fullscreen: bool) -> &'static str {
     if fullscreen {
         "fullscreen_exit"
     } else {
@@ -489,6 +549,8 @@ pub(super) struct State {
     pub row_focus: bool,
     /// The Stream Quality submenu of the Share menu is open.
     pub quality_open: bool,
+    /// The submenu of cameras of the camera button's menu is open.
+    pub cameras_open: bool,
     /// The pointer is on the soundboard button or its Suggested Sounds popup.
     pub suggest: bool,
     /// Bumped by every enter and leave of the button or the popup: a pending show or hide that finds another
@@ -593,6 +655,7 @@ impl Default for State {
             invite_suggestions: Default::default(),
             row_focus: false,
             quality_open: false,
+            cameras_open: false,
             suggest: false,
             suggest_timer: 0,
             activity_mini: false,
@@ -733,10 +796,10 @@ pub(super) fn live_indicator(quality: Option<String>) -> AnyElement {
             .line_height(px(line))
             .font_weight(FontWeight(600.))
             .text_color(rgba(0xffffffff))
-            .child(text)
+            .child(div().min_w_0().truncate().child(text))
     };
     let live = pill(
-        dc_intl::t("dI3q4h").to_uppercase(),
+        dc_intl::uppercase(dc_intl::t("dI3q4h")),
         "--badge-critical-background",
     )
     .rounded_r(px(crate::ui::theme_radius(16.)));
@@ -1172,11 +1235,7 @@ impl Root {
             trim_full_chat_cap(&mut self.vv.full_chat);
         }
         self.save_channel_full_view();
-        if !self.stores.messages.contains_key(&channel) {
-            let _ = self
-                .requests
-                .send(crate::net::Request::LoadMessages { channel });
-        }
+        self.load_unless_ready(channel);
         self.rebuild_rows();
         cx.notify();
     }
@@ -1545,7 +1604,7 @@ impl Root {
     fn call_member_name(&self, guild: Option<Id>, user: &User) -> String {
         guild
             .and_then(|g| self.stores.members.get(g, user.id))
-            .and_then(|member| member.nick.clone())
+            .and_then(|member| member.shown_nick().map(str::to_owned))
             .unwrap_or_else(|| user.display_name().to_owned())
     }
 
@@ -1700,7 +1759,7 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(mid("--badge-secondary-text"))
                             .child(icon("clips_clips", 12., "--badge-secondary-text"))
-                            .child(dc_intl::tr("Enabled").to_uppercase()),
+                            .child(dc_intl::uppercase(dc_intl::tr("Enabled"))),
                         cx,
                     ),
                 )
@@ -1980,7 +2039,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use super::activity_host::{VoiceAppSurfaceState, activity_stage_box};
-        self.activities.stage_seen = true;
+        self.activities.stage_seen |= !self.vv.popout_render;
         self.vv.controls_bottom.set(0.);
         let strip_shown = !people.is_empty() && self.focus_strip_shown(width, height);
         let stage = activity_stage_box(width, height, strip_shown, self.activity_fills_stage());
@@ -1988,7 +2047,7 @@ impl Root {
             .activities
             .running
             .as_ref()
-            .is_some_and(|running| running.url.is_some());
+            .is_some_and(|running| running.page().is_some());
         let surface = self.render_voice_channel_app_surface(if has_page {
             VoiceAppSurfaceState::Launched
         } else {
@@ -2434,9 +2493,15 @@ impl Root {
         if people.iter().any(|person| person.ended) {
             self.request_image(ENDED_STREAM_ART.to_owned(), ENDED_STREAM_ART.to_owned());
         }
-        // The page is a child of the main window: the popped-out one has the activity's tile in its grid.
-        let activity_stage =
-            !outside && !self.vv.popout_render && self.activity_focused_in(channel);
+        // The page is in one window: any other shows the activity's tile in its grid.
+        let drawn_in = self
+            .vv
+            .popout
+            .filter(|_| self.vv.popout_render)
+            .map(|popout| gpui::AnyWindowHandle::from(popout).window_id());
+        let activity_stage = !outside
+            && self.activity_focused_in(channel)
+            && self.activity_window() == drawn_in;
         let focus_head = if activity_stage {
             self.activity_crumb()
         } else {
@@ -2653,7 +2718,7 @@ impl Root {
             .names
             .get(&app_id)
             .cloned()
-            .unwrap_or_else(|| "Activity".to_owned());
+            .unwrap_or_else(|| dc_intl::t("6gwSFY").to_owned());
 
         let participant_users: Vec<(Id, String, Option<std::sync::Arc<gpui::Image>>)> = instance
             .participants
@@ -2663,7 +2728,7 @@ impl Root {
                 let user = self.stores.users.get(&uid);
                 let name = user
                     .map(|u| u.display_name().to_owned())
-                    .unwrap_or_else(|| "Member".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Member").to_owned());
                 let avatar = user.and_then(|u| {
                     let (key, _) = super::avatar_source(u);
                     self.images.get(&key).cloned()
@@ -2674,7 +2739,7 @@ impl Root {
         let first_name = participant_users
             .first()
             .map(|(_, n, _)| n.as_str())
-            .unwrap_or("Someone");
+            .unwrap_or(dc_intl::tr("Someone"));
         let subtitle = activity_participants_subtitle(first_name, participant_users.len().max(1));
 
         // `LN`: max 4 overlapping circular participant avatars with display-name tooltips.
@@ -3106,11 +3171,11 @@ impl Root {
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))
                     .text_color(rgba(0xffffffff))
-                    .child(text)
+                    .child(div().min_w_0().truncate().child(text))
             };
             let quality = stream.label.clone();
             let live = pill(
-                dc_intl::t("dI3q4h").to_uppercase(),
+                dc_intl::uppercase(dc_intl::t("dI3q4h")),
                 "--badge-critical-background",
             )
             .rounded_r(px(crate::ui::theme_radius(16.)));
@@ -3124,11 +3189,11 @@ impl Root {
                 .when_some(quality, |this, text| {
                     this.child(quality_pill(text).rounded_l(px(crate::ui::theme_radius(16.))))
                 })
-                .child(if stream.label.is_none() {
+                .child(div().min_w_0().child(if stream.label.is_none() {
                     live.rounded_l(px(crate::ui::theme_radius(16.)))
                 } else {
                     live
-                })
+                }))
         });
         let stage_mod_badge = {
             let (guild, channel) = self.vv.shown_call;
@@ -3989,6 +4054,7 @@ impl Root {
             .child(
                 div()
                     .id(SharedString::from(format!("vstream-watch-{owner}")))
+                    .min_w_0()
                     .h(px(height))
                     .px(px(if small { 12. } else { 16. }))
                     .rounded(px(crate::ui::theme_radius(8.)))
@@ -4007,11 +4073,11 @@ impl Root {
                         cx.stop_propagation();
                         this.watch_stream_joining(guild, channel, owner, cx);
                     }))
-                    .child(dc_intl::tr(if width < 175. {
+                    .child(div().min_w_0().truncate().child(dc_intl::tr(if width < 175. {
                         "Watch"
                     } else {
                         "Watch Stream"
-                    })),
+                    }))),
             )
             // While another stream is watched: the eye that adds this one beside it (`forceMultiple`).
             .when(self.in_a_stream(), |this| {
@@ -4024,6 +4090,7 @@ impl Root {
                                 "vstream-watch-multiple-{owner}"
                             )))
                             .size(px(height))
+                            .flex_none()
                             .rounded(px(crate::ui::theme_radius(8.)))
                             .border_1()
                             .border_color(mid("--control-secondary-border-default"))
@@ -4070,7 +4137,7 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(mid("--control-secondary-text-default"))
                 .child(icon(glyph, 20., "--control-secondary-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         div()
             .flex_none()
@@ -4109,6 +4176,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .flex()
                             .gap(px(8.))
                             .child(
@@ -4245,11 +4313,7 @@ impl Root {
                     this.select(guild, Some(channel));
                 }
                 this.vv.chat_open.insert(channel);
-                if !this.stores.messages.contains_key(&channel) {
-                    let _ = this
-                        .requests
-                        .send(crate::net::Request::LoadMessages { channel });
-                }
+                this.load_unless_ready(channel);
                 this.rebuild_rows();
                 cx.notify();
             }))
@@ -4304,7 +4368,7 @@ impl Root {
                             .flex_none()
                             .into_any_element(),
                     })
-                    .child(div().min_w_0().truncate().child(name))
+                    .child(div().min_w_0().truncate().child(crate::emoji_font::name(name)))
                     // `eA` of module 681281 / 665691 `bG`: All Participants Verified ShieldLockIcon
                     // (`QyZ4Td` tooltip, `VHXh8a` aria-label) when DAVE E2EE is active and all
                     // connected remote participants are verified (not on Stage channels).
@@ -4696,6 +4760,13 @@ impl Root {
                 color(if muted { "--red-400" } else { "--white" }),
             ));
         let mic_open = self.audio_menu.as_ref().is_some_and(|menu| menu.call);
+        // The microphone's right click is its chevron's click (module 693409), as `call_menus::bar_button_menu`.
+        let mic_main = self
+            .bar_opener(mic_main, "call-mic", mic_open, cx)
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.call_mic_menu_clicked("call-mic", cx)),
+            );
         let mic_nub = nub(
             "call-mic-chevron",
             if muted { "--red-400" } else { "--white" },
@@ -4705,25 +4776,20 @@ impl Root {
         .child(self.anchor_probe("call-mic-chevron"))
         .when(muted, |this| this.bg(mid("--opacity-red-12")))
         .on_click(cx.listener(|this, _, _, cx| {
-            this.clear_tip();
-            if this.opener_was_open("call-mic-chevron") {
-                this.audio_menu = None;
-                cx.notify();
-            } else if !this.audio_menu.as_ref().is_some_and(|menu| menu.call) {
-                this.toggle_call_audio_menu(cx);
-            }
+            this.call_mic_menu_clicked("call-mic-chevron", cx);
         }));
         let mic_nub = self.bar_opener(mic_nub, "call-mic-chevron", mic_open, cx);
         let mic = div()
             .flex()
             .gap(px(1.))
-            .child(self.with_tip(
+            .child(self.bar_tip(
                 "call-mic-tip",
                 Tip::text(
                     dc_intl::tr(if muted { "Unmute" } else { "Mute" }),
                     Side::Top,
                 ),
                 mic_main,
+                mic_open,
                 cx,
             ))
             .child(self.bar_tip(
@@ -4766,12 +4832,20 @@ impl Root {
         } else {
             camera_button
         };
+        // Module 970636: `onPopoutClick` is null without a camera, so neither the chevron nor the right click is there.
+        let camera_there = self.has_camera(cx);
+        let camera_open = self.vv.menu == Some(Menu::Camera);
+        let camera_button = if camera_there {
+            self.bar_button_menu(camera_button, "call-camera", Menu::Camera, cx)
+        } else {
+            camera_button
+        };
         let camera = div()
             .relative()
             .flex()
             .gap(px(1.))
             .child(self.anchor_probe("call-camera-group"))
-            .child(self.with_tip(
+            .child(self.bar_tip(
                 "call-camera-tip",
                 Tip::text(
                     dc_intl::tr(if camera_on {
@@ -4782,10 +4856,11 @@ impl Root {
                     Side::Top,
                 ),
                 camera_button.on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx))),
+                camera_open,
                 cx,
             ))
-            .child({
-                let open = self.vv.menu == Some(Menu::Camera);
+            .children(camera_there.then(|| {
+                let open = camera_open;
                 self.bar_tip(
                     "call-camera-chevron-tip",
                     Tip::text(dc_intl::tr("More Camera Options"), Side::Top),
@@ -4806,7 +4881,7 @@ impl Root {
                     open,
                     cx,
                 )
-            });
+            }));
         let streaming = self.own_stream().is_some();
         let section = |children: Vec<AnyElement>| {
             div()
@@ -4852,6 +4927,12 @@ impl Root {
         .when(soundboard_reason.is_none(), |this| {
             let id = soundboard_id.clone();
             self.bar_opener(this, "call-soundboard", soundboard_open, cx)
+                .on_mouse_up(
+                    gpui::MouseButton::Right,
+                    cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.open_soundboard_button_menu(event.position, cx);
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.clear_tip();
                     let open = this.panel.popout == Some(super::voice_panel::Popout::Soundboard);
@@ -4888,16 +4969,21 @@ impl Root {
                             .gap(px(1.))
                             .child(self.anchor_probe("call-screen-group"))
                             .child(
-                                self.with_tip(
+                                self.bar_tip(
                                     "call-screen-tip",
                                     Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
                                     // Module 958449: `useScreenshareLottie(streamActive ? "disable" : "enable")`.
-                                    animated(
+                                    self.bar_button_menu(
+                                        animated(
+                                            "call-screen",
+                                            &screen_id,
+                                            Anim::ScreenShare,
+                                            Some("disable"),
+                                            "--green-300",
+                                        ),
                                         "call-screen",
-                                        &screen_id,
-                                        Anim::ScreenShare,
-                                        Some("disable"),
-                                        "--green-300",
+                                        Menu::Share,
+                                        cx,
                                     )
                                     .on_hover(lottie_hover(screen_id.clone(), cx))
                                     .rounded_l(px(crate::ui::theme_radius(8.)))
@@ -4905,6 +4991,7 @@ impl Root {
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx)),
                                     ),
+                                    self.vv.menu == Some(Menu::Share),
                                     cx,
                                 ),
                             )
@@ -4922,7 +5009,6 @@ impl Root {
                                     .bg(active_fill)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
-                                            this.vv.quality_open = false;
                                             this.toggle_bar_menu(
                                                 "call-screen-chevron",
                                                 Menu::Share,
@@ -5075,6 +5161,12 @@ impl Root {
                     .then(|| self.call_manageable_event())
                     .flatten();
                 let nub_shown = others > usize::from(stream) || exit_event.is_some();
+                let menu = if exit_event.is_some() {
+                    Menu::ExitOptions
+                } else {
+                    Menu::Watched
+                };
+                let menu_open = nub_shown && self.vv.menu == Some(menu);
                 let button = div()
                     .id("call-disconnect")
                     .w(px(66. * scale))
@@ -5144,6 +5236,11 @@ impl Root {
                             )
                         }
                     });
+                let button = if nub_shown {
+                    self.bar_button_menu(button, "call-disconnect", menu, cx)
+                } else {
+                    button
+                };
                 // `onPopoutClick`: the chevron exists while other streams are watched, more than one beside Stop
                 // Watching (module 105225: `N.length > 0`, `N.length > 1`).
                 div()
@@ -5158,17 +5255,11 @@ impl Root {
                     .flex_row_reverse()
                     .child(self.anchor_probe("call-end-group"))
                     .when(nub_shown, |this| {
-                        let menu = if exit_event.is_some() {
-                            Menu::ExitOptions
-                        } else {
-                            Menu::Watched
-                        };
-                        let open = self.vv.menu == Some(menu);
                         this.child(
                             self.bar_opener(
                                 div().id("call-end-chevron"),
                                 "call-end-chevron",
-                                open,
+                                menu_open,
                                 cx,
                             )
                             .w(px(20.))
@@ -5192,7 +5283,7 @@ impl Root {
                             )),
                         )
                     })
-                    .child(self.with_tip(
+                    .child(self.bar_tip(
                         "call-disconnect-tip",
                         Tip::text(
                             match end {
@@ -5203,6 +5294,7 @@ impl Root {
                             Side::Top,
                         ),
                         button,
+                        menu_open,
                         cx,
                     ))
             });
@@ -5242,6 +5334,10 @@ impl Root {
                                     this.set_control_hover("call-bar-left", *inside, cx);
                                 }))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                // A right click stays on the bar: the tile behind it has a menu of its own.
+                                .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .on_click(|_, _, cx| cx.stop_propagation())
@@ -5288,6 +5384,10 @@ impl Root {
                                     this.set_control_hover("call-bar-left", *inside, cx);
                                 }))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                // A right click stays on the bar: the tile behind it has a menu of its own.
+                                .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .on_click(|_, _, cx| cx.stop_propagation())
@@ -5374,6 +5474,10 @@ impl Root {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    // A right click stays on the bar: the tile behind it has a menu of its own.
+                    .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(centre),
             )
@@ -5393,6 +5497,10 @@ impl Root {
                             this.set_control_hover("call-bar-right", *inside, cx);
                         }))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        // A right click stays on the bar: the tile behind it has a menu of its own.
+                        .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
                             cx.stop_propagation();
                         })
                         .on_click(|_, _, cx| cx.stop_propagation())
@@ -5468,9 +5576,8 @@ impl Root {
     // ---- menus ----
 
     pub(super) fn menu_panel(&self, width: f32, theme_mid: bool) -> gpui::Div {
-        let panel = div()
+        let panel = flexible_menu(div(), width)
             .occlude()
-            .w(px(width))
             .p(px(8.))
             .rounded(px(crate::ui::theme_radius(8.)))
             .border_1()
@@ -5567,41 +5674,22 @@ impl Root {
                 run(this, window, cx);
                 cx.notify();
             }))
-            .children(glyph.map(|glyph| div().mr(px(8.)).child(icon(glyph, 20., subtle))))
-            .child(
+            .children(glyph.map(|glyph| {
                 div()
-                    .flex_1()
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(strong)
-                    .child(label.into()),
-            )
-            .when(caret, |this| {
-                this.child(icon("menu_caret_right", 20., "--interactive-icon-default"))
-            })
-            .children(checked.map(|on| {
-                div()
-                    .size(px(20.))
-                    .rounded(px(crate::ui::theme_radius(4.)))
-                    .border_1()
-                    .border_color(if on {
-                        color("--checkbox-border-selected-default")
-                    } else {
-                        color("--checkbox-border-default")
-                    })
-                    .bg(if on {
-                        color("--checkbox-background-selected-default")
-                    } else {
-                        color("--checkbox-background-default")
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(on, |this| {
-                        this.child(icon("checkbox_check", 18., "--white"))
-                    })
+                    .mr(px(8.))
+                    .flex_none()
+                    .child(icon(glyph, 20., subtle))
             }))
+            .child(menu_label(label.into(), strong))
+            .when(caret, |this| {
+                this.child(
+                    div()
+                        .ml(px(8.))
+                        .flex_none()
+                        .child(icon("menu_caret_right", 20., "--interactive-icon-default")),
+                )
+            })
+            .children(checked.map(menu_checkbox))
             .into_any_element()
     }
 
@@ -5772,7 +5860,7 @@ impl Root {
                 }
                 // Right edges meet, 16px above the button.
                 let (ox, oy) = self.call_origin();
-                let left = f32::from(anchor.right()) - MORE_WIDTH - ox;
+                let left = f32::from(anchor.right()) - MENU_MAX_WIDTH - ox;
                 // Over the button when there is room, under it in a call area at the top of the window.
                 let top = super::audio_menu::popout_top(
                     f32::from(anchor.top()),
@@ -5783,7 +5871,7 @@ impl Root {
                 ) - oy;
                 vec![
                     deferred(
-                        div().absolute().left(px(left)).top(px(top)).child(
+                        menu_slot(left, top).justify_end().child(
                             self.menu_panel(MORE_WIDTH, true)
                                 .id("voice-more-menu")
                                 .popout("voice-more-menu", PopKind::Fade, PopSide::Top)
@@ -5857,14 +5945,14 @@ impl Root {
                 this.end_guild_event(guild, event, cx);
             },
         );
-        let width = 220.;
-        let Some((left, top)) = self.menu_at("call-end-group", width, 36. + 16.) else {
+        let height = 36. + 16.;
+        let Some((left, top)) = self.menu_at("call-end-group", MENU_MAX_WIDTH, height) else {
             return Vec::new();
         };
         vec![
             deferred(
-                div().absolute().left(px(left)).top(px(top)).child(
-                    self.menu_panel(width, true)
+                menu_slot(left, top).justify_center().child(
+                    self.menu_panel(220., true)
                         .id("voice-exit-options")
                         .popout("voice-exit-options", PopKind::Fade, PopSide::Top)
                         .on_mouse_down_out(cx.listener(
@@ -5878,6 +5966,18 @@ impl Root {
             .with_priority(2)
             .into_any_element(),
         ]
+    }
+
+    /// The microphone's chevron, or a right click on the microphone (`key`): opens its menu, or closes it when the
+    /// press found it open.
+    fn call_mic_menu_clicked(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.clear_tip();
+        if self.opener_was_open(key) {
+            self.audio_menu = None;
+            cx.notify();
+        } else if !self.audio_menu.as_ref().is_some_and(|menu| menu.call) {
+            self.toggle_call_audio_menu(cx);
+        }
     }
 
     /// The call-bar flavour of the microphone chevron's menu.
@@ -5903,16 +6003,13 @@ impl Root {
                     .text_size(px(24.))
                     .font_weight(FontWeight(700.))
                     .text_color(color("--white"))
-                    .child("This is a locked voice channel"),
+                    .child(dc_intl::tr("This is a locked voice channel")),
             )
             .child(
                 div()
                     .text_size(px(14.))
                     .text_color(color("--white"))
-                    .child(format!(
-                        "You do not have permission to join {}.",
-                        channel.name
-                    )),
+                    .child(crate::emoji_font::name(dc_intl::msg!("voice.locked-about", name = channel.name))),
             )
             .into_any_element()
     }
@@ -5988,7 +6085,7 @@ impl Root {
                             .line_height(px(40.))
                             .font_weight(FontWeight(600.))
                             .text_color(mid("--text-strong"))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     .child(
                         div()
@@ -6151,10 +6248,11 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
             .child(icon("voice_view_chat", 20., "--channels-default"))
-            .child(div().flex_1().child(name))
+            .child(div().min_w_0().flex_1().child(crate::emoji_font::name(name)))
             .when(overflow, |header| {
                 header.child(
                     div()
+                        .flex_none()
                         .id("voice-chat-overflow")
                         .size(px(32.))
                         .rounded(px(crate::ui::theme_radius(4.)))
@@ -6181,6 +6279,7 @@ impl Root {
             })
             .child(
                 div()
+                    .flex_none()
                     .id("voice-chat-close")
                     .size(px(32.))
                     .flex()
@@ -6739,6 +6838,61 @@ mod tests {
     }
 
     use super::*;
+
+    struct CheckRow(&'static str);
+
+    impl gpui::Render for CheckRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().relative().child(
+                menu_slot(0., 0.).justify_end().child(
+                    flexible_menu(div(), MORE_WIDTH)
+                        .p(px(8.))
+                        .debug_selector(|| "menu".into())
+                        .child(
+                            div()
+                                .h(px(36.))
+                                .p(px(8.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    menu_label(self.0.into(), color("--text-strong"))
+                                        .debug_selector(|| "label".into()),
+                                )
+                                .child(menu_checkbox(false).debug_selector(|| "check".into())),
+                        ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_call_menu_grows_for_a_long_label_and_keeps_its_checkbox_inside(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut widths = Vec::new();
+        for label in [
+            "Kamera",
+            "Görüntüsü Olmayan Katılımcıları",
+            "Görüntüsü Olmayan Katılımcıları Göster ve Görüntüsü Olmayan Katılımcıları Gizle",
+        ] {
+            let (_, cx) = cx.add_window_view(|_, _| CheckRow(label));
+            cx.run_until_parked();
+            let menu = cx.debug_bounds("menu").expect("the menu");
+            let text = cx.debug_bounds("label").expect("the label");
+            let check = cx.debug_bounds("check").expect("the checkbox");
+            assert_eq!(check.right(), menu.right() - px(16.), "{label}");
+            assert_eq!(check.size.width, px(20.), "{label}");
+            // Within the rounding to a pixel.
+            let gap = f32::from(check.left() - text.right());
+            assert!((gap - 8.).abs() <= 0.5, "{label}: {gap}");
+            // The right edge stays under the button.
+            assert_eq!(menu.right(), px(MENU_MAX_WIDTH), "{label}");
+            widths.push(f32::from(menu.size.width));
+        }
+        assert!((widths[0] - MORE_WIDTH).abs() <= 0.5, "{widths:?}");
+        assert!(widths[1] > MORE_WIDTH, "{widths:?}");
+        assert_eq!(widths[2], MENU_MAX_WIDTH);
+    }
 
     #[test]
     fn a_row_centred_on_a_half_pixel_starts_on_the_next_whole_one() {

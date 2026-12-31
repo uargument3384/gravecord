@@ -81,7 +81,7 @@ impl Root {
         let description = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_max_height(px(63.));
-            editor.set_placeholder("Add a description".to_owned());
+            editor.set_placeholder_message("Add a description");
             if let Some(text) = &described {
                 editor.set_text(text);
             }
@@ -112,6 +112,7 @@ impl Root {
             ),
         ];
         window.focus(&name.read(cx).focus_handle(cx), cx);
+        self.layer_views.attachment = self.view();
         self.modify_attachment = Some(ModifyAttachment {
             post,
             index,
@@ -124,6 +125,12 @@ impl Root {
     }
 
     fn save_modify_attachment(&mut self, cx: &mut Context<Self>) {
+        self.in_view(self.layer_views.attachment, |this| {
+            this.save_modified_here(cx);
+        });
+    }
+
+    fn save_modified_here(&mut self, cx: &mut Context<Self>) {
         self.sync_channel_attachments();
         let Some(open) = self.modify_attachment.take() else {
             return;
@@ -150,7 +157,9 @@ impl Root {
     }
 
     pub(super) fn on_pending_file_removed(&mut self, removed: usize) {
-        self.on_modify_file_removed(None, removed);
+        if self.layer_views.attachment == self.view() {
+            self.on_modify_file_removed(None, removed);
+        }
     }
 
     pub(super) fn on_modify_file_removed(&mut self, post: Option<Id>, removed: usize) {
@@ -236,9 +245,9 @@ impl Root {
                     .text_size(px(16.))
                     .line_height(px(20.))
                     .text_color(color("--text-default"))
-                    .child("Mark as spoiler"),
+                    .child(dc_intl::tr("Mark as spoiler")),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(self.on_view(cx, |this, _, _, cx| {
                 if let Some(open) = this.modify_attachment.as_mut() {
                     open.spoiler = !open.spoiler;
                 }
@@ -248,13 +257,13 @@ impl Root {
             .flex()
             .flex_col()
             .children(preview)
-            .child(div().mt(px(16.)).child(label("Filename")))
+            .child(div().mt(px(16.)).child(label(dc_intl::tr("Filename"))))
             .child(
                 div()
                     .mt(px(8.))
                     .child(field(open.name.clone(), 40., (12., 9.))),
             )
-            .child(div().mt(px(16.)).child(label("Description (Alt Text)")))
+            .child(div().mt(px(16.)).child(label(dc_intl::tr("Description (Alt Text)"))))
             .child(
                 div()
                     .mt(px(8.))
@@ -264,14 +273,14 @@ impl Root {
             .children((!pending.thumbnail).then_some(check));
         let spec = modal::Spec {
             id: "modify-attachment",
-            title: "Modify Attachment".into(),
+            title: dc_intl::tr("Modify Attachment").into(),
             subtitle: None,
             body: Some(body.into_any_element()),
             buttons: vec![
-                modal::button("modify-cancel", "Cancel", Tone::Secondary, |this, _, _| {
+                modal::button("modify-cancel", dc_intl::tr("Cancel"), Tone::Secondary, |this, _, _| {
                     this.modify_attachment = None
                 }),
-                modal::button("modify-save", "Save", Tone::Primary, |this, _, cx| {
+                modal::button("modify-save", dc_intl::tr("Save"), Tone::Primary, |this, _, cx| {
                     this.save_modify_attachment(cx)
                 }),
             ],

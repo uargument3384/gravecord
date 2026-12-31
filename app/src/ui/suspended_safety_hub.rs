@@ -100,7 +100,7 @@ pub(in crate::ui) fn violation_text(
     guild_name: Option<&str>,
     description: &str,
 ) -> (String, Vec<Range<usize>>) {
-    let guild = Arg::Str(Cow::Borrowed(guild_name.unwrap_or("Server")));
+    let guild = Arg::Str(Cow::Borrowed(guild_name.unwrap_or(dc_intl::t("5qyruI"))));
     let described = Arg::Str(Cow::Borrowed(description));
     let runs = match origin {
         ViolationOrigin::OwnedGuild => dc_intl::format_runs(
@@ -159,7 +159,7 @@ impl AgeVerificationMethod {
             ),
             Self::IdVerification => age_copy(
                 "ZdmRwW",
-                "Scan your ID and take a selfie to confirm it's you. Both are deleted right after confirmation and never linked to your account.",
+                "Scan your ID and take a selfie to confirm it’s you. Both are deleted right after confirmation and never linked to your account.",
             ),
             Self::GoogleWallet => age_copy(
                 "dah4bF",
@@ -305,7 +305,7 @@ pub(in crate::ui) fn status_banner(
                 .text_size(px(13.))
                 .font_weight(FontWeight(500.))
                 .text_color(color("--control-primary-text-default"))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     handler(this, cx);
                 }))
@@ -397,6 +397,7 @@ pub(super) fn age_verification_modal_layout(
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(18.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(700.))
@@ -405,6 +406,7 @@ pub(super) fn age_verification_modal_layout(
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .id("age-verify-close")
                                 .size(px(28.))
                                 .rounded(px(6.))
@@ -561,6 +563,7 @@ impl Root {
                 .gap(px(12.))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(14.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
@@ -743,7 +746,7 @@ impl Root {
                             Box::new(|this, cx| {
                                 this.open_violation_appeal(
                                     "coppa-manual-review".to_owned(),
-                                    "minimum age requirement".to_owned(),
+                                    dc_intl::tr("minimum age requirement").to_owned(),
                                     "https://support.discord.com/hc/articles/18210965981847"
                                         .to_owned(),
                                     true,
@@ -829,6 +832,7 @@ impl Root {
                                 })
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .line_height(px(20.))
                                         .font_weight(FontWeight(600.))
@@ -874,6 +878,7 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -984,6 +989,7 @@ impl Root {
                         .justify_between()
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -1140,7 +1146,7 @@ impl Root {
                                 .text_color(color("--text-feedback-info"))
                                 .child(age_copy(
                                     "ar3a3q",
-                                    "The information you provide is only used to confirm your age group, then it's deleted.",
+                                    "The information you provide is only used to confirm your age group, then it’s deleted.",
                                 )),
                         ),
                 )
@@ -1209,6 +1215,7 @@ impl Root {
                                 .gap(px(10.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex_1()
                                         .flex()
                                         .flex_col()
@@ -1264,8 +1271,10 @@ impl Root {
                     .children(top_notice)
                     .child(
                         div()
+                            .id("suspended-safety-hub-body")
                             .flex_1()
                             .min_h(px(0.))
+                            .overflow_y_scroll()
                             .flex()
                             .justify_center()
                             .p(px(24.))
@@ -1286,7 +1295,7 @@ impl Root {
                                                     .line_height(px(30.))
                                                     .font_weight(FontWeight(700.))
                                                     .text_color(color("--text-strong"))
-                                                    .child("Account Standing"),
+                                                    .child(dc_intl::tr("Account Standing")),
                                             )
                                             .child(
                                                 div()

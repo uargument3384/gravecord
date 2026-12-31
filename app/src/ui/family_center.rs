@@ -191,15 +191,15 @@ pub(crate) fn downtime_schedule_preview(start: DowntimeTime, end: DowntimeTime) 
 }
 
 /// Official day numbers (`76573.ob`: Sun=7, Mon=1..Sat=6) in UI Sun..Sat order.
-pub(crate) const DOWNTIME_DAYS: [(u8, &str, &str); 7] = [
-    (7, "Sun", "Sunday"),
-    (1, "Mon", "Monday"),
-    (2, "Tue", "Tuesday"),
-    (3, "Wed", "Wednesday"),
-    (4, "Thu", "Thursday"),
-    (5, "Fri", "Friday"),
-    (6, "Sat", "Saturday"),
-];
+pub(crate) const DOWNTIME_DAYS: [u8; 7] = [7, 1, 2, 3, 4, 5, 6];
+
+/// The name of one of [`DOWNTIME_DAYS`]: "Mon" for `EEE`, "Monday" for `EEEE`.
+fn downtime_day(day: u8, skeleton: &'static str) -> String {
+    // November 9, 2026 is a Monday.
+    chrono::NaiveDate::from_ymd_opt(2026, 11, 8 + u32::from(day))
+        .map(|date| super::timestamps::date_words(date, skeleton))
+        .unwrap_or_default()
+}
 
 /// Module 362890: existing restricted-schedule rule used for edit mode & overlap detection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,7 +219,7 @@ pub(crate) fn downtime_overlap_entries(
     editing_rule_id: Option<&str>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for &(day_num, _, full_label) in &DOWNTIME_DAYS {
+    for day_num in DOWNTIME_DAYS {
         if !selected_days.contains(&day_num) {
             continue;
         }
@@ -229,7 +229,8 @@ pub(crate) fn downtime_overlap_entries(
             }
             if rule.days.contains(&day_num) {
                 out.push(format!(
-                    "{full_label}  {} – {}",
+                    "{}  {} – {}",
+                    downtime_day(day_num, "EEEE"),
                     rule.start.format_12h(),
                     rule.end.format_12h()
                 ));
@@ -382,18 +383,11 @@ pub(crate) fn parse_currency_minor_units(input: &str, exponent: u32) -> Option<u
     Some((val * scale).round() as u64)
 }
 
-/// Formats minor units with currency symbol (e.g. `2550` w/ `"$"`, exp 2 -> `"$25.50"`).
+/// The price of minor units in the currency of `symbol` (`2550` of `$` -> `$25.50`). Only shown: the field beside it
+/// takes a point for the decimals in every language (`cU` of module 361157).
 pub(crate) fn format_minor_currency(symbol: &str, minor: u64, exponent: u32) -> String {
-    if exponent == 0 {
-        return format!("{symbol}{minor}");
-    }
-    let div = 10_u64.pow(exponent);
-    format!(
-        "{symbol}{}.{:0width$}",
-        minor / div,
-        minor % div,
-        width = exponent as usize
-    )
+    let amount = i64::try_from(minor).unwrap_or(i64::MAX);
+    dc_state::premium::format_currency(amount, exponent, spending_cap_currency_code(symbol))
 }
 
 impl SpendingCapModal {
@@ -939,7 +933,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--modal-background"))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1002,6 +996,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b3))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1401,7 +1396,7 @@ impl Root {
                 let email = modal
                     .guardian_email
                     .as_deref()
-                    .unwrap_or("your email");
+                    .unwrap_or(dc_intl::tr("your email"));
                 let body = dc_intl::format("dVtWId", &[("email", email.into())]);
                 div()
                     .p(px(24.))
@@ -1567,6 +1562,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex_wrap()
                             .px(px(24.))
                             .py(px(16.))
                             .border_t_1()
@@ -1839,6 +1835,7 @@ impl Root {
                             // Full-width side-by-side footer (`actionsFullWidth: true`)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(16.))
                                     .border_t_1()
@@ -2030,6 +2027,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .p(px(24.))
@@ -2051,7 +2049,7 @@ impl Root {
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .bg(color("--background-surface-high"))
-                            .overflow_hidden()
+                            .overflow_y_scroll()
                             .shadow_xl()
                             .flex()
                             .flex_col()
@@ -2183,6 +2181,7 @@ impl Root {
                             // Full-width footer (`actionsFullWidth: true`)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(24.))
                                     .py(px(16.))
                                     .border_t_1()
@@ -2686,6 +2685,7 @@ impl Root {
                                     .child(icon("circle_info", 16., "--background-base-lowest"))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--background-base-lowest"))
@@ -2904,6 +2904,7 @@ impl Root {
                     .inset_0()
                     .bg(rgba(0x000000b8))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
                     .p(px(24.))
@@ -2925,7 +2926,7 @@ impl Root {
                             .border_1()
                             .border_color(color("--border-subtle"))
                             .bg(color("--background-surface-high"))
-                            .overflow_hidden()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -3207,7 +3208,7 @@ impl Root {
                                             .child(
                                                 div().flex().gap(px(6.)).children(
                                                     DOWNTIME_DAYS.into_iter().map(
-                                                        |(day_num, short, _)| {
+                                                        |day_num| {
                                                             let sel = modal
                                                                 .selected_days
                                                                 .contains(&day_num);
@@ -3238,7 +3239,7 @@ impl Root {
                                                                 .text_color(color(
                                                                     "--control-secondary-text-default",
                                                                 ))
-                                                                .child(short)
+                                                                .child(downtime_day(day_num, "EEE"))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         if let Some(m) = this
@@ -3322,6 +3323,7 @@ impl Root {
                             // Footer: Create (`ETE/oC`, `pvcruO`) vs Edit (`d8pizZ`, `TDc9mW`)
                             .child(
                                 div()
+                                    .flex_wrap()
                                     .px(px(20.))
                                     .py(px(14.))
                                     .border_t_1()

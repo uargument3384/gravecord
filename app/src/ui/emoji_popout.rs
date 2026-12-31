@@ -87,26 +87,26 @@ impl Line {
     pub(super) fn text(self) -> &'static str {
         match self {
             Self::ThisServerEverywhere => {
-                "This emoji is from this server. You can use it everywhere."
+                dc_intl::tr("This emoji is from this server. You can use it everywhere.")
             }
             Self::YourServerTypeName => {
-                "This emoji is from one of your servers. Type its name in the chat bar to use it."
+                dc_intl::tr("This emoji is from one of your servers. Type its name in the chat bar to use it.")
             }
-            Self::JoinToUseEverywhere => "Want to use this emoji everywhere? Join the server.",
+            Self::JoinToUseEverywhere => dc_intl::tr("Want to use this emoji everywhere? Join the server."),
             Self::InviteOnly => {
-                "This emoji is from a server that is either invite-only or unavailable."
+                dc_intl::tr("This emoji is from a server that is either invite-only or unavailable.")
             }
             Self::ThisServerNitro => {
-                "This emoji is from this server. Get Nitro to use it everywhere."
+                dc_intl::tr("This emoji is from this server. Get Nitro to use it everywhere.")
             }
             Self::YourServerNitro => {
-                "This emoji is from one of your servers. Get Nitro to use it everywhere."
+                dc_intl::tr("This emoji is from one of your servers. Get Nitro to use it everywhere.")
             }
             Self::NitroAndJoin => {
-                "Want to use this emoji everywhere? Get Nitro and join the server."
+                dc_intl::tr("Want to use this emoji everywhere? Get Nitro and join the server.")
             }
             Self::InviteOnlyLearn => {
-                "This emoji is from a server that is either invite-only or unavailable. "
+                dc_intl::tr("This emoji is from a server that is either invite-only or unavailable.")
             }
         }
     }
@@ -327,7 +327,7 @@ impl Root {
                         name,
                         // `sXdH8c`.
                         text(14., 18., 400., "--text-default")
-                            .child("A default emoji. You can use this emoji everywhere on Discord.")
+                            .child(dc_intl::tr("A default emoji. You can use this emoji everywhere on Discord."))
                             .into_any_element(),
                     )))
                     .into_any_element()
@@ -401,9 +401,7 @@ impl Root {
         let description: AnyElement = match &found {
             // `uERlTd`.
             Some(Source::Application(app)) => text(14., 18., 400., "--text-default")
-                .child(SharedString::from(format!(
-                    "This emoji is from the {app} app"
-                )))
+                .child(SharedString::from(dc_intl::msg!("uERlTd", appName = app)))
                 .into_any_element(),
             // Module 137133: Nitro Emoji Pack popout uses its dedicated preview section below.
             Some(Source::Pack) => text(14., 18., 400., "--text-default")
@@ -440,12 +438,14 @@ impl Root {
                         .gap(px(8.))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(super::icon("nitro_wheel", 16., "--text-default"))
                                 .child(
                                     text(14., 18., 500., "--text-default")
+                                        .min_w_0()
                                         .child(dc_intl::t("leUgZw")),
                                 ),
                         )
@@ -458,7 +458,7 @@ impl Root {
                                 .text_size(px(10.))
                                 .font_weight(FontWeight(700.))
                                 .text_color(color("--white"))
-                                .child("BETA"),
+                                .child(dc_intl::uppercase(dc_intl::t("oW0eUd"))),
                         ),
                 )
                 .child(
@@ -505,7 +505,7 @@ impl Root {
                 }));
         } else if cta == Cta::GetNitro {
             top = top.child(div().mt(px(PADDING)).child(
-                small_button("emoji-popout-nitro", "Get Nitro", true).on_click(cx.listener(
+                small_button("emoji-popout-nitro", dc_intl::t("gl/XHJ"), true).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.close_emoji_popout(cx);
                         this.open_settings_page("nitro", cx);
@@ -518,7 +518,7 @@ impl Root {
         {
             let target = guild.id;
             top = top.child(div().mt(px(PADDING)).child(
-                small_button("emoji-popout-join", "Join Server", true).on_click(cx.listener(
+                small_button("emoji-popout-join", dc_intl::t("riu2R5"), true).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.close_emoji_popout(cx);
                         this.join_emoji_guild(target);
@@ -563,7 +563,7 @@ impl Root {
                     .flex()
                     .items_center()
                     // `LC+S+m`.
-                    .child(text(12., 16., 400., "--text-default").child(format!("{count} Online")))
+                    .child(text(12., 16., 400., "--text-default").child(dc_intl::msg!("LC+S+m", membersOnline = count)))
                     .child(
                         div()
                             .flex_none()
@@ -579,7 +579,7 @@ impl Root {
                             .cursor_pointer()
                             .hover(|style| style.underline())
                             // `riu2R5`.
-                            .child(text(12., 16., 400., "--text-link").child("Join Server"))
+                            .child(text(12., 16., 400., "--text-link").child(dc_intl::t("riu2R5")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_emoji_popout(cx);
                                 this.join_emoji_guild(target);
@@ -587,13 +587,13 @@ impl Root {
                     )
                 } else {
                     // `inyJqO`.
-                    row.child(text(12., 16., 400., "--text-default").child("Discoverable Server"))
+                    row.child(text(12., 16., 400., "--text-default").child(dc_intl::t("inyJqO")))
                 }
                 .into_any_element()
             }
             // `H29mx4`.
             None => text(12., 16., 400., "--text-default")
-                .child("Invite-only server")
+                .child(dc_intl::tr("Invite-only server"))
                 .into_any_element(),
         };
         let picture = div()
@@ -610,7 +610,7 @@ impl Root {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-default"))
-                    .child(acronym.clone())
+                    .child(crate::emoji_font::name(acronym.clone()))
             })
             .children(
                 icon.filter(|_| guild.icon.is_some())
@@ -622,7 +622,7 @@ impl Root {
             });
         let name = text(16., 20., 600., "--text-default")
             .truncate()
-            .child(SharedString::from(guild.name.clone()));
+            .child(crate::emoji_font::name(guild.name.clone()));
         let name: AnyElement = if clickable {
             div()
                 .id("emoji-popout-guild-name")
@@ -655,9 +655,9 @@ impl Root {
                     .mb(px(8.))
                     // `ohTzZH` and `eLfh+a`.
                     .child(if joined {
-                        "This emoji is from"
+                        dc_intl::tr("This emoji is from")
                     } else {
-                        "Get this emoji from"
+                        dc_intl::tr("Get this emoji from")
                     }),
             )
             .child(card);
@@ -676,7 +676,7 @@ impl Root {
                     .line_height(px(16.))
                     .font_weight(FontWeight(600.))
                     // `pnsAS2`.
-                    .child("Show More Emoji")
+                    .child(dc_intl::tr("Show More Emoji"))
                     .child(
                         div()
                             .relative()
@@ -703,8 +703,10 @@ impl Root {
             );
             if expanded {
                 let tiles = others(&guild.emojis, emoji);
-                section =
-                    section.child(div().mt(px(4.)).flex().flex_wrap().items_center().children(
+                section = section.child(
+                    super::tile_rows::tile_rows(
+                        7,
+                        0.,
                         tiles.into_iter().map(|other| {
                             let picture = (self.pref_on("animate_emojis", true)
                                 && !super::motion::reduced())
@@ -735,7 +737,9 @@ impl Root {
                                 cx,
                             )
                         }),
-                    ));
+                    )
+                    .mt(px(4.)),
+                );
             }
         }
         section.into_any_element()

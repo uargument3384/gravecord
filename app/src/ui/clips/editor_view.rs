@@ -1,5 +1,6 @@
 //! What the editor draws (stylesheets YPRx7I, wUYaqe, RHyl8o, wRblFq, 6t5fy-, XKaV_y, hNFXXu, NVxEwq, AH5XKr; modules
 //! 423699 the timeline, 701266 and 657766 the panes).
+use dc_state::local_time::ToLocal as _;
 use super::super::member_avatars::{AvatarOptions, HIDDEN_STATUS, Size as AvatarSize};
 use super::super::{Root, color, icon};
 use super::editor::{
@@ -68,7 +69,7 @@ impl Root {
             .get(&uid)
             .or_else(|| self.stores.current_user.as_ref().filter(|u| u.id == uid));
         let Some(user) = user else {
-            return (format!("User {uid}"), None);
+            return (dc_intl::msg!("cards.user", id = uid), None);
         };
         let name = user
             .global_name
@@ -205,9 +206,9 @@ impl Root {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| model::title(meta));
         let created = chrono::DateTime::from_timestamp_millis(meta.created_at as i64)
-            .map(|time| time.with_timezone(&chrono::Local));
+            .map(|time| time.to_local());
         let date = created
-            .map(|created| when(created, chrono::Local::now()))
+            .map(|created| when(created, dc_state::local_time::local_now()))
             .unwrap_or_default();
         // `metaItem_wRblFq`: a flex row 4 px apart; every item after the first starts with a `--text-muted` "·" whose
         // `margin-inline-end` is `calc(space-4 - 1px)`. `metaLabel_wRblFq` is `body-xs/normal` in `--text-subtle`.
@@ -359,7 +360,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--white"))
-                            .child(name),
+                            .child(div().min_w_0().truncate().child(name)),
                     ),
             );
         }
@@ -1048,7 +1049,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(label("Clip Info"))
+            .child(label(dc_intl::tr("Clip Info")))
             .child(
                 card()
                     .flex()
@@ -1147,7 +1148,7 @@ impl Root {
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-default"))
-                                    .child("Speaker"),
+                                    .child(dc_intl::t("ai9fWO")),
                             )
                             .when(speaker_count > 1, |row| {
                                 row.child(
@@ -1244,7 +1245,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(label("Audio"))
+            .child(label(dc_intl::tr("Audio")))
             .child(card().child(audio));
         div()
             .parity("clips-editor-sidebar")
@@ -1271,7 +1272,7 @@ impl Root {
                     .child(
                         widgets::button(
                             "clips-share",
-                            "Share",
+                            dc_intl::t("RDE0Sc"),
                             Some("clips_share"),
                             widgets::Variant::Primary,
                             Size::Md,
@@ -1286,7 +1287,7 @@ impl Root {
 
 /// Paints the part of a square of `radius` at `corner` that lies outside the quarter circle bulging toward
 /// `corner + sign * radius` (the SVG fillets' cubic, `C3.58172 0 0 3.58172 0 8`).
-fn paint_corner_cut(
+pub(in crate::ui) fn paint_corner_cut(
     window: &mut Window,
     corner: (f32, f32),
     sign: (f32, f32),

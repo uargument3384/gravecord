@@ -42,6 +42,8 @@ pub struct BoxStyle {
     pub group: Option<u64>,
     /// Whether a long box may wrap across lines (inline code spans).
     pub wrap: bool,
+    /// Whether the text is a name, whose emoji may be drawn as pictures (`ui::emoji_names`).
+    pub name: bool,
 }
 
 /// How opaque the selection is over a selected picture. Chromium paints a selected `<img>`'s selection rect over it
@@ -241,6 +243,39 @@ pub fn block_scope(block: u32) -> u8 {
         COMMAND_POPOUT_SCOPE
     } else if (PROFILE_BLOCK_OFFSET..COMPACT_TIMESTAMP_BLOCK).contains(&block) {
         PROFILE_SCOPE
+    } else {
+        0
+    }
+}
+
+/// The surface of the message rows of SidebarChat's panel, and of its windows. The other rows have surface 0.
+pub const SIDEBAR_SURFACE: u8 = 1;
+pub const WINDOW_SURFACE: u8 = 2;
+/// A message id leaves its two highest bits free until 2050.
+const SURFACE_SHIFT: u32 = 62;
+
+thread_local! {
+    static SURFACE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `draw`, which makes message rows, with their text on `surface`: a chat that shows the messages another one
+/// shows too has a selection of its own.
+pub fn on_surface<R>(surface: u8, draw: impl FnOnce() -> R) -> R {
+    let before = SURFACE.replace(surface);
+    let out = draw();
+    SURFACE.set(before);
+    out
+}
+
+/// `message` as the text of its row is keyed on the surface being drawn.
+pub fn surface_message(message: u64) -> u64 {
+    message ^ (u64::from(SURFACE.get()) << SURFACE_SHIFT)
+}
+
+/// The surface of a message's text ([`on_surface`]).
+fn message_surface((message, block): (u64, u32)) -> u8 {
+    if block_scope(block) == 0 {
+        (message >> SURFACE_SHIFT) as u8
     } else {
         0
     }
@@ -468,8 +503,14 @@ impl Selection {
         self.anchor.is_some_and(|a| block_scope(a.key.1) == 0 && self.side_messages.contains(&a.key.0))
     }
 
+    /// The surface the selection started on ([`on_surface`]).
+    pub fn surface(&self) -> u8 {
+        self.anchor.map_or(0, |anchor| message_surface(anchor.key))
+    }
+
     fn shares_surface(&self, anchor: (u64, u32), key: (u64, u32)) -> bool {
         same_document(anchor, key)
+            && message_surface(anchor) == message_surface(key)
             && (block_scope(anchor.1) != 0
                 || self.side_messages.contains(&anchor.0) == self.side_messages.contains(&key.0))
     }
@@ -478,8 +519,9 @@ impl Selection {
         self.dragging
     }
 
-    /// A row margin can start a selection on that row. A floating toolbar
-    /// may cover a different row on the same timeline.
+    /// A row margin can start a selection on that row (`row`: its message, as
+    /// [`surface_message`] has it). A floating toolbar may cover a different
+    /// row on the same timeline.
     pub fn arm_chat_drag(&mut self, point: Point<Pixels>, row: u64) {
         self.arm_drag(point, row, false);
     }
@@ -944,6 +986,15 @@ pub fn snap_to_atoms((from, to): (usize, usize), atoms: &[(usize, usize)]) -> (u
     (from, to)
 }
 
+/// `key` on the surface being drawn: only the text of a message has a surface.
+fn surface_key(key: (u64, u32)) -> (u64, u32) {
+    if block_scope(key.1) == 0 {
+        (surface_message(key.0), key.1)
+    } else {
+        key
+    }
+}
+
 /// A selectable label whose glyphs are painted by a separate styled element.
 pub fn selectable_label(
     key: (u64, u32),
@@ -951,6 +1002,7 @@ pub fn selectable_label(
     selection: SharedSelection,
     tint: Hsla,
 ) -> impl IntoElement {
+    let key = surface_key(key);
     let text = Rc::new(text);
     gpui::canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -2101,8 +2153,8 @@ thread_local! {
     static ACTIVE_PRESS: std::cell::Cell<Option<PressState>> = const { std::cell::Cell::new(None) };
     /// The link a middle press went down on: the element's press target and the piece.
     static AUX_PRESS: std::cell::Cell<Option<PressState>> = const { std::cell::Cell::new(None) };
-    /// Where the link under the pointer is drawn, in window coordinates, as the last pointer move found it.
-    static LINK_UNDER_POINTER: std::cell::Cell<Option<Bounds<Pixels>>> = const { std::cell::Cell::new(None) };
+    /// Where the last middle press on a link went down, until autoscroll has asked.
+    static LINK_PRESS: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -2121,18 +2173,21 @@ pub fn piece_took_click() -> bool {
     PIECE_CLICKED.get()
 }
 
-/// The content moved under the pointer (a wheel scroll, other rows): the link found by the last move is no longer
-/// known to be there.
-pub fn forget_link_under_pointer() {
-    LINK_UNDER_POINTER.set(None);
+/// The middle press at `position` is on a link, whose middle click opens it.
+pub fn middle_press_is_links(position: Point<Pixels>) {
+    LINK_PRESS.set(Some(position));
 }
 
-/// Whether a middle press at `position` lands on a link. Blink starts no middle-click autoscroll on a live link
-/// (`MouseEventManager`: `!hit.IsLiveLink()`): the press is the link's, whose `auxclick` opens it.
+/// Whether the middle press at `position` landed on a link; the link hears of it first. Blink starts no middle-click
+/// autoscroll on a live link (`MouseEventManager`: `!hit.IsLiveLink()`): the press is the link's, whose `auxclick`
+/// opens it.
 pub fn middle_press_on_link(position: Point<Pixels>) -> bool {
-    LINK_UNDER_POINTER
-        .get()
-        .is_some_and(|bounds| bounds.contains(&position))
+    LINK_PRESS.take() == Some(position)
+}
+
+/// Autoscroll took the middle press that is down on a link: its release opens nothing.
+pub fn forget_middle_press() {
+    AUX_PRESS.set(None);
 }
 
 fn press_target(selectable: Option<&Selectable>, bounds: Bounds<Pixels>) -> PressTarget {
@@ -2305,7 +2360,7 @@ impl Inline {
         highlight: Hsla,
     ) -> Self {
         self.selectable = Some(Selectable {
-            key,
+            key: surface_key(key),
             selection,
             highlight,
         });
@@ -2484,35 +2539,6 @@ impl Inline {
             let line_height = self.line_height;
             let target = press_target(self.selectable.as_ref(), bounds);
             let is_link = move |piece: usize| links.get(piece).copied().unwrap_or(false);
-            let moved_laid = laid.clone();
-            let moved_hitbox = hitbox.clone();
-            let moved_link = is_link.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                let over = moved_hitbox
-                    .is_hovered(window)
-                    .then(|| {
-                        moved_laid
-                            .borrow()
-                            .fragment_at(event.position - bounds.origin, line_height)
-                    })
-                    .flatten()
-                    .filter(|(piece, _, _)| moved_link(*piece))
-                    .map(|(_, _, rect)| Bounds::new(bounds.origin + rect.origin, rect.size));
-                match over {
-                    Some(rect) => LINK_UNDER_POINTER.set(Some(rect)),
-                    None => {
-                        if LINK_UNDER_POINTER
-                            .get()
-                            .is_some_and(|rect| !rect.contains(&event.position))
-                        {
-                            LINK_UNDER_POINTER.set(None);
-                        }
-                    }
-                }
-            });
             let down_laid = laid.clone();
             let down_hitbox = hitbox.clone();
             let down_link = is_link.clone();
@@ -2528,6 +2554,7 @@ impl Inline {
                         .map(|piece| PressState { target, piece });
                     if press.is_some() {
                         AUX_PRESS.set(press);
+                        middle_press_is_links(event.position);
                     }
                 }
             });
@@ -3120,14 +3147,25 @@ impl Element for Inline {
             } else {
                 point(px(0.), px(0.))
             };
-            let _ = shaped.as_ref().unwrap_or(&fragment.shaped).paint(
-                text_origin + wiggle_offset,
-                text_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            let shaped = shaped.as_ref().unwrap_or(&fragment.shaped);
+            if piece.boxed.as_ref().is_some_and(|boxed| boxed.name) {
+                crate::ui::emoji_names::paint_line(
+                    shaped,
+                    text_origin + wiggle_offset,
+                    text_height,
+                    window,
+                    cx,
+                );
+            } else {
+                let _ = shaped.paint(
+                    text_origin + wiggle_offset,
+                    text_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
             paint_decorations(piece, fragment, target, text_origin, text_height, window);
         }
     }
@@ -4730,6 +4768,23 @@ mod tests {
         // Inline code box opts into wrapping while mention pills stay atomic.
         assert!(crate::ui::inline_code_box().wrap);
         assert!(!crate::ui::pill(2., 3., "--mention-background").wrap);
+    }
+
+    #[test]
+    fn a_long_date_breaks_between_its_words() {
+        use super::{plan_wrapped_boxed_lines, words};
+        let date = "Monday, December 28, 2026 11:28 AM";
+        let parts: Vec<(usize, &str, Option<u8>)> = words(date)
+            .into_iter()
+            .map(|(at, word)| (at, word, None))
+            .collect();
+        // 7px a character in a field 150px wide, 4px of padding.
+        let measure = |text: &str| text.chars().count() as f32 * 7.;
+        let lines: Vec<&str> = plan_wrapped_boxed_lines(date, &parts, 0., 150., 4., measure)
+            .into_iter()
+            .map(|(_, start, end)| &date[start..end])
+            .collect();
+        assert_eq!(lines, vec!["Monday, December ", "28, 2026 11:28 AM"]);
     }
 
     /// A message laid out on one line the way `lay_out` places it: text at 10px a character, each emoji a 22px

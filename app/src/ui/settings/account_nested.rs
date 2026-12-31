@@ -56,23 +56,23 @@ impl Standing {
 
     /// The track's labels (`m` of module 881979: "All good", "Limited", ...).
     pub(in crate::ui) fn label(self) -> &'static str {
-        match self {
-            Self::AllGood => "All good",
-            Self::Limited => "Limited",
-            Self::VeryLimited => "Very limited",
-            Self::AtRisk => "At risk",
-            Self::Suspended => "Suspended",
-        }
+        dc_intl::t(match self {
+            Self::AllGood => "/Idfao",
+            Self::Limited => "umleq4",
+            Self::VeryLimited => "WBtMHf",
+            Self::AtRisk => "7f+4Lg",
+            Self::Suspended => "0OONGB",
+        })
     }
 
-    /// The coloured word of "Your account is ...".
-    fn hook(self) -> &'static str {
+    /// "Your account is ...", its last words in the `hook` tag.
+    fn sentence(self) -> &'static str {
         match self {
-            Self::AllGood => "all good",
-            Self::Limited => "limited",
-            Self::VeryLimited => "very limited",
-            Self::AtRisk => "at risk",
-            Self::Suspended => "suspended",
+            Self::AllGood => "uaKrRi",
+            Self::Limited => "epkcmS",
+            Self::VeryLimited => "crzE2X",
+            Self::AtRisk => "XRNVzO",
+            Self::Suspended => "MExFkz",
         }
     }
 
@@ -179,8 +179,6 @@ pub(in crate::ui) const FAMILY_ART: (&str, &str) = (
 
 /// The tab "Get Started" opens: My Family (`D.u9.REQUESTS`).
 pub(in crate::ui) const GET_STARTED_TAB: usize = 1;
-/// The banner's text before its link (`EMCf6j`).
-const FAMILY_BLURB: &str = "We built Family Center to provide you with more context on how your teen uses Discord so you can work together on building positive online behaviors. ";
 /// The `articleLink` of the parent's banner text.
 pub(in crate::ui) const FAMILY_ARTICLE: &str =
     "https://support.discord.com/hc/articles/14155043715735";
@@ -368,6 +366,18 @@ impl Root {
         cx.notify();
     }
 
+    /// `openUserSettings("sessions_panel")`: the Account page with its Logged-in Devices panel.
+    pub(in crate::ui) fn open_devices_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_page("account", cx);
+        self.account_panel_open(super::account_panels::Panel::Sessions, cx);
+    }
+
+    /// `openUserSettings("account_standing_panel")`: the Account page with its Account Standing panel.
+    pub(in crate::ui) fn open_standing_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_page("account", cx);
+        self.account_panel_open(super::account_panels::Panel::Standing, cx);
+    }
+
     /// `openUserSettings(FAMILY_CENTER_PANEL)` (module 371158's link): the Account page with its Family Center panel.
     pub(in crate::ui) fn open_family_center_panel(&mut self, cx: &mut Context<Self>) {
         self.open_settings_page("account", cx);
@@ -474,6 +484,7 @@ impl Root {
                     .child(div().text_color(color("--text-subtle")).child("/"))
                     .child(
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
                             .child(title),
@@ -497,14 +508,16 @@ impl Root {
             .line_height(px(24.))
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
-            .child(
-                div().flex().child("Your account is ").child(
-                    div()
-                        .font_weight(FontWeight(600.))
-                        .text_color(color(shown.track_color()))
-                        .child(shown.hook()),
-                ),
-            );
+            .child(crate::ui::message_text::styled_message(
+                shown.sentence(),
+                &[],
+                "hook",
+                gpui::HighlightStyle {
+                    font_weight: Some(FontWeight(600.)),
+                    color: Some(color(shown.track_color()).into()),
+                    ..Default::default()
+                },
+            ));
         let status =
             div()
                 .flex_1()
@@ -777,6 +790,7 @@ impl Root {
                     .flex_col()
                     .child(
                         div()
+                            .flex_none()
                             .size(px(36.))
                             .mb(px(10.))
                             .rounded_full()
@@ -790,17 +804,18 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(16.))
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
                             .child(dc_intl::tr(card.title)),
                     )
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .child(muted(dc_intl::tr(card.text), 14., 18.)),
-                    )
+                    .child(div().min_w_0().mt(px(6.)).child(muted(
+                        dc_intl::tr(card.text),
+                        14.,
+                        18.,
+                    )))
             }));
         let sections = div()
             .flex()
@@ -897,31 +912,23 @@ impl Root {
     /// "Learn more" ends the banner's text (`anchorUnderlineOnHover_R6ReNl`) and opens the parent article
     /// (`EMCf6j` with its `articleLink`, `t3` of module 890623).
     fn family_learn_more(cx: &mut Context<Self>) -> impl IntoElement {
-        let start = FAMILY_BLURB.len();
-        let text = format!("{FAMILY_BLURB}Learn more");
-        let link = start..text.len();
         let root = cx.weak_entity();
         div()
             .text_size(px(14.))
             .line_height(px(18.))
             .text_color(color("--text-muted"))
             .child(
-                gpui::InteractiveText::new(
+                crate::ui::message_text::linked_message(
                     "settings-family-learn-more",
-                    gpui::StyledText::new(text).with_highlights([(
-                        link.clone(),
-                        gpui::HighlightStyle {
-                            color: Some(color("--text-link").into()),
-                            ..Default::default()
-                        },
-                    )]),
-                )
-                .on_click(vec![link], move |_, _, cx| {
-                    let _ = root.update(cx, |this, cx| {
-                        this.settings_open_url(FAMILY_ARTICLE, cx);
-                        cx.notify();
-                    });
-                }),
+                    "EMCf6j",
+                    &[],
+                    move |_, _, cx| {
+                        let _ = root.update(cx, |this, cx| {
+                            this.settings_open_url(FAMILY_ARTICLE, cx);
+                            cx.notify();
+                        });
+                    },
+                ),
             )
     }
 
@@ -959,6 +966,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(
@@ -1041,7 +1049,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-default"))
-                            .child("CONNECTED TEENS \u{2014} 0 OF 8"),
+                            .child(dc_intl::msg!("pu6/U0", count = 0, max = 8)),
                     )
                     .child(div().p(px(32.)).flex().justify_center().child(muted(
                         dc_intl::tr("No family members connected yet."),
@@ -1165,7 +1173,7 @@ mod tests {
     fn get_started_opens_my_family_and_learn_more_the_parent_article() {
         assert_eq!(TABS[GET_STARTED_TAB], "My Family");
         assert!(FAMILY_ARTICLE.ends_with("/articles/14155043715735"));
-        assert!(FAMILY_BLURB.ends_with("behaviors. "));
+        assert!(dc_intl::t("EMCf6j").ends_with("behaviors. Learn more"));
     }
 
     #[test]

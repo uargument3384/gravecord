@@ -136,24 +136,28 @@ impl Root {
                                 .child(
                                     div()
                                         .flex()
+                                        .min_w_0()
                                         .items_center()
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--text-strong"))
-                                                .child(format!("#{ch_label}")),
+                                                .child(crate::emoji_font::name(format!("#{ch_label}"))),
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_size(px(12.))
                                                 .text_color(color("--text-muted"))
-                                                .child(format!("· {}", item.guild_name)),
+                                                .child(crate::emoji_font::name(format!("· {}", item.guild_name))),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
@@ -285,10 +289,11 @@ impl Root {
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--text-strong"))
-                                        .child(item.author.clone()),
+                                        .child(crate::emoji_font::name(item.author.clone())),
                                 )
                                 .child(
                                     div()
@@ -302,7 +307,7 @@ impl Root {
                                 .text_size(px(14.))
                                 .line_height(px(19.))
                                 .text_color(color("--text-default"))
-                                .child(summary),
+                                .child(crate::emoji_font::name(summary)),
                         )
                     }))
                     .into_any_element()
@@ -338,6 +343,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(18.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))

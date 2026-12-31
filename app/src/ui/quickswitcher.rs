@@ -901,7 +901,7 @@ fn build_switcher_rows(ctx: &SwitcherContext<'_>, raw_query: &str) -> Vec<Switch
     {
         let matched = crate::ui::plugin_hooks::friend_tags::query_user_ids(tag_q);
         let mut out = vec![SwitcherRow::Header(
-            crate::ui::plugin_hooks::friend_tags::HEADER_LABEL.to_owned(),
+            dc_intl::tr(crate::ui::plugin_hooks::friend_tags::HEADER_LABEL).to_owned(),
         )];
         for uid in matched {
             if let Some(user) = ctx.stores.users.get(&uid) {
@@ -1326,7 +1326,7 @@ pub(super) fn rotated_svg(
 
 /// Mention badge (`320264:x`, `.wrapper_t2U4kv` in `10071.css`):
 /// `padding: 3px 6px`, `rounded(px(3.))`, `12px/12px` weight `500`, `--white` on `--background-feedback-notification`.
-fn mention_badge(count: u64) -> gpui::Div {
+pub(super) fn mention_badge(count: u64) -> gpui::Div {
     let label = if count < 1000 {
         count.to_string()
     } else {
@@ -2189,7 +2189,7 @@ impl Root {
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
                         .when(picture.is_none() && !acronym.is_empty(), |el| {
-                            el.child(acronym.chars().take(3).collect::<String>())
+                            el.child(crate::emoji_font::name(acronym.chars().take(3).collect::<String>()))
                         })
                         .children(picture.map(|pic| img(pic).size(px(20.)).rounded(px(6.))))
                         .into_any_element();
@@ -2323,7 +2323,7 @@ impl Root {
                             .truncate()
                             .text_color(color("--interactive-text-default"))
                             .when(unread, |this| this.text_color(color("--text-strong")))
-                            .child(name),
+                            .child(crate::emoji_font::name(name)),
                     )
                     // `renderName` of module 320264: the mention badge comes right after the name, before the
                     // username, voice states or category.
@@ -2344,7 +2344,7 @@ impl Root {
                             .line_height(px(14.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-muted"))
-                            .child(note)
+                            .child(crate::emoji_font::name(note))
                     })),
             )
             .children(voice_summary)
@@ -2358,7 +2358,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(400.))
                     .opacity(0.6)
-                    .child(misc)
+                    .child(crate::emoji_font::name(misc))
             }))
             .into_any_element()
     }
@@ -2606,6 +2606,8 @@ impl Root {
                             .text_color(color("--text-strong"))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-feedback-positive"))
                                     .child(dc_intl::tr("Protip:")),

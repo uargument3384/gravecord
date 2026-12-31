@@ -45,9 +45,9 @@ impl Root {
             "--text-feedback-critical"
         };
         let tip = if active {
-            "Disable Mic Loopback"
+            dc_intl::tr("Disable Mic Loopback")
         } else {
-            "Enable Mic Loopback"
+            dc_intl::tr("Enable Mic Loopback")
         };
         let btn = div()
             .id("mic-loopback-tester-btn")
@@ -58,7 +58,7 @@ impl Root {
             .items_center()
             .justify_center()
             .hover(|s| s.bg(color("--background-mod-subtle")))
-            .child(icon("voice_panel_mic", 18., tint))
+            .child(icon("plugin_mic", 18., tint))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.tip = None;
                 let was_testing = this.voice_mic_testing();

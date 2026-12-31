@@ -6,10 +6,12 @@ use super::action_chip;
 use crate::net::Request;
 use crate::plugins::State;
 use crate::plugins::rich_presence::{
-    ID, album_cover_link, jellyfin_auth_header, jellyfin_base_url, md5_hex, normalized_base_url, parse_abs_activity,
-    navidrome_cover_request, parse_gensokyo_activity, parse_jellyfin_activity,
-    parse_navidrome_activity, parse_plex_activity, parse_statsfm_activity, parse_tosu_activity,
-    percent_encode, set_status, status_snapshot, subsonic_now_playing_url,
+    ID, JellyfinOmdbLookup, JellyfinPoster, album_cover_link, imdb_id, jellyfin_auth_header,
+    jellyfin_base_url, jellyfin_omdb_imdb_request, jellyfin_omdb_lookup, md5_hex,
+    navidrome_cover_request, normalized_base_url, omdb_poster_link, parse_abs_activity,
+    parse_gensokyo_activity, parse_jellyfin_activity, parse_navidrome_activity, parse_plex_activity,
+    parse_statsfm_activity, parse_tosu_activity, percent_encode, set_status, status_snapshot,
+    subsonic_now_playing_url,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -32,9 +34,15 @@ const KEY_PX: &str = "rp-hub:px";
 const ASSETS_KEY: &str = "rp-hub-assets:";
 /// The answer to an album's cover lookup, with the lookup's id after it.
 const COVER_KEY: &str = "rp-hub-cover:";
+/// The answer to an OMDb poster lookup, with the lookup's id after it.
+const OMDB_KEY: &str = "rp-hub-omdb:";
+/// The answer to a Jellyfin series-record lookup for the show's IMDb ID, with the lookup's id after it.
+const SERIES_KEY: &str = "rp-hub-jfseries:";
 const ND_SALT: &str = "gvc7f2";
 /// How long a picture without an answer is left alone.
 const RETRY: Duration = Duration::from_secs(300);
+/// OMDb's free key allows 1,000 requests a day, so a miss is not asked for again as soon as an album cover.
+const OMDB_RETRY: Duration = Duration::from_secs(1800);
 const MAX_PICTURES: usize = 256;
 
 /// Every service with its switch. Each publishes its own activity, as in the original, so an idle one leaves the
@@ -66,8 +74,13 @@ impl Pictures {
 
     /// Whether `link` has to be asked for now. It counts as asked from here on.
     fn ask(&mut self, link: &str, now: Instant) -> bool {
+        self.ask_for(link, now, RETRY)
+    }
+
+    /// Like [`Self::ask`], with the wait before a miss is asked for again.
+    fn ask_for(&mut self, link: &str, now: Instant, retry: Duration) -> bool {
         if let Some((found, at)) = self.0.get(link)
-            && (found.is_some() || now.duration_since(*at) < RETRY)
+            && (found.is_some() || now.duration_since(*at) < retry)
         {
             return false;
         }
@@ -110,9 +123,48 @@ impl Pictures {
     }
 }
 
+/// What a poster or series lookup is doing. A miss waits its retry time and then is asked for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lookup {
+    Ask,
+    Pending,
+    Found(String),
+    Missing,
+}
+
+/// Finished and in-flight lookups, by the hash of the request URL. Unlike [`Pictures`], it tells an unanswered
+/// request from a miss, so artwork is held back while the answer is on its way.
+#[derive(Default)]
+struct Answers(HashMap<String, (Lookup, Instant)>);
+
+impl Answers {
+    fn check(&mut self, id: &str, now: Instant, retry: Duration) -> Lookup {
+        if let Some((state, at)) = self.0.get(id) {
+            match state {
+                Lookup::Pending => return Lookup::Pending,
+                Lookup::Found(answer) => return Lookup::Found(answer.clone()),
+                Lookup::Missing if now.duration_since(*at) < retry => return Lookup::Missing,
+                _ => {}
+            }
+        }
+        if self.0.len() >= MAX_PICTURES {
+            self.0.clear();
+        }
+        self.0.insert(id.to_owned(), (Lookup::Pending, now));
+        Lookup::Ask
+    }
+
+    fn answer(&mut self, id: &str, answer: Option<String>, now: Instant) {
+        let state = answer.map(Lookup::Found).unwrap_or(Lookup::Missing);
+        self.0.insert(id.to_owned(), (state, now));
+    }
+}
+
 thread_local! {
     static PICTURES: RefCell<Pictures> = RefCell::default();
     static COVERS: RefCell<Pictures> = RefCell::default();
+    static OMDB_POSTERS: RefCell<Answers> = RefCell::default();
+    static SERIES_IMDB: RefCell<Answers> = RefCell::default();
     /// Each service's activity with its picture links as the server gave them.
     static SHOWN: RefCell<HashMap<String, Value>> = RefCell::default();
     static POLL_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -137,7 +189,7 @@ fn num_of(state: &State, key: &str) -> f64 {
 }
 
 fn snapshot_options(state: &State) -> Value {
-    let pairs: [(&str, Value); 59] = [
+    let pairs: [(&str, Value); 60] = [
         ("enabled", Value::from(bool_of(state, "enabled"))),
         ("abs_enabled", Value::from(bool_of(state, "abs_enabled"))),
         ("tosu_enabled", Value::from(bool_of(state, "tosu_enabled"))),
@@ -200,6 +252,10 @@ fn snapshot_options(state: &State) -> Value {
         ),
         ("jf_serverUrl", Value::from(text_of(state, "jf_serverUrl"))),
         ("jf_apiKey", Value::from(text_of(state, "jf_apiKey"))),
+        (
+            "jf_omdbApiKey",
+            Value::from(text_of(state, "jf_omdbApiKey")),
+        ),
         ("jf_userId", Value::from(text_of(state, "jf_userId"))),
         (
             "jf_nameDisplay",
@@ -312,7 +368,7 @@ impl Root {
             if POLL_ACTIVE.with(|c| c.get()) {
                 POLL_ACTIVE.with(|c| c.set(false));
                 self.clear_rich_presence_activities();
-                set_status(None, "Disabled", None);
+                set_status(None, dc_intl::t("yJyctb"), None);
             }
             return;
         }
@@ -392,6 +448,66 @@ impl Root {
             });
         }
         found
+    }
+
+    /// Checks OMDb's poster cache and asks for `url` when it has no answer yet. The address holds the API key, so
+    /// the answer is matched by its hash and the next Jellyfin poll shows the poster.
+    fn omdb_poster(&mut self, url: &str) -> JellyfinPoster {
+        let id = md5_hex(url);
+        match OMDB_POSTERS.with_borrow_mut(|posters| posters.check(&id, Instant::now(), OMDB_RETRY)) {
+            Lookup::Found(poster) => JellyfinPoster::Poster(poster),
+            Lookup::Missing => JellyfinPoster::Fallback,
+            Lookup::Pending => JellyfinPoster::Pending,
+            Lookup::Ask => {
+                let _ = self.requests.send(Request::PluginRichPresenceHttp {
+                    key: format!("{OMDB_KEY}{id}"),
+                    url: url.to_owned(),
+                    headers: Vec::new(),
+                });
+                JellyfinPoster::Pending
+            }
+        }
+    }
+
+    /// The playing video's OMDb poster, asked for once. For a series poster the show's IMDb ID is first read from
+    /// Jellyfin's series record when the session item does not carry it.
+    fn jf_omdb_poster(&mut self, data: &Value, opts: &Value) -> JellyfinPoster {
+        let Some(lookup) = jellyfin_omdb_lookup(data, opts) else {
+            return JellyfinPoster::Fallback;
+        };
+        match lookup {
+            JellyfinOmdbLookup::Request(url) => self.omdb_poster(&url),
+            JellyfinOmdbLookup::SeriesLookup {
+                series_url,
+                fallback,
+            } => {
+                let id = md5_hex(&series_url);
+                match SERIES_IMDB
+                    .with_borrow_mut(|series| series.check(&id, Instant::now(), RETRY))
+                {
+                    Lookup::Found(imdb) => jellyfin_omdb_imdb_request(data, opts, &imdb)
+                        .map_or(JellyfinPoster::Fallback, |url| self.omdb_poster(&url)),
+                    Lookup::Missing => fallback
+                        .as_deref()
+                        .map_or(JellyfinPoster::Fallback, |url| self.omdb_poster(url)),
+                    Lookup::Pending => JellyfinPoster::Pending,
+                    Lookup::Ask => {
+                        let api_key = opts["jf_apiKey"].as_str().unwrap_or("").trim();
+                        let headers = if api_key.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![jellyfin_auth_header(api_key)]
+                        };
+                        let _ = self.requests.send(Request::PluginRichPresenceHttp {
+                            key: format!("{SERIES_KEY}{id}"),
+                            url: series_url,
+                            headers,
+                        });
+                        JellyfinPoster::Pending
+                    }
+                }
+            }
+        }
     }
 
     pub(in crate::ui) fn rich_presence_poll_now(&mut self, cx: &mut Context<Self>) {
@@ -510,7 +626,7 @@ impl Root {
         }
 
         if !dispatched {
-            set_status(None, "No RichPresence service enabled", None);
+            set_status(None, dc_intl::tr("No RichPresence service enabled"), None);
             self.clear_rich_presence_activities();
         }
         cx.notify();
@@ -540,6 +656,33 @@ impl Root {
             COVERS.with_borrow_mut(|covers| covers.answer(id, found, Instant::now()));
             return true;
         }
+        if let Some(id) = key.strip_prefix(SERIES_KEY) {
+            let found = if body["ok"].as_bool() == Some(true) {
+                imdb_id(&body["data"]["ProviderIds"]).map(str::to_owned)
+            } else {
+                None
+            };
+            SERIES_IMDB.with_borrow_mut(|series| series.answer(id, found, Instant::now()));
+            if on() {
+                // The next Jellyfin poll can now use the show's IMDb ID for the OMDb lookup.
+                self.rich_presence_poll_now(cx);
+            }
+            return true;
+        }
+        if let Some(id) = key.strip_prefix(OMDB_KEY) {
+            let found = if body["ok"].as_bool() == Some(true) {
+                omdb_poster_link(&body["data"])
+            } else {
+                None
+            };
+            OMDB_POSTERS.with_borrow_mut(|posters| posters.answer(id, found, Instant::now()));
+            if on() {
+                // Jellyfin's next answer uses the poster now in the cache, so the art changes without waiting a
+                // whole poll interval.
+                self.rich_presence_poll_now(cx);
+            }
+            return true;
+        }
         if !matches!(
             key,
             KEY_ABS | KEY_TOSU | KEY_SFM | KEY_JF | KEY_GR | KEY_ND | KEY_PX
@@ -552,13 +695,13 @@ impl Root {
         if body["ok"].as_bool() != Some(true) {
             let err = body["error"]
                 .as_str()
-                .unwrap_or("RichPresence endpoint error")
+                .unwrap_or(dc_intl::tr("RichPresence endpoint error"))
                 .to_owned();
             tracing::warn!(
                 "RichPresence request failed: service={key} status={}",
                 body["status"].as_u64().unwrap_or(0)
             );
-            set_status(Some(key), "Idle", Some(err));
+            set_status(Some(key), dc_intl::tr("Idle"), Some(err));
             self.show_rich_presence(key, None);
             cx.notify();
             return true;
@@ -604,12 +747,16 @@ impl Root {
                     )
                 }
             }
-            KEY_JF => parse_jellyfin_activity(
-                data,
-                opts["jf_serverUrl"].as_str().unwrap_or(""),
-                &opts,
-                now,
-            ),
+            KEY_JF => {
+                let poster = self.jf_omdb_poster(data, &opts);
+                parse_jellyfin_activity(
+                    data,
+                    opts["jf_serverUrl"].as_str().unwrap_or(""),
+                    &opts,
+                    now,
+                    poster,
+                )
+            }
             KEY_PX => parse_plex_activity(
                 data,
                 opts["px_serverUrl"].as_str().unwrap_or(""),
@@ -633,7 +780,7 @@ impl Root {
         if let Some(act) = activity {
             let summary = format!(
                 "{} — {}",
-                act["name"].as_str().unwrap_or("Activity"),
+                act["name"].as_str().unwrap_or(dc_intl::tr("Activity")),
                 act["details"].as_str().unwrap_or("")
             );
             set_status(Some(key), summary, None);
@@ -677,15 +824,17 @@ impl Root {
         }
 
         let hint = match tab {
-            0 => "Configure abs_enabled, abs_serverUrl, abs_username, and abs_password below.",
+            0 => dc_intl::tr("Configure abs_enabled, abs_serverUrl, abs_username, and abs_password below."),
             1 => {
                 "Enable tosu_enabled while osu! + tosu runs locally (default ws://127.0.0.1:24050/ws)."
             }
-            2 => "Configure sfm_enabled and sfm_username (Stats.fm profile username) below.",
-            3 => "Configure jf_enabled, jf_serverUrl, jf_apiKey, and jf_userId below.",
-            4 => "Configure px_enabled, px_serverUrl, px_token, and px_username below.",
-            5 => "Configure nd_enabled, nd_serverUrl, nd_username, and nd_password below.",
-            _ => "Enable gr_enabled to display the live Gensokyo Radio Touhou broadcast.",
+            2 => dc_intl::tr("Configure sfm_enabled and sfm_username (Stats.fm profile username) below."),
+            3 => {
+                dc_intl::tr("Configure jf_enabled, jf_serverUrl, jf_apiKey, and jf_userId below; add jf_omdbApiKey for OMDb poster art.")
+            }
+            4 => dc_intl::tr("Configure px_enabled, px_serverUrl, px_token, and px_username below."),
+            5 => dc_intl::tr("Configure nd_enabled, nd_serverUrl, nd_username, and nd_password below."),
+            _ => dc_intl::tr("Enable gr_enabled to display the live Gensokyo Radio Touhou broadcast."),
         };
 
         div()
@@ -704,6 +853,7 @@ impl Root {
                     .justify_between()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -713,9 +863,9 @@ impl Root {
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
                                     .child(if status.summary.is_empty() {
-                                        "RichPresence Hub Ready".to_owned()
+                                        dc_intl::tr("RichPresence Hub Ready").to_owned()
                                     } else {
-                                        format!("Status: {}", status.summary)
+                                        dc_intl::msg!("plugin.rich-presence.status", summary = status.summary)
                                     }),
                             )
                             .when_some(status.last_error, |col, err| {
@@ -728,7 +878,7 @@ impl Root {
                             }),
                     )
                     .child(
-                        action_chip("rp-refresh-now", "Poll Now", false, false).on_click(
+                        action_chip("rp-refresh-now", dc_intl::tr("Poll Now"), false, false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.rich_presence_poll_now(cx);
                             }),
@@ -776,6 +926,51 @@ mod tests {
         let mut second = activity();
         assert!(pictures.place(&mut second, now + RETRY * 2).is_empty());
         assert_eq!(second["assets"]["large_image"], "mp:external/abc");
+    }
+
+    #[test]
+    fn an_omdb_lookup_holds_art_while_pending_and_waits_for_the_omdb_retry_after_a_miss() {
+        let mut posters = Answers::default();
+        let now = Instant::now();
+        let id = "lookup";
+        assert_eq!(posters.check(id, now, OMDB_RETRY), Lookup::Ask);
+        assert_eq!(posters.check(id, now + RETRY, OMDB_RETRY), Lookup::Pending);
+        let missed_at = now + RETRY;
+        posters.answer(id, None, missed_at);
+        let almost_due = missed_at + OMDB_RETRY - Duration::from_secs(1);
+        assert_eq!(posters.check(id, almost_due, OMDB_RETRY), Lookup::Missing);
+        assert_eq!(
+            posters.check(id, missed_at + OMDB_RETRY, OMDB_RETRY),
+            Lookup::Ask
+        );
+        posters.answer(
+            id,
+            Some("https://img.example/poster.jpg".to_owned()),
+            missed_at + OMDB_RETRY,
+        );
+        assert_eq!(
+            posters.check(id, now + OMDB_RETRY * 100, OMDB_RETRY),
+            Lookup::Found("https://img.example/poster.jpg".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_series_imdb_lookup_is_cached_and_retried_after_a_miss() {
+        let mut series = Answers::default();
+        let now = Instant::now();
+        let id = "series";
+        assert_eq!(series.check(id, now, RETRY), Lookup::Ask);
+        assert_eq!(series.check(id, now + RETRY, RETRY), Lookup::Pending);
+        let missed_at = now + RETRY;
+        series.answer(id, None, missed_at);
+        let almost_due = missed_at + RETRY - Duration::from_secs(1);
+        assert_eq!(series.check(id, almost_due, RETRY), Lookup::Missing);
+        assert_eq!(series.check(id, missed_at + RETRY, RETRY), Lookup::Ask);
+        series.answer(id, Some("tt35437675".to_owned()), missed_at + RETRY);
+        assert_eq!(
+            series.check(id, now + RETRY * 100, RETRY),
+            Lookup::Found("tt35437675".to_owned())
+        );
     }
 
     #[test]

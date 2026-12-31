@@ -19,6 +19,7 @@ mod games;
 #[cfg(feature = "capture")]
 mod harness;
 mod heap_trim;
+mod icon_pack;
 mod idle;
 mod inert;
 mod inline;
@@ -26,6 +27,7 @@ mod instance;
 mod intl;
 mod keep_awake;
 mod latency;
+mod log_writer;
 mod logging;
 mod login_art;
 mod lottie;
@@ -37,6 +39,9 @@ mod memory_pressure;
 mod mp4_info;
 mod net;
 mod notifications;
+mod other_accounts;
+#[cfg(windows)]
+mod own_threads;
 mod palette;
 mod parity;
 #[cfg(feature = "capture")]
@@ -44,6 +49,8 @@ mod perf;
 mod pictures;
 mod plugins;
 mod power;
+#[cfg(windows)]
+mod program_pages;
 mod provenance;
 mod relaunch;
 mod release_key;
@@ -51,6 +58,7 @@ mod rive;
 mod rpc;
 mod send_policy;
 mod shell;
+mod slow_turns;
 mod sound_file;
 mod sounds;
 mod speech;
@@ -95,14 +103,23 @@ use std::rc::Rc;
 #[global_allocator]
 static ALLOCATOR: dc_proto::scratch::Alloc = dc_proto::scratch::Alloc;
 
-/// Icons live in `app/assets/icons`, geometry extracted from the pinned build.
+/// Icons live in `app/assets/icons`, geometry extracted from the pinned build; the program holds them (`icon_pack`).
+/// Other pictures are read from the folder.
 struct Assets {
     root: PathBuf,
 }
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(std::fs::read(self.root.join(path)).ok().map(Cow::Owned))
+        // An icon is loaded in the middle of the first frame that shows it: a file would hold the window up.
+        if let Some(icon) = icon_pack::get(path) {
+            return Ok(icon.map(Cow::Borrowed));
+        }
+        Ok(
+            gpui::turns::part("icon files read", || std::fs::read(self.root.join(path)))
+                .ok()
+                .map(Cow::Owned),
+        )
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
@@ -228,20 +245,21 @@ fn append_log(dir: &Path, text: &str) {
 
 /// What the user is told when startup fails: the whole error chain, plainly.
 fn fatal_text(error: &anyhow::Error) -> String {
-    format!("gravecord could not start.\n\n{error:#}")
+    format!("{}\n\n{error:#}", dc_intl::tr("gravecord could not start."))
 }
 
 /// A fatal error returned from `main`: written to the active profile's `panic.log`, and shown in a message box
 /// unless this is a capture run, where it stays a logged error and a non-zero exit.
 fn report_fatal(error: &anyhow::Error) {
-    let text = fatal_text(error);
     tracing::error!(error = %format!("{error:#}"), "fatal startup error");
-    eprintln!("{text}");
+    eprintln!("{}", fatal_text(error));
     if let Some(dir) = storage::data_dir() {
         append_log(&dir, &format!("fatal startup error: {error:#}\n"));
     }
     if !storage::is_capture_run() {
-        native_message("gravecord", &text);
+        // Startup may have failed before it came to the language.
+        intl::speak();
+        native_message("gravecord", &fatal_text(error));
     }
 }
 
@@ -643,8 +661,31 @@ pub(crate) fn retry_missing_core_fonts(cx: &mut App) {
     spawn_background_font_load(cx, None);
 }
 
+/// How long the app may take to go once it quits. A device driver or a file on a sleeping disk can hold the last
+/// steps up without end, and a setup that waits for the app to go gives it 10 s.
+#[cfg(windows)]
+const QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(7);
+
+/// Ends the process when it is still there [`QUIT_LIMIT`] after quitting began. Everything is saved by then.
+#[cfg(windows)]
+fn limit_the_quit() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    let _ = std::thread::Builder::new()
+        .name("quit-limit".to_owned())
+        .spawn(|| {
+            std::thread::sleep(QUIT_LIMIT);
+            tracing::warn!("quitting takes too long; the process ends now");
+            logging::drain();
+            unsafe {
+                let _ = TerminateProcess(GetCurrentProcess(), 0);
+            }
+        });
+}
+
 fn main() -> std::process::ExitCode {
-    match run() {
+    let ended = run();
+    logging::drain();
+    match ended {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             report_fatal(&error);
@@ -668,12 +709,14 @@ fn run() -> Result<()> {
     #[cfg(feature = "capture")]
     replay_switches();
     // The en-US strings, which every frame reads and which take about 40 ms to decompress and parse, load on their own
-    // thread while the window opens, not on the UI thread inside the first frame.
+    // thread while the window opens, not on the UI thread inside the first frame. The patterns that every page of
+    // messages is searched with follow them.
     let _ = std::thread::Builder::new()
         .name("preload".to_owned())
         .spawn(|| {
             dc_intl::preload();
             start_trace::mark("intl_loaded");
+            dc_state::coded_links::prepare();
         });
     inert::init();
     pictures::init();
@@ -703,7 +746,11 @@ fn run() -> Result<()> {
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
-            native_message("gravecord", instance::NOT_RESPONDING);
+            intl::speak();
+            native_message(
+                "gravecord",
+                dc_intl::tr("gravecord is already running but is not responding. Wait a moment and start it again."),
+            );
             return Ok(());
         }
         Ok(instance::Launch::Primary(instance)) => (instance, None),
@@ -713,6 +760,7 @@ fn run() -> Result<()> {
     let restore_requests = instance
         .as_mut()
         .and_then(instance::Instance::take_requests);
+    ui::emoji_sets::load();
     // Start checking cached core font paths immediately so filesystem stat overlaps with startup and GPUI init.
     let font_read_task = std::thread::Builder::new()
         .name("fonts-read".to_owned())
@@ -751,7 +799,8 @@ fn run() -> Result<()> {
     let carry = updater::launch::Carried::from_args(std::env::args())
         .merged(updater::launch::carried_at_start(primary));
     // An update is installed before the main window opens (`updater::launch`): a setup an earlier session staged at
-    // once, else one the feed offers within the check's deadline. The setup starts the new version.
+    // once, else one the feed offers within the check's deadline, asked while the start goes on below. The setup
+    // starts the new version.
     #[cfg(feature = "capture")]
     let (launch, scripted_handover) = match updater::launch::scripted() {
         Some(scripted) => {
@@ -846,9 +895,12 @@ fn run() -> Result<()> {
         storage::flush();
         latency::flush();
     });
+    icon_pack::warm();
     application()
         .with_assets(Assets { root: assets_root })
         .run(move |cx: &mut App| {
+            slow_turns::start();
+            let _start = gpui::turns::turn("start of the program", gpui::turns::Detail::None);
             // Chromium draws this UI with grayscale antialiasing.
             cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
             // gpui's hide on typing is process-wide: it calls `SetCursor(NULL)` and every window of the process answers
@@ -857,6 +909,14 @@ fn run() -> Result<()> {
             cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
             // Keeps the decoded pictures within their budget (`ui/image_cache.rs`).
             ui::image_cache::start(cx);
+            #[cfg(windows)]
+            if !storage::is_capture_run() {
+                cx.on_app_quit(|_| {
+                    limit_the_quit();
+                    async {}
+                })
+                .detach();
+            }
             // Core faces (`gg sans` and `gg mono`) finish reading and register beside window creation and shell build,
             // and are joined before the initial paint so the first frame always shapes with the real faces.
             let text_system = cx.text_system().clone();
@@ -901,13 +961,16 @@ fn run() -> Result<()> {
                 perf::checkpoint("fonts_added");
                 Ok(())
             });
-            // A normal start never shows the splash: only an update that is already here does.
-            let update = match launch {
-                updater::launch::Start::Updating { progress } => Some(progress),
-                updater::launch::Start::Installed => {
-                    Some(updater::launch::Progress::handed_over())
+            // A normal start never shows the splash: only an update that is here or offered does.
+            let (update, answer_limit) = match launch {
+                updater::launch::Start::Updating { progress } => (Some(progress), None),
+                updater::launch::Start::Checking { progress, limit } => {
+                    (Some(progress), Some(limit))
                 }
-                updater::launch::Start::Normal => None,
+                updater::launch::Start::Installed => {
+                    (Some(updater::launch::Progress::handed_over()), None)
+                }
+                updater::launch::Start::Normal => (None, None),
             };
             start_trace::mark("launch_check_decided");
             // The session started beside the check stays connected behind the splash and goes to the main window when
@@ -946,6 +1009,9 @@ fn run() -> Result<()> {
                     cx,
                 );
                 let bounds = window_bounds.get_bounds();
+                let step = |name| gpui::turns::step(name, gpui::turns::Detail::None);
+                let opening = step("main window opened");
+                let making = step("window made");
                 let window = cx
                     .open_window(
                         WindowOptions {
@@ -965,8 +1031,9 @@ fn run() -> Result<()> {
                                 None
                             },
                             // No window and no flash when started to the tray; no focus theft when started by Windows.
-                            // Wayland has no hidden toplevel: on Linux a window started to the tray opens minimized.
-                            show: !hidden || cfg!(target_os = "linux"),
+                            // On Wayland `show: false` starts the toplevel unmapped until activated; X11 ignores it
+                            // and falls back to minimizing below.
+                            show: !hidden,
                             focus: !hidden && !flags.inactive,
                             // An unfocused window still scrolls under the pointer and plays what is on screen: its frames
                             // come at the monitor's rate, as a focused one's do, not at gpui's 30 Hz for background
@@ -978,22 +1045,30 @@ fn run() -> Result<()> {
                             ..Default::default()
                         },
                         move |window, cx| {
+                            drop(making);
                             #[cfg(windows)]
                             editor::install_ime_input(window);
                             notifications::observe_window(window);
                             start_trace::mark("window_created");
+                            let waiting = step("start cache waited for");
                             let cached = cache_task.and_then(|task| task.join().ok()).flatten();
+                            drop(waiting);
                             start_trace::mark("cache_joined");
+                            let building = step("main view built");
                             let shell = cx.new(|cx| {
                                 shell::Shell::new(handle, start, cached, session, window, cx)
                             });
+                            drop(building);
                             // Ensure core fonts are registered before GPUI's initial paint runs.
+                            let waiting = step("fonts waited for");
                             join_fonts(&main_fonts);
+                            drop(waiting);
                             start_trace::mark("fonts_added");
                             shell
                         },
                     )
                     .expect("the window must open");
+                drop(opening);
                 {
                     let main_window = window.window_id();
                     cx.on_window_closed(move |cx, closed| {
@@ -1029,6 +1104,8 @@ fn run() -> Result<()> {
                 let _ = std::thread::Builder::new()
                     .name("post-start".to_owned())
                     .spawn(|| {
+                        #[cfg(windows)]
+                        program_pages::read_ahead(memory_pressure::now());
                         autostart::refresh_at_launch();
                         media_file::sweep();
                     });
@@ -1062,7 +1139,7 @@ fn run() -> Result<()> {
                 #[cfg(windows)]
                 ui::render_health::start(window.into(), cx);
                 if hidden && cfg!(target_os = "linux") {
-                    let _ = window.update(cx, |_, window, _| window.minimize_window());
+                    let _ = window.update(cx, |_, window, _| window.hide_window());
                 } else if hidden {
                     let _ = window.update(cx, |_, window, _| autostart::place_hidden(window, bounds));
                 } else if !flags.inactive {
@@ -1163,6 +1240,20 @@ fn run() -> Result<()> {
                 }
                 cx.quit();
             });
+            if let Some(limit) = answer_limit {
+                ui::update_splash::run_when_offered(
+                    cx,
+                    progress,
+                    limit,
+                    !hidden,
+                    !hidden && !flags.inactive,
+                    fonts_added.clone(),
+                    restore_target,
+                    Box::new(open_main),
+                    quit,
+                );
+                return;
+            }
             ui::update_splash::run_with_focus(
                 cx,
                 progress,
@@ -1184,6 +1275,8 @@ fn run() -> Result<()> {
     dc_voice::shutdown();
     // A call still open leaves with the gateway's close.
     net::close_gateway_at_exit();
+    // Dropping the runtime would wait for whatever its blocking threads read or look up.
+    runtime.shutdown_background();
     Ok(())
 }
 
@@ -1191,8 +1284,10 @@ fn run() -> Result<()> {
 fn write_capture(cx: &mut App, window: gpui::AnyWindowHandle, path: &Path) {
     let result = window.update(cx, |_, window, cx| {
         parity::clear();
-        ui::regions::prepare_hand_draw(window, cx);
-        window.draw(cx).clear(cx);
+        harness::overflow::beside_shot(path, window, cx, |window, cx| {
+            ui::regions::prepare_hand_draw(window, cx);
+            window.draw(cx).clear(cx);
+        });
         parity::write(&path.with_extension("layout.json"));
         parity::write_scene(&path.with_extension("scene.json"), window);
         window.render_to_image()

@@ -1,6 +1,7 @@
 //! FavoriteAnything UI hooks (`Equicord/src/equicordplugins/favoriteAnything`):
 //! star button overlay on message attachments/files and the "Files" tab inside the expression picker.
 
+use super::super::picker::Tab;
 use super::super::{Root, color, editor_style};
 use super::action_chip;
 use crate::editor::Editor;
@@ -31,6 +32,35 @@ thread_local! {
 
 pub(in crate::ui) fn on() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(|s| s.is_on(ID))
+}
+
+/// `renderTabs`: the client's GIF tab, or the Media and Files tabs in its place
+/// (`QUICKSEARCH_MEDIA`, `QUICKSEARCH_FILES`).
+pub(in crate::ui) fn first_tabs() -> Vec<(&'static str, &'static str, Tab)> {
+    tabs_when(on())
+}
+
+fn tabs_when(on: bool) -> Vec<(&'static str, &'static str, Tab)> {
+    if on {
+        vec![
+            ("picker-tab-gifs", dc_intl::tr("Media"), Tab::Gifs),
+            ("picker-tab-files", dc_intl::tr("Files"), Tab::Files),
+        ]
+    } else {
+        vec![("picker-tab-gifs", dc_intl::t("6gUTsS"), Tab::Gifs)]
+    }
+}
+
+/// `EmptyList` for a search that finds nothing, `Demo`'s two lines for an empty list.
+fn empty_lines(query: &str) -> Vec<&'static str> {
+    if query.trim().is_empty() {
+        vec![
+            dc_intl::tr("Click the star to favorite a file."),
+            dc_intl::tr("Favorite files will show up here!"),
+        ]
+    } else {
+        vec![dc_intl::tr("No files match your search.")]
+    }
 }
 
 fn flag(key: &str) -> bool {
@@ -218,7 +248,7 @@ impl Root {
             let ed = cx.new(|cx| {
                 let mut editor = Editor::new(editor_style(), cx);
                 editor.set_single_line(true);
-                editor.set_placeholder("Search Favorite Files".to_owned());
+                editor.set_placeholder(dc_intl::tr("Search files").to_owned());
                 editor
             });
             *borrow = Some(ed.clone());
@@ -251,11 +281,11 @@ impl Root {
                 let click_item = item.clone();
                 let show_thumb = item.is_image() || (use_local_thumbs && item.is_video());
                 let kind_badge = if item.is_video() {
-                    "VIDEO"
+                    dc_intl::tr("VIDEO")
                 } else if item.is_image() {
-                    "IMAGE"
+                    dc_intl::tr("IMAGE")
                 } else {
-                    "FILE"
+                    dc_intl::tr("FILE")
                 };
                 div()
                     .id(SharedString::from(format!("fa-picker-row-{idx}")))
@@ -327,7 +357,7 @@ impl Root {
                     .child(
                         action_chip(
                             SharedString::from(format!("fa-copy-{idx}")),
-                            "Copy",
+                            dc_intl::tr("Copy"),
                             false,
                             false,
                         )
@@ -342,7 +372,7 @@ impl Root {
                     .child(
                         action_chip(
                             SharedString::from(format!("fa-remove-{idx}")),
-                            "Remove",
+                            dc_intl::t("0lFmC9"),
                             false,
                             false,
                         )
@@ -405,8 +435,7 @@ impl Root {
                                 .gap(px(6.))
                                 .text_color(color("--text-muted"))
                                 .text_size(px(13.))
-                                .child("No favorited files yet.")
-                                .child("Click the star on any message file or attachment.")
+                                .children(empty_lines(&query))
                                 .into_any_element(),
                         )
                     } else {
@@ -418,6 +447,15 @@ impl Root {
     }
 
     fn favorite_anything_activate(
+        &mut self,
+        item: &FavoriteFile,
+        shift_insert_link: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_picker_view(|this| this.favorite_anything_choose(item, shift_insert_link, cx));
+    }
+
+    fn favorite_anything_choose(
         &mut self,
         item: &FavoriteFile,
         shift_insert_link: bool,
@@ -474,9 +512,11 @@ impl Root {
             && let Some(path) = cache_upload_file(&filename, &bytes)
         {
             if attach_to_composer {
-                self.attach_files(vec![path], cx);
+                self.in_chat_of(channel, |this| this.attach_files(vec![path], cx));
             } else {
-                let reply = self.take_channel_reply(channel);
+                let reply = self
+                    .in_chat_of(channel, |this| this.take_channel_reply(channel))
+                    .flatten();
                 self.start_local_send(
                     channel,
                     String::new(),
@@ -504,5 +544,18 @@ mod tests {
     #[test]
     fn off_state_keeps_local_thumbnails_disabled() {
         assert!(!local_thumbnails());
+    }
+
+    #[test]
+    fn media_and_files_take_the_place_of_the_gif_tab() {
+        let names = |on| tabs_when(on).iter().map(|tab| tab.1).collect::<Vec<_>>();
+        assert_eq!(names(false), ["GIFs"]);
+        assert_eq!(names(true), ["Media", "Files"]);
+    }
+
+    #[test]
+    fn an_empty_list_and_an_empty_search_say_different_things() {
+        assert_eq!(empty_lines(" ")[0], "Click the star to favorite a file.");
+        assert_eq!(empty_lines("pdf"), ["No files match your search."]);
     }
 }

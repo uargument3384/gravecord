@@ -2671,28 +2671,12 @@ pub(crate) fn top_percent(percentile: Option<f64>) -> Option<u32> {
 }
 
 pub(crate) fn format_num(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
+    dc_intl::count(n)
 }
 
+/// `notation: "compact"` with one decimal (module 819648).
 pub(crate) fn format_compact(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.1}B", n as f64 / 1_000_000_000.0)
-    } else if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
+    dc_intl::compact_in(dc_intl::locale(), n as f64, Some(1))
 }
 
 /// Formats voice minutes for V2026 share cards (`819648.js` `R8`).
@@ -2718,15 +2702,11 @@ pub(crate) fn format_v2025_voice(minutes: u64) -> String {
     }
 }
 
-/// Official `407905.js` (`XF`): formats UTC peak hour as readable hour string.
+/// Official `407905.js` (`XF`): the peak hour as the language writes the time, without blanks.
 pub(crate) fn format_peak_hour(hour_utc: u32) -> String {
-    let h = hour_utc % 24;
-    match h {
-        0 => "12:00AM UTC".to_owned(),
-        1..=11 => format!("{h}:00AM UTC"),
-        12 => "12:00PM UTC".to_owned(),
-        _ => format!("{}:00PM UTC", h - 12),
-    }
+    let time = chrono::NaiveTime::from_hms_opt(hour_utc % 24, 0, 0).unwrap_or_default();
+    let words: String = super::timestamps::time_words(time).split_whitespace().collect();
+    format!("{words} UTC")
 }
 
 /// Parsed V2026 chat share card payload (`819648.js` `q6`, with fallback for legacy nested shapes).
@@ -3289,7 +3269,7 @@ fn lab_stat_block(cp: &CheckpointState) -> AnyElement {
                         .line_height(px(24.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgba(0x000000ff))
-                        .child(cp_fmt("fOGKA4", &[("percent", &p.to_string())]).to_uppercase()),
+                        .child(dc_intl::uppercase(&cp_fmt("fOGKA4", &[("percent", &p.to_string())]))),
                 )
         }))
         .child(
@@ -3308,6 +3288,7 @@ fn lab_stat_block(cp: &CheckpointState) -> AnyElement {
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -3318,7 +3299,7 @@ fn lab_stat_block(cp: &CheckpointState) -> AnyElement {
                                 .text_size(px(14.))
                                 .line_height(px(14.))
                                 .font_weight(FontWeight::EXTRA_BOLD)
-                                .child(cp_str(label).to_uppercase()),
+                                .child(dc_intl::uppercase(cp_str(label))),
                         ),
                 ),
         )
@@ -3395,6 +3376,26 @@ fn checkpoint_screen(viewport_w: f32) -> gpui::Div {
         .px(px(screen_inline_padding(viewport_w)))
 }
 
+/// The words beside the server cards. A title of one word keeps to one line, as a browser does not break words, and the
+/// cards give it the room.
+fn servers_column(title: &str) -> gpui::Div {
+    div()
+        .flex_1()
+        .when(title.contains(' '), |column| column.min_w_0().max_w(px(510.)))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+}
+
+/// The size of the title beside the server cards: `clamp(44px, 8vw, 84px)`, less for a long word that would leave the
+/// cards under 300px, where the counts of the first one are cut. A capital of the display face is up to .85em wide.
+fn servers_title_size(title: &str, viewport_w: f32) -> f32 {
+    let row = (viewport_w - 2. * screen_inline_padding(viewport_w)).min(1152.);
+    let longest = title.split_whitespace().map(|word| word.chars().count()).max();
+    let room = (row - 80. - 300.) / (0.85 * longest.unwrap_or(1).max(1) as f32);
+    (viewport_w * 0.08).clamp(44., 84.).min(room.max(44.))
+}
+
 /// Official `iy`: md icon and a heading-lg/semibold label at weight 800, uppercase, in the primary colour.
 fn stat_label(icon_name: &str, text: &str, primary: u32) -> gpui::Div {
     div()
@@ -3405,10 +3406,11 @@ fn stat_label(icon_name: &str, text: &str, primary: u32) -> gpui::Div {
         .child(icon(icon_name, 24., rgba(primary)))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(20.))
                 .line_height(px(20.))
                 .font_weight(FontWeight::EXTRA_BOLD)
-                .child(text.to_uppercase()),
+                .child(dc_intl::uppercase(text)),
         )
 }
 
@@ -3454,7 +3456,7 @@ fn percent_tag(text: &str, primary: u32) -> gpui::Div {
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgba(0x000000ff))
                 .whitespace_nowrap()
-                .child(text.to_uppercase()),
+                .child(dc_intl::uppercase(text)),
         )
 }
 
@@ -3666,7 +3668,7 @@ fn display_title(text: &str, viewport_w: f32, primary: u32) -> gpui::Div {
         .line_height(px(size))
         .font_weight(FontWeight::BOLD)
         .text_color(rgba(primary))
-        .child(text.to_uppercase())
+        .child(dc_intl::uppercase(text))
 }
 
 /// Corner bracket frame used on Share card previews (`34494.css` `.frame`, inset `-2px`).
@@ -4041,11 +4043,12 @@ fn emoji_cube_canvas(
                 .justify_center()
                 .size(px(72.))
                 .when_some(emoji_img, |d, im| {
-                    d.child(img(im).size(px(64.)).object_fit(ObjectFit::Contain))
+                    d.child(img(im).flex_none().size(px(64.)).object_fit(ObjectFit::Contain))
                 })
                 .when(!emoji_label.is_empty(), |d| {
                     d.child(
                         div()
+                            .min_w_0()
                             .text_size(px(46.))
                             .line_height(px(52.))
                             .text_color(rgba(0xffffffff))
@@ -6352,7 +6355,7 @@ impl Root {
                         .line_height(px(14.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(black)
-                        .child(cp_str("CdU/PF").to_uppercase()),
+                        .child(dc_intl::uppercase(cp_str("CdU/PF"))),
                 )
         });
 
@@ -6688,7 +6691,7 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(black)
-                            .child("LVL")
+                            .child(dc_intl::tr("LVL"))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -6710,7 +6713,7 @@ impl Root {
                             .text_size(px(16.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(black)
-                            .child(cp_str("CdU/PF").to_uppercase()),
+                            .child(dc_intl::uppercase(cp_str("CdU/PF"))),
                     ),
             )
             .into_any_element()
@@ -7259,7 +7262,7 @@ impl Root {
                         .font_family(super::ui_code_font())
                         .text_size(px(18.))
                         .line_height(px(24.))
-                        .child(cp_str("i4jeWR").to_uppercase()),
+                        .child(dc_intl::uppercase(cp_str("i4jeWR"))),
                 )
                 .child(icon("arrow_large_right", 20., rgba(primary)))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -7308,7 +7311,7 @@ impl Root {
                                 .font_family(super::ui_code_font())
                                 .text_size(px(18.))
                                 .line_height(px(24.))
-                                .child(cp_str("R3BPH+").to_uppercase()),
+                                .child(dc_intl::uppercase(cp_str("R3BPH+"))),
                         )
                         .child(trail)
                         .on_mouse_down(MouseButton::Left, advance_sound(cx))
@@ -7339,7 +7342,7 @@ impl Root {
                                     .text_size(px(18.))
                                     .line_height(px(24.))
                                     .font_weight(FontWeight::BOLD)
-                                    .child(cp_str("RDE0Sc").to_uppercase()),
+                                    .child(dc_intl::uppercase(cp_str("RDE0Sc"))),
                             )
                             .child(icon("clips_share", 20., rgba(0x000000ff)))
                             .on_mouse_down(MouseButton::Left, advance_sound(cx))
@@ -7473,7 +7476,7 @@ impl Root {
                             .text_size(px(title_size))
                             .line_height(px(title_size))
                             .font_weight(FontWeight::BOLD)
-                            .child(cp_str("CdU/PF").to_uppercase()),
+                            .child(dc_intl::uppercase(cp_str("CdU/PF"))),
                     )
                     .child(
                         div()
@@ -7504,7 +7507,7 @@ impl Root {
                 .text_size(px(18.))
                 .line_height(px(24.))
                 .font_weight(FontWeight::NORMAL)
-                .child(cp_str("I0v0Qv").to_uppercase()),
+                .child(dc_intl::uppercase(cp_str("I0v0Qv"))),
         )
         .on_mouse_down(MouseButton::Left, advance_sound(cx))
         .on_click(cx.listener(|this, _, _, cx| {
@@ -7882,7 +7885,10 @@ impl Root {
         let primary = CYAN_PRIMARY;
         let personal = cp.stats.has_guilds();
         let guilds: &[CheckpointGuild] = if personal { &cp.stats.guilds } else { &cp.stats.global.guilds };
-        let title = display_title(cp_str("F0fkrh"), self.viewport.0, primary);
+        let size = px(servers_title_size(cp_str("F0fkrh"), self.viewport.0));
+        let title = display_title(cp_str("F0fkrh"), self.viewport.0, primary)
+            .text_size(size)
+            .line_height(size);
         let heading = if personal {
             div()
                 .flex()
@@ -7916,14 +7922,9 @@ impl Root {
                     .justify_between()
                     .gap(px(80.))
                     .child(
-                        div()
-                            .flex_1()
-                            .max_w(px(510.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
+                        servers_column(cp_str("F0fkrh"))
                             .child(heading)
-                            .child(stat_description(text, primary, false)),
+                            .child(stat_description(text, primary, false).max_w(px(510.))),
                     )
                     .child(
                         div()
@@ -8280,7 +8281,7 @@ impl Root {
                             .line_height(px(24.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgba(primary))
-                            .child(label.to_uppercase()),
+                            .child(dc_intl::uppercase(&label)),
                     ),
             )
             .into_any_element()
@@ -8464,7 +8465,7 @@ impl Root {
                             .line_height(px(44.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgba(primary))
-                            .child(title.to_uppercase()),
+                            .child(dc_intl::uppercase(title)),
                     ),
             )
             .child(stat_description(text, primary, true))
@@ -8835,7 +8836,7 @@ impl Root {
                 .children(TraitTab::PRIMARY.into_iter().map(|tab| {
                     let on = tab == active_tab;
                     finalize_tab(SharedString::from(format!("cp26-tab-{}", tab.kind_key())), on)
-                        .child(tab.label().to_uppercase())
+                        .child(dc_intl::uppercase(tab.label()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(cp) = this.checkpoint_2026.as_mut() {
                             cp.active_finalize_tab = tab;
@@ -8850,7 +8851,7 @@ impl Root {
                 .child(
                     finalize_tab("cp26-tab-more", more_selected)
                     .gap(px(4.))
-                    .child(more_label.to_uppercase())
+                    .child(dc_intl::uppercase(more_label))
                     .child(icon(
                         "bot_chevron_small_right",
                         16.,
@@ -8898,7 +8899,12 @@ impl Root {
                                     .hover(|s| s.bg(rgba(0x34e2f133)))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::BOLD)
-                                    .child(tab.label().to_uppercase())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(dc_intl::uppercase(tab.label())),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(cp) = this.checkpoint_2026.as_mut() {
                                             cp.active_finalize_tab = tab;
@@ -9014,6 +9020,7 @@ impl Root {
                 .when(self.images.get(&thumb_key(kind, opt.id)).is_none(), |d| {
                     d.child(
                         div()
+                            .min_w_0()
                             .text_center()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -9093,6 +9100,7 @@ impl Root {
                         .gap(px(10.))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -9110,7 +9118,7 @@ impl Root {
                                     .line_height(px(14.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgba(0x000000ff))
-                                    .child(lbl.to_uppercase()),
+                                    .child(dc_intl::uppercase(&lbl)),
                             )
                         }),
                 )
@@ -9243,7 +9251,11 @@ impl Root {
                                         })),
                                 )
                             })
-                            .child(div().flex().flex_wrap().gap(px(16.)).children(tiles)),
+                            .child(super::tile_rows::tile_rows(
+                                super::tile_rows::columns_in(picker_w, 72., 16.),
+                                16.,
+                                tiles,
+                            )),
                     )
                     .child(details_box),
             );
@@ -9290,7 +9302,7 @@ impl Root {
                             .text_size(px(20.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::EXTRA_BOLD)
-                            .child(cp_str("ir6nEQ").to_uppercase()),
+                            .child(dc_intl::uppercase(cp_str("ir6nEQ"))),
                     ),
             )
             .child(
@@ -9299,7 +9311,7 @@ impl Root {
                     .text_size(px(44.))
                     .line_height(px(44.))
                     .font_weight(FontWeight::BOLD)
-                    .child(cp_str("y4M1na").to_uppercase()),
+                    .child(dc_intl::uppercase(cp_str("y4M1na"))),
             );
 
         if cp.flow == CheckpointFlow::NoSharedData {
@@ -9585,7 +9597,7 @@ impl Root {
                     .text_size(px(18.))
                     .line_height(px(24.))
                     .font_weight(FontWeight::BOLD)
-                    .child(cp_str("I3ltXO").to_uppercase()),
+                    .child(dc_intl::uppercase(cp_str("I3ltXO"))),
             )
             .child(icon("shop_share", 20., rgba(0x000000ff)))
             .on_mouse_down(
@@ -9689,7 +9701,7 @@ impl Root {
                             .text_size(px(20.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::EXTRA_BOLD)
-                            .child(cp_str("ir6nEQ").to_uppercase()),
+                            .child(dc_intl::uppercase(cp_str("ir6nEQ"))),
                     ),
             )
             .child(
@@ -9698,7 +9710,7 @@ impl Root {
                     .text_size(px(44.))
                     .line_height(px(44.))
                     .font_weight(FontWeight::BOLD)
-                    .child(cp_str("RDE0Sc").to_uppercase()),
+                    .child(dc_intl::uppercase(cp_str("RDE0Sc"))),
             );
 
         div()
@@ -10059,6 +10071,43 @@ impl Root {
                 self.open_checkpoint_with_body(&body, cx);
                 "checkpoint opened (home)".to_owned()
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod servers_title_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_title_is_smaller_only_where_it_would_squeeze_the_cards() {
+        for (title, viewport, size) in [("Servers", 940., 75.2), ("Servers", 1280., 84.), ("Sunucular", 1280., 84.)] {
+            let drawn = servers_title_size(title, viewport);
+            assert!((drawn - size).abs() < 0.01, "{title} {viewport}: {drawn}");
+        }
+        let narrow = servers_title_size("Sunucular", 940.);
+        assert!((44. ..66.).contains(&narrow), "{narrow}");
+    }
+
+    #[gpui::test]
+    fn a_title_of_one_word_gets_its_width_from_the_cards(cx: &mut gpui::TestAppContext) {
+        // 1152px at most: 460px of cards, 80px between, the rest for the words.
+        for (title, wide, words) in [("ONE", 300., 612.), ("ONE", 640., 640.), ("TWO WORDS", 640., 510.)] {
+            let (_, cx) = crate::harness::overflow::sticking_out(cx, move || {
+                div()
+                    .w(px(1152.))
+                    .flex()
+                    .gap(px(80.))
+                    .child(
+                        servers_column(title)
+                            .debug_selector(|| "words".into())
+                            .child(div().w(px(wide)).child(title)),
+                    )
+                    .child(div().flex_1().min_w_0().max_w(px(460.)).h(px(20.)))
+                    .into_any_element()
+            });
+            let column = cx.debug_bounds("words").expect("the words");
+            assert_eq!(column.size.width, px(words), "{title} {wide}");
         }
     }
 }
@@ -11508,6 +11557,30 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// A message the catalog has is read there in every language; the texts it leaves out are English or Turkish. The
+    /// language is the whole process's, so the check runs in one of its own.
+    #[test]
+    fn the_messages_of_the_catalog_follow_any_language() {
+        const CHILD: &str = "GRAVECORD_TEST_CHECKPOINT_LANGUAGE";
+        const NAME: &str = "the_messages_of_the_catalog_follow_any_language";
+        assert_eq!(cp_fmt("i5nVyC", &[("count", "1,234")]), "1,234 hours");
+        if std::env::var_os(CHILD).is_none() {
+            let path = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{path}::{NAME}")])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        dc_intl::install("lt", &["{\"y4M1na\":[\"Santrauka\"]}"]).unwrap();
+        dc_intl::set_locale("lt");
+        assert_eq!(cp_str("y4M1na"), "Santrauka");
+        assert_eq!(cp_str("UjtEWE"), "Launch Checkpoint");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! result. Not drawn: the Commands tag (it needs the app's command index), the premium ticket, and the app's own page
 //! behind Manage.
 
+use dc_state::local_time::ToLocal as _;
 use super::{Root, color, icon};
 use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
@@ -175,7 +176,7 @@ impl Root {
         let editor = cx.new(|cx| {
             let mut editor = crate::editor::Editor::search(super::editor_style(), cx);
             editor.set_keeps_text(true);
-            editor.set_placeholder(dc_intl::t("5prvKe").to_owned());
+            editor.set_placeholder_key("5prvKe");
             editor
         });
         let events = cx.subscribe(
@@ -210,9 +211,7 @@ impl Root {
             .and_then(|url| self.images.get(&url).cloned());
         let added = app.added_ms().and_then(|ms| {
             chrono::DateTime::from_timestamp_millis(ms).map(|at| {
-                at.with_timezone(&chrono::Local)
-                    .format("%b %-d, %Y")
-                    .to_string()
+                super::timestamps::date_words(at.to_local().date_naive(), "yMMMd")
             })
         });
         let detail = added.map(|date| match &app.user {
@@ -258,7 +257,7 @@ impl Root {
                 .line_height(px(18.))
                 .text_color(color("--control-secondary-text-default"))
                 .child(icon(glyph, 16., "--control-secondary-text-default"))
-                .child(label)
+                .child(div().min_w_0().child(label))
         };
         let mut tags: Vec<gpui::Div> = Vec::new();
         if let Some((_, verified)) = &app.bot
@@ -355,6 +354,7 @@ impl Root {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_size(px(12.))
                                                     .line_height(px(16.))
                                                     .text_color(color("--text-default"))
@@ -399,9 +399,7 @@ impl Root {
             .and_then(|url| self.images.get(&url).cloned());
         let added = app.added_ms().and_then(|ms| {
             chrono::DateTime::from_timestamp_millis(ms).map(|at| {
-                at.with_timezone(&chrono::Local)
-                    .format("%b %-d, %Y")
-                    .to_string()
+                super::timestamps::date_words(at.to_local().date_naive(), "yMMMd")
             })
         });
         let mut details: Vec<(&'static str, String)> = Vec::new();
@@ -440,6 +438,7 @@ impl Root {
                 .child(icon(glyph, 24., "--interactive-text-default").mr(px(8.)))
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
@@ -490,6 +489,7 @@ impl Root {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-strong"))
@@ -506,7 +506,7 @@ impl Root {
                             .line_height(px(15.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--white"))
-                            .child(dc_intl::t(tag).to_uppercase()),
+                            .child(dc_intl::uppercase(dc_intl::t(tag))),
                     )
                     .into_any_element()
             } else {
@@ -529,7 +529,7 @@ impl Root {
                     .id("server-app-back")
                     .cursor_pointer()
                     .text_color(color("--text-default"))
-                    .child("Integrations")
+                    .child(dc_intl::t("s69NLF"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(open) = this.server_settings.as_mut() {
                             open.app_open = None;
@@ -537,13 +537,17 @@ impl Root {
                         cx.notify();
                     })),
             )
-            .child(div().w(px(18.)).flex().justify_center().child(icon(
-                "settings_chevron",
-                12.,
-                "--text-muted",
-            )))
             .child(
                 div()
+                    .flex_none()
+                    .w(px(18.))
+                    .flex()
+                    .justify_center()
+                    .child(icon("settings_chevron", 12., "--text-muted")),
+            )
+            .child(
+                div()
+                    .min_w_0()
                     .text_color(color("--text-strong"))
                     .child(app.name.clone()),
             );
@@ -567,6 +571,7 @@ impl Root {
             })
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -594,6 +599,7 @@ impl Root {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(12.))
                                             .line_height(px(16.))
                                             .text_color(color("--text-default"))
@@ -729,7 +735,7 @@ impl Root {
                 buttons: vec![
                     super::modal::button(
                         "app-remove-cancel",
-                        "Cancel",
+                        dc_intl::t("xNhj0O"),
                         super::modal::Tone::Secondary,
                         move |this, _, _| close(this),
                     ),

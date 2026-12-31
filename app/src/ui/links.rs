@@ -12,6 +12,9 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+// MiddleClickTweaks may keep a middle click from opening anything (`plugin_hooks/middle_click_tweaks.rs`).
+pub(super) use super::plugin_hooks::{Anchor, middle_click_opens};
+
 /// Renders `dc_intl::format_runs` segments into a single wrapping [`StyledText`], bolding `$b` runs.
 fn styled_intl_runs(runs: Vec<(String, Option<Box<str>>)>) -> StyledText {
     let mut full = String::new();
@@ -268,10 +271,82 @@ impl Root {
         self.follow_link_inner(url, label, true, cx);
     }
 
+    /// A middle click on a link of a message: MaskedLink's `onAuxClick` (module 9578) does what its `onClick` does.
+    pub(super) fn middle_follow_link(&mut self, url: &str, label: &str, cx: &mut Context<Self>) {
+        if middle_click_opens(Anchor::Link) {
+            self.follow_link(url, label, cx);
+        }
+    }
+
+    /// Makes a middle click on `anchor`, an element of a message that is a link to `url`, follow it.
+    pub(super) fn middle_click_link<E: gpui::StatefulInteractiveElement>(
+        &self,
+        anchor: E,
+        url: impl Into<String>,
+        label: impl Into<String>,
+        cx: &Context<Self>,
+    ) -> E {
+        let (url, label) = (url.into(), label.into());
+        self.on_middle_click(anchor, cx, move |this, cx| {
+            this.middle_follow_link(&url, &label, cx);
+        })
+    }
+
+    /// Makes a middle click on `picture` open the file at `url` in the browser. The official picture lies under a plain
+    /// anchor to it (`originalLink`, module 251843) that handles the left button only: the rest is the browser's.
+    pub(super) fn middle_click_media<E: gpui::StatefulInteractiveElement>(
+        &self,
+        picture: E,
+        url: impl Into<String>,
+        cx: &Context<Self>,
+    ) -> E {
+        let url = url.into();
+        if !matches!(protocol_of(&url).as_str(), "http:" | "https:") {
+            return picture;
+        }
+        self.on_middle_click(picture, cx, move |_, cx| {
+            if middle_click_opens(Anchor::Media) {
+                cx.open_url(&url);
+            }
+        })
+    }
+
+    /// A middle press and release on `element`. Held or dragged it autoscrolls instead, as on a link in a text.
+    fn on_middle_click<E: gpui::StatefulInteractiveElement>(
+        &self,
+        element: E,
+        cx: &Context<Self>,
+        open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> E {
+        element
+            .on_mouse_down(MouseButton::Middle, |event, _, _| {
+                super::autoscroll::press_on_link(event.position);
+            })
+            .on_aux_click(
+                self.on_row(cx, move |this, event: &gpui::ClickEvent, _, cx| {
+                    if event.is_middle_click() && !super::autoscroll::press_taken() {
+                        open(this, cx);
+                    }
+                }),
+            )
+    }
+
     /// A click on an external link outside chat (profile bios, connections, activity cards, game profiles):
     /// always shows the "Leaving Discord" prompt unless the host/protocol is already trusted (`trusted: false`).
     pub(super) fn follow_untrusted_link(&mut self, url: &str, cx: &mut Context<Self>) {
         self.follow_link_inner(url, "", false, cx);
+    }
+
+    /// Opens a link that has a page or a modal in the app. False for any other.
+    fn open_link_in_app(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        // Not in the pinned client: OpenInApp takes a link of an app first (`plugin_hooks/open_in_app.rs`).
+        // A game or App Directory link opens its modal or page (module 697794, `coded_link_cards.rs`).
+        // An app or bot install link (`oauth2/authorize`) opens the consent modal in the app.
+        // A `discord://` link, or a discord.com link to a place of the app, opens there and never in a browser.
+        self.open_in_app(url, cx)
+            || self.open_coded_link_click(url, cx)
+            || self.open_oauth_link(url, cx)
+            || self.open_deep_link(url, cx)
     }
 
     fn follow_link_inner(
@@ -281,20 +356,8 @@ impl Root {
         allow_bare_trust: bool,
         cx: &mut Context<Self>,
     ) {
-        // Not in the pinned client: OpenInApp takes a link of an app first (`plugin_hooks/open_in_app.rs`).
-        if self.open_in_app(url, cx) {
-            return;
-        }
-        // A game or App Directory link opens its modal or page (module 697794, `coded_link_cards.rs`).
-        if self.open_coded_link_click(url, cx) {
-            return;
-        }
-        // An app or bot install link (`oauth2/authorize`) opens the consent modal in the app.
-        if self.open_oauth_link(url, cx) {
-            return;
-        }
-        // A `discord://` link, or a discord.com link to a place of the app, opens there and never in a browser.
-        if self.open_deep_link(url, cx) {
+        // What opens in the app takes the chat's place, whichever chat the link is in.
+        if self.in_main(|this| this.open_link_in_app(url, cx)) {
             return;
         }
         // A link to a message of Discord (`/channels/<guild>/<channel>/<message>`) is a route of this client: it
@@ -454,6 +517,8 @@ impl Root {
                             .flex()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .flex_1()
                                     .text_size(px(20.))
                                     .line_height(px(24.))
@@ -463,6 +528,7 @@ impl Root {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .id("leaving-close")
                                     .mt(px(-16.))
                                     .mr(px(-16.))
@@ -586,6 +652,7 @@ impl Root {
             )
             .child(
                 div()
+                    .flex_wrap()
                     .mt(px(8.))
                     .pt(px(16.))
                     .px(px(24.))

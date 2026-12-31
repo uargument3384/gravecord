@@ -474,6 +474,35 @@ thread_local! {
     static EVENT_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Set while the text of a full embed is built.
+    static EMBED_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Text built while this lives is in a full embed (`embedFull_XyW1ZT`).
+struct EmbedText(bool);
+
+impl EmbedText {
+    fn enter() -> Self {
+        Self(EMBED_TEXT.replace(true))
+    }
+}
+
+impl Drop for EmbedText {
+    fn drop(&mut self) {
+        EMBED_TEXT.set(self.0);
+    }
+}
+
+/// The colour of a hidden spoiler in the text being built (`--__spoiler-background-color--hidden`).
+pub(super) fn spoiler_token() -> &'static str {
+    if EMBED_TEXT.get() {
+        super::settings::client_theme::embed_spoiler()
+    } else {
+        "--spoiler-hidden-background"
+    }
+}
+
 /// Whether the text being built is an event description's.
 pub(super) fn in_event_text() -> bool {
     EVENT_TEXT.get()
@@ -525,6 +554,16 @@ impl Root {
                     );
                     if weight >= 700. {
                         piece.font.weight = FontWeight(weight);
+                    }
+                    // A mention, date or spoiler takes the content area of 14px text here, on the embed's own line.
+                    if size == 14.
+                        && !span.style.code
+                        && !matches!(span.kind, Kind::Sound { .. })
+                        && let Some(chip) = piece.boxed.take()
+                    {
+                        let mut chip = super::preview_box(chip);
+                        chip.text_line_height = px(line);
+                        piece.boxed = Some(chip);
                     }
                     piece
                 })
@@ -736,12 +775,7 @@ impl Root {
                         number,
                         spans,
                     } => {
-                        let no_bullets = super::plugin_hooks::equi_tweaks::no_bullet_points();
-                        let indent = if no_bullets {
-                            0.
-                        } else {
-                            16. * (f32::from(depth) + 1.)
-                        };
+                        let indent = 16. * (f32::from(depth) + 1.);
                         let mt = if index == 0 { 0. } else { 4. };
                         let marker_color = color("--channels-default");
                         let marker = match number {
@@ -773,7 +807,7 @@ impl Root {
                             .mt(px(mt))
                             .ml(px(indent))
                             .min_h(px(line))
-                            .when(!no_bullets, |d| d.child(marker))
+                            .child(marker)
                             .child(
                                 self.embed_inline_block(&spans, base, size, 400., line, block_key),
                             )
@@ -1202,7 +1236,7 @@ impl Root {
         card_embed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = dc_intl::t!("F+x38C").to_uppercase();
+        let label = dc_intl::uppercase(dc_intl::t("F+x38C"));
         div()
             .id(SharedString::from(format!("{group}-spoiler-overlay")))
             .parity("embed-spoiler-overlay")
@@ -1421,6 +1455,10 @@ impl Root {
             .as_ref()
             .filter(|item| !item.is_video && playable)
             .and_then(|item| super::plugin_hooks::image_filename_tip(&item.url));
+        let original = item
+            .as_ref()
+            .filter(|item| !item.is_video && playable)
+            .map(|item| item.url.clone());
         let media_hit = item.map(|item| {
             if item.is_video || !super::menu::can_save_image(&item.url) {
                 super::menu::Hit::Video {
@@ -1494,6 +1532,7 @@ impl Root {
                         this.open_lightbox(&clicked, &open, cx);
                     }))
             })
+            .when_some(original, |this, url| self.middle_click_media(this, url, cx))
             .children(self.picture_loading(
                 &key,
                 !ready && !broken && !self.image_has_failed(&key),
@@ -1646,7 +1685,7 @@ impl Root {
                 .justify_center()
                 .when(playable, |this| {
                     this.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.on_row(cx, move |this, _, _, cx| {
                             this.follow_link(&target, &target, cx);
                         }))
                 })
@@ -1701,9 +1740,10 @@ impl Root {
                                 .ml(px(2.))
                                 .mr(px(4.))
                                 .when(playable, |this| {
-                                    this.cursor_pointer()
+                                    self.middle_click_link(this, open.as_str(), open.as_str(), cx)
+                                        .cursor_pointer()
                                         .hover(|style| style.opacity(1.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(self.on_row(cx, move |this, _, _, cx| {
                                             this.follow_link(&open, &open, cx);
                                         }))
                                 })
@@ -2021,7 +2061,8 @@ impl Root {
         match url {
             Some(url) => {
                 let menu_url = url.clone();
-                base.cursor_pointer()
+                self.middle_click_link(base, url.as_str(), url.as_str(), cx)
+                    .cursor_pointer()
                     .hover(|style| style.underline())
                     .on_mouse_up(
                         MouseButton::Right,
@@ -2035,7 +2076,9 @@ impl Root {
                             ));
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.follow_link(&url, &url, cx)))
+                    .on_click(
+                        self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &url, cx)),
+                    )
                     .into_any_element()
             }
             None => base.into_any_element(),
@@ -2098,6 +2141,7 @@ impl Root {
                     )
                 });
         }
+        let _text = EmbedText::enter();
         let visible = reason.is_none_or(|_| is_embed_revealed(message_id, index));
         let focused = super::motion::effective_focus(
             !super::voice_video::client_unfocused(cx),
@@ -2235,11 +2279,11 @@ impl Root {
                     .child(inline_title);
                 if let Some(url) = embed_url.filter(|_| visible) {
                     let url = url.to_owned();
-                    wrapper
+                    self.middle_click_link(wrapper, url.as_str(), url.as_str(), cx)
                         .cursor_pointer()
                         .hover(|style| style.underline())
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.follow_link(&url, &url, cx)),
+                            self.on_row(cx, move |this, _, _, cx| this.follow_link(&url, &url, cx)),
                         )
                         .into_any_element()
                 } else {
@@ -2309,7 +2353,7 @@ impl Root {
                                     visible,
                                 )
                             } else {
-                                div().child(field.name.clone()).into_any_element()
+                                div().min_w_0().child(field.name.clone()).into_any_element()
                             };
                             let value = if embed.kind == "rich" {
                                 self.embed_text(
@@ -2411,11 +2455,7 @@ impl Root {
                 .border_l_0()
                 .border_color(color("--border-subtle"))
                 // `.custom-theme-background .embedFull_XyW1ZT`: a colour theme gives it the translucent layer.
-                .bg(color(if crate::ui::settings::client_theme::active().is_some() {
-                    "--background-mod-subtle"
-                } else {
-                    "--background-surface-high"
-                }))
+                .bg(color(crate::ui::settings::client_theme::card_fill()))
                 .child(grid)
         };
         if hidden_spoiler {

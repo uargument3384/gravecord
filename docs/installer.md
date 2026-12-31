@@ -69,6 +69,12 @@ One dark window, 520x360 logical pixels, painted by hand in `draw.rs` and `ui.rs
 - The version line shows the payload's version, or the setup's own when there is no payload, and is left out when it is empty or 0.0.0.
 - The uninstaller's questions, its closing notice and the "gravecord is still open" prompt use the same look (`dialog.rs`). Buttons: Cancel and Remove; Delete data and Keep data (Escape and the close button keep the data); Close; Cancel and Retry. If a dialog window cannot be created the plain message box is used instead.
 
+## Language
+
+The windows and dialogs speak English, Turkish, German, Spanish, French, Brazilian Portuguese and Russian (`words.rs`: one row per text, English first). An update started by the app takes the app's language, which the app hands over in the environment variable `GRAVECORD_SETUP_LANGUAGE` (`de`, `pt-BR`); a setup or uninstaller opened by hand takes the language of Windows. A language that is not in the table is English. The log, the standard error stream of `--silent` and the copied details are always English: a failure keeps its English text and is translated cause by cause when it is shown. A text that is not in the table, such as the words of Windows itself, is shown as it is.
+
+The tests check that every row has all languages, that its English still stands in the source, and that each text fits its box at 100 and 150 percent.
+
 ## Test options
 
 `--silent --dir <folder> --no-register` installs without a window and without shortcuts or registry. `--reg-key <name>` and `--shortcut-name <name>` change the names used, `--desktop` adds the desktop shortcut. The uninstaller takes `--silent`, `--purge-data` and `--data-dir <folder>`.
@@ -182,17 +188,22 @@ host's splash does:
 - A setup the hourly check staged in an earlier session is installed before any window. Its note `update\staged.json`
   survives the restart; the file is found by its version (never by a path in the note), checked again from disk
   (digest and release signature) and run with the same arguments as the button. A file that fails is deleted, never
-  run. No session or cache is started; the splash shows "Installing updates…".
-- Otherwise the release feed is asked with 1.5 s allowed from the start of the process (the official host has no short
-  deadline: `DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS` defaults to 0). No answer, a failure or nothing newer opens the main
-  window normally and leaves the hourly check as it was. An offered update downloads and verifies behind the update
-  splash (300 x 350, "Downloading update 1 of 1…" with its bar, then "Installing update 1 of 1…"); the setup is started
-  and the app quits. If the download fails, the main window opens and the hourly check tries again later; if the
+  run. No session or cache is started. The feed is asked first whether a newer one is out, with 1.5 s allowed, or 5 s
+  when the setup was staged more than an hour ago; that one is downloaded behind the splash instead. When it does not
+  come, the staged one is installed. The splash shows "Checking for updates…", then "Installing update…".
+- Otherwise the release feed is asked beside the rest of the start, with nothing on screen: 1.5 s are allowed, 4 s when
+  started minimized (the official host has no short deadline: `DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS` defaults to 0). No
+  answer, a failure or nothing newer opens the main window normally and leaves the background check as it was; its first
+  check takes the start's answer instead of asking again. The first start of a version that was installed at launch does
+  not ask. An offered update downloads and verifies behind the update
+  splash (300 x 350, "Downloading update 1 of 1…" with its bar, then "Installing update…"); the setup is started
+  and the app quits. A download that stalls for 6 s or runs longer than 10 s gets an "Open anyway" button. If the download fails, the main window opens and the hourly check tries again later; if the
   setup does not start, or the start stopped waiting while the download ran, the verified update stays behind the
   button. A stored login's session, started beside the check, stays connected behind the splash and goes to the main
   window if it opens after all; quitting for the setup stops it.
 - Once a setup is started the splash stays until the setup closes it (it posts `WM_CLOSE` once it has checked
-  itself), 5 s at most, so the setup's own check is not a blank wait; the files are replaced after the app has quit,
+  itself), 8 s at most, so the setup's own check is not a blank wait; a copy of the app that is still there 10 s after
+  it was asked to quit is ended (the app has saved by then and ends itself after 7 s); the files are replaced after the app has quit,
   with nothing on screen. Started minimized there is no splash and the app quits at once.
 - A version is tried once from a given version (`update\attempt.json`): if the app comes back still at the old version,
   the update waits behind the title bar's button and the log says why. Capture runs, debug builds, portable or
@@ -206,7 +217,7 @@ host's splash does:
 - `--update-splash <checking|downloading|installing|launching>` in a capture build shows the splash in one state for
   a capture (`tests/parity/update-splash.json`), with no updater behind it.
 - `GRAVECORD_SCRIPTED_LAUNCH_UPDATE` in a capture build plays a download in the splash, then opens the main window;
-  nothing is checked or installed; `GRAVECORD_SCRIPTED_LAUNCH_UPDATE=handover` starts as if a staged setup had just
+  nothing is checked or installed; `=nothing` answers that nothing is newer; `GRAVECORD_SCRIPTED_LAUNCH_UPDATE=handover` starts as if a staged setup had just
   been started (the splash holds, then the app quits; nothing runs).
 
 Open on startup writes the per-user `Run` value `gravecord` under `HKCU\Software\Microsoft\Windows\CurrentVersion`

@@ -6,7 +6,7 @@ use crate::inline::{BoxStyle, Direction, Inline, Piece, SharedSelection, inline}
 use crate::net::{Request, Requests, Update};
 use crate::parity::Parity;
 use chrono::Datelike;
-use dc_markdown::highlight::{Code, Token, highlight_kept, shown};
+use dc_markdown::highlight::{Code, Token, shown};
 use dc_markdown::{Block, Kind, Span, parse, parse_with};
 use dc_state::grouping::starts_group;
 use dc_state::local_time::local_now;
@@ -33,6 +33,7 @@ mod actions;
 mod active_now;
 mod activity_host;
 mod activity_launch;
+mod activity_popout;
 mod activity_shelf;
 mod activity_sync;
 mod add_server;
@@ -86,9 +87,11 @@ mod channel_settings_pages;
 mod channel_status;
 mod chat_notices;
 mod chat_skeleton;
+mod chat_view;
 pub(crate) mod checkpoint;
 mod checkpoint_data;
 mod clips;
+mod code_colors;
 mod code_copy;
 mod color_memo;
 mod command_feedback;
@@ -105,13 +108,23 @@ mod deletion;
 #[cfg(all(test, feature = "capture"))]
 mod code_color_tests;
 #[cfg(all(test, feature = "capture"))]
+mod call_right_click_tests;
+#[cfg(all(test, feature = "capture"))]
 mod deletion_tests;
+#[cfg(all(test, feature = "capture"))]
+mod gradient_theme_tests;
+#[cfg(all(test, feature = "capture"))]
+mod low_window_tests;
 #[cfg(all(test, feature = "capture"))]
 mod menu_and_tab_tests;
 #[cfg(all(test, feature = "capture"))]
 mod popout_member_tests;
 #[cfg(all(test, feature = "capture"))]
 mod status_form_tests;
+#[cfg(all(test, feature = "capture"))]
+mod status_ring_tests;
+#[cfg(all(test, feature = "capture"))]
+mod watched;
 mod desktop_tabs;
 #[cfg(feature = "capture")]
 mod crawl_reset;
@@ -221,6 +234,7 @@ mod member_actions;
 mod message_header;
 mod message_kinds;
 mod message_requests;
+mod message_text;
 mod message_tips;
 mod platform_presence;
 mod premium_announcement_modal;
@@ -230,6 +244,7 @@ mod presence;
 mod provider_player;
 mod rail_mentions;
 mod role_dot;
+mod joined_text;
 pub(crate) mod role_gradient;
 mod role_popout;
 mod command_popout;
@@ -251,7 +266,7 @@ mod stickers;
 mod stream_previews;
 mod stream_report;
 mod stream_zoom;
-mod timestamps;
+pub(crate) mod timestamps;
 mod top_emoji;
 mod tray;
 mod typing_avatar;
@@ -267,7 +282,10 @@ pub(crate) use voice_message::fetch as fetch_sound;
 #[cfg(feature = "capture")]
 pub(crate) use youtube_card::spot as youtube_spot;
 pub use logout::RootEvent;
+pub(crate) use notifications::heard_message;
+pub(crate) use plugin_hooks::silence_users::is_silenced as silenced_author;
 mod account_switcher;
+mod other_accounts;
 mod app_widget;
 mod av_errors;
 #[cfg(feature = "capture")]
@@ -285,6 +303,8 @@ mod coded_link_cards;
 mod command_permissions;
 mod discover;
 mod drafts;
+pub(crate) mod emoji_names;
+pub(crate) mod emoji_sets;
 mod emoji_studio;
 mod favorite_nickname;
 mod favorites;
@@ -318,6 +338,8 @@ mod member_avatars;
 mod member_filters;
 mod member_onboarding;
 mod member_row;
+mod members_list;
+mod members_table;
 pub(crate) mod memory_release;
 pub(crate) mod memory_trim;
 mod menu;
@@ -404,6 +426,7 @@ mod role_subscription_card;
 mod route_mentions;
 mod rtc_channel;
 mod running_game_panel;
+mod rpc_commands;
 mod running_games;
 mod safety_notice;
 mod safety_tools;
@@ -436,6 +459,7 @@ mod soundmoji;
 mod splash;
 pub(crate) mod start_cache;
 mod status_menu;
+mod status_ring;
 mod stream_failed;
 mod stream_viewers;
 mod third_party_promos;
@@ -444,12 +468,14 @@ pub(crate) use gift_embed::GIFT_BOX_KEY;
 pub(crate) use plugin_hooks::expression_sticker_url;
 pub(crate) use plugin_hooks::spotify_premium_forced;
 pub(crate) use plugin_hooks::{
-    ingtoninator_send, more_commands_outgoing, no_rpc_disabled, polish_wording_send,
+    ingtoninator_send, more_commands_outgoing, no_bullet_points_send, no_rpc_disabled,
+    polish_wording_send,
     send_timestamps_on, signature_send, talk_in_reverse_send, text_replace_send,
     write_upper_case_words,
 };
 #[cfg(feature = "capture")]
 pub(crate) use server_discovery::FORCE_ELIGIBLE;
+pub(crate) use settings::client_theme::message_placeholder;
 mod server_discovery_form;
 mod server_emoji;
 mod server_engagement;
@@ -462,6 +488,7 @@ pub(crate) mod server_welcome_new;
 #[cfg(feature = "capture")]
 pub(crate) use server_landing::FORCE_LANDING;
 mod accept_invite;
+mod activity_instance_embed;
 mod activity_invite_embed;
 mod app_test_mode;
 mod boost_uncancel;
@@ -483,6 +510,7 @@ mod icymi;
 mod incoming_call;
 mod member_safety;
 mod member_subscriptions;
+mod member_width;
 mod member_window;
 mod nitro_resubscribe;
 mod nitro_trials_picker;
@@ -535,6 +563,7 @@ mod thread_embed;
 mod thread_side;
 mod threads;
 mod thumbhash;
+mod tile_rows;
 mod timeout_banner;
 mod tooltip;
 mod transfer_ownership;
@@ -571,6 +600,7 @@ mod voice_sounds;
 mod voice_user_popout;
 mod voice_video;
 mod voice_view;
+mod wallpaper;
 mod web_presence;
 
 use motion::Transitions as _;
@@ -728,7 +758,7 @@ fn theme_mention_mark(look: dc_themes::MentionLook) -> Option<gpui::Div> {
 
 /// `label` as the theme's `text-transform` shows it.
 fn theme_label(label: String, style: dc_themes::LabelStyle) -> String {
-    if style.uppercase { label.to_uppercase() } else { label }
+    if style.uppercase { dc_intl::uppercase(&label) } else { label }
 }
 
 /// The fill the active CSS theme gives a header bar (`.container_ybUK7Z.themed_ybUK7Z`, 436803): the chat's, the
@@ -1071,6 +1101,15 @@ impl Density {
         }
     }
 
+    /// `--space-xl` (stylesheet 952007): 20 / 24 / 30.
+    pub(in crate::ui) fn space_xl(self) -> f32 {
+        match self {
+            Self::Compact => 20.,
+            Self::Default => 24.,
+            Self::Spacious => 30.,
+        }
+    }
+
     /// `--space-md` (stylesheet 952007): 12 / 16 / 20.
     pub(in crate::ui) fn space_md(self) -> f32 {
         match self {
@@ -1096,11 +1135,6 @@ impl Density {
             Self::Default => 264.,
             Self::Spacious => 268.,
         }
-    }
-
-    /// `.member_Iy0c7A`: `max-width: calc(var(--custom-member-list-width) - 16px)` (stylesheet 40791).
-    pub(in crate::ui) fn member_row_width(self) -> f32 {
-        self.member_list_width() - 16.
     }
 
     /// `.membersGroup_86es0b` (stylesheet 831130) and `sectionHeight: 18 + g` (module 289287):
@@ -1466,6 +1500,16 @@ pub(crate) fn channel_header_height() -> f32 {
         return 49.;
     }
     crate::themes::active_channel_header_height(theme()).unwrap_or(49.)
+}
+
+/// The width a CSS theme gives the member list (`--custom-member-list-width`).
+fn theme_member_list_width() -> Option<f32> {
+    if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed)
+        || settings::client_theme::active().is_some()
+    {
+        return None;
+    }
+    crate::themes::active_member_list_width(theme())
 }
 
 /// The space a CSS theme keeps round the settings window (`--custom-viewport-padding`).
@@ -2104,6 +2148,8 @@ pub struct Root {
     profile_fetches: profile_fetch::ProfileFetches,
     inline_videos: Rc<RefCell<inline_video::Cache>>,
     gif_tiles: Rc<RefCell<gif_tiles::Cache>>,
+    /// The animated wallpaper of a CSS theme (`wallpaper.rs`).
+    wallpaper: wallpaper::Player,
     /// The super reaction effects that play (`burst_effects.rs`).
     burst_playing: Rc<RefCell<burst_effects::Playing>>,
     video_hub: Rc<RefCell<video_player::VideoHub>>,
@@ -2132,8 +2178,8 @@ pub struct Root {
     sidebar_scroll: sidebar_scroll::SidebarScrollbar,
     sidebar_places: std::cell::RefCell<sidebar_scroll::Places>,
     sidebar_anchor: std::cell::Cell<Option<sidebar_scroll::Anchor>>,
-    /// Which rows of the channel list the last frames built (`sidebar_window`).
-    sidebar_window: std::cell::Cell<sidebar_window::State>,
+    /// How high the rows of the channel list came out (`sidebar_window`).
+    sidebar_window: std::cell::RefCell<sidebar_window::Heights>,
     /// The servers whose voice section is open (`ChannelListVoiceCategoryStore`).
     open_voice_sections: HashSet<Id>,
     kept_channel_sections: sidebar_sections::Kept,
@@ -2167,7 +2213,7 @@ pub struct Root {
     hovered_welcome: bool,
     /// The pointer is over the group name in the channel header (its pencil is laid out only then).
     group_header_hover: bool,
-    slowmode_emphasis: Option<Instant>,
+    slowmode_emphasis: Option<(Id, Instant)>,
     slowmode_rejected: HashMap<Id, std::collections::VecDeque<crate::net::RejectedDraft>>,
     /// The messages this account is sending and the failed ones (`send_state`).
     send_ui: send_state::State,
@@ -2184,6 +2230,8 @@ pub struct Root {
     notification_runtime: crate::notifications::Runtime,
     /// Game detection and the Registered Games page (`running_games`).
     detect: running_games::Games,
+    /// The questions and subscriptions of companion programs (the local RPC server).
+    rpc: rpc_commands::Rpc,
     /// "Report game time to Discord" (`game_time`).
     game_time: game_time::Reporter,
     category_save: Option<gpui::Task<()>>,
@@ -2252,6 +2300,8 @@ pub struct Root {
     /// The downloaded pictures, with the retry state of the ones asked for through `request_image`.
     images: image_retry::Images,
     requested: HashSet<String>,
+    /// The look of the emoji the pictures here were asked for with (`emoji_sets::generation`).
+    emoji_look: u64,
     emoji_cells: picker::CellLoadState,
     /// The select image and image crop modals (`image_crop`).
     image_crop: image_crop::State,
@@ -2541,6 +2591,7 @@ pub struct Root {
     soundboard_echo: soundboard_echo::SoundboardEchoState,
     badge_modal: Option<badge_modal::BadgeModal>,
     plugin_friendship_rank_modal: Option<plugin_hooks::friendship_ranks::RankModal>,
+    plugin_dialogs: plugin_hooks::dialogs::Shown,
     plugin_window_title: Option<String>,
     /// The application storefront modal (module 719847, `app_storefront`).
     app_storefront: Option<app_storefront::Open>,
@@ -2558,8 +2609,14 @@ pub struct Root {
     selection: SharedSelection,
     selection_scroll_running: bool,
     hovered: Option<Id>,
+    /// The chat the message the pointer was last on was drawn in (`chat_view.rs`).
+    hovered_in: Option<thread_side::SideKind>,
+    /// Whether a message row is being built (`keeps_anchor`).
+    row_drawing: Cell<bool>,
     /// The message being edited, with its own field. Enter saves, Escape cancels.
     editing: Option<(Id, Entity<Editor>)>,
+    /// The chat the edit began in.
+    editing_in: Option<thread_side::SideKind>,
     /// The message the next send answers.
     replying: Option<Message>,
     /// The reply bar's @ switch: whether the reply pings its author.
@@ -2589,6 +2646,8 @@ pub struct Root {
     search: Option<search::Search>,
     search_filters: Option<search_filters::SearchFilters>,
     add_server: Option<add_server::AddServer>,
+    /// The request of a new server, whichever dialog it came from (`add_server::create`).
+    guild_creation: add_server::create::GuildCreation,
     /// The account's date-of-birth state and the age gate dialogs (`birthday.rs`).
     birthday: birthday::State,
     file_menu: Option<file_actions::FileMenu>,
@@ -2927,6 +2986,8 @@ pub struct Root {
     panel: voice_panel::PanelState,
     soundboard: soundboard::Board,
     self_mute: bool,
+    /// A Push to Mute key is held down (`vad_permission.rs`).
+    temporary_mute: bool,
     self_deaf: bool,
     /// PermissionVADStore (`vad_permission.rs`).
     vad: vad_permission::VadState,
@@ -2954,9 +3015,21 @@ pub struct Root {
     composer_scroll: gpui::ScrollHandle,
     /// A thread open beside the channel (`thread_side.rs`).
     thread_side: Option<thread_side::SideView>,
+    /// Which channel has which panel beside it.
+    beside: thread_side::Beside,
     /// The call channel's chat in the popped-out call window (`call_popout.rs`): its own view of the channel, kept
     /// while Show Chat is off there so its scroll and draft stay, dropped with the window or the call.
     popout_chat: Option<thread_side::SideView>,
+    /// Not in the pinned client: the chat in SidebarChat's panel, and those in the windows it popped out
+    /// (`plugin_hooks/sidebar_chat.rs`).
+    sidebar_chat: Option<thread_side::SideView>,
+    /// Whether the page that is open has SidebarChat's panel beside it.
+    sidebar_beside: bool,
+    chat_windows: Vec<thread_side::SideView>,
+    /// The chat whose place a view beside it has taken for now (`chat_view.rs`).
+    parked: Option<Box<chat_view::Parked>>,
+    /// Which chat's composer opened the picker, the "+" menu and the dialogs of a composer (`chat_view.rs`).
+    layer_views: chat_view::LayerViews,
     /// Which of the overlays a message opens (emoji picker, delete confirmation, profile) the popped-out window opened.
     popout_layers: call_popout::PopoutLayers,
     /// Session override for an open forum post: `Some(true)` = Full View, `Some(false)` = Split View.
@@ -3043,6 +3116,8 @@ pub struct Root {
     copied_file_attachment: Option<(Id, Instant)>,
     /// Friend currently followed by FollowVoiceUser.
     followed_voice_user: Option<crate::plugins::follow_voice_user::FollowedTarget>,
+    /// What DontControlMe took back lately (`plugin_hooks/dont_control_me.rs`).
+    dont_control_me: plugin_hooks::dont_control_me::Watch,
     pub ready: bool,
     /// Bounded automatic retry count per channel after `Update::MessagesFailed`.
     messages_retry_attempts: HashMap<Id, u8>,
@@ -3067,6 +3142,8 @@ pub struct Root {
     sidebar_width_combined: f32,
     /// Active drag state for the sidebar resize handle: `(start_x, start_combined_width)`.
     sidebar_resizing: Option<(f32, f32)>,
+    /// Not in the pinned client: the width the member list was dragged to (`member_width.rs`).
+    member_width: member_width::MemberWidth,
     /// Trimmed READY snapshot used to keep persisted private channels in sync for instant cold starts.
     /// Compressed trimmed READY snapshot kept for live DM/settings cache updates without retaining a JSON DOM.
     cached_ready: start_cache::ReadyStore,
@@ -3087,7 +3164,7 @@ impl Root {
             this.end_game_time();
             this.clips_end_session();
             this.save_categories();
-            this.flush_draft(cx);
+            this.each_chat(|this| this.flush_draft(cx));
             this.flush_audio_sync();
             crate::storage::flush();
             let requests = this.requests.clone();
@@ -3102,7 +3179,7 @@ impl Root {
         .detach();
         cx.on_release(|this, cx| {
             this.clips_end_session();
-            this.flush_draft(cx);
+            this.each_chat(|this| this.flush_draft(cx));
             this.flush_audio_sync();
             this.release_nameplates(cx);
             this.release_member_avatars(cx);
@@ -3110,6 +3187,7 @@ impl Root {
             this.release_videos(cx);
             this.release_gif_tiles(cx);
             this.release_call_background(cx);
+            this.stop_wallpaper(None, cx);
         })
         .detach();
         audio_menu::restore_audio_prefs();
@@ -3120,49 +3198,14 @@ impl Root {
         let mut setting_choices = voice.choices();
         setting_choices.extend(settings::prefs::restore());
         let composer = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::new(message_box_style(), cx);
             editor.set_spellcheck(true);
             editor.set_markdown_preview(true);
             editor.set_ellipsis_placeholder(true);
             editor.set_undoable_send(true);
             editor
         });
-        cx.subscribe(&composer, |this, composer, event, cx| match event {
-            EditorEvent::Submit(_) if this.screening_pending() => {}
-            EditorEvent::Submit(_) if this.slash.pending.is_some() => {
-                this.submit_pending(cx);
-            }
-            EditorEvent::Submit(content) => {
-                if this.split_large_messages_submit(content, cx)
-                    || this.scheduled_messages_submit(content, cx)
-                    || this.hold_too_long(content, cx)
-                    || this.hold_slowmode(content, cx)
-                {
-                    return;
-                }
-                this.last_typing_sent = None;
-                this.send_typed(content.clone(), cx);
-            }
-            EditorEvent::Edited => {
-                this.party_mode_on_type();
-                if this.pref_on("chat_emoji_convert_emoticons", true)
-                    && let Some(converted) = emoticons::convert(composer.read(cx).text())
-                {
-                    composer.update(cx, |editor, _| editor.set_text(&converted));
-                }
-                if !composer.read(cx).text().is_empty() {
-                    this.notify_typing()
-                }
-            }
-            EditorEvent::Cancel => {}
-        })
-        .detach();
-        // The editor notifies on every edit and caret move; the suggestion list follows the word at the caret.
-        cx.observe(&composer, |this, _, cx| {
-            this.draft_edited(cx);
-            this.refresh_autocomplete(false, cx)
-        })
-        .detach();
+        Self::wire_composer(None, &composer, cx);
         let persisted_full_view = voice_view::PersistedFullView::load();
         let (self_mute, self_deaf) = local_audio::load_self_voice();
         Self {
@@ -3188,6 +3231,7 @@ impl Root {
             profile_fetches: Default::default(),
             inline_videos: Default::default(),
             gif_tiles: Default::default(),
+            wallpaper: Default::default(),
             burst_playing: Default::default(),
             video_hub: Rc::new(RefCell::new(video_player::VideoHub::new())),
             fetch_failures: HashMap::new(),
@@ -3242,6 +3286,7 @@ impl Root {
             official_messages: official_messages::OfficialMessages::default(),
             notification_runtime: crate::notifications::Runtime::new(updates.clone()),
             detect: running_games::Games::new(updates.clone()),
+            rpc: Default::default(),
             game_time: game_time::Reporter::default(),
             category_save: None,
             overlay: overlay::Overlay::default(),
@@ -3292,6 +3337,7 @@ impl Root {
             recent_dm_cycle: None,
             images: image_retry::Images::default(),
             requested: HashSet::new(),
+            emoji_look: emoji_sets::generation(),
             emoji_cells: picker::CellLoadState::default(),
             image_crop: Default::default(),
             emoji_studio: None,
@@ -3453,6 +3499,7 @@ impl Root {
             soundboard_echo: Default::default(),
             badge_modal: None,
             plugin_friendship_rank_modal: None,
+            plugin_dialogs: Default::default(),
             plugin_window_title: None,
             app_storefront: None,
             frames_announcement: false,
@@ -3465,7 +3512,10 @@ impl Root {
             selection: SharedSelection::default(),
             selection_scroll_running: false,
             hovered: None,
+            hovered_in: None,
+            row_drawing: Cell::new(false),
             editing: None,
+            editing_in: None,
             replying: None,
             reply_ping: true,
             menu: None,
@@ -3489,6 +3539,7 @@ impl Root {
             search: None,
             search_filters: None,
             add_server: None,
+            guild_creation: Default::default(),
             birthday: birthday::State::default(),
             file_menu: None,
             file_unwrapped: HashSet::new(),
@@ -3726,6 +3777,7 @@ impl Root {
             raw_modifiers: settings::RawModifierTrack::default(),
             ptt_down: false,
             self_mute,
+            temporary_mute: false,
             self_deaf,
             vad: vad_permission::VadState::default(),
             speaking: HashSet::new(),
@@ -3734,7 +3786,13 @@ impl Root {
             upload_scroll: gpui::ScrollHandle::new(),
             composer_scroll: gpui::ScrollHandle::new(),
             thread_side: None,
+            beside: thread_side::Beside::default(),
             popout_chat: None,
+            sidebar_chat: None,
+            sidebar_beside: false,
+            chat_windows: Vec::new(),
+            parked: None,
+            layer_views: Default::default(),
             popout_layers: call_popout::PopoutLayers::default(),
             forum_post_full_view: persisted_full_view.forum_post_full_view,
             forum_link_copied: None,
@@ -3785,6 +3843,7 @@ impl Root {
             bms_requested: HashSet::new(),
             copied_file_attachment: None,
             followed_voice_user: None,
+            dont_control_me: Default::default(),
             ready: false,
             messages_retry_attempts: HashMap::new(),
             hydrated_from_cache: false,
@@ -3805,6 +3864,7 @@ impl Root {
                     .unwrap_or(375.)
             },
             sidebar_resizing: None,
+            member_width: member_width::MemberWidth::load(),
             cached_ready: start_cache::ReadyStore::default(),
             last_ready_cache_save: None,
             wishlist_ids_cache: HashMap::new(),
@@ -3856,6 +3916,17 @@ impl Root {
         (window_width - self.theme_layout_inset() - self.combined_sidebar_width()).max(0.)
     }
 
+    /// What stands beside the chat's header and takes from its width.
+    fn header_beside_room(&self) -> f32 {
+        if self.side_panel_open() {
+            self.beside_room()
+        } else if self.mod_view_here() {
+            480. + 1.
+        } else {
+            self.sidebar_chat_room()
+        }
+    }
+
     pub(in crate::ui) fn user_panel_width(&self) -> f32 {
         (self.combined_sidebar_width() - self.ui_density().panels_spacing() * 2.).max(180.)
     }
@@ -3887,11 +3958,7 @@ impl Root {
         } else {
             0.
         };
-        let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
-            crate::plugins::sidebar_chat::current_width()
-        } else {
-            0.
-        };
+        let sidebar_chat_w = self.sidebar_chat_room();
         let members_w = if !beside_messages {
             0.
         } else if !members_collapsed
@@ -3941,11 +4008,7 @@ impl Root {
             // Voice and Stage views take the full main column beside the left sidebar (and optional
             // SidebarChat): they never mount a guild member list, search panel, thread panel, or Mod View.
             let left_w = self.combined_sidebar_width();
-            let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
-                crate::plugins::sidebar_chat::current_width()
-            } else {
-                0.
-            };
+            let sidebar_chat_w = self.sidebar_chat_room();
             return (self.viewport.0
                 - self.theme_layout_inset()
                 - left_w
@@ -4078,6 +4141,13 @@ impl Root {
 
     /// Applies one update now.
     fn update_now(&mut self, update: Update, cx: &mut Context<Self>) {
+        let _step = match &update {
+            Update::Dispatch { name, .. } => gpui::turns::step(
+                "event",
+                gpui::turns::Detail::Word(gpui::turns::Word::new(name)),
+            ),
+            other => gpui::turns::step(other.kind(), gpui::turns::Detail::None),
+        };
         let stage = match &update {
             Update::Dispatch { name, .. } if name == "READY" => Some("ready_applied"),
             Update::Dispatch { name, .. } if name == "READY_SUPPLEMENTAL" => Some("supp_applied"),
@@ -4095,6 +4165,7 @@ impl Root {
             Update::Image { .. }
                 | Update::ImageFailed { .. }
                 | Update::Images(_)
+                | Update::NameEmoji { .. }
                 | Update::EmojiSheetReady
                 | Update::EmojiSheetStale
         );
@@ -4114,6 +4185,8 @@ impl Root {
         let counts_kept = counts_kept && !crate::perf::legacy("count_free");
         let applying = std::time::Instant::now();
         self.apply_update(update, cx);
+        // Not every update draws, and a companion program may follow what this one changed.
+        self.rpc_touch(cx);
         if let Some(stage) = stage {
             crate::start_trace::mark(stage);
             match stage {
@@ -4213,6 +4286,10 @@ impl Root {
             Update::NotificationClicked(channel)
                 if self.plugin_notification_clicked(channel, cx) => {}
             Update::NotificationClicked(channel) => self.open_notification_channel(channel, cx),
+            Update::OtherAccountClicked { account, channel } => {
+                self.other_account_clicked(account, channel, cx);
+            }
+            Update::OtherAccount(account, news) => self.other_account_news(account, news, cx),
             Update::Tray(action) => self.tray_action(action, cx),
             Update::Updater => cx.notify(),
             Update::SpotifySocket { account, connected } => {
@@ -4335,13 +4412,17 @@ impl Root {
                         Some((guild, user, self.voice_channel_of(guild, user)))
                     })
                     .flatten();
-                let vcl_prev = (name == "VOICE_STATE_UPDATE")
+                let vcl_prev = (name == "VOICE_STATE_UPDATE"
+                    && plugin_hooks::voice_channel_log::on())
                     .then(|| {
                         data["user_id"]
                             .as_str()
                             .and_then(|id| id.parse::<Id>().ok())
                             .and_then(|uid| self.voice_channel_log_snapshot_from_store(uid))
                     })
+                    .flatten();
+                let control_before = (name == "VOICE_STATE_UPDATE")
+                    .then(|| self.dont_control_me_before(&data))
                     .flatten();
                 let ready_prev_place = (name == "READY"
                     && (self.hydrated_from_cache || self.stores.current_user.is_some()))
@@ -4429,7 +4510,10 @@ impl Root {
                         .get(&channel)
                         .map(|state| state.acked)
                 });
-                self.stores.dispatch(&name, &data);
+                {
+                    let _step = gpui::turns::step("stores", gpui::turns::Detail::None);
+                    self.stores.dispatch(&name, &data);
+                }
                 if let Some(spent) = self.stores.take_spent() {
                     cx.background_executor()
                         .spawn(async move { drop(spent) })
@@ -4549,8 +4633,20 @@ impl Root {
                     && let Some(guild) = self.stores.guild_of_channel(side.channel)
                     && !self.can_select_guild_channel(guild, side.channel)
                 {
-                    self.thread_side = None;
+                    self.forget_thread_side();
                     cx.notify();
+                }
+                if !self.chat_windows.is_empty()
+                    && matches!(
+                        name.as_str(),
+                        "CHANNEL_UPDATE"
+                            | "GUILD_ROLE_UPDATE"
+                            | "GUILD_ROLE_DELETE"
+                            | "GUILD_MEMBER_UPDATE"
+                            | "GUILD_UPDATE"
+                    )
+                {
+                    self.sidebar_chat_windows_seen(cx);
                 }
                 if name == "SPOTIFY_ACCOUNT_ACCESS_TOKEN" {
                     self.spotify_account_authorized(cx);
@@ -4591,6 +4687,10 @@ impl Root {
                     self.status_while_active_sync(cx);
                     // Not in the pinned client: the VoiceStats plugin (`plugin_hooks/voice_stats.rs`).
                     self.voice_stats_observe(cx);
+                    // Not in the pinned client: DontControlMe (`plugin_hooks/dont_control_me.rs`).
+                    if let Some(before) = control_before {
+                        self.dont_control_me_observe(before, &data, cx);
+                    }
                     // Not in the pinned client: FollowVoiceUser (`plugin_hooks/follow_voice_user.rs`).
                     self.follow_voice_user_observe(&data, cx);
                 }
@@ -4804,6 +4904,7 @@ impl Root {
                     announced = self.notify_message(&data, cx);
                 }
                 self.orbolay_on_dispatch(&name, &data);
+                self.rpc_on_dispatch(&name, &data);
                 if name == "THREAD_CREATE" {
                     self.notify_forum_post(&data, cx);
                 }
@@ -4815,11 +4916,14 @@ impl Root {
                         .channel_updated(channel, rate, bypass, Instant::now());
                 }
                 if name == "GUILD_MEMBERS_CHUNK" {
-                    self.refresh_autocomplete(true, cx);
+                    self.each_chat(|this| this.refresh_autocomplete(true, cx));
                     self.refresh_quick_switcher();
                     self.refresh_search_suggestions();
                     self.request_role_popout_images();
                     self.request_private_access_avatars();
+                    if let Some(guild) = self.members_guild() {
+                        self.members_list_arrived(guild, false, cx);
+                    }
                 } else if self.quick_switcher.is_some()
                     && matches!(
                         name.as_str(),
@@ -4860,7 +4964,7 @@ impl Root {
                     {
                         self.request_display_members(guild.id, [user]);
                     }
-                    self.voice_channel_log_on_voice_state(vcl_guild, &data, vcl_prev);
+                    self.voice_channel_log_on_voice_state(&data, vcl_prev);
                     self.random_voice_on_voice_state(&data, cx);
                 }
                 if name.starts_with("RELATIONSHIP_") {
@@ -4917,6 +5021,8 @@ impl Root {
                     } else {
                         self.after_ready(cx);
                     }
+                    self.open_waiting_channel(false, cx);
+                    self.watch_accounts(true, cx);
                     // `CONNECTION_OPEN` ends every load, and the messages waiting for one go.
                     self.send_pump();
                     if start_cache::enabled() {
@@ -4931,6 +5037,7 @@ impl Root {
                     }
                 }
                 if name == "READY_SUPPLEMENTAL" {
+                    self.open_waiting_channel(true, cx);
                     if self.guild.is_none() {
                         self.request_group_images();
                     }
@@ -5001,21 +5108,22 @@ impl Root {
                 if rebuild_messages {
                     self.rebuild_rows();
                     self.restore_scroll_anchor(message_anchor);
-                    if matches!(name.as_str(), "MESSAGE_CREATE" | "MESSAGE_UPDATE")
-                        && let Some(id) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok())
-                        && let Some(cid) = data["channel_id"]
-                            .as_str()
-                            .and_then(|id| id.parse::<Id>().ok())
-                            .or(self.channel)
-                        && let Some(message) = self
-                            .stores
-                            .messages
-                            .get(&cid)
-                            .and_then(|msgs| msgs.iter().rfind(|m| m.id == id))
-                            .cloned()
-                    {
-                        self.request_message_images(&message);
-                    }
+                }
+                if matches!(name.as_str(), "MESSAGE_CREATE" | "MESSAGE_UPDATE")
+                    && let Some(id) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok())
+                    && let Some(cid) = data["channel_id"]
+                        .as_str()
+                        .and_then(|id| id.parse::<Id>().ok())
+                        .or(self.channel)
+                    && (rebuild_messages || self.side_views().any(|side| side.channel == cid))
+                    && let Some(message) = self
+                        .stores
+                        .messages
+                        .get(&cid)
+                        .and_then(|msgs| msgs.iter().rfind(|m| m.id == id))
+                        .cloned()
+                {
+                    self.request_message_images(&message);
                 }
                 if matches!(name.as_str(), "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE") {
                     self.voice_after_dispatch(&name, cx);
@@ -5050,12 +5158,17 @@ impl Root {
                         self.sync_community_overview(gid, &data, cx);
                     }
                 }
-                if name == "GUILD_CREATE"
+                // A server made while the connection was down comes with the next `READY`.
+                let guilds_came = matches!(name.as_str(), "GUILD_CREATE" | "READY");
+                if guilds_came
                     && let Some(joined) = self.pending_join
                     && self.stores.guilds.iter().any(|guild| guild.id == joined)
                 {
                     self.pending_join = None;
                     self.select(joined, None);
+                }
+                if guilds_came {
+                    self.guild_create_arrived();
                 }
                 if name == "TYPING_START" {
                     self.wake_chat_fade(cx);
@@ -5151,6 +5264,7 @@ impl Root {
                     hooked.as_ref().unwrap_or(&page),
                     started_ms,
                 );
+                self.message_logger_put_back(channel);
                 self.message_peek_on_messages_loaded(channel);
                 self.reinsert_local_sends(channel);
                 self.send_pump();
@@ -5224,6 +5338,7 @@ impl Root {
                     regions::wake_kinds(cx, &[regions::Kind::Messages]);
                     self.schedule_messages_retry(channel, cx);
                 }
+                self.each_side_view_of(channel, |this| this.page_failed_here(channel));
                 cx.notify();
             }
             Update::MessagesRateLimited { channel, wait } => {
@@ -5279,15 +5394,19 @@ impl Root {
                     }
                 }
             }
-            Update::Fetched { key, body } => {
+            Update::Fetched { key, mut body } => {
                 let Some(key) = self.search_response_key(key, &body) else {
                     return;
                 };
+                if key.starts_with("profile:") {
+                    profile::keep_known_servers(&mut body, &self.stores.guilds);
+                }
                 if let Some(serial) = key.strip_prefix("focus-mode:").and_then(|s| s.parse().ok()) {
                     self.focus_mode_answered(serial, body["ok"].as_bool() == Some(true), cx);
                     return;
                 }
                 self.rest_captcha_answered(&key, &body);
+                self.create_once_answered(&key);
                 self.profile_answered(&key, &body);
                 if let Some(orig) = key.strip_prefix("attachment-refresh:") {
                     // Module 740024 (`679164.AN`): copy refreshed signed attachment CDN URL (or fallback to original).
@@ -5346,6 +5465,10 @@ impl Root {
                 if self.spotify_metadata_fetched(&key, &body, cx) {
                     return;
                 }
+                // Not in the pinned client: DontControlMe's answers (`plugin_hooks/dont_control_me.rs`).
+                if self.dont_control_me_answered(&key, &body) {
+                    return;
+                }
                 // Not in the pinned client: WhoReacted's reactors join the users (`plugin_hooks/who_reacted.rs`).
                 if self.who_reacted_fetched(&key, &body) {
                     return;
@@ -5374,6 +5497,7 @@ impl Root {
                     || self.dearrow_fetched(&key, &body, cx)
                     || self.song_link_fetched(&key, &body, cx)
                     || self.github_repos_fetched(&key, &body, cx)
+                    || self.github_orgs_fetched(&key, &body, cx)
                     || self.timezones_fetched(&key, &body, cx)
                     || self.translate_fetched(&key, &body, cx)
                     || self.message_translate_fetched(&key, &body, cx)
@@ -5731,8 +5855,8 @@ impl Root {
                     cx.notify();
                     return;
                 }
-                if key == discover::hub_add_server::HUB_ADD_ENTRY_KEY {
-                    self.hub_add_server_fetched(&body);
+                if key.starts_with(discover::hub_add_server::HUB_ADD_ENTRY_KEY) {
+                    self.hub_add_server_fetched(&key, &body);
                     cx.notify();
                     return;
                 }
@@ -5741,13 +5865,8 @@ impl Root {
                     cx.notify();
                     return;
                 }
-                if key.starts_with(add_server::TEMPLATE_CREATE_PREFIX) {
-                    self.template_accept_created(&key, &body);
-                    cx.notify();
-                    return;
-                }
-                if key == add_server::CREATE_GUILD_KEY {
-                    self.add_server_created(&body, cx);
+                if key.starts_with(add_server::create::CREATE_GUILD_KEY) {
+                    self.guild_create_answered(&key, &body, cx);
                     return;
                 }
                 if key == channel_status::STATUS_KEY {
@@ -5906,6 +6025,7 @@ impl Root {
                     self.public_application_answered(&key, &body);
                     self.fetched.insert(key, body);
                     self.app_widget_record_answered(&app);
+                    self.name_activities();
                     self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
                     cx.notify();
                     return;
@@ -6012,8 +6132,7 @@ impl Root {
                             let msg = body["body"]["message"]
                                 .as_str()
                                 .filter(|s| !s.is_empty())
-                                .unwrap_or("Unable to join server.")
-                                .to_owned();
+                                .map_or_else(|| format!("{}.", dc_intl::t("u/xsK9")), str::to_owned);
                             self.put_app_toast(msg, false, cx);
                         }
                         cx.notify();
@@ -6307,6 +6426,13 @@ impl Root {
                 if key == settings::SAFETY_HUB_KEY {
                     self.standing_answered(cx);
                 }
+                if frecency {
+                    self.each_chat(|this| {
+                        if this.slash.launcher.is_some() {
+                            this.count_launcher_uses();
+                        }
+                    });
+                }
                 // A profile's `/games` answer names the icons of its collection breadcrumb: ask for them while a
                 // surface showing that profile is open (the popouts draw it without asking again on render).
                 if let Some(user) = dm_profile::profile_games_user(&key)
@@ -6464,9 +6590,11 @@ impl Root {
                 }
                 if frecency {
                     self.request_quick_reaction_images();
-                    if self.slash.list.is_some() {
-                        self.refresh_autocomplete(true, cx);
-                    }
+                    self.each_chat(|this| {
+                        if this.slash.list.is_some() {
+                            this.refresh_autocomplete(true, cx);
+                        }
+                    });
                 }
                 cx.notify();
             }
@@ -6623,6 +6751,7 @@ impl Root {
             }
             Update::Spinner(clip) => self.splash_clip(clip),
             Update::Images(images) => {
+                let cells = images.iter().all(|(key, _)| picker::is_emoji_cell_key(key));
                 for (key, bytes) in images {
                     self.emoji_cells.mark_loaded(&key);
                     let format = if bytes.starts_with(b"BM") {
@@ -6634,11 +6763,22 @@ impl Root {
                     crate::latency::image_arrived(&key, image.id);
                     self.images.insert(key, image);
                 }
+                // The picker and the suggestions of the message box are the main view's own drawing. Another window
+                // may show a message box too.
+                if cells && cx.windows().len() <= 1 {
+                    regions::wake_main(cx);
+                    return;
+                }
+            }
+            Update::NameEmoji { look, pictures } => {
+                if !emoji_names::arrived(look, pictures) {
+                    return;
+                }
             }
             Update::EmojiSheetReady => {
                 self.emoji_cells.mark_ready();
                 self.request_visible_picker_cells();
-                self.request_open_autocomplete_emoji_cells();
+                self.each_chat(Self::request_open_autocomplete_emoji_cells);
             }
             Update::EmojiSheetStale => {
                 if !self.emoji_cells.ready && self.requested.contains("emoji-sheet") {
@@ -6665,7 +6805,7 @@ impl Root {
                 } else {
                     self.stores.saved.entry((channel, message)).or_insert(None);
                 }
-                self.put_app_toast("Unable to save message.".to_owned(), false, cx);
+                self.put_app_toast(dc_intl::tr("Unable to save message.").to_owned(), false, cx);
             }
             Update::ReactFailed {
                 channel,
@@ -6832,6 +6972,15 @@ impl Root {
         self.request_emoji_button();
         self.request_frecency();
         self.request_saved();
+        // The chats beside the main one missed the same messages.
+        let beside: Vec<Id> = self
+            .side_views()
+            .map(|side| side.channel)
+            .filter(|&channel| Some(channel) != self.channel)
+            .collect();
+        for channel in beside {
+            self.reload_after_ready(channel, None);
+        }
     }
 
     /// The composer's emoji button is a sprite cell tinted with the theme's icon color, so it follows the theme.
@@ -6842,6 +6991,23 @@ impl Root {
             tint,
         });
         let _ = self.requests.send(Request::EmojiButtonSprites);
+    }
+
+    /// Once a frame: after another set was chosen, or a theme brought or took away its emoji, the emoji that are drawn
+    /// are asked for again. Each keeps its old picture until the new one is here.
+    fn sync_emoji_look(&mut self, scale: f32, cx: &mut Context<Self>) {
+        emoji_sets::set_scale(scale);
+        emoji_names::begin_frame(&self.requests);
+        let look = emoji_sets::generation();
+        if std::mem::replace(&mut self.emoji_look, look) == look {
+            return;
+        }
+        self.images.outdate(emoji_sets::is_discord_emoji);
+        self.emoji_cells.forget_other();
+        self.request_emoji_button();
+        self.request_visible_picker_cells();
+        self.each_chat(Self::request_open_autocomplete_emoji_cells);
+        cx.defer(|cx| cx.refresh_windows());
     }
 
     fn sync_ready_dm_cache(&mut self, force: bool) {
@@ -6940,6 +7106,10 @@ impl Root {
     }
 
     fn select(&mut self, guild: Id, channel: Option<Id>) {
+        // A view beside the chat never navigates: the chat does.
+        if self.rows_view().is_some() {
+            return self.in_main(|this| this.select(guild, channel));
+        }
         self.recent_dm_cycle = None;
         // Going to a server without naming a channel lands on the one last open there, else its default
         // (778858 `transitionToGuildSync` never routes to a server without a channel).
@@ -6962,7 +7132,7 @@ impl Root {
             self.clear_autocomplete_state();
             // The `/` list and its filter belong to the channel they were opened in.
             self.drop_slash_list();
-            self.thread_side = None;
+            self.drop_side_view(thread_side::SideKind::Thread);
             motion::arrival::clear();
             motion::reactions::clear();
         }
@@ -7719,6 +7889,9 @@ impl Root {
             }
         }
         self.images.forget_lost();
+        for (key, url) in self.images.take_outdated() {
+            let _ = self.requests.send(Request::Image { key, url });
+        }
         for (key, url) in self.images.take_wants() {
             if self.images.take_evicted_url(&key).is_some() {
                 self.requested.remove(&key);
@@ -7823,6 +7996,17 @@ impl Root {
         }
     }
 
+    /// The channels whose messages are on screen: the open one and those of the chats beside it.
+    fn shown_message_channels(&self) -> Vec<Id> {
+        let mut channels: Vec<Id> = self.channel.into_iter().collect();
+        for side in self.side_views() {
+            if !channels.contains(&side.channel) {
+                channels.push(side.channel);
+            }
+        }
+        channels
+    }
+
     fn request_images(&mut self) {
         if let Some(guild) = self.current_guild() {
             let id = guild.id;
@@ -7831,7 +8015,15 @@ impl Root {
             users.extend(rows.stream);
             users.extend(rows.stage_speakers);
             users.extend(rows.activity);
-            if let Some(messages) = self.channel.and_then(|ch| self.stores.messages.get(&ch)) {
+            let shown = self.shown_message_channels();
+            for messages in shown
+                .iter()
+                .filter(|&&channel| {
+                    Some(channel) == self.channel
+                        || self.stores.guild_of_channel(channel).map(|guild| guild.id) == Some(id)
+                })
+                .filter_map(|channel| self.stores.messages.get(channel))
+            {
                 users.extend(
                     messages
                         .iter()
@@ -7848,6 +8040,13 @@ impl Root {
                     messages
                         .iter()
                         .filter_map(|m| m.extra.interaction.as_ref().map(|(_, u)| u.id)),
+                );
+                // Module 949744: the people a Server Hub message names.
+                users.extend(
+                    messages
+                        .iter()
+                        .filter_map(|m| m.extra.guild_space.as_ref())
+                        .flat_map(|data| data.users()),
                 );
             }
             if let Some(channel) = self.current_channel()
@@ -7907,17 +8106,17 @@ impl Root {
         let mut media = Vec::new();
         let mut premium_skus = Vec::new();
         // The messages thread starters stand for are drawn in their place, so their people and media are needed too.
-        let starters: Vec<Message> = self
-            .channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .into_iter()
+        let shown = self.shown_message_channels();
+        let starters: Vec<Message> = shown
+            .iter()
+            .filter_map(|channel| self.stores.messages.get(channel))
             .flatten()
             .filter(|message| message.kind == dc_state::message_kinds::THREAD_STARTER_MESSAGE)
             .filter_map(|message| self.starter_target(message))
             .collect();
-        if let Some(messages) = self
-            .channel
-            .and_then(|channel| self.stores.messages.get(&channel))
+        for (channel, messages) in shown
+            .iter()
+            .filter_map(|channel| Some((*channel, self.stores.messages.get(channel)?)))
         {
             users.extend(messages.iter().map(|message| message.author.clone()));
             users.extend(starters.iter().map(|message| message.author.clone()));
@@ -7953,7 +8152,10 @@ impl Root {
             }
             let checkpoint_cards = self.checkpoint_cards_enabled();
             // The download slots serve in order: what the view shows first.
-            for message in media_image::shown_first(messages, self.view_starts_at()).chain(&starters) {
+            let start = self
+                .view_starts_at()
+                .filter(|_| Some(channel) == self.channel);
+            for message in media_image::shown_first(messages, start).chain(&starters) {
                 media.extend(media_image::wanted(
                     message,
                     self.pref_on("animate_gifs", true) && !motion::reduced(),
@@ -8140,6 +8342,10 @@ impl Root {
             let member = self.stores.members.get(guild.id, user)?;
             guild.role_color(&member.roles)
         });
+        // Not in the pinned client: EditUsers (`plugin_hooks/edit_users.rs`), IrcColors and CustomUserColors.
+        if let Some(edited) = crate::plugins::edit_users::name_color(user, role_color.is_some()) {
+            return Some(gpui::rgb(edited));
+        }
         if let Some(irc) = self.irc_color_for(user, role_color, member_list) {
             return Some(gpui::rgb(irc));
         }
@@ -8207,7 +8413,7 @@ impl Root {
             .child(self.author_name(
                 format!("author-{}", message.id),
                 author,
-                self.hovered == Some(message.id),
+                self.hovered_here() == Some(message.id),
             ))
             .into_any_element()
     }
@@ -8247,20 +8453,53 @@ impl Root {
         .into_any_element()
     }
 
-    /// [`Self::role_gradient_of`] for a name in chat or in the member list, where the colour IrcColors or
+    /// [`Self::role_gradient_of`] for a name in chat or in the member list, where the colour EditUsers, IrcColors or
     /// CustomUserColors gives the person takes the gradient's place (the latter's `wrapMessageColorProps` keeps
     /// `primaryColor` alone).
     fn name_gradient_of(&self, user: &User, member_list: bool) -> Option<dc_state::RoleColors> {
-        let colors = self.role_gradient_of(user)?;
-        let taken = self
-            .irc_color_for(user.id, self.role_color_of(user.id), member_list)
-            .is_some()
-            || plugin_hooks::custom_user_colors::chat_color_rgb(
-                user.id,
-                self.current_guild().is_some(),
-            )
-            .is_some();
+        self.name_gradient_in(self.guild, user.id, member_list)
+    }
+
+    fn name_gradient_in(
+        &self,
+        guild_id: Option<Id>,
+        user: Id,
+        member_list: bool,
+    ) -> Option<dc_state::RoleColors> {
+        if !self.role_names_colored() {
+            return None;
+        }
+        let colors = self.role_gradient_by_id_in(guild_id, user)?;
+        let guild = self.guild_by_id(guild_id);
+        let role_color = guild.and_then(|guild| {
+            let member = self.stores.members.get(guild.id, user)?;
+            guild.role_color(&member.roles)
+        });
+        let taken = crate::plugins::edit_users::name_color(user, role_color.is_some()).is_some()
+            || self.irc_color_for(user, role_color, member_list).is_some()
+            || plugin_hooks::custom_user_colors::chat_color_rgb(user, guild.is_some()).is_some();
         (!taken).then_some(colors)
+    }
+
+    /// The name over a message that is shown outside its channel (the inbox, the picture viewer, a dialog), as the
+    /// chat of `guild_id` draws it at rest: the font and the role's gradient. The solid colour is the caller's.
+    pub(super) fn message_name_in(
+        &self,
+        guild_id: Option<Id>,
+        key: String,
+        user: &User,
+    ) -> AnyElement {
+        name_styles::name(
+            key,
+            self.guild_display_name_in(guild_id, user),
+            self.name_styles(user, guild_id).as_ref(),
+            name_styles::Display::Font,
+        )
+        .role_gradient(
+            self.name_gradient_in(guild_id, user.id, false)
+                .map(|colors| (colors, false)),
+        )
+        .into_any_element()
     }
 
     /// The gradient pair of the user's colour role in the open server, when names show role colours in the name
@@ -8307,7 +8546,7 @@ impl Root {
         };
         match colors {
             Some(colors) => role_gradient::name(text, colors).into_any_element(),
-            None => text.into_any_element(),
+            None => crate::emoji_font::name(text),
         }
     }
 
@@ -8316,7 +8555,7 @@ impl Root {
     fn role_named(&self, user: &User, text: String) -> AnyElement {
         match self.role_gradient_of(user) {
             Some(colors) => role_gradient::name(text, colors).into_any_element(),
-            None => text.into_any_element(),
+            None => crate::emoji_font::name(text),
         }
     }
 
@@ -8326,7 +8565,7 @@ impl Root {
         }
         self.guild_by_id(guild_id)
             .and_then(|guild| self.stores.members.get(guild.id, user.id))
-            .and_then(|member| member.nick.clone())
+            .and_then(|member| member.shown_nick().map(str::to_owned))
             .unwrap_or_else(|| self.concealed_display_name(user).0)
     }
 
@@ -8410,9 +8649,13 @@ impl Root {
         }
         let above = heights.above(built.start);
         let below = rows_total - heights.above(built.end);
+        // A placeholder's name bar follows the ~172px slot of the 264px list.
+        let bar_scale = 1. + self.member_list_growth() / 172.;
         let rows: Vec<AnyElement> = if all_rows.is_empty() && self.guild.is_some() {
             // Module 295160 (`placeholder_ks3kJR`, stylesheet 141504): placeholder rows while the member list loads.
-            (0..12).map(Self::member_placeholder_row).collect()
+            (0..12)
+                .map(|row| Self::member_placeholder_row(row, bar_scale))
+                .collect()
         } else {
             built
                 .map(|shown| {
@@ -8566,7 +8809,7 @@ impl Root {
                         cx,
                     )
                 }
-                MemberRow::Unknown => Self::member_placeholder_row(row_index),
+                MemberRow::Unknown => Self::member_placeholder_row(row_index, bar_scale),
             }})
             .collect()
         };
@@ -8614,9 +8857,9 @@ impl Root {
     /// One member-list loading placeholder row (module 295160 `h`, stylesheet 141504 `ks3kJR`): 32px circular
     /// avatar blob and a 14px rounded username bar (`40%..80%` width, deterministic by row index) in
     /// `--background-base-low`.
-    fn member_placeholder_row(row_index: usize) -> AnyElement {
+    fn member_placeholder_row(row_index: usize, bar_scale: f32) -> AnyElement {
         // Deterministic width in 68..136px (~40%..80% of the ~172px text slot) so rows never jitter across frames.
-        let width = 68. + ((row_index.wrapping_mul(37) + 19) % 69) as f32;
+        let width = (68. + ((row_index.wrapping_mul(37) + 19) % 69) as f32) * bar_scale;
         div()
             .flex_none()
             .h(px(42.))
@@ -8681,15 +8924,13 @@ impl Root {
         }
     }
 
-    pub(in crate::ui) fn active_translation_channels(&self) -> Option<[Option<Id>; 3]> {
+    /// The channels of every open chat; `None` while the rows of one beside the main chat are drawn.
+    pub(in crate::ui) fn active_translation_channels(&self) -> Option<Vec<Option<Id>>> {
         if self.side_view_rendering.get() {
             return None;
         }
-        Some([
-            self.channel,
-            self.thread_side.as_ref().map(|view| view.channel),
-            self.popout_chat.as_ref().map(|view| view.channel),
-        ])
+        let beside = self.side_views().map(|view| Some(view.channel));
+        Some(std::iter::once(self.channel).chain(beside).collect())
     }
 
     pub(in crate::ui) fn invalidate_message_row_height(&mut self, id: Id) {
@@ -8881,7 +9122,7 @@ impl Root {
                         .font_weight(FontWeight(500.))
                         .text_color(color("--control-secondary-text-default"))
                         .child(dc_intl::t("hxmQ/e"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.on_view(cx, move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.retry_load_messages(channel, cx);
                         })),
@@ -8891,6 +9132,24 @@ impl Root {
     }
 
     fn rebuild_rows(&mut self) {
+        let _step = gpui::turns::step("rows built", gpui::turns::Detail::None);
+        self.keep_row_heights();
+        self.rebuild_rows_only();
+        self.refresh_row_keys();
+        self.lay_out_rows();
+        if self.open_post_forum().is_some() {
+            self.forum_strip_recheck.set(true);
+        }
+        self.on_rows_rebuilt();
+        if self.view().is_some() {
+            self.note_view_rows();
+        } else {
+            self.side_rows_stale();
+        }
+    }
+
+    /// Notes the measured heights of the rows about to be built again, while they still hold.
+    fn keep_row_heights(&mut self) {
         let epoch = self.row_height_epoch();
         if self.row_heights_epoch != Some(epoch) {
             self.row_heights.clear();
@@ -8898,8 +9157,10 @@ impl Root {
         } else {
             self.snapshot_row_heights();
         }
-        self.rebuild_rows_only();
-        self.refresh_row_keys();
+    }
+
+    /// Starts the list again on the rows as built, each at its last height or an estimate.
+    fn lay_out_rows(&mut self) {
         let items: Vec<ListItemInit> = self
             .rows
             .iter()
@@ -8913,16 +9174,10 @@ impl Root {
             })
             .collect();
         self.list.reset_with_items(items);
-        if self.open_post_forum().is_some() {
-            self.forum_strip_recheck.set(true);
-        }
-        self.on_rows_rebuilt();
     }
 
     /// Builds `rows` for `channel` without touching the chat's list (the thread panel builds its own rows with it).
     fn rebuild_rows_only(&mut self) {
-        // Other rows: a link the pointer was last found over may be gone (`inline::middle_press_on_link`).
-        crate::inline::forget_link_under_pointer();
         self.request_invites();
         self.request_coded_links();
         self.request_gift_codes();
@@ -9263,6 +9518,11 @@ impl Root {
     }
 
     fn selection_scroll_list(&self) -> gpui::ListState {
+        if self.selection.borrow().surface() == crate::inline::SIDEBAR_SURFACE
+            && let Some(side) = &self.sidebar_chat
+        {
+            return side.list.clone();
+        }
         if self.selection.borrow().in_side_panel()
             && let Some(side) = &self.thread_side
         {
@@ -9386,7 +9646,9 @@ impl Root {
             return stamp;
         }
         if let Some((start, _)) = selection.range()
-            && (block_scope(start.key.1) != 0 || selection.in_side_panel())
+            && (block_scope(start.key.1) != 0
+                || selection.in_side_panel()
+                || selection.surface() != 0)
         {
             return selection.selected_blocks_text();
         }
@@ -9533,7 +9795,30 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The composer of a view beside the chat answers its keys itself, with the view in the chat's place.
+        if let Some(kind) = self.focused_view(window, cx)
+            && self.view() != Some(kind)
+        {
+            return self
+                .in_view(Some(kind), |this| {
+                    this.composer_key(keys, is_held, window, cx)
+                })
+                .unwrap_or(false);
+        }
         if self.autocomplete_key(keys, window, cx) {
+            return true;
+        }
+        // Not in the pinned client: files pasted into an edit are AddAttachments' (`plugin_hooks/add_attachments.rs`).
+        if self.editing.is_some()
+            && keys.key == "v"
+            && keys.modifiers.control
+            && !keys.modifiers.alt
+            && !keys.modifiers.shift
+            && !is_held
+            && plugin_hooks::add_attachments::on()
+            && let Some(item) = cx.read_from_clipboard()
+            && self.add_attachments_paste(&item, cx)
+        {
             return true;
         }
         // Ctrl+V in the form of a new forum post: pictures and files join the post.
@@ -9555,7 +9840,7 @@ impl Root {
         let clears_files =
             keys.key == "escape" && plain && !is_held && !self.any_layer_open();
         if !self.composer.read(cx).focus_handle(cx).is_focused(window) || self.composer_disabled() {
-            return clears_files && self.side_composer_escape(window, cx);
+            return false;
         }
         if self.slash_key(keys, window, cx) {
             return true;
@@ -9563,6 +9848,11 @@ impl Root {
         // Module 5206 `handleKeyDown`: Escape with files waiting takes them all away (`clearAll`) and does nothing else.
         if clears_files && !self.pending_files.is_empty() {
             self.pending_files.clear();
+            cx.notify();
+            return true;
+        }
+        // The chat's own reply goes with the Escape chain (module 92960); a view's goes here.
+        if clears_files && self.view().is_some() && self.replying.take().is_some() {
             cx.notify();
             return true;
         }
@@ -9594,12 +9884,19 @@ impl Root {
     /// Ends the inline message edit state and closes any suggestion list owned by it.
     pub(super) fn clear_editing(&mut self) {
         self.editing = None;
+        self.editing_in = None;
         self.clear_edit_autocomplete();
     }
 
     fn begin_edit(&mut self, message: Id, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Starting an edit closes any stale autocomplete from an earlier edit or the composer.
         self.clear_autocomplete_state();
+        // The edit box and its suggestions are the client's one (`EditMessageStore`), whichever chat it is in.
+        if let Some(view) = self.view() {
+            self.in_main(|this| this.begin_edit(message, text, window, cx));
+            self.editing_in = Some(view);
+            return;
+        }
         // The channel is fixed when the edit starts: a message of the thread panel saves to the thread.
         let target = self.message_channel(message);
         let editor = cx.new(|cx| {
@@ -9670,6 +9967,7 @@ impl Root {
         .detach();
         window.focus(&focus_handle, cx);
         self.editing = Some((message, editor));
+        self.editing_in = None;
         cx.notify();
     }
 
@@ -9759,7 +10057,7 @@ impl Root {
     ) -> Option<AnyElement> {
         let typing = self.typing_line(cx);
         if typing.is_none() {
-            slowmode::typing_overflow_reset();
+            slowmode::typing_overflow_reset(self.view_key("typing-row"));
         }
         if typing.is_none() && slowmode.is_none() {
             return None;
@@ -9812,7 +10110,7 @@ impl Root {
         // One person's custom indicator has its own sentence, which is cut where it does not fit.
         let runs = if let Some(style) = &style {
             custom_typing::sentence(style.text, &names[0])
-        } else if tweaks.is_none() && slowmode::typing_overflow() {
+        } else if tweaks.is_none() && slowmode::typing_overflow(self.view_key("typing-row")) {
             slowmode::typing_runs(&names, true)?
         } else {
             full.clone()
@@ -9887,7 +10185,7 @@ impl Root {
                 .font_weight(FontWeight(500.))
                 .text_color(color("--text-subtle"))
                 .when(!has_tweaks && style.is_none(), |row| {
-                    row.child(slowmode::typing_measure(full))
+                    row.child(slowmode::typing_measure(self.view_key("typing-row"), full))
                 })
                 .children(parts)
                 .into_any_element(),
@@ -10072,6 +10370,17 @@ impl Root {
         if self.begin_thread_reply(&message, ping, window, cx) {
             return;
         }
+        self.in_main(|this| this.write_reply(message, ping, window, cx));
+    }
+
+    /// Puts a reply to `message` in the composer standing in, and the caret with it.
+    fn write_reply(
+        &mut self,
+        message: Message,
+        ping: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_channel_reply();
         self.replying = Some(message);
         self.reply_ping = ping;
@@ -10299,7 +10608,7 @@ impl Root {
                 let name = self.author_name(
                     format!("reply-{row_id}"),
                     &referenced.author,
-                    self.hovered == Some(row_id),
+                    self.hovered_here() == Some(row_id),
                 );
                 let name = match press {
                     Some(cx) => self.message_author_trigger(
@@ -10517,6 +10826,7 @@ impl Root {
                 .as_ref()
                 .map(|view| view.state.search.clone()),
         );
+        list.extend(self.members_list_editor());
         if let Some(settings) = self.server_settings.as_ref() {
             list.push(settings.name.clone());
             list.push(settings.description.clone());
@@ -10813,6 +11123,8 @@ impl Root {
         let friends = self.stores.experiments.variant("2026-02-friends-list") == Some(1);
         let buttons = 1
             + usize::from(friends)
+            + usize::from(plugin_hooks::equi_tweaks::account_standing_button())
+            + usize::from(self.call.is_some() && crate::plugin_on!("VoiceChannelLog"))
             + usize::from(plugin_hooks::message_logger_enhanced::show_logs_button())
             + usize::from(plugin_hooks::passcode_lock::enabled());
         // `update_button`: 24px and 16px.
@@ -10846,7 +11158,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // `.chat_z_gUBg.threadSidebarOpen_z_gUBg .toolbar_ybUK7Z`: no room is kept with a chat open beside this one.
-        let content = if self.new_thread.is_some() || self.thread_side.is_some() {
+        let content = if self.new_thread.is_some()
+            || self.thread_side.is_some()
+            || self.sidebar_chat_shown()
+        {
             header
         } else {
             let header = div().w_full().overflow_hidden().child(header);
@@ -10904,7 +11219,7 @@ impl Root {
                         div()
                             .min_w(px(0.))
                             .whitespace_nowrap()
-                            .child(guild.acronym()),
+                            .child(crate::emoji_font::name(guild.acronym())),
                     )
                     .into_any_element(),
             }
@@ -10956,7 +11271,7 @@ impl Root {
                             } else {
                                 "--text-default"
                             }))
-                            .child(title),
+                            .child(crate::emoji_font::name(title)),
                     ),
             )
     }
@@ -11055,6 +11370,10 @@ impl Root {
                     })
                 },
             )
+            // Not in the pinned client: EquiTweaks' account standing (`plugin_hooks/equi_tweaks.rs`).
+            .children(self.account_standing_header_button(cx))
+            // Not in the pinned client: VoiceChannelLog's logs (`plugin_hooks/voice_channel_log.rs`).
+            .children(self.voice_channel_log_button(cx))
             // Not in the pinned client: MessageLoggerEnhanced's Open Logs
             // (`plugin_hooks/message_logger_enhanced.rs`).
             .children(self.message_logger_enhanced_button(cx))
@@ -11248,7 +11567,7 @@ impl Root {
                     // `acronym_JJ-hgR`: `white-space: nowrap`; the tile's mask cuts what is wider than it.
                     .whitespace_nowrap()
                     .text_color(motion::rail::tile_foreground(&row_key, selected))
-                    .child(acronym)
+                    .child(crate::emoji_font::name(acronym))
             }
         };
         crate::ui::rail_folders::tile()
@@ -11592,7 +11911,7 @@ impl Root {
                         &user,
                         member_avatars::AvatarOptions {
                             guild: None,
-                            status: &self.stores.status,
+                            status: self.live_status(),
                             size: member_avatars::Size::Member,
                             probe: false,
                             hovered: false,
@@ -11621,7 +11940,7 @@ impl Root {
                             .line_height(px(17.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child(user.display_name().to_owned()),
+                            .child(crate::emoji_font::name(user.display_name().to_owned())),
                     )
                     .when(!dock.account_hide_status, |col| {
                         col.child(
@@ -11631,7 +11950,16 @@ impl Root {
                                 .text_size(px(11.))
                                 .line_height(px(13.))
                                 .text_color(color("--interactive-text-default"))
-                                .child(status_label(&self.stores.status)),
+                                .child({
+                                    let status = status_label(self.live_status()).into_any_element();
+                                    // Not in the pinned client: Declutter's `usernameWithStatus`.
+                                    if plugin_hooks::declutter::shows_username_with_status() {
+                                        plugin_hooks::declutter::username_with_status(&user, status)
+                                            .into_any_element()
+                                    } else {
+                                        status
+                                    }
+                                }),
                         )
                     }),
             )
@@ -11643,12 +11971,6 @@ impl Root {
         theme_layout()
             .and_then(|layout| layout.shell.rail_width)
             .unwrap_or_else(|| self.ui_density().rail_width())
-    }
-
-    /// "UI Density" (`uiDensity`, the `.density-*` classes of the root): the member list is 256px wide at Compact, 264px
-    /// by default and 268px at Spacious (`--custom-member-list-width`, stylesheet 419070).
-    fn member_list_width(&self) -> f32 {
-        self.ui_density().member_list_width()
     }
 
     /// Whether a server's member list stands beside the chat: a thread, the New Thread panel and search results take
@@ -11674,7 +11996,17 @@ impl Root {
         self.ui_density().channel_name_line_extra()
     }
 
-    fn channel_row(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the row of `channel` is the selected one of the channel list.
+    fn channel_row_selected(&self, channel: Id) -> bool {
+        self.channel == Some(channel)
+            && self.member_view.is_none()
+            && !self.channel_browser_open
+            && !self.guild_space_open
+    }
+
+    /// The row of `channel` in the channel list. Its action icons show under the pointer: `icons` says whether it can
+    /// be there, a row that shows them anyway has them in any case.
+    fn channel_row(&self, channel: &Channel, icons: bool, cx: &mut Context<Self>) -> AnyElement {
         let density = self.ui_density();
         let space_xs = density.space_xs();
         let space_md = density.space_md();
@@ -11690,9 +12022,9 @@ impl Root {
             return self
                 .group_stop_hollow(
                     div().id(SharedString::from(format!("category-{}", channel.id))),
-                    "channels",
+                    sidebar_window::STOPS,
                     keyboard::Nav::List,
-                    &format!("category-{}", channel.id),
+                    &sidebar_window::stop_key(channel),
                     false,
                     4.,
                     cx,
@@ -11811,10 +12143,7 @@ impl Root {
                 .children(self.tutorial_channel_tip(channel, cx))
                 .into_any_element();
         }
-        let selected = self.channel == Some(channel.id)
-            && self.member_view.is_none()
-            && !self.channel_browser_open
-            && !self.guild_space_open;
+        let selected = self.channel_row_selected(channel.id);
         // The voice channel this client is in reads like a selected one, with a green speaker and a status line.
         let in_call = channel.kind == ChannelKind::Voice
             && self
@@ -11857,6 +12186,9 @@ impl Root {
         // name at rest and selected (f4b2f93f), and lose to its unread, muted and connected ones; its
         // `.wrapper_TNyK-N:hover .name_TNyK-N` wins on every hovered row.
         let names = theme_text_surfaces();
+        let muted_color = dim
+            .then(settings::client_theme::muted_channel_color)
+            .flatten();
         let name_color = if selected {
             names.channel_name_selected_color
         } else if tint == "--channels-default" {
@@ -11865,6 +12197,7 @@ impl Root {
             None
         }
         .map(rgba)
+        .or(muted_color)
         .unwrap_or_else(|| color(tint));
         let name_hover = names.channel_name_hover_color.map(rgba);
         let rules = self
@@ -11890,6 +12223,9 @@ impl Root {
         };
         let name_group = group.clone();
         let glyph_hover_group = group.clone();
+        let glyph_muted = muted_color
+            .filter(|_| !in_stage)
+            .map(|muted| (muted, group.clone()));
         let name_dim_group = group.clone();
         let primary_badge = unread_badges::animated_number(
             motion::key(&("channel-badge", channel.id)),
@@ -12004,6 +12340,7 @@ impl Root {
             || (selected && !has_channel_info && !voice);
         let show_channel_info = !(in_call && self.vv.row_focus);
         let has_actions = !permitted_actions.is_empty();
+        let icons = icons || force_actions;
         let info_hover_group = group.clone();
         let actions_hover_group = group.clone();
         let is_new = self.is_new_channel(channel);
@@ -12059,21 +12396,31 @@ impl Root {
                 this.opacity(0.5)
                     .group_hover(glyph_hover_group, |style| style.opacity(1.))
             })
-            .child(icon(
-                name,
-                20.,
-                if in_call || in_stage || occupied_voice {
-                    "--icon-voice-connected"
-                } else if selected {
-                    "--icon-strong"
-                } else if dim {
-                    "--icon-muted"
-                } else if important || mentions > 0 {
-                    "--icon-subtle"
-                } else {
-                    tint
-                },
-            ));
+            .child(
+                icon(
+                    name,
+                    20.,
+                    if in_call || in_stage || occupied_voice {
+                        "--icon-voice-connected"
+                    } else if selected {
+                        "--icon-strong"
+                    } else if dim {
+                        "--icon-muted"
+                    } else if important || mentions > 0 {
+                        "--icon-subtle"
+                    } else {
+                        tint
+                    },
+                )
+                .when_some(
+                    glyph_muted.filter(|_| !occupied_voice),
+                    |glyph, (muted, group)| {
+                        glyph.text_color(muted).group_hover(group, |style| {
+                            style.text_color(color("--interactive-text-hover"))
+                        })
+                    },
+                ),
+            );
         let glyph = match channel_icon::label(&facts) {
             Some(label) => self
                 .with_tip(
@@ -12116,9 +12463,9 @@ impl Root {
             .child(
                 self.group_stop_hollow(
                     div().id(SharedString::from(format!("channel-row-{}", channel.id))),
-                    "channels",
+                    sidebar_window::STOPS,
                     keyboard::Nav::List,
-                    &format!("channel-row-{}", channel.id),
+                    &sidebar_window::stop_key(channel),
                     selected,
                     8.,
                     cx,
@@ -12150,7 +12497,7 @@ impl Root {
                     this.hover_channel(Some(target), *inside, cx);
                     // Lays the row out again with the hover state its icons and `channelInfo` last painted, which a
                     // row that moved under a still pointer has not had yet.
-                    cx.notify();
+                    this.wake_sidebar(cx);
                 }))
                 .map(|row| Self::middle_click_tab(row, self.guild, Some(target), cx))
                 .on_click(
@@ -12316,7 +12663,8 @@ impl Root {
                                                 // `.iconItem_Wx6SnQ { margin-inline-start: 4px }` on the first icon.
                                                 // Hidden icons take no width and no pointer (the zero-width clip),
                                                 // and stay painted at zero opacity so the hover that shows them is
-                                                // laid out in the frame it starts.
+                                                // laid out in the frame it starts. The rows the pointer is not near
+                                                // have none.
                                                 .when(force_actions, |this| this.ml(px(4.)))
                                                 .when(!force_actions, |this| {
                                                     this.w(px(0.))
@@ -12326,7 +12674,7 @@ impl Root {
                                                             style.w_auto().ml(px(4.)).opacity(1.)
                                                         })
                                                 })
-                                                .children(permitted_actions.into_iter().map(|name| {
+                                                .children(permitted_actions.into_iter().filter(|_| icons).map(|name| {
                                                     // "Create Invite" opens the invite dialog for this channel;
                                                     // the gear opens its settings.
                                                     let invite =
@@ -12359,17 +12707,7 @@ impl Root {
                                                                         if this.composer_reachable() {
                                                                             this.focus_composer(window, cx);
                                                                         }
-                                                                        if !this
-                                                                            .stores
-                                                                            .messages
-                                                                            .contains_key(&target)
-                                                                        {
-                                                                            let _ = this.requests.send(
-                                                                                Request::LoadMessages {
-                                                                                    channel: target,
-                                                                                },
-                                                                            );
-                                                                        }
+                                                                        this.load_unless_ready(target);
                                                                         cx.notify();
                                                                     }
                                                                 },
@@ -12415,11 +12753,7 @@ impl Root {
                                     }),
                             )
                         })
-                        .children(self.fast_delete_channel_button(
-                            target,
-                            self.can_in_channel(channel, dc_state::permissions::MANAGE_CHANNELS),
-                            cx,
-                        )),
+                        .children(self.fast_delete_channel_button(target, Some(channel), cx)),
                 )
                 .children(
                     two_line
@@ -12635,7 +12969,310 @@ fn sidebar_section_divider(boost_bar_closes_top: bool, first_row_gap: f32) -> (b
     }
 }
 
+/// A line of a server's channel list and where it goes.
+struct SidebarLine<'a> {
+    item: sidebar_sections::Item<'a>,
+    key: sidebar_window::Key,
+    top: f32,
+    /// The height of the channel's own row, or of what the section adds.
+    header: f32,
+    /// The bookkeeping's height of the whole line, with the threads or the people under it.
+    booked: f32,
+    /// The same as it came out when it was last built.
+    height: f32,
+    threads: Vec<dc_state::Thread>,
+    /// There are rows of people under the channel.
+    occupied: bool,
+}
+
+impl<'a> SidebarLine<'a> {
+    fn channel(&self) -> Option<&'a Channel> {
+        match self.item {
+            sidebar_sections::Item::Row(row) => Some(row),
+            sidebar_sections::Item::Extra(_) => None,
+        }
+    }
+}
+
 impl Root {
+    /// The lines of the channel list from `top` down, and where the last one ends.
+    fn sidebar_lines<'a>(
+        &self,
+        guild: &Guild,
+        items: Vec<sidebar_sections::Item<'a>>,
+        top: f32,
+        heights: &sidebar_window::Heights,
+    ) -> (Vec<SidebarLine<'a>>, f32) {
+        let density = self.ui_density();
+        let grid = heights.grid();
+        let channel_row_h = grid.snap(density.channel_row_height());
+        let mut y = top;
+        let lines = items
+            .into_iter()
+            .map(|item| {
+                let key = sidebar_window::key_of(&item);
+                let mut threads = Vec::new();
+                let mut people = None;
+                let header = match item {
+                    sidebar_sections::Item::Extra(extra) => grid.snap(extra.height(density)),
+                    sidebar_sections::Item::Row(row) => {
+                        if matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5))
+                            || row.is_forum()
+                        {
+                            threads = self.sidebar_threads(row.id);
+                        }
+                        if voice_drag::is_vocal_channel(row.kind) {
+                            people = self.voice_rows_height(
+                                guild.id,
+                                row,
+                                self.voice_row_collapsed(row),
+                                grid,
+                            );
+                        }
+                        if row.kind == ChannelKind::Category {
+                            grid.snap(density.category_space_before()) + grid.snap(24.)
+                        } else if self.voice_row_has_line(row) {
+                            grid.snap(50. + density.channel_name_line_extra())
+                        } else {
+                            channel_row_h
+                        }
+                    }
+                };
+                // `.list_6Du7S1`: `padding-bottom: var(--space-xs)` after non-empty voice list.
+                let booked = header
+                    + channel_row_h * threads.len() as f32
+                    + people.map_or(0., |people| people + grid.snap(density.space_xs()));
+                let line = SidebarLine {
+                    item,
+                    key,
+                    top: y,
+                    header,
+                    booked,
+                    height: heights.height(key, booked),
+                    threads,
+                    occupied: people.is_some(),
+                };
+                y += line.height;
+                line
+            })
+            .collect();
+        (lines, y)
+    }
+
+    /// The channels and threads with something unread, as the bars over and under the list point to them: from where
+    /// to where, unread, and mentioned.
+    fn sidebar_marks(
+        &self,
+        guild: Option<&Guild>,
+        lines: &[SidebarLine],
+        grid: sidebar_window::Grid,
+    ) -> Vec<(f32, f32, bool, bool)> {
+        let Some(guild) = guild else {
+            return Vec::new();
+        };
+        let now = chrono::Utc::now();
+        let thread_h = grid.snap(self.ui_density().channel_row_height());
+        let mut marks = Vec::new();
+        for line in lines {
+            let Some(row) = line
+                .channel()
+                .filter(|row| row.kind != ChannelKind::Category)
+            else {
+                continue;
+            };
+            let unread = matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5))
+                && !self
+                    .stores
+                    .guild_settings
+                    .channel_muted(guild.id, row.id, now)
+                && self.sidebar_row_unread(row);
+            let mentioned = self.stores.read_states.mentions(row.id) > 0;
+            let mut top = line.top + line.header;
+            if unread || mentioned {
+                marks.push((line.top, top, unread, mentioned));
+            }
+            for thread in &line.threads {
+                let mentioned = self.stores.read_states.mentions(thread.id) > 0;
+                let unread = !thread.is_muted(now) && self.stores.is_unread(thread.id);
+                if unread || mentioned {
+                    marks.push((top, top + thread_h, unread, mentioned));
+                }
+                top += thread_h;
+            }
+        }
+        marks
+    }
+
+    /// The children of the channel list: an empty one at the top of the rows, the lines that meet `near` (all of them
+    /// without it) and an empty box for each stretch that is left out.
+    fn sidebar_rows(
+        &self,
+        guild: &Guild,
+        lines: &[SidebarLine],
+        near: Option<(f32, f32)>,
+        scroll_y: f32,
+        heights: &mut sidebar_window::Heights,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, sidebar_window::Frame) {
+        let grid = heights.grid();
+        let list = self.sidebar_scroll.handle.bounds();
+        // Where the pointer is in the content. The icons of the rows next to it are built too, should the list have
+        // moved since its place was taken.
+        let pointer = heights.pointer();
+        let pointer = list
+            .contains(&pointer)
+            .then(|| f32::from(pointer.y - list.top()) + scroll_y);
+        let around = self.ui_density().channel_row_height();
+        let mut frame = sidebar_window::Frame::default();
+        let mut rows = vec![div().flex_none().h(px(0.)).into_any_element()];
+        let mut left_out = 0.;
+        #[cfg(feature = "capture")]
+        let mut built = (0, 0);
+        let gap = |height: &mut f32, rows: &mut Vec<AnyElement>, frame: &mut sidebar_window::Frame| {
+            if *height > 0. {
+                frame.gaps.push(rows.len());
+                rows.push(div().flex_none().h(px(*height)).into_any_element());
+                *height = 0.;
+            }
+        };
+        let focused = self
+            .keyboard_mode()
+            .then(|| self.keys.stops.focused_key())
+            .flatten();
+        for line in lines {
+            let wanted = line.channel().is_some_and(|row| {
+                self.tutorial_wants_row(row.id)
+                    || focused.as_deref().is_some_and(|key| key == sidebar_window::stop_key(row))
+            });
+            let far = !wanted && sidebar_window::is_far(near, line.top, line.height);
+            // The people under a channel can be near the view without its own row.
+            let header_far = !wanted
+                && line.occupied
+                && sidebar_window::is_far(near, line.top, line.header);
+            if let Some(row) = line.channel().filter(|_| far || header_far) {
+                self.sidebar_row_left_out(row, line, scroll_y, far);
+            }
+            let stop = line
+                .channel()
+                .filter(|_| far || header_far)
+                .and_then(|row| {
+                    let height = if far { line.height } else { line.header };
+                    self.sidebar_stop_left_out(row, height, cx)
+                });
+            if far {
+                match stop {
+                    Some(stop) => {
+                        gap(&mut left_out, &mut rows, &mut frame);
+                        frame.gaps.push(rows.len());
+                        rows.push(stop);
+                    }
+                    None => left_out += line.height,
+                }
+                continue;
+            }
+            gap(&mut left_out, &mut rows, &mut frame);
+            let first = rows.len();
+            match line.item {
+                sidebar_sections::Item::Extra(extra) => {
+                    rows.push(self.sidebar_extra(guild.id, extra, cx));
+                }
+                sidebar_sections::Item::Row(row) => {
+                    let vocal = voice_drag::is_vocal_channel(row.kind);
+                    let header = if header_far {
+                        stop.unwrap_or_else(|| {
+                            div().flex_none().h(px(line.header)).into_any_element()
+                        })
+                    } else {
+                        let icons = pointer.is_some_and(|y| {
+                            y >= line.top - around && y <= line.top + line.header + around
+                        });
+                        #[cfg(feature = "capture")]
+                        {
+                            built.0 += 1;
+                            built.1 += usize::from(icons);
+                        }
+                        let header = self.channel_row(row, icons, cx);
+                        self.channel_drag_wrap(row, header, cx)
+                    };
+                    if vocal {
+                        let body = line.top + line.header;
+                        let people = self.voice_rows(
+                            guild.id,
+                            row,
+                            self.voice_row_collapsed(row),
+                            near.map(|(from, to)| (from - body, to - body)),
+                            grid,
+                            cx,
+                        );
+                        rows.push(self.voice_drag_target_wrap(row.id, header, people));
+                        if line.occupied {
+                            rows.push(
+                                div()
+                                    .flex_none()
+                                    .h(px(self.ui_density().space_xs()))
+                                    .into_any_element(),
+                            );
+                        }
+                    } else {
+                        rows.push(header);
+                        if !line.threads.is_empty() {
+                            rows.extend(self.thread_rows(row.id, cx));
+                        }
+                    }
+                }
+            }
+            frame.built.push(sidebar_window::Built {
+                key: line.key,
+                first,
+                end: rows.len(),
+                booked: line.booked,
+            });
+        }
+        gap(&mut left_out, &mut rows, &mut frame);
+        #[cfg(feature = "capture")]
+        for _ in 0..built.0 {
+            crate::perf::tally("sidebar_row_built");
+        }
+        #[cfg(all(test, feature = "capture"))]
+        {
+            heights.rows = built;
+        }
+        (rows, frame)
+    }
+
+    /// A channel's row is not built: its mention badge keeps its place in its transition, and those of the threads
+    /// under it when they are left out `with_threads`.
+    fn sidebar_row_left_out(
+        &self,
+        row: &Channel,
+        line: &SidebarLine,
+        _scroll_y: f32,
+        with_threads: bool,
+    ) {
+        if row.kind == ChannelKind::Category {
+            return;
+        }
+        let mentions = |id: Id| self.stores.read_states.mentions(id);
+        motion::unseen(|| {
+            motion::badges::frame(motion::key(&("channel-badge", row.id)), mentions(row.id));
+            for thread in line.threads.iter().filter(|_| with_threads) {
+                motion::badges::frame(motion::key(&("thread-badge", thread.id)), mentions(thread.id));
+            }
+        });
+        // Capture only: where the row would be, for `channel click` to scroll to it.
+        #[cfg(feature = "capture")]
+        {
+            let list = self.sidebar_scroll.handle.bounds();
+            self.tip_anchors.borrow_mut().insert(
+                format!("capture-channel-{}", row.id).into(),
+                gpui::Bounds::new(
+                    gpui::point(list.left() + px(8.), list.top() + px(line.top - _scroll_y)),
+                    gpui::size(list.size.width - px(16.), px(line.header)),
+                ),
+            );
+        }
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let guild = self.current_guild();
         let name = guild.map(|guild| guild.name.clone()).unwrap_or_default();
@@ -12675,7 +13312,6 @@ impl Root {
                     .set_offset(gpui::point(px(0.), px(-place)));
             }
         }
-        let banner_state = guild_banner_scroll_state(raw_scroll_y);
         let channel_notice = self.channel_notice(cx);
         let live_now = self.live_now_card(cx);
         let guide_rows = self.guild_guide_rows(cx);
@@ -12690,7 +13326,6 @@ impl Root {
         let space_xs = density.space_xs();
         let space_md = density.space_md();
         let channel_row_h = density.channel_row_height();
-        let name_extra = density.channel_name_line_extra();
         let section_divider_h = density.section_divider_height();
         let plain_link_w = self.sidebar_row_width() + 8. - space_xs;
         let has_boosts = self.sidebar_has_boosts();
@@ -12811,241 +13446,34 @@ impl Root {
         if !section_divider {
             top_content_height -= section_divider_h;
         }
-        let mut sidebar_items: Vec<(f32, f32, bool, bool)> = Vec::new();
         let pending_scroll = self.pending_sidebar_scroll_channel.get();
-        let mut pending_scroll_span: Option<(f32, f32)> = None;
         self.tutorial_sidebar_begin();
         let view_h = f32::from(self.sidebar_scroll.handle.bounds().size.height);
-        let max_scroll = f32::from(self.sidebar_scroll.handle.max_offset().y);
-        // The rows far from view are left out (`sidebar_window`), unless something needs every row: a drag over
-        // the list, the keyboard moving through it, a tutorial tip looking for its row, a channel about to be
-        // scrolled into view (the list moves after its rows are built).
-        let mut window = self.sidebar_window.get();
-        #[cfg(feature = "capture")]
-        let was_off = window.is_off();
-        let near = guild
-            .filter(|guild| {
-                window.begin(
-                    guild.id,
-                    density as u8,
-                    (max_scroll > 0.5).then_some(max_scroll + view_h),
+        // Where every line goes, before any of them is built: the list is scrolled to its place first.
+        let mut heights = self.sidebar_window.take();
+        let grid = heights.grid();
+        let (lines, rows_bottom) = guild
+            .map(|guild| {
+                heights.begin(guild.id, density as u8);
+                self.sidebar_lines(
+                    guild,
+                    sidebar_sections::items(
+                        ordered,
+                        sections.as_deref(),
+                        self.voice_section_collapsed(guild.id),
+                    ),
+                    heights.top(top_content_height + rows_pt),
+                    &heights,
                 )
             })
-            .filter(|_| {
-                view_h > 1.
-                    && pending_scroll.is_none()
-                    && self.channel_drag.drag.is_none()
-                    && self.voice_drag.active.is_none()
-                    && !self.keyboard_mode()
-                    && !self.tutorial_tips.should_show_any()
-            })
-            .map(|_| sidebar_window::near_span(raw_scroll_y, view_h));
-        #[cfg(feature = "capture")]
-        let near = near.filter(|_| !crate::perf::legacy("sidebar"));
-        #[cfg(feature = "capture")]
-        if window.is_off() && !was_off {
-            crate::perf::tally("sidebar_off");
-        }
-        let mut rows_height = 0.;
-        let mut row_tops: Vec<(Id, f32)> = Vec::new();
-        let rows: Vec<AnyElement> = guild
-            .map(|guild| {
-                let now = chrono::Utc::now();
-                let mut y = top_content_height + rows_pt;
-                let mut rows = Vec::new();
-                // The height of the rows left out since the last one built.
-                let mut far_height = 0.;
-                for item in sidebar_sections::items(
-                    ordered,
-                    sections.as_deref(),
-                    self.voice_section_collapsed(guild.id),
-                ) {
-                    let row = match item {
-                        sidebar_sections::Item::Row(row) => row,
-                        sidebar_sections::Item::Extra(extra) => {
-                            let h = extra.height(density);
-                            if sidebar_window::is_far(near, y, h) {
-                                far_height += h;
-                            } else {
-                                if far_height > 0. {
-                                    rows.push(
-                                        div().flex_none().h(px(far_height)).into_any_element(),
-                                    );
-                                    far_height = 0.;
-                                }
-                                rows.push(self.sidebar_extra(guild.id, extra, cx));
-                            }
-                            y += h;
-                            continue;
-                        }
-                    };
-                    row_tops.push((row.id, y));
-                    let is_vocal = voice_drag::is_vocal_channel(row.kind);
-                    let threaded = matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5))
-                        || row.is_forum();
-                    let h = if row.kind == ChannelKind::Category {
-                        density.category_space_before() + 24.
-                    } else if self.voice_row_has_line(row) {
-                        50. + name_extra
-                    } else {
-                        channel_row_h
-                    };
-                    let thread_meta = if threaded {
-                        self.sidebar_threads(row.id)
-                    } else {
-                        Vec::new()
-                    };
-                    // A voice or stage channel lists who is in it: it is always built.
-                    let unit = h + channel_row_h * thread_meta.len() as f32;
-                    let far = !is_vocal && sidebar_window::is_far(near, y, unit);
-                    let mut wrapped_header = None;
-                    if far {
-                        far_height += unit;
-                    } else {
-                        if far_height > 0. {
-                            rows.push(div().flex_none().h(px(far_height)).into_any_element());
-                            far_height = 0.;
-                        }
-                        let line = self.channel_row(row, cx);
-                        wrapped_header = Some(self.channel_drag_wrap(row, line, cx));
-                    }
-                    if !is_vocal && let Some(header) = wrapped_header.take() {
-                        rows.push(header);
-                    }
-                    if row.kind == ChannelKind::Category {
-                        y += h;
-                    } else {
-                        let muted = self
-                            .stores
-                            .guild_settings
-                            .channel_muted(guild.id, row.id, now);
-                        let mentions = self.stores.read_states.mentions(row.id);
-                        let unread = !muted
-                            && matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5))
-                            && self.sidebar_row_unread(row);
-                        if unread || mentions > 0 {
-                            sidebar_items.push((y, y + h, unread, mentions > 0));
-                        }
-                        if pending_scroll == Some(row.id) {
-                            pending_scroll_span = Some((y, y + h));
-                        }
-                        if far {
-                            // The mention badge keeps its place in its transition while the row is not built.
-                            motion::unseen(|| {
-                                motion::badges::frame(
-                                    motion::key(&("channel-badge", row.id)),
-                                    mentions,
-                                )
-                            });
-                            // Capture only: where the row would be, for `channel click` to scroll to it.
-                            #[cfg(feature = "capture")]
-                            {
-                                let list = self.sidebar_scroll.handle.bounds();
-                                self.tip_anchors.borrow_mut().insert(
-                                    format!("capture-channel-{}", row.id).into(),
-                                    gpui::Bounds::new(
-                                        gpui::point(
-                                            list.left() + px(8.),
-                                            list.top() + px(y - raw_scroll_y),
-                                        ),
-                                        gpui::size(list.size.width - px(16.), px(h)),
-                                    ),
-                                );
-                            }
-                        }
-                        y += h;
-                    }
-                    if threaded {
-                        for thread in &thread_meta {
-                            let mentions = self.stores.read_states.mentions(thread.id);
-                            let unread = !thread.is_muted(now) && self.stores.is_unread(thread.id);
-                            if unread || mentions > 0 {
-                                sidebar_items.push((y, y + channel_row_h, unread, mentions > 0));
-                            }
-                            if far {
-                                motion::unseen(|| {
-                                    motion::badges::frame(
-                                        motion::key(&("thread-badge", thread.id)),
-                                        mentions,
-                                    )
-                                });
-                            }
-                            y += channel_row_h;
-                        }
-                        if !far {
-                            rows.extend(self.thread_rows(row.id, cx));
-                        }
-                    }
-                    if is_vocal {
-                        let mut children = Vec::new();
-                        let mut extra_h = 0.;
-                        let collapsed = self.voice_row_collapsed(row);
-                        if row.kind == ChannelKind::Voice {
-                            // Hide Names collapses the channel (`CollapsedVoiceChannelStore`) into an overlapping
-                            // avatar strip (up to 6 avatars + `+N` overflow pill, module 588224 `collapsed: true`).
-                            if collapsed {
-                                if let Some((strip, strip_h)) =
-                                    self.voice_members_collapsed(guild.id, row.id, false, cx)
-                                {
-                                    children.push(strip);
-                                    extra_h += strip_h;
-                                }
-                            } else {
-                                // The rows start under the channel's own: `y` is past it here.
-                                let (members, members_h) = self.voice_member_rows(
-                                    guild.id,
-                                    row.id,
-                                    near.map(|(from, to)| (from - y, to - y)),
-                                    cx,
-                                );
-                                extra_h += members_h;
-                                children.extend(members);
-                            }
-                            let activity_rows = self.voice_activity_rows(guild.id, row.id, cx);
-                            extra_h += 32. * (activity_rows.len() as f32);
-                            children.extend(activity_rows);
-                            if !collapsed
-                                && let Some((invite, invite_h)) =
-                                    self.voice_invite_row(guild.id, row.id, cx)
-                            {
-                                extra_h += invite_h;
-                                children.push(invite);
-                            }
-                        } else if row.kind == ChannelKind::Other(13) {
-                            let (stage_rows, stage_h) =
-                                self.stage_members_and_audience(guild.id, row.id, collapsed, cx);
-                            extra_h += stage_h;
-                            children.extend(stage_rows);
-                        }
-                        let added = children.len();
-                        if let Some(header) = wrapped_header.take() {
-                            rows.push(self.voice_drag_target_wrap(row.id, header, children));
-                        }
-                        if added > 0 {
-                            // `.list_6Du7S1`: `padding-bottom: var(--space-xs)` after non-empty voice list.
-                            rows.push(div().flex_none().h(px(space_xs)).into_any_element());
-                            y += extra_h + space_xs;
-                        }
-                    }
-                }
-                if far_height > 0. {
-                    rows.push(div().flex_none().h(px(far_height)).into_any_element());
-                }
-                rows_height = y;
-                rows
-            })
             .unwrap_or_default();
-        if guild.is_some() {
-            window.end(rows_height, near.is_some());
-            self.sidebar_window.set(window);
-            #[cfg(feature = "capture")]
-            crate::perf::tally(if near.is_some() {
-                "sidebar_near_rows"
-            } else {
-                "sidebar_all_rows"
-            });
-        }
+        // The rows and the space under them.
+        let max_scroll = (rows_bottom + grid.snap(16.) - view_h).max(0.);
         if let Some(guild) = guild.map(|guild| guild.id) {
+            let row_tops: Vec<(Id, f32)> = lines
+                .iter()
+                .filter_map(|line| line.channel().map(|row| (row.id, line.top)))
+                .collect();
             let moved = self
                 .sidebar_anchor
                 .get()
@@ -13057,29 +13485,60 @@ impl Root {
                     .handle
                     .set_offset(gpui::point(px(0.), px(-raw_scroll_y)));
             }
+            if view_h > 1. && pending_scroll.is_some() {
+                self.pending_sidebar_scroll_channel.set(None);
+                let target = lines
+                    .iter()
+                    .find(|line| {
+                        line.channel().is_some_and(|row| {
+                            pending_scroll == Some(row.id) && row.kind != ChannelKind::Category
+                        })
+                    })
+                    .and_then(|line| {
+                        voice_panel::sidebar_channel_scroll_target(
+                            line.top,
+                            line.top + line.header,
+                            raw_scroll_y,
+                            view_h,
+                        )
+                    });
+                if let Some(target) = target {
+                    raw_scroll_y = target.clamp(0., max_scroll);
+                    self.sidebar_scroll
+                        .handle
+                        .set_offset(gpui::point(px(0.), px(-raw_scroll_y)));
+                }
+            }
             self.sidebar_anchor.set(sidebar_scroll::Anchor::pick(
                 guild,
                 raw_scroll_y,
                 &row_tops,
             ));
         }
-        if view_h > 1. {
-            if let Some((row_top, row_bottom)) = pending_scroll_span {
-                self.pending_sidebar_scroll_channel.set(None);
-                if let Some(target_y) = voice_panel::sidebar_channel_scroll_target(
-                    row_top,
-                    row_bottom,
-                    raw_scroll_y,
-                    view_h,
-                ) {
-                    self.sidebar_scroll
-                        .handle
-                        .set_offset(gpui::point(px(0.), px(-target_y)));
-                }
-            } else if pending_scroll.is_some() {
-                self.pending_sidebar_scroll_channel.set(None);
-            }
-        }
+        // A wheel turn past the end is taken back only as the list is laid out: the banner goes no further than the list.
+        let list_end = max_scroll.max(f32::from(self.sidebar_scroll.handle.max_offset().y));
+        let banner_state = guild_banner_scroll_state(raw_scroll_y.min(list_end));
+        // The rows far from view are left out (`sidebar_window`), except while something is dragged over the list.
+        let near = (self.channel_drag.drag.is_none() && self.voice_drag.active.is_none()).then(|| {
+            // Before the list was ever laid out, the window's height stands for its own.
+            let view = if view_h > 1. { view_h } else { self.viewport.1 };
+            sidebar_window::near_span(raw_scroll_y.min(max_scroll), view, channel_row_h)
+        });
+        #[cfg(feature = "capture")]
+        let near = near.filter(|_| !crate::perf::legacy("sidebar"));
+        let (rows, mut frame) = guild
+            .map(|guild| {
+                #[cfg(feature = "capture")]
+                crate::perf::tally(if near.is_some() {
+                    "sidebar_near_rows"
+                } else {
+                    "sidebar_all_rows"
+                });
+                self.sidebar_rows(guild, &lines, near, raw_scroll_y, &mut heights, cx)
+            })
+            .unwrap_or_default();
+        frame.top = top_content_height + rows_pt;
+        *self.sidebar_window.borrow_mut() = heights;
         let (top_bar, bottom_bar) = if view_h > 1. && max_scroll > 0.5 {
             let scroll_y = raw_scroll_y.clamp(0., max_scroll);
             let mut top_mentions = false;
@@ -13088,7 +13547,7 @@ impl Root {
             let mut bottom_mentions = false;
             let mut bottom_unread = false;
             let mut bottom_target: Option<f32> = None;
-            for &(row_top, row_bottom, unread, mentioned) in &sidebar_items {
+            for (row_top, row_bottom, unread, mentioned) in self.sidebar_marks(guild, &lines, grid) {
                 if row_bottom <= scroll_y + 2. {
                     if mentioned && !top_mentions {
                         top_mentions = true;
@@ -13139,7 +13598,7 @@ impl Root {
                 bg
             });
         let has_top_notice = self.notice_bar_height(cx) > 0.;
-        let weak_root = cx.entity().downgrade();
+        let root = cx.weak_entity();
         div()
             .parity("sidebar")
             .relative()
@@ -13162,6 +13621,7 @@ impl Root {
                 let banner_img = guild_banner.clone();
                 sidebar.child(
                     div()
+                        .debug_selector(|| "guild-banner".to_owned())
                         .absolute()
                         .top(px(if has_top_notice { 0. } else { 1. }))
                         .left(px(1.))
@@ -13269,7 +13729,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(header_fg)
-                                            .child(name),
+                                            .child(crate::emoji_font::name(name)),
                                     )
                                     // Open, the chevron points up (`chevron_up` in the capture's header).
                                     .child(
@@ -13336,7 +13796,11 @@ impl Root {
                             div()
                                 .id("sidebar-rows")
                                 .track_scroll(&self.sidebar_scroll.handle)
-                                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                .on_scroll(cx.listener(|_, _, _, cx| {
+                                    if !regions::move_kinds(cx, &[regions::Kind::Sidebar]) {
+                                        cx.notify();
+                                    }
+                                }))
                                 .flex_1()
                                 .min_h(px(0.))
                                 .mb(px(4.))
@@ -13384,7 +13848,7 @@ impl Root {
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.open_settings_section(
-                                                            dc_intl::tr("Server Boost"),
+                                                            "Server Boost",
                                                             cx,
                                                         );
                                                     })),
@@ -13403,6 +13867,13 @@ impl Root {
                                         })
                                         .child(
                                             div()
+                                                .on_children_prepainted(move |bounds, window, cx| {
+                                                    if let Some(root) = root.upgrade() {
+                                                        root.read(cx).sidebar_laid_out(
+                                                            &frame, &bounds, window,
+                                                        );
+                                                    }
+                                                })
                                                 .id("sidebar-channel-list")
                                                 .flex_none()
                                                 .flex()
@@ -13460,7 +13931,7 @@ impl Root {
                         )
                         // `.scroller_ysO7Gy` (`ed1ab6525c3040dd.css`): 4px bottom margin + 16px scrollbar-track
                         // bottom margin keeps the thumb cleanly above the floating `user_panel`.
-                        .child(self.sidebar_scroll.bar_notifying_with_bottom(weak_root, 20.))
+                        .child(self.sidebar_scroll.bar_with_bottom(20.))
                         .children(self.sidebar_unread_pill(
                             "sidebar-unread-top",
                             self.guild.unwrap_or(0),
@@ -13571,12 +14042,11 @@ impl Root {
                                 }),
                         )
                         .child(
-                            if mentions {
+                            dc_intl::uppercase(if mentions {
                                 dc_intl::tr("New Mentions")
                             } else {
                                 dc_intl::tr("New Unreads")
-                            }
-                            .to_uppercase(),
+                            }),
                         ),
                 )
                 .into_any_element(),
@@ -13792,6 +14262,11 @@ impl Root {
                 .cursor_pointer()
                 .child(self.anchor_probe(probe))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_audio_menu(side, cx)))
+                // Module 913417: the chevron's `onContextMenu` is its click's toggle.
+                .on_mouse_up(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| this.toggle_audio_menu(side, cx)),
+                )
                 .w(px(16.))
                 .h(px(32.))
                 .ml(px(1.))
@@ -13916,7 +14391,7 @@ impl Root {
                         &user,
                         member_avatars::AvatarOptions {
                             guild: None,
-                            status: &self.stores.status,
+                            status: self.live_status(),
                             size: member_avatars::Size::Member,
                             probe: false,
                             hovered: self.avatar_hovered("panel-avatar"),
@@ -13978,80 +14453,92 @@ impl Root {
                             )),
                     )
                     .child({
-                        // `renderStatus` of module 993382: every status line is a `hoverRoll_Dq3ch1` whose hover text is
-                        // the username (`userTag`), forced while the avatar wrapper is hovered. The resting line leaves
-                        // up (opacity 0, translate 0 -107%) as the username comes up from below, `all .22s ease`.
-                        let roll = if plugin_hooks::declutter::always_shows_username() {
-                            1.
+                        // `activityStatus` (module 342312): running activities lead with `+N` counting the call
+                        // alongside extra activities; `In a call` / `In voice` / `In a stage` shows when no
+                        // higher-priority activity leads.
+                        let own_voice = in_voice.then_some(if dm_call {
+                            presence::VoiceStatus::Call
+                        } else if stage_call {
+                            presence::VoiceStatus::Stage
                         } else {
-                            motion::value(
-                                motion::key("panel-who-roll-value"),
-                                if account_hovered { 1. } else { 0. },
-                                motion::css(220., motion::Ease::Ease),
+                            presence::VoiceStatus::Voice
+                        });
+                        let sharing = in_voice && self.own_stream().is_some();
+                        let status = self
+                            .account_presence_line(
+                                &user,
+                                own_voice,
+                                sharing,
+                                13.,
+                                "--interactive-text-default",
                             )
-                        };
-                        div()
-                            .relative()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .mt(px(2.))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .w_full()
-                                    .top(px(13. * 1.07 * (1. - roll)))
-                                    .opacity(roll)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(12.))
-                                    .line_height(px(13.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color(if account_hovered {
-                                        "--interactive-text-hover"
-                                    } else {
-                                        "--interactive-text-default"
-                                    }))
-                                    .child(user.username.clone()),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .top(px(-13. * 1.07 * roll))
-                                    .opacity(1. - roll)
-                                    .min_w_0()
-                                    // `default_Dq3ch1`: one line cut with an ellipsis.
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(13.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--interactive-text-default"))
-                                    // `activityStatus` (module 342312): running activities lead with `+N`
-                                    // counting the call alongside extra activities; `In a call` / `In voice` /
-                                    // `In a stage` shows when no higher-priority activity leads.
-                                    .child({
-                                        let own_voice = in_voice.then_some(if dm_call {
-                                            presence::VoiceStatus::Call
-                                        } else if stage_call {
-                                            presence::VoiceStatus::Stage
+                            .unwrap_or_else(|| status_label(self.live_status()).into_any_element());
+                        // Not in the pinned client: Declutter's `usernameWithStatus` shows both and never rolls
+                        // (`plugin_hooks/declutter.rs`).
+                        if plugin_hooks::declutter::shows_username_with_status() {
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .mt(px(2.))
+                                .text_size(px(12.))
+                                .line_height(px(13.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--interactive-text-default"))
+                                .child(plugin_hooks::declutter::username_with_status(&user, status))
+                        } else {
+                            // `renderStatus` of module 993382: every status line is a `hoverRoll_Dq3ch1` whose hover
+                            // text is the username (`userTag`), forced while the avatar wrapper is hovered. The
+                            // resting line leaves up (opacity 0, translate 0 -107%) as the username comes up from
+                            // below, `all .22s ease`.
+                            let roll = if plugin_hooks::declutter::always_shows_username() {
+                                1.
+                            } else {
+                                motion::value(
+                                    motion::key("panel-who-roll-value"),
+                                    if account_hovered { 1. } else { 0. },
+                                    motion::css(220., motion::Ease::Ease),
+                                )
+                            };
+                            div()
+                                .relative()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .mt(px(2.))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .w_full()
+                                        .top(px(13. * 1.07 * (1. - roll)))
+                                        .opacity(roll)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.))
+                                        .line_height(px(13.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color(if account_hovered {
+                                            "--interactive-text-hover"
                                         } else {
-                                            presence::VoiceStatus::Voice
-                                        });
-                                        let sharing = in_voice && self.own_stream().is_some();
-                                        match self.account_presence_line(
-                                            &user,
-                                            own_voice,
-                                            sharing,
-                                            13.,
-                                            "--interactive-text-default",
-                                        ) {
-                                            Some(line) => line,
-                                            None => status_label(&self.stores.status)
-                                                .into_any_element(),
-                                        }
-                                    }),
-                            )
+                                            "--interactive-text-default"
+                                        }))
+                                        .child(user.username.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .top(px(-13. * 1.07 * roll))
+                                        .opacity(1. - roll)
+                                        .min_w_0()
+                                        // `default_Dq3ch1`: one line cut with an ellipsis.
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .line_height(px(13.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--interactive-text-default"))
+                                        .child(status),
+                                )
+                        }
                     }),
             )
             .children(random_voice_btn)
@@ -14082,9 +14569,9 @@ impl Root {
                                     "mic",
                                     Tip::text(
                                         dc_intl::tr(if mic_muted {
-                                            dc_intl::tr("Unmute")
+                                            "Unmute"
                                         } else {
-                                            dc_intl::tr("Mute")
+                                            "Mute"
                                         }),
                                         Side::Top,
                                     ),
@@ -14164,6 +14651,17 @@ impl Root {
                     .flex_none()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                            this.open_context_menu(
+                                context_menu::Target::SettingsGear,
+                                event.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(self.with_tip(
                         "user-settings",
                         Tip::text(dc_intl::tr("User Settings"), Side::Top),
@@ -14300,9 +14798,9 @@ impl Root {
                                             "mic",
                                             Tip::text(
                                                 dc_intl::tr(if mic_muted {
-                                                    dc_intl::tr("Unmute")
+                                                    "Unmute"
                                                 } else {
-                                                    dc_intl::tr("Mute")
+                                                    "Mute"
                                                 }),
                                                 Side::Top,
                                             ),
@@ -14382,6 +14880,17 @@ impl Root {
                                 .flex_none()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
+                                .on_mouse_up(
+                                    MouseButton::Right,
+                                    cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                                        this.open_context_menu(
+                                            context_menu::Target::SettingsGear,
+                                            event.position,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
                                 .child(self.with_tip(
                                     "user-settings",
                                     Tip::text(dc_intl::tr("User Settings"), Side::Top),
@@ -14759,7 +15268,7 @@ impl Root {
         let pins_unread = self
             .channel
             .is_some_and(|channel| self.stores.has_unread_pins(channel));
-        let header_fill = settings::client_theme::header_bar_background();
+        let header_fill = settings::client_theme::chat_header_bar_background();
         let members_title = (!in_call_area && self.member_list_shown())
             .then(theme_members_title)
             .flatten();
@@ -14840,7 +15349,14 @@ impl Root {
                 this.when(!theme_chat_header_border_none(), |this| {
                     this.border_b_1().border_color(color("--border-subtle"))
                 })
-                .bg(settings::client_theme::header_bar_background())
+                .bg(settings::client_theme::chat_header_bar_background())
+                // The chat's 12px corner beside a panel (`hasSidebar_z_gUBg`), inside its 1px border. Under a colour
+                // theme `frame_corner` cuts it out of everything there.
+                .when(
+                    settings::client_theme::active().is_none()
+                        && (self.side_panel_open() || self.sidebar_chat_docked()),
+                    |this| this.rounded_tr(px(11.)),
+                )
             })
             .pl(px(if in_call_area { 16. } else { 15. }))
             .pr(px(right))
@@ -15251,7 +15767,6 @@ impl Root {
                                 .flatten(),
                         )
                         .children(self.voice_messages_background_bar(cx))
-                        .children(self.voice_channel_log_toolbar_button(self.channel, cx))
                         .children(self.equicord_toolbox_button(cx))
                         .children(self.sidebar_chat_header_button(cx))
                         .children(self.collapsible_ui_toolbar(cx))
@@ -15423,7 +15938,6 @@ impl Root {
                         .flex()
                         .gap(px(8.))
                         .children(self.voice_messages_background_bar(cx))
-                        .children(self.voice_channel_log_toolbar_button(self.channel, cx))
                         .children(self.equicord_toolbox_button(cx))
                         .children(self.sidebar_chat_header_button(cx))
                         .children(self.collapsible_ui_toolbar(cx))
@@ -15606,19 +16120,16 @@ impl Root {
                 div()
                     .ml(px(12.))
                     .parity_with_border("search", 1.)
-                    // Narrowed by the New Thread panel or an open thread, the search keeps 72px (`Se…` in the
-                    // captures new-thread and thread-view).
-                    .w(px(if self.side_panel_open() {
-                        72.
-                    } else if self.mod_view_here() {
-                        // The Mod View panel leaves 80px (menus2/mod-view-self: the box at x 711 to 791).
-                        80.
-                    } else {
-                        // `.search_bWCaDq`: `clamp(64px, 100cqi - 320px, 244px)`, the container being the header
-                        // (chat-150 dump: 134.7px of a 478.7px header with its 24px of padding).
-                        (self.viewport.0 - self.combined_sidebar_width() - 24. - 320.)
-                            .clamp(64., 244.)
-                    }))
+                    // `.search_bWCaDq`: `clamp(64px, 100cqi - 320px, 244px)`, the container being the header
+                    // (chat-150 dump: 134.7px of a 478.7px header with its 24px of padding). A panel beside the chat
+                    // narrows the header: 72px next to a thread and 80px next to Mod View in a 905px page (the
+                    // captures thread-view and menus2/mod-view-self).
+                    .w(px((self.viewport.0
+                        - self.combined_sidebar_width()
+                        - self.header_beside_room()
+                        - 24.
+                        - 320.)
+                        .clamp(64., 244.)))
                     .min_w(px(64.))
                     .h(px(self.ui_density().search_bar_height()))
                     .rounded(px(
@@ -15987,7 +16498,7 @@ impl Root {
             }
             _ if mention => hsla("--mention-foreground"),
             // A hidden spoiler paints its text in the box's own color.
-            _ if style.spoiler => hsla("--spoiler-hidden-background"),
+            _ if style.spoiler => hsla(embed::spoiler_token()),
             _ => base,
         };
         let soundmoji = match span.kind {
@@ -15998,12 +16509,13 @@ impl Root {
             Some(self.soundmoji_box(sound, size, (size * 1.375).round()))
         } else if style.spoiler {
             // `.obscuredTextContentInner_0_7_Rr code { opacity: 0 }`: no box of its own that the text would show on.
-            Some(spoiler_box("--spoiler-hidden-background", style.code))
+            Some(spoiler_box(embed::spoiler_token(), style.code))
         } else if style.code {
             Some(inline_code_box())
         } else if let Some((icon, _)) = channel_pill {
             // Module 232042: the icon of the channel's type (`QG`, module 147036) before its name.
             let mut channel = pill(2., mention_radius(), "--mention-background");
+            channel.name = true;
             channel.icon = Some((icon.into(), px(16.), px(20.)));
             Some(channel)
         } else if matches!(span.kind, Kind::Game(_)) {
@@ -16013,6 +16525,7 @@ impl Root {
             Some(game)
         } else if mention {
             let mut mention_box = pill(2., mention_radius(), "--mention-background");
+            mention_box.name = true;
             if let Some((color, _)) = role_look {
                 mention_box.background = role_tint(color, 0.1);
             }
@@ -16079,7 +16592,11 @@ impl Root {
             chip.icon = Some(("icons/attachment_link.svg".into(), px(size), px(size + 4.)));
             Some(chip)
         } else if matches!(span.kind, Kind::Timestamp { .. }) {
-            Some(pill(2., 3., "--interactive-background-active"))
+            // `.timestamp_ku1OHH` is plain inline text: a long date breaks between its words like the text around it.
+            Some(BoxStyle {
+                wrap: true,
+                ..pill(2., 3., "--interactive-background-active")
+            })
         } else {
             None
         };
@@ -16647,6 +17164,7 @@ impl Root {
             let links = links.clone();
             let spoilers = spoilers.to_vec();
             let root = self.weak.clone();
+            let view = self.rows_view();
             let marks = links
                 .iter()
                 .zip(&tabs)
@@ -16667,11 +17185,13 @@ impl Root {
                     });
                 } else if let Some(Some((url, label))) = links.get(piece).cloned() {
                     let _ = root.update(cx, |this, cx| {
-                        if event {
-                            this.follow_untrusted_link(&url, cx);
-                        } else {
-                            this.follow_link(&url, &label, cx);
-                        }
+                        this.in_view(view, |this| {
+                            if !event {
+                                this.middle_follow_link(&url, &label, cx);
+                            } else if links::middle_click_opens(links::Anchor::Link) {
+                                this.follow_untrusted_link(&url, cx);
+                            }
+                        });
                     });
                 }
             });
@@ -16703,6 +17223,7 @@ impl Root {
                 .collect();
             let spoilers = spoilers.to_vec();
             let root = self.weak.clone();
+            let view = self.rows_view();
             element = element.on_piece_click(move |piece, window, cx| {
                 let acts = covered.get(piece).copied().unwrap_or(false)
                     || links.get(piece).is_some_and(Option::is_some)
@@ -16714,50 +17235,56 @@ impl Root {
                 }
                 let modifiers = window.modifiers();
                 let _ = root.update(cx, |this, cx| {
-                    // A hidden spoiler takes the first click; a link inside it follows on the next.
-                    if let Some(Some(start)) = spoilers.get(piece).copied()
-                        && this.revealed.insert((key.0, key.1, start))
-                    {
-                        // Not in the pinned client: RevealAllSpoilers opens the others too (`plugin_hooks.rs`).
-                        let loaded: Vec<Id> = this
-                            .channel
-                            .and_then(|channel| this.stores.messages.get(&channel))
-                            .map(|messages| messages.iter().map(|known| known.id).collect())
-                            .unwrap_or_default();
-                        plugin_hooks::reveal_all_spoilers(
-                            &mut this.revealed,
-                            key.0,
-                            &loaded,
-                            modifiers,
-                        );
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(Some((url, label))) = links.get(piece).cloned() {
-                        if event {
-                            this.follow_untrusted_link(&url, cx);
-                        } else {
-                            this.follow_link(&url, &label, cx);
-                        }
-                    }
-                    if let Some(Some(channel)) = channels.get(piece).copied() {
-                        if (modifiers.control || modifiers.platform)
-                            && let channel_mention::Look::Pill {
-                                open: Some((guild, channel)),
-                                ..
-                            } = this.channel_mention_look(channel)
-                            && this.background_tab((guild != 0).then_some(guild), Some(channel), cx)
+                    this.in_view(view, |this| {
+                        // A hidden spoiler takes the first click; a link inside it follows on the next.
+                        if let Some(Some(start)) = spoilers.get(piece).copied()
+                            && this.revealed.insert((key.0, key.1, start))
                         {
+                            // Not in the pinned client: RevealAllSpoilers opens the others too (`plugin_hooks.rs`).
+                            let loaded: Vec<Id> = this
+                                .channel
+                                .and_then(|channel| this.stores.messages.get(&channel))
+                                .map(|messages| messages.iter().map(|known| known.id).collect())
+                                .unwrap_or_default();
+                            plugin_hooks::reveal_all_spoilers(
+                                &mut this.revealed,
+                                key.0,
+                                &loaded,
+                                modifiers,
+                            );
+                            cx.notify();
                             return;
                         }
-                        this.open_channel_mention(channel, cx);
-                    }
-                    if let Some(Some((name, id))) = commands.get(piece).cloned() {
-                        this.press_command_mention(name, id, window, cx);
-                    }
-                    if let Some(Some(id)) = static_routes.get(piece).cloned() {
-                        this.open_static_route(&id, cx);
-                    }
+                        if let Some(Some((url, label))) = links.get(piece).cloned() {
+                            if event {
+                                this.follow_untrusted_link(&url, cx);
+                            } else {
+                                this.follow_link(&url, &label, cx);
+                            }
+                        }
+                        if let Some(Some(channel)) = channels.get(piece).copied() {
+                            if (modifiers.control || modifiers.platform)
+                                && let channel_mention::Look::Pill {
+                                    open: Some((guild, channel)),
+                                    ..
+                                } = this.channel_mention_look(channel)
+                                && this.background_tab(
+                                    (guild != 0).then_some(guild),
+                                    Some(channel),
+                                    cx,
+                                )
+                            {
+                                return;
+                            }
+                            this.open_channel_mention(channel, cx);
+                        }
+                        if let Some(Some((name, id))) = commands.get(piece).cloned() {
+                            this.press_command_mention(name, id, window, cx);
+                        }
+                        if let Some(Some(id)) = static_routes.get(piece).cloned() {
+                            this.open_static_route(&id, cx);
+                        }
+                    });
                 });
             });
         }
@@ -16813,6 +17340,9 @@ impl Root {
     /// A click on a channel mention opens what it names: a channel, a thread or a forum post of a server, or a direct
     /// message. The unknown and inaccessible ones open nothing.
     fn open_channel_mention(&mut self, channel: Id, cx: &mut Context<Self>) {
+        if self.rows_view().is_some() {
+            return self.in_main(|this| this.open_channel_mention(channel, cx));
+        }
         // Not in the pinned client: VoiceChatDoubleClick's `shouldRunOnClick` for a voice or stage channel
         // (`plugin_hooks/voice_chat_double_click.rs`).
         let voice = self.stores.guilds.iter().any(|guild| {
@@ -16967,6 +17497,8 @@ impl Root {
             .account
             .premium_type
             .is_some_and(|tier| tier > 0);
+        let own_themed = settings::client_theme::reaction_look(true);
+        let others_themed = settings::client_theme::reaction_look(false);
         let pills: Vec<AnyElement> = bar
             .pills
             .into_iter()
@@ -16982,6 +17514,7 @@ impl Root {
                 } else {
                     reaction.me
                 };
+                let themed = if mine { own_themed } else { others_themed };
                 let count = if burst {
                     reaction.burst_count
                 } else {
@@ -17120,7 +17653,10 @@ impl Root {
                     .when_some(look, |this, look| {
                         this.bg(rgba_of(look.background, look.opacity))
                             .border_color(rgba_of(look.background, if mine { 1. } else { 0. }))
-                            .when(!mine && !leaving, |this| {
+                            .when_some(themed.filter(|_| !mine), |this, (_, border)| {
+                                this.border_color(border)
+                            })
+                            .when(!mine && !leaving && themed.is_none(), |this| {
                                 this.hover(|this| {
                                     this.border_color(color("--reaction-border-hover"))
                                 })
@@ -17134,11 +17670,14 @@ impl Root {
                                 inset: false,
                             }])
                     })
-                    .when(look.is_none() && mine, |this| {
+                    .when_some(themed.filter(|_| look.is_none()), |this, (fill, border)| {
+                        this.bg(fill).border_color(border)
+                    })
+                    .when(look.is_none() && mine && themed.is_none(), |this| {
                         this.bg(color("--reaction-background-reacted-default"))
                             .border_color(color("--reaction-border-reacted-default"))
                     })
-                    .when(look.is_none() && !mine, |this| {
+                    .when(look.is_none() && !mine && themed.is_none(), |this| {
                         // `17256`: `.high-contrast-mode .reaction_MmKct8` uses `--border-subtle` (`--border-strong` on hover).
                         let high_contrast = settings::client_theme::high_contrast_enabled();
                         this.bg(color("--reaction-background-default"))
@@ -17227,7 +17766,7 @@ impl Root {
                             .line_height(px(16.))
                             .font_weight(FontWeight(600.))
                             .text_color(if mine {
-                                color("--reaction-text-reacted-default")
+                                settings::client_theme::own_reaction_count()
                             } else {
                                 color("--text-subtle")
                             })
@@ -17331,21 +17870,30 @@ impl Root {
                     } else {
                         gpui::transparent_black()
                     })
-                    .bg(color("--reaction-background-default"))
-                    .hover(|this| {
-                        this.bg(color("--reaction-background-hover"))
-                            .border_color(color(
-                                if settings::client_theme::high_contrast_enabled() {
-                                    "--border-strong"
-                                } else {
-                                    "--reaction-border-hover"
-                                },
-                            ))
-                    })
-                    // `.reaction_MmKct8:active, .reactionBtn_MmKct8:active` (17256).
-                    .active(|this| {
-                        this.bg(color("--reaction-background-active"))
-                            .border_color(color("--reaction-border-active"))
+                    .map(|this| match others_themed {
+                        Some((fill, border)) => this
+                            .bg(fill)
+                            .when(!settings::client_theme::high_contrast_enabled(), |this| {
+                                this.border_color(border)
+                            })
+                            .hover(move |this| this.border_color(border)),
+                        None => this
+                            .bg(color("--reaction-background-default"))
+                            .hover(|this| {
+                                this.bg(color("--reaction-background-hover"))
+                                    .border_color(color(
+                                        if settings::client_theme::high_contrast_enabled() {
+                                            "--border-strong"
+                                        } else {
+                                            "--reaction-border-hover"
+                                        },
+                                    ))
+                            })
+                            // `.reaction_MmKct8:active, .reactionBtn_MmKct8:active` (17256).
+                            .active(|this| {
+                                this.bg(color("--reaction-background-active"))
+                                    .border_color(color("--reaction-border-active"))
+                            }),
                     })
                     .rule(motion::Rule::Reaction)
                     .child(self.anchor_probe(format!("{scope}reaction-add-{}", message.id)))
@@ -17685,7 +18233,7 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-muted"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_row(cx, move |this, _, _, cx| {
                                     match (guild, channel) {
                                         // The footer goes to the original message (`jumpToMessage`).
                                         (_, Some(channel)) if message_id.is_some() => {
@@ -17747,6 +18295,7 @@ impl Root {
                 self.activity_invite_embed(message, cx),
                 self.message_stickers(message.id, &sticker_items, cx),
                 self.message_components(message, cx),
+                self.activity_instance_embed(message, cx),
                 // `renderSafetySystemNotification` (module 679636): last of the accessories.
                 self.safety_system_notice(message, cx),
             ]
@@ -18112,15 +18661,9 @@ impl Root {
                         div()
                             .relative()
                             .mt(px(gap))
-                            .ml(px(if plugin_hooks::equi_tweaks::no_bullet_points() {
-                                0.
-                            } else {
-                                indent
-                            }))
+                            .ml(px(indent))
                             .min_h(px(22.))
-                            .when(!plugin_hooks::equi_tweaks::no_bullet_points(), |d| {
-                                d.child(marker)
-                            })
+                            .child(marker)
                             .child(self.spans_edited(&spans, text, key, tail_marks))
                             .into_any_element()
                     }
@@ -18181,6 +18724,13 @@ impl Root {
     }
 
     fn row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let before = self.row_drawing.replace(true);
+        let row = self.draw_row(index, cx);
+        self.row_drawing.set(before);
+        row
+    }
+
+    fn draw_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let row_ix = index;
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
@@ -18332,16 +18882,16 @@ impl Root {
                     .is_some_and(|user| user.id == message.author.id);
                 // The row whose context menu is open keeps its hover tint and toolbar (the `contextMenuOpen` message
                 // state; frames message-menu/*, audio-attachment/context-menu).
-                let menu_open = self.menu.is_some_and(|open| open.message == id);
+                let menu_open = self.menu_open_on(id);
                 // The bar's reaction picker selects the row too (frame pickers/emoji-reaction: `selected_SY_P2T`).
                 let selected = menu_open || self.reaction_picker_on(message);
                 let hover_locked = self.message_hover_locked();
-                let pointer = !hover_locked && self.hovered == Some(id);
+                let pointer = !hover_locked && self.hovered_here() == Some(id);
                 let hovered = pointer || selected;
                 let compact = self.compact_messages();
                 // `.replying` and `.highlighted` (524434): the highlight tint with a 2px brand bar; `.mentioned`: the
                 // warning tint with a 2px warning bar. The hover tints differ per state.
-                let replying = self.replying.as_ref().is_some_and(|reply| reply.id == id);
+                let replying = self.row_reply().is_some_and(|reply| reply.id == id);
                 let mentioned = !replying && self.mentions_me(message);
                 let mention_look = mentioned.then(theme_mention_look).flatten();
                 let ephemeral =
@@ -18382,8 +18932,9 @@ impl Root {
                 let editing = self
                     .editing
                     .as_ref()
-                    .filter(|(target, _)| *target == id)
+                    .filter(|(target, _)| *target == id && self.rows_are_of(self.editing_in))
                     .map(|(_, editor)| editor.clone());
+                let surface_id = crate::inline::surface_message(id);
                 let body = self
                     .message_stop(
                         div().id(SharedString::from(format!("message-{id}"))),
@@ -18439,26 +18990,17 @@ impl Root {
                             if !event.modifiers.modified() && event.click_count == 1 {
                                 this.selection
                                     .borrow_mut()
-                                    .arm_chat_drag(event.position, id);
+                                    .arm_chat_drag(event.position, surface_id);
                             }
                         }),
                     )
-                    .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
-                        if this.message_hover_locked() {
-                            return;
-                        }
-                        let hovered = hover_bar::hover_after(
-                            id,
-                            *inside,
-                            this.hovered,
-                            window.mouse_position(),
-                        );
-                        this.hover_row(hovered, cx);
+                    .on_hover(self.on_row(cx, move |this, inside: &bool, window, cx| {
+                        this.pointer_on_row(id, *inside, window.mouse_position(), cx);
                     }))
                     .when(!is_starter, |this| {
                         this.on_mouse_up(
                             MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                            self.on_row(cx, move |this, event: &gpui::MouseUpEvent, _, cx| {
                                 this.open_menu(menu::Anchor::Pointer(event.position), id, own, cx);
                             }),
                         )
@@ -18467,7 +19009,8 @@ impl Root {
                     .when(
                         !is_starter && editing.is_none() && !crate::plugins::bypassed(),
                         |this| {
-                            this.on_click(cx.listener(
+                            this.on_click(self.on_row(
+                                cx,
                                 move |this, event: &gpui::ClickEvent, window, cx| {
                                     this.message_clicked(id, event, window, cx);
                                 },
@@ -18476,7 +19019,7 @@ impl Root {
                     )
                     .when(hovered, |this| this.child(hover_bar::probe(id, false)))
                     .children((!compact).then(|| self.thread_spine(message)).flatten())
-                    .child(hover_bar::pointer_probe(id, cx.weak_entity()));
+                    .child(self.pointer_probe(id, cx));
                 // `.buttonContainer_2i8Bfm` is the last child of `.wrapper_2i8Bfm` (module 491182), after the avatar,
                 // header and content, so `.container_V_VY9Q` (`z-index: 1`) paints and hit-tests above them.
                 let cozy_group_header = *head
@@ -18699,7 +19242,7 @@ impl Root {
                                             .text_size(px(12.))
                                             .italic()
                                             .text_color(color("--text-muted"))
-                                            .child("↓ Replying to blocked message")
+                                            .child(dc_intl::tr("↓ Replying to blocked message"))
                                             .into_any_element(),
                                     )
                                 }
@@ -18722,7 +19265,7 @@ impl Root {
                             .cursor_pointer()
                             // The preview jumps to the message replied to, through the check of module 81437
                             // (module 21299 `z`).
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(self.on_row(cx, move |this, _, _, cx| {
                                 this.jump_to_reply_checked(&target, reply_id, cx);
                             }))
                             .child(preview);
@@ -18746,7 +19289,7 @@ impl Root {
                                 .mb(px(4.))
                                 .cursor_pointer()
                                 // `onClickReply` without a loaded message: `jumpToMessage` with no check.
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_row(cx, move |this, _, _, cx| {
                                     this.jump_to_message_id(channel, id, true, Some(reply_id));
                                     cx.notify();
                                 }))
@@ -19130,15 +19673,16 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = message.id;
+        let surface_id = crate::inline::surface_message(id);
         let own = self
             .stores
             .current_user
             .as_ref()
             .is_some_and(|user| user.id == message.author.id);
-        let menu_open = self.menu.is_some_and(|open| open.message == id);
+        let menu_open = self.menu_open_on(id);
         let selected = menu_open || self.reaction_picker_on(message);
         let hover_locked = self.message_hover_locked();
-        let pointer = !hover_locked && self.hovered == Some(id);
+        let pointer = !hover_locked && self.hovered_here() == Some(id);
         let hovered = pointer || selected;
         let over = color("--message-background-hover");
         div()
@@ -19164,31 +19708,22 @@ impl Root {
                             if !event.modifiers.modified() && event.click_count == 1 {
                                 this.selection
                                     .borrow_mut()
-                                    .arm_chat_drag(event.position, id);
+                                    .arm_chat_drag(event.position, surface_id);
                             }
                         }),
                     )
-                    .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
-                        if this.message_hover_locked() {
-                            return;
-                        }
-                        let hovered = hover_bar::hover_after(
-                            id,
-                            *inside,
-                            this.hovered,
-                            window.mouse_position(),
-                        );
-                        this.hover_row(hovered, cx);
+                    .on_hover(self.on_row(cx, move |this, inside: &bool, window, cx| {
+                        this.pointer_on_row(id, *inside, window.mouse_position(), cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        self.on_row(cx, move |this, event: &gpui::MouseUpEvent, _, cx| {
                             this.open_menu(menu::Anchor::Pointer(event.position), id, own, cx);
                         }),
                     )
                     .child(line)
                     .when(hovered, |this| this.child(hover_bar::probe(id, false)))
-                    .child(hover_bar::pointer_probe(id, cx.weak_entity()))
+                    .child(self.pointer_probe(id, cx))
                     .when(hovered, |this| {
                         // A system line is never `isHeader` (module 143413), so its bar is 25px up.
                         this.child(self.message_toolbar_at(
@@ -19241,9 +19776,10 @@ impl Root {
         let text = message.content.clone();
         let mut caps = self.bar_caps(message, own);
         let picker_open = self.reaction_picker_on(message);
-        let more_open = self.menu.is_some_and(|open| {
-            open.message == id && matches!(open.anchor, menu::Anchor::MoreButton(_))
-        });
+        let more_open = self.menu_open_on(id)
+            && self
+                .menu
+                .is_some_and(|open| matches!(open.anchor, menu::Anchor::MoreButton(_)));
         // `isExpanded`: Shift held, not in keyboard mode, and no picker or menu of the bar open. Not in the pinned
         // client: ShowAllMessageButtons drops the Shift (`plugin_hooks/show_all_message_buttons.rs`).
         let show_all = plugin_hooks::show_all_message_buttons();
@@ -19406,7 +19942,7 @@ impl Root {
                         )
                     }),
                 Button::AddReaction => {
-                    bar.child(tipped(cx).on_click(cx.listener(move |this, _, window, cx| {
+                    bar.child(tipped(cx).on_click(self.on_row(cx, move |this, _, window, cx| {
                         if let Some(channel) = this.channel
                             && let Some(guild) = this.lurked_guild_of(channel)
                         {
@@ -19435,14 +19971,15 @@ impl Root {
                 }
                 Button::Edit => {
                     let text = text.clone();
-                    bar.child(tipped(cx).on_click(cx.listener(move |this, _, window, cx| {
+                    bar.child(tipped(cx).on_click(self.on_row(cx, move |this, _, window, cx| {
                         this.tip = None;
                         this.begin_edit(id, &text, window, cx);
                     })))
                 }
                 Button::Reply => {
                     let found = message.clone();
-                    bar.child(tipped(cx).on_click(cx.listener(
+                    bar.child(tipped(cx).on_click(self.on_row(
+                        cx,
                         move |this, event: &gpui::ClickEvent, window, cx| {
                             this.tip = None;
                             // `$b` of module 519222: a Shift click replies without the mention. Not in the pinned
@@ -19518,7 +20055,7 @@ impl Root {
                 // Not in the pinned client: QuickMention puts `<@author> ` in the composer (`plugin_hooks.rs`).
                 Button::QuickMention => {
                     let author = message.author.id;
-                    bar.child(tipped(cx).on_click(cx.listener(move |this, _, _, cx| {
+                    bar.child(tipped(cx).on_click(self.on_row(cx, move |this, _, _, cx| {
                         this.tip = None;
                         let text = plugin_hooks::mention_text(author);
                         this.composer
@@ -19615,7 +20152,7 @@ impl Root {
                     let target_msg = message.clone();
                     bar.child(
                         tipped(cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(self.on_row(cx, move |this, _, _, cx| {
                                 this.tip = None;
                                 if plugin_hooks::view_raw::right_click_primary() {
                                     this.copy_raw_message(&target_msg, this.guild, cx);
@@ -19625,7 +20162,7 @@ impl Root {
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener({
+                                self.on_row(cx, {
                                     let target_msg = message.clone();
                                     move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -19642,7 +20179,7 @@ impl Root {
                 }
                 Button::FindReply => {
                     let target_msg = message.clone();
-                    bar.child(tipped(cx).on_click(cx.listener(move |this, _, _, cx| {
+                    bar.child(tipped(cx).on_click(self.on_row(cx, move |this, _, _, cx| {
                         this.tip = None;
                         this.find_reply_jump(&target_msg, cx);
                     })))
@@ -19677,7 +20214,7 @@ impl Root {
                     })))
                 }
                 Button::More => {
-                    bar.child(tipped(cx).on_click(cx.listener(move |this, _, _, cx| {
+                    bar.child(tipped(cx).on_click(self.on_row(cx, move |this, _, _, cx| {
                         let anchor = this.tip_anchors.borrow().get("toolbar-msg_more").copied();
                         if let Some(bounds) = anchor {
                             this.tip = None;
@@ -19692,6 +20229,7 @@ impl Root {
                 }
             };
         }
+        let surface_id = crate::inline::surface_message(id);
         let popover = motion::key(&("hover-bar-popover", id));
         let lift = motion::hover_value(popover, motion::css(100., motion::Ease::EaseOut));
         let frame = div()
@@ -19705,16 +20243,16 @@ impl Root {
                     if !event.modifiers.modified() && event.click_count == 1 {
                         this.selection
                             .borrow_mut()
-                            .arm_toolbar_drag(event.position, id);
+                            .arm_toolbar_drag(event.position, surface_id);
                     }
                 }),
             )
-            .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
+            .on_hover(self.on_row(cx, move |this, inside: &bool, window, cx| {
                 // The bar reaches above its row, so it has to keep the row's hover alive; leaving it for somewhere outside
                 // its message ends it.
                 if *inside {
                     this.hover_row(Some(id), cx);
-                } else if this.hovered == Some(id)
+                } else if this.hovered_here() == Some(id)
                     && !hover_bar::row_contains(id, window.mouse_position())
                 {
                     this.hover_row(None, cx);
@@ -19915,7 +20453,7 @@ impl Root {
                         this.child(
                             self.with_tip(
                                 "edit-add-attachments",
-                                Tip::text("Add Attachments", Side::Top),
+                                Tip::text(dc_intl::tr("Add Attachments"), Side::Top),
                                 div()
                                     .size(px(32.))
                                     .flex()
@@ -20046,11 +20584,54 @@ impl Root {
     fn detached_input(&self, layout: Option<dc_themes::ThemeLayout>) -> Option<dc_themes::ThemeLayout> {
         layout.filter(|layout| {
             layout.shell.separate_input
+                && self.view().is_none()
                 && self.composer_reachable()
                 && self.chat_blocker().is_none()
                 && self.verification_gate().is_none()
                 && self.timeout_banner_until().is_none()
         })
+    }
+
+    /// What stands in the place of the composer where the account may not write, or `None` where the composer does.
+    fn chat_form(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(blocker) = self.chat_blocker() {
+            // `wrapper_ST_Y69` sits where the composer's form does: 8px in and over the list's last 16px.
+            return Some(
+                div()
+                    .flex_none()
+                    .mt(px(-16.))
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .child(match blocker {
+                        blocked::ChatBlocker::System { changelog } => {
+                            self.system_dm_composer(changelog, cx)
+                        }
+                        blocked::ChatBlocker::Blocked(user) => self.blocked_composer(user, cx),
+                    })
+                    .into_any_element(),
+            );
+        }
+        // Module 699344 `renderMessageBanner`: a timeout replaces the whole form, ahead of the gates inside it.
+        if let Some(until) = self.timeout_banner_until() {
+            return Some(self.timeout_composer(until, cx));
+        }
+        // Module 678655's order: the Follow bar, an account that is not claimed, rules screening, then the server's
+        // other verification reasons.
+        if self.follow_blocker_applies() {
+            return Some(self.follow_composer(cx));
+        }
+        let gate = self.verification_gate();
+        if gate == Some(verification_gate::Gate::NotClaimed) {
+            return Some(self.verification_composer(verification_gate::Gate::NotClaimed, cx));
+        }
+        if self.screening_pending() {
+            return Some(self.screening_composer(cx));
+        }
+        if let Some(gate) = gate {
+            return Some(self.verification_composer(gate, cx));
+        }
+        let guild = self.guild.filter(|guild| self.is_lurking_guild(*guild))?;
+        Some(self.lurker_composer(guild, cx))
     }
 
     fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -20084,7 +20665,7 @@ impl Root {
                 )
                 .child(
                     div()
-                        .id(id)
+                        .id(self.view_key(id))
                         .size(px(32.))
                         .flex_none()
                         .flex()
@@ -20109,7 +20690,7 @@ impl Root {
                                             "--brand-430"
                                         }))
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.on_view(cx, move |this, _, _, cx| {
                                     submit(this, cx);
                                     cx.notify();
                                 }))
@@ -20131,8 +20712,9 @@ impl Root {
         let anchor = if overlay {
             "overlay-composer-box"
         } else {
-            "composer-box"
+            self.view_key("composer-box")
         };
+        let beside = self.view().is_some();
         // A thread's composer quotes its name: Message "name".
         // Module 480870: "Message {channel}" (`8lzR/R`, a DM's `4c+CAx`) with the channel's name as module 47167
         // writes it (`#name`, `@name`, `"thread"`).
@@ -20215,7 +20797,7 @@ impl Root {
                         .min_w(px(0.))
                         .truncate()
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.on_view(cx, move |this, _, _, cx| {
                             this.jump_to_message(&jump_target, cx);
                         }))
                         .child(thread_side::reply_label(
@@ -20263,7 +20845,7 @@ impl Root {
                                     } else {
                                         dc_intl::t("U7f3bK")
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(self.on_view(cx, |this, _, _, cx| {
                                         this.reply_ping = !this.reply_ping;
                                         cx.notify();
                                     })),
@@ -20284,7 +20866,7 @@ impl Root {
                         // `.closeButton_Jldl6o:hover` (841136): the icon takes the hovered text colour.
                         .text_color(color("--interactive-text-default"))
                         .hover(|style| style.text_color(color("--interactive-text-hover")))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(self.on_view(cx, |this, _, _, cx| {
                             this.replying = None;
                             cx.notify();
                         }))
@@ -20297,13 +20879,16 @@ impl Root {
                 )
         });
         let emoji = self.images.get("emoji_button").cloned();
-        let (colored_sprite, sprite_scale, sprite_cell) = motion::composer::emoji_button(false);
+        let emoji_key = self.view_key("composer-emoji");
+        let (colored_sprite, sprite_scale, sprite_cell) =
+            motion::composer::emoji_button_at(emoji_key, false);
         let colored = self
             .images
             .get(&format!("button-sprite:{sprite_cell}"))
             .cloned();
         let emoji_button = self
             .header_stop(div().id("composer-emoji"), "emoji", cx)
+            .debug_selector(move || emoji_key.to_owned())
             .size(px(32.))
             .flex()
             .items_center()
@@ -20313,8 +20898,12 @@ impl Root {
             .rounded(px(theme_radii().sm_or(8.)))
             .hover(|style| style.bg(color("--interactive-background-selected")))
             .rule(motion::Rule::ComposerButton)
-            .on_click(cx.listener(|this, _, window, cx| {
-                let composer = this.tip_anchors.borrow().get("composer-box").copied();
+            .on_click(self.on_view(cx, |this, _, window, cx| {
+                let composer = this
+                    .tip_anchors
+                    .borrow()
+                    .get(this.view_key("composer-box"))
+                    .copied();
                 if let Some(bounds) = composer {
                     this.open_picker(
                         picker::Target::Composer,
@@ -20336,7 +20925,9 @@ impl Root {
                         emoji.map(|image| img(image).size(px(18.)))
                     }),
             )
-            .child(motion::hover_probe(motion::composer::hover_key()));
+            .child(motion::hover_probe(motion::composer::hover_key_at(
+                emoji_key,
+            )));
         let tool_sized = |name: &'static str, size: f32, cx: &mut Context<Self>| {
             self.header_stop(div().id(name), name, cx)
                 .size(px(32.))
@@ -20410,9 +21001,13 @@ impl Root {
             20.,
             cx,
         )
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .on_click(self.on_view(cx, move |this, _, window, cx| {
             lottie_icon::click("composer-gif-lottie");
-            let composer = this.tip_anchors.borrow().get("composer-box").copied();
+            let composer = this
+                .tip_anchors
+                .borrow()
+                .get(this.view_key("composer-box"))
+                .copied();
             if let Some(bounds) = composer {
                 this.open_picker_tab(
                     picker::Tab::Gifs,
@@ -20422,7 +21017,14 @@ impl Root {
                 );
             }
         }));
-        let docked = self.voice_chat_docked();
+        // A chat beside the main one is the `SIDEBAR` input of module 355622, which has no gift, GIF and sticker buttons
+        // of its own, as the docked voice chat's: the emoji picker's tabs reach those. A window SidebarChat popped out
+        // has the `NORMAL` one.
+        let docked = match self.view() {
+            Some(thread_side::SideKind::Window(_)) => false,
+            Some(_) => true,
+            None => self.voice_chat_docked(),
+        };
         // Module 989161 observes the text area's border box and drops the GIF and sticker buttons at 450 or narrower,
         // and always in a DM with a bot (module 177640).
         let bot_dm = self
@@ -20459,7 +21061,8 @@ impl Root {
                     .is_some_and(|arr| !arr.is_empty());
                 has_wl.then(|| (u.id, u.display_name().to_owned()))
             });
-        let gift_menu_open = self.gift_menu_open;
+        let gift_menu_open = self.gift_menu_open && self.layer_views.gift == self.view();
+        let gift_wrap = self.view_key("composer-gift-wrap");
         let gift_icon_btn = self.with_tip(
             "composer-gift",
             tooltip::Tip::text(gift_tip, tooltip::Side::Top),
@@ -20471,11 +21074,13 @@ impl Root {
                 cx,
             )
             .aria_label(gift_aria)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(self.on_view(cx, move |this, _, _, cx| {
                 lottie_icon::click("composer-gift-lottie");
                 cx.stop_propagation();
                 this.gift_coachmark = None;
-                this.gift_menu_open = !this.gift_menu_open;
+                let here = this.view();
+                this.gift_menu_open = !(this.gift_menu_open && this.layer_views.gift == here);
+                this.layer_views.gift = here;
                 cx.notify();
             })),
             cx,
@@ -20483,7 +21088,7 @@ impl Root {
         let gift_button = div()
             .id("composer-gift-wrap")
             .relative()
-            .child(self.anchor_probe("composer-gift-wrap"))
+            .child(self.anchor_probe(gift_wrap))
             .child(gift_icon_btn)
             .when(gift_menu_open, |wrap| {
                 let menu_row = |id: &'static str, glyph: &'static str, label: String| {
@@ -20500,6 +21105,8 @@ impl Root {
                         .child(icon(glyph, 16., "--interactive-text-default"))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
@@ -20514,7 +21121,8 @@ impl Root {
                             .absolute()
                             .right(px(0.))
                             .bottom(px(38.))
-                            .w(px(210.))
+                            .min_w(px(210.))
+                            .max_w(px(320.))
                             .p(px(6.))
                             .rounded(px(8.))
                             .border_1()
@@ -20525,12 +21133,13 @@ impl Root {
                             .flex_col()
                             .gap(px(2.))
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .on_mouse_down_out(cx.listener(
+                            .on_mouse_down_out(self.on_view(
+                                cx,
                                 |this, event: &gpui::MouseDownEvent, _, cx| {
                                     let on_trigger = this
                                         .tip_anchors
                                         .borrow()
-                                        .get("composer-gift-wrap")
+                                        .get(this.view_key("composer-gift-wrap"))
                                         .is_some_and(|field| field.contains(&event.position));
                                     if !on_trigger && this.gift_menu_open {
                                         this.gift_menu_open = false;
@@ -20544,7 +21153,8 @@ impl Root {
                                     "nitro_wheel",
                                     dc_intl::tr("Gift Nitro").to_owned(),
                                 )
-                                .on_click(cx.listener(
+                                .on_click(self.on_view(
+                                    cx,
                                     |this, _, _, cx| {
                                         this.gift_menu_open = false;
                                         this.open_purchase(true, cx);
@@ -20557,7 +21167,8 @@ impl Root {
                                     "shop",
                                     dc_intl::tr("Gift a Shop Item").to_owned(),
                                 )
-                                .on_click(cx.listener(
+                                .on_click(self.on_view(
+                                    cx,
                                     |this, _, _, cx| {
                                         this.gift_menu_open = false;
                                         this.open_shop(cx);
@@ -20571,7 +21182,8 @@ impl Root {
                                         "golive_heart",
                                         dc_intl::t!("YcL/Vr", username = name.as_str()),
                                     )
-                                    .on_click(cx.listener(
+                                    .on_click(self.on_view(
+                                        cx,
                                         move |this, _, window, cx| {
                                             this.gift_menu_open = false;
                                             this.open_full_profile_tab(
@@ -20590,12 +21202,14 @@ impl Root {
             })
             .into_any_element();
         // Not in the pinned client: PreviewMessage's eye, first in the bar (`plugin_hooks/preview_message.rs`).
-        let preview_button = self.preview_message_shown(cx).then(|| {
-            tool("clips_eye", cx).on_click(cx.listener(|this, _, _, cx| this.preview_message(cx)))
+        let preview_button = (!beside && self.preview_message_shown(cx)).then(|| {
+            tool("clips_eye", cx)
+                .on_click(self.on_view(cx, |this, _, _, cx| this.preview_message(cx)))
         });
         // Not in the pinned client: SilentMessageToggle's bell after it, drawn 1.2 times larger (`scale: 1.2`), crossed
         // out in the danger colour while off (`plugin_hooks/silent_message_toggle.rs`).
-        let silent_button = self.silent_message_state().map(|silent| {
+        let silent = (!beside).then(|| self.silent_message_state()).flatten();
+        let silent_button = silent.map(|silent| {
             let button = tool_sized(
                 if silent {
                     "plugin_silent"
@@ -20617,14 +21231,14 @@ impl Root {
                         .text_color(color("--status-danger")),
                 )
             })
-            .on_click(cx.listener(|this, _, _, cx| this.silent_message_toggle(cx)));
+            .on_click(self.on_view(cx, |this, _, _, cx| this.silent_message_toggle(cx)));
             self.with_tip(
                 "silent-message-toggle",
                 tooltip::Tip::text(
                     if silent {
-                        "Disable Silent Message"
+                        dc_intl::tr("Disable Silent Message")
                     } else {
-                        "Enable Silent Message"
+                        dc_intl::tr("Enable Silent Message")
                     },
                     tooltip::Side::Top,
                 ),
@@ -20657,17 +21271,17 @@ impl Root {
                         .text_color(color("--status-danger")),
                 )
             })
-            .on_click(cx.listener(|this, _, _, cx| this.silent_typing_click(0, cx)))
+            .on_click(self.on_view(cx, |this, _, _, cx| this.silent_typing_click(0, cx)))
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     cx.stop_propagation();
                     this.silent_typing_click(1, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                self.on_view(cx, |this, _, _, cx| {
                     cx.stop_propagation();
                     this.silent_typing_click(2, cx);
                 }),
@@ -20704,7 +21318,7 @@ impl Root {
                         .text_color(color("--status-danger")),
                 )
             })
-            .on_click(cx.listener(|_, _, _, cx| {
+            .on_click(self.on_view(cx, |_, _, _, cx| {
                 plugin_hooks::signature::toggle_signature();
                 cx.notify();
             }));
@@ -20712,9 +21326,9 @@ impl Root {
                 "signature-toggle",
                 tooltip::Tip::text(
                     if enabled {
-                        "Disable Signature"
+                        dc_intl::tr("Disable Signature")
                     } else {
-                        "Enable Signature"
+                        dc_intl::tr("Enable Signature")
                     },
                     tooltip::Side::Top,
                 ),
@@ -20728,7 +21342,7 @@ impl Root {
                     this.bg(color("--background-mod-subtle"))
                         .text_color(color("--status-positive"))
                 })
-                .on_click(cx.listener(|_, _, _, cx| {
+                .on_click(self.on_view(cx, |_, _, _, cx| {
                     plugin_hooks::talk_in_reverse::toggle();
                     cx.notify();
                 }));
@@ -20736,9 +21350,9 @@ impl Root {
                 "talk-in-reverse-toggle",
                 tooltip::Tip::text(
                     if active {
-                        "Disable Talk In Reverse"
+                        dc_intl::tr("Disable Talk In Reverse")
                     } else {
-                        "Enable Talk In Reverse"
+                        dc_intl::tr("Enable Talk In Reverse")
                     },
                     tooltip::Side::Top,
                 ),
@@ -20747,8 +21361,9 @@ impl Root {
             )
         });
         let hide_chat_state = plugin_hooks::hide_chat_buttons::bar_state();
-        let show_chat_buttons = hide_chat_state.is_none_or(|state| state.open)
-            && !plugin_hooks::collapsible_ui::chat_buttons_collapsed();
+        let show_chat_buttons = beside
+            || (hide_chat_state.is_none_or(|state| state.open)
+                && !plugin_hooks::collapsible_ui::chat_buttons_collapsed());
         let hide_chat_button = hide_chat_state.map(|state| {
             let icon_name = if state.open {
                 "plugin_chevron_right"
@@ -20759,7 +21374,7 @@ impl Root {
                 .when(state.tint_red, |this| {
                     this.text_color(color("--status-danger"))
                 })
-                .on_click(cx.listener(|_, _, _, cx| {
+                .on_click(self.on_view(cx, |_, _, _, cx| {
                     plugin_hooks::hide_chat_buttons::toggle();
                     cx.notify();
                 }));
@@ -20767,9 +21382,9 @@ impl Root {
                 "hide-chat-buttons-toggle",
                 tooltip::Tip::text(
                     if state.open {
-                        "Hide Chat Buttons"
+                        dc_intl::tr("Hide Chat Buttons")
                     } else {
-                        "Show Chat Buttons"
+                        dc_intl::tr("Show Chat Buttons")
                     },
                     tooltip::Side::Top,
                 ),
@@ -20784,9 +21399,13 @@ impl Root {
             20.,
             cx,
         )
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .on_click(self.on_view(cx, move |this, _, window, cx| {
             lottie_icon::click("composer-sticker-lottie");
-            let composer = this.tip_anchors.borrow().get("composer-box").copied();
+            let composer = this
+                .tip_anchors
+                .borrow()
+                .get(this.view_key("composer-box"))
+                .copied();
             if let Some(bounds) = composer {
                 this.open_picker_tab(
                     picker::Tab::Stickers,
@@ -20796,17 +21415,12 @@ impl Root {
                 );
             }
         }));
-        let apps_button = tool_lottie(
-            "apps",
-            "composer-apps-lottie",
-            lottie_icon::Anim::Activity,
-            20.,
-            cx,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            lottie_icon::click("composer-apps-lottie");
-            this.open_launcher(window, cx);
-        }));
+        let apps_key = self.view_key("composer-apps-lottie");
+        let apps_button = tool_lottie("apps", apps_key, lottie_icon::Anim::Activity, 20., cx)
+            .on_click(self.on_view(cx, |this, _, window, cx| {
+                lottie_icon::click(apps_key);
+                this.open_launcher(window, cx);
+            }));
         // `disabled: C || G` of module 4025: a read-only composer's button stays, disabled.
         let send_button = self.composer_send_button(
             "composer-send",
@@ -20830,6 +21444,7 @@ impl Root {
         // The normal form overlaps the list by 16px. A detached input sits
         // below the chat panel, with typing and slowmode still above the gap.
         div()
+            .id(self.view_key("composer-form"))
             .relative()
             .flex_none()
             .mt(px(detached.map_or(-16., |l| l.gap)))
@@ -20842,9 +21457,13 @@ impl Root {
                     typing
                 }
             }))
-            .children(self.find_reply_navigator_bar(cx))
-            .children(self.guide_channel_action_bar(false, cx))
-            .when(!overlay, |this| this.child(self.regions.composer_probe()))
+            .when(!beside, |this| {
+                this.children(self.find_reply_navigator_bar(cx))
+                    .children(self.guide_channel_action_bar(false, cx))
+            })
+            .when(!overlay && !beside, |this| {
+                this.child(self.regions.composer_probe())
+            })
             .child({
                 let composer_border = if detached.is_some() { 0. } else { 1. };
                 let (composer_fill, text_area_fill) = theme_composer_fills();
@@ -20947,7 +21566,7 @@ impl Root {
                             .cursor(text_cursor)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                self.on_view(cx, |this, event: &MouseDownEvent, window, cx| {
                                     if window.default_prevented() {
                                         return;
                                     }
@@ -20985,20 +21604,18 @@ impl Root {
                                     .when(plugin_hooks::better_upload_button(), |this| {
                                         this.on_mouse_up(
                                             MouseButton::Right,
-                                            cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                                                this.toggle_plus_menu(cx)
-                                            }),
+                                            self.on_view(
+                                                cx,
+                                                |this, _: &gpui::MouseUpEvent, _, cx| {
+                                                    this.toggle_plus_menu(cx)
+                                                },
+                                            ),
                                         )
                                     })
-                                    .child(tool("attach", cx).on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            if plugin_hooks::better_upload_button()
-                                                && this.can_pick_files()
-                                            {
-                                                this.pick_files(cx);
-                                            } else {
-                                                this.toggle_plus_menu(cx);
-                                            }
+                                    .child(tool("attach", cx).on_click(self.on_view(
+                                        cx,
+                                        |this, event: &gpui::ClickEvent, _, cx| {
+                                            this.press_plus(event.click_count(), cx)
                                         },
                                     )))
                             }))
@@ -21033,11 +21650,14 @@ impl Root {
                                     .cursor(text_cursor)
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            this.composer.update(cx, |editor, cx| {
-                                                editor.on_mouse_down(event, window, cx);
-                                            });
-                                        }),
+                                        self.on_view(
+                                            cx,
+                                            |this, event: &MouseDownEvent, window, cx| {
+                                                this.composer.update(cx, |editor, cx| {
+                                                    editor.on_mouse_down(event, window, cx);
+                                                });
+                                            },
+                                        ),
                                     )
                                     .flex()
                                     .flex_wrap()
@@ -21060,7 +21680,8 @@ impl Root {
                                             .when(!disabled, |text| {
                                                 text.on_mouse_up(
                                                     MouseButton::Right,
-                                                    cx.listener(
+                                                    self.on_view(
+                                                        cx,
                                                         |this,
                                                          event: &gpui::MouseUpEvent,
                                                          window,
@@ -21084,10 +21705,8 @@ impl Root {
                                                         .truncate()
                                                         .text_size(px(crate::editor::FONT_SIZE))
                                                         .line_height(px(crate::editor::LINE_HEIGHT))
-                                                        .text_color(color(
-                                                            "--channel-text-area-placeholder",
-                                                        ))
-                                                        .child(placeholder.clone()),
+                                                        .text_color(message_placeholder())
+                                                        .child(crate::emoji_font::name(placeholder.clone())),
                                                 )
                                             }),
                                     )
@@ -21137,21 +21756,27 @@ impl Root {
                                     // Module 4025: gift, GIF, sticker, emoji and the app launcher are gone while
                                     // the text area is disabled.
                                     .when(show_chat_buttons && !disabled, |this| {
-                                        this.children(preview_button)
-                                            // Not in the pinned client: SendTimestamps' button
-                                            // (`plugin_hooks/send_timestamps.rs`).
-                                            .children(self.send_timestamps_button(cx))
-                                            .children(self.better_backreading_chatbar_button(cx))
-                                            .children(self.draft_navigator_button(cx))
-                                            .children(self.scheduled_messages_button(cx))
-                                            .children(self.translate_composer_button(cx))
-                                            .children(self.invisible_chat_composer_button(cx))
-                                            .children(silent_button)
-                                            .children(silent_typing_button)
-                                            .children(signature_button)
-                                            .children(talk_in_reverse_button)
-                                            .children(self.ingtoninator_button(cx))
-                                            .children(self.sekai_stickers_button(cx))
+                                        // Not in the pinned client: the buttons of plugins, in the main chat only
+                                        // (Vencord's `isMainChat`).
+                                        this.when(!beside, |this| {
+                                            this.children(preview_button)
+                                                // SendTimestamps' button (`plugin_hooks/send_timestamps.rs`).
+                                                .children(self.send_timestamps_button(cx))
+                                                .children(
+                                                    self.better_backreading_chatbar_button(cx),
+                                                )
+                                                .children(self.draft_navigator_button(cx))
+                                                .children(self.scheduled_messages_button(cx))
+                                                .children(self.translate_composer_button(cx))
+                                                .children(self.invisible_chat_composer_button(cx))
+                                                .children(silent_button)
+                                                .children(silent_typing_button)
+                                                .children(signature_button)
+                                                .children(talk_in_reverse_button)
+                                                .children(self.ingtoninator_button(cx))
+                                                .children(self.uwu_composer_button(cx))
+                                                .children(self.sekai_stickers_button(cx))
+                                        })
                                             .when(
                                                 !docked
                                                     && !button_style.composer_gift_hidden
@@ -21178,8 +21803,10 @@ impl Root {
                                                 |this| this.child(apps_button),
                                             )
                                     })
-                                    .children(self.message_fetch_timer_badge(cx))
-                                    .children(hide_chat_button)
+                                    .when(!beside, |this| {
+                                        this.children(self.message_fetch_timer_badge(cx))
+                                            .children(hide_chat_button)
+                                    })
                                     .children(send_button),
                             )
                             .into_any_element(),
@@ -21187,8 +21814,8 @@ impl Root {
                     .children(detached.and_then(|layout| {
                         theme_panel_border("panel-frame-input-frame", layout)
                     }));
-                plugin_hooks::dragify::attach_drop_handlers(composer_box, cx)
-                    .id("panel-frame-input")
+                plugin_hooks::dragify::attach_drop_handlers(self, composer_box, cx)
+                    .id(self.view_key("panel-frame-input"))
             })
     }
 }
@@ -21295,6 +21922,14 @@ fn editor_style() -> EditorStyle {
             dark: hsla_from(SELECTION),
         },
         caret: crate::editor::StyleColor::Token("--text-default"),
+    }
+}
+
+/// [`editor_style`] for the box a message is written in, whose hint has a colour of its own under some colour themes.
+fn message_box_style() -> EditorStyle {
+    EditorStyle {
+        placeholder: crate::editor::StyleColor::MessagePlaceholder,
+        ..editor_style()
     }
 }
 
@@ -21567,7 +22202,7 @@ pub(crate) fn inline_code_box() -> BoxStyle {
         padding_x: px(3.72),
         height: px(20.),
         top: px(1.),
-        background: hsla("--background-code"),
+        background: settings::client_theme::code_fill().into(),
         border: hsla("--background-mod-strong"),
         radius: px(4.),
         text_line_height: px(18.),
@@ -21600,7 +22235,7 @@ fn preview_code_box() -> BoxStyle {
         padding_x: px(3.38),
         height: px(18.),
         top: px(0.),
-        background: hsla("--background-code"),
+        background: settings::client_theme::code_fill().into(),
         border: hsla("--background-mod-strong"),
         radius: px(4.),
         text_line_height: px(18.),
@@ -21695,8 +22330,19 @@ impl Root {
             .map(|theme| theme.foreground)
             .unwrap_or_else(|| hsla("--text-code"));
         let mut pieces: Vec<Piece> = Vec::new();
-        match &*highlight_kept(language, text) {
-            Code::Lines(lines) => {
+        let code = code_colors::block(language, text);
+        match code.as_deref() {
+            Some(Code::Ansi(runs)) => {
+                pieces.extend(runs.iter().map(|(range, style)| {
+                    let text = text[range.clone()].to_owned();
+                    ansi_piece(&code_font, foreground, *style, text)
+                }));
+            }
+            code => {
+                let lines = match code {
+                    Some(Code::Lines(lines)) => lines.as_slice(),
+                    _ => &[],
+                };
                 for (line_ix, line) in text.lines().enumerate() {
                     if line_ix > 0 {
                         pieces.push(plain_code_piece(&code_font, foreground, "\n".to_owned()));
@@ -21718,12 +22364,6 @@ impl Root {
                         pieces.push(plain_code_piece(&code_font, foreground, text));
                     }
                 }
-            }
-            Code::Ansi(runs) => {
-                pieces.extend(runs.iter().map(|(range, style)| {
-                    let text = text[range.clone()].to_owned();
-                    ansi_piece(&code_font, foreground, *style, text)
-                }));
             }
         }
         inline(pieces, px(18.)).selectable(key, self.selection.clone(), hsla_from(SELECTION))
@@ -21794,6 +22434,11 @@ fn window_controls() -> AnyElement {
 
 /// [`window_controls`] with standard buttons `size` wide and tall.
 fn window_controls_sized(size: f32) -> AnyElement {
+    window_controls_tinted(size, color)
+}
+
+/// [`window_controls_sized`] in the colors `tint` gives the tokens.
+fn window_controls_tinted(size: f32, tint: fn(&str) -> gpui::Rgba) -> AnyElement {
     // Under the desktop's own title bar its buttons are the window's; gravecord's would only repeat them.
     if !crate::window_frame::own_window_controls() {
         return div().into_any_element();
@@ -21837,20 +22482,20 @@ fn window_controls_sized(size: f32) -> AnyElement {
                     _ => {}
                 })
             })
-            .hover(|style| style.bg(color(hover_background)))
+            .hover(|style| style.bg(tint(hover_background)))
             .when(!close, |button| {
-                button.active(|style| style.bg(color("--interactive-background-active")))
+                button.active(|style| style.bg(tint("--interactive-background-active")))
             })
             .child(
                 svg()
                     .path(format!("icons/{name}.svg"))
                     .id(SharedString::from(format!("{id}-icon")))
                     .size(px(12.))
-                    .text_color(color("--interactive-text-default"))
-                    .group_hover(id, |style| style.text_color(color(hover_icon)))
+                    .text_color(tint("--interactive-text-default"))
+                    .group_hover(id, |style| style.text_color(tint(hover_icon)))
                     .when(!close, |image| {
                         image.group_active(id, |style| {
-                            style.text_color(color("--interactive-text-active"))
+                            style.text_color(tint("--interactive-text-active"))
                         })
                     }),
             )
@@ -21868,28 +22513,33 @@ fn window_controls_sized(size: f32) -> AnyElement {
 
 /// How a downloaded picture is decoded: by its key for the vector kinds, else by its first bytes.
 fn image_format(key: &str, bytes: &[u8]) -> ImageFormat {
-    if key.starts_with("emoji:")
-        || key.starts_with("filekind:")
-        || bytes.starts_with(b"<svg")
-        || bytes.starts_with(b"<?xml")
-    {
-        ImageFormat::Svg
-    } else if bytes.starts_with(b"\x89PNG") {
+    // The bytes first: an emoji of another set (`emoji_sets`) may be a picture.
+    if bytes.starts_with(b"\x89PNG") {
         ImageFormat::Png
     } else if bytes.starts_with(b"RIFF") {
         ImageFormat::Webp
     } else if bytes.starts_with(b"GIF8") {
         ImageFormat::Gif
+    } else if bytes.starts_with(b"\xff\xd8") {
+        ImageFormat::Jpeg
+    } else if key.starts_with("emoji:")
+        || key.starts_with("filekind:")
+        || bytes.starts_with(b"<svg")
+        || bytes.starts_with(b"<?xml")
+    {
+        ImageFormat::Svg
     } else {
         ImageFormat::Jpeg
     }
 }
 
 fn avatar_source(user: &User) -> (String, String) {
-    // Not in the pinned client: UserPFP's avatar (`plugin_hooks/userpfp.rs`).
-    if let Some(url) = plugin_hooks::userpfp_avatar(user, false) {
-        return (format!("userpfp:{url}"), url);
-    }
+    // Not in the pinned client: EditUsers' and UserPFP's avatars (`plugin_hooks/edit_users.rs`).
+    plugin_hooks::edit_users::custom_avatar(user, false).unwrap_or_else(|| own_avatar_source(user))
+}
+
+/// `avatar_source` of the avatar the account itself has.
+fn own_avatar_source(user: &User) -> (String, String) {
     match &user.avatar {
         // Clyde's local notices: the bot's own image, a client asset (`/assets/9380e4b5bd8d267c.png` in the row of
         // design/dom/failed-message/clyde-notice-darker-cozy.json).
@@ -21922,6 +22572,10 @@ const MEMBER_ROW_SIDE: u32 = 128;
 /// `avatar_source` for a picture whose file side is `side` (module 486020 `kr(size * devicePixelRatio)`): the rows'
 /// file up to its side, a file of its own above it.
 fn avatar_source_at(user: &User, side: u32) -> (String, String) {
+    // Not in the pinned client: a chosen avatar has one file for every side (`plugin_hooks/edit_users.rs`).
+    if let Some(custom) = plugin_hooks::edit_users::custom_avatar(user, false) {
+        return custom;
+    }
     match &user.avatar {
         Some(hash) if side > AVATAR_ROW_SIDE && !(user.bot && user.id == 1 && hash == "clyde") => (
             format!("avatar:{}:{hash}@{side}", user.id),
@@ -21933,9 +22587,12 @@ fn avatar_source_at(user: &User, side: u32) -> (String, String) {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _step = gpui::turns::step("render", gpui::turns::Detail::None);
         self.sync_presence_plugin();
         #[cfg(feature = "capture")]
         crate::perf::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "capture")]
+        regions::name_draw(window);
         if plugin_hooks::passcode_lock::locked() {
             return self.passcode_lock_screen(window, cx);
         }
@@ -21969,9 +22626,7 @@ impl Render for Root {
         if autoscroll::active(&self.autoscroll) {
             self.hovered = None;
         }
-        self.interaction_modal_frame(window, cx);
         self.sync_timeout_banner(cx);
-        let timeout_until = self.timeout_banner_until();
         let timeout_notice = self.timeout_notice(cx);
         self.ensure_billing_address_editors(cx);
         self.location_frame();
@@ -22006,9 +22661,13 @@ impl Render for Root {
         self.video_note_window(window, cx);
         // Not in the pinned client: VoiceStats follows its own switch (`plugin_hooks/voice_stats.rs`).
         self.voice_stats_observe(cx);
+        // Not in the pinned client: VoiceChannelLog follows the call and its own switch
+        // (`plugin_hooks/voice_channel_log.rs`).
+        self.voice_channel_log_observe();
         self.font_loader_ensure_registered(window);
         note_ui_letter_spacing(window);
         self.themes_sync_runtime(window, cx);
+        self.sync_emoji_look(window.scale_factor(), cx);
         let frame_background = self.frame_background(window);
         #[cfg(target_os = "windows")]
         self.sync_glass_caption(window, cx);
@@ -22025,6 +22684,7 @@ impl Render for Root {
         motion::begin_view(cx.entity_id());
         motion::side_panel::sync_context((self.guild, self.channel));
         smooth_scroll::begin_frame(self.pref_on(smooth_scroll::SETTING, true));
+        status_ring::begin_frame(self.pref_on(status_ring::SETTING, false));
         self.regions.ensure(&cx.entity(), cx);
         regions::begin_frame(window.window_handle().window_id().as_u64());
         let side_messages = self.thread_side.as_ref().and_then(|side| self.stores.messages.get(&side.channel));
@@ -22072,6 +22732,8 @@ impl Render for Root {
             top.item_ix + usize::from(top.offset_in_item > px(0.)),
         );
         self.sync_focus(window, cx);
+        // After it, as a layer that opens takes the focus from the page below.
+        self.interaction_modal_frame(window, cx);
         self.passcode_frame(window, cx);
         self.composer_focus
             .set(self.composer.read(cx).focus_handle(cx).is_focused(window));
@@ -22257,18 +22919,20 @@ impl Render for Root {
                 (
                     self.pref_on("display_name_styles", true),
                     settings::client_theme::active().map(|swatch| swatch.name),
-                    settings::client_theme::previewing(),
-                    settings::client_theme::generation(),
-                    crate::themes::generation(),
+                    regions::shared_look(settings::client_theme::previewing() as u64),
+                    regions::shared_look(settings::client_theme::generation() as u64),
+                    regions::shared_look(crate::themes::generation()),
                     self.pref_index(settings::prefs::TIME_FORMAT, 0),
-                    dc_intl::generation(),
+                    regions::shared_look(dc_intl::generation()),
                     self.combined_sidebar_width().to_bits(),
                 ),
                 (
-                    crate::plugins::revision(),
+                    regions::shared_look(crate::plugins::revision()),
                     self.ui_density() as u8,
                     self.rail_width().to_bits(),
-                    self.member_list_width().to_bits(),
+                    // A drag of its edge redraws what stands beside the edge itself (`member_width.rs`).
+                    (!self.member_width.is_dragging())
+                        .then(|| self.member_list_width().to_bits()),
                     self.user_panel_height.map(|h| f32::from(h).to_bits()),
                     self.dm_profile_region_width(self.viewport.0, self.viewport.1)
                         .map(f32::to_bits),
@@ -22293,6 +22957,7 @@ impl Render for Root {
             self.sync_sticker_viewport();
         }
         self.music_controls_sync();
+        self.sync_beside(cx);
         self.sidebar_chat_sync(cx);
         self.sync_voice_page(cx);
         let feed = (self.data_revision, self.guild, self.ready);
@@ -22304,11 +22969,7 @@ impl Render for Root {
         // The member list in a guild or group DM, the profile beside a 1:1 DM.
         let members_collapsed = plugin_hooks::collapsible_ui::members_list_collapsed();
         let search_open = self.search_results_open();
-        let sidebar_chat_w = if plugin_hooks::sidebar_chat::active_sidebar_channel().is_some() {
-            crate::plugins::sidebar_chat::current_width()
-        } else {
-            0.
-        };
+        let sidebar_chat_w = self.sidebar_chat_room();
         let members = if self.mod_view_here() {
             // The Mod View panel (480) opens beside the member list on wide windows; hide members below 1200px so
             // chat never collapses to zero.
@@ -22324,12 +22985,7 @@ impl Render for Root {
         } else if self.new_thread.is_some() || self.thread_side_docked() {
             // The New Thread panel and an open thread replace the member list: 480 / `thread_side_width` after the
             // 8px resize handle and the chat column's own 1px right border.
-            (if self.new_thread.is_some() {
-                480.
-            } else {
-                self.thread_side_width()
-            }) + 8.
-                + 1.
+            self.beside_room()
         } else if search_open {
             side_panel_width(419.)
         } else if !members_collapsed && self.group_members_shown() {
@@ -22395,7 +23051,10 @@ impl Render for Root {
             .track_focus(&self.focus)
             // Not in the pinned client: MessageClickActions follows held keys and presses (`plugin_hooks.rs`).
             .when(!crate::plugins::bypassed(), |root| {
-                plugin_hooks::follow_message_clicks(root, window.is_window_active())
+                plugin_hooks::follow_message_clicks(
+                    root,
+                    window.is_window_active() || self.input_window(cx).is_some(),
+                )
             })
             .on_key_down(cx.listener(Self::on_key))
             // Escape closes settings before the focused field, which would take it for itself, sees it.
@@ -22456,7 +23115,7 @@ impl Render for Root {
                 }
             }))
             .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
-                this.fast_delete_key_up(cx);
+                this.fast_delete_key(&event.keystroke, cx);
                 this.voice_key_up(&event.keystroke, cx);
             }))
             .on_modifiers_changed(cx.listener(
@@ -22490,7 +23149,7 @@ impl Render for Root {
                 }
                 this.confirm_chat_input(window, cx);
                 this.keyboard_sounds_on_key(keys, event.is_held);
-                this.fast_delete_key_down(keys, cx);
+                this.fast_delete_key(keys, cx);
                 if !event.is_held && plugin_hooks::toggle_video_bind::should_toggle_camera(keys) {
                     this.voice_camera_toggle(cx);
                     cx.stop_propagation();
@@ -22516,7 +23175,7 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                if this.content_warning.is_some() && !event.is_held {
+                if this.content_warning_shown(None) && !event.is_held {
                     let plain = !keys.modifiers.shift
                         && !keys.modifiers.control
                         && !keys.modifiers.alt
@@ -22555,27 +23214,9 @@ impl Render for Root {
                     return;
                 }
                 if keys.key == "escape"
-                    && (this.passcode_escape(window, cx)
-                        || this.draft_navigator_escape(cx)
-                        || this.scheduled_messages_escape(cx)
-                        || plugin_hooks::gif_collections::close_modal()
-                        || plugin_hooks::decode_base64::close()
-                        || plugin_hooks::view_raw::close()
-                        || plugin_hooks::custom_user_colors::close()
-                        || plugin_hooks::duplicate_category::close()
+                    && (this.plugin_dialog_escape(window, cx)
                         || plugin_hooks::find_reply::close()
-                        || plugin_hooks::in_role::close()
-                        || plugin_hooks::ghosted::close_modal()
-                        || plugin_hooks::voice_channel_log::close_modal()
-                        || plugin_hooks::better_sessions::close_rename()
-                        || plugin_hooks::custom_folder_icons::close_modal()
-                        || plugin_hooks::equicord_toolbox::close()
-                        || plugin_hooks::new_plugins_manager::close_modal()
-                        || plugin_hooks::profile_sets::close_modal()
-                        || plugin_hooks::invisible_chat::close_modals()
-                        || plugin_hooks::timezones::close_modal()
-                        || plugin_hooks::translate::close_modal()
-                        || plugin_hooks::review_db::close())
+                        || plugin_hooks::equicord_toolbox::close())
                 {
                     cx.stop_propagation();
                     return;
@@ -22687,11 +23328,8 @@ impl Render for Root {
                 // Enter in the recorder bar stops the recording or sends the draft; the bar has no text field.
                 if keys.key == "enter"
                     && !keys.modifiers.modified()
-                    && this
-                        .channel
-                        .is_some_and(|channel| this.voice_rec.borrow().active_in(channel))
+                    && this.voice_record_enter(None, window, cx)
                 {
-                    this.voice_record_send(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -22890,10 +23528,6 @@ impl Render for Root {
                     return;
                 }
                 if keys.key == "escape" && this.feedback_escape(cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if keys.key == "escape" && this.screen_recorder_escape(cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -23173,10 +23807,7 @@ impl Render for Root {
                     return;
                 }
                 if keys.key == "escape"
-                    // Not in the pinned client: MessageLoggerEnhanced's log view, over the rest
-                    // (`plugin_hooks/message_logger_enhanced.rs`).
-                    && (this.message_logger_enhanced_escape(cx)
-                        || this.oauth_escape(cx)
+                    && (this.oauth_escape(cx)
                         || this.now_playing_escape(cx)
                         || this.activity_dialog_escape(cx)
                         || this.activity_shelf_escape(cx))
@@ -23201,6 +23832,7 @@ impl Render for Root {
                         return;
                     }
                 }
+                this.interaction_modal_key(event, window, cx);
                 if this.keyboard_key(event, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -23249,6 +23881,7 @@ impl Render for Root {
                 }
                 if event.keystroke.key == "escape" && this.vv.menu.take().is_some() {
                     this.vv.quality_open = false;
+                    this.vv.cameras_open = false;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -23357,10 +23990,10 @@ impl Render for Root {
                     this.menu = None;
                     cx.notify();
                     cx.stop_propagation();
-                } else if event.keystroke.key == "escape" && this.slash.launcher.is_some() {
+                } else if event.keystroke.key == "escape" && this.launcher_open() {
                     // The Apps launcher is a popout (`POPOUT_CLOSE` of module 92960, before the chat's own Escape);
                     // its field's Cancel never comes, the key stops here.
-                    this.slash.launcher = None;
+                    this.close_launcher();
                     cx.notify();
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.picker.is_some() {
@@ -23512,7 +24145,7 @@ impl Render for Root {
             })
             .children({
                 let size = window.viewport_size();
-                self.theme_backdrop(f32::from(size.width), f32::from(size.height))
+                self.theme_backdrop(f32::from(size.width), f32::from(size.height), window, cx)
             })
             // Any mouse press ends keyboard mode (module 203480 listens on the window). The listener above is tied
             // to this element's hitbox, which a layer that takes the mouse (User Settings, a dialog) covers: a press
@@ -23561,6 +24194,7 @@ impl Render for Root {
                                     if this.sidebar_resizing.is_some() {
                                         this.sidebar_resize_move(event, cx);
                                     }
+                                    this.member_width_move(event, cx);
                                     if this.thread_side_resizing() {
                                         if !event.dragging() {
                                             this.thread_side_resize_end(cx);
@@ -23571,9 +24205,7 @@ impl Render for Root {
                                             );
                                         }
                                     }
-                                    if this.sidebar_chat_resizing() {
-                                        this.sidebar_chat_resize_move(event, cx);
-                                    }
+                                    this.sidebar_chat_resize_move(event, cx);
                                     if event.dragging() {
                                         let started = this.selection.borrow_mut().start_chat_drag(event.position);
                                         let dragging = this.selection.borrow().is_dragging();
@@ -23600,12 +24232,11 @@ impl Render for Root {
                                     if this.sidebar_resizing.is_some() {
                                         this.sidebar_resize_end(cx);
                                     }
+                                    this.member_width_end(cx);
                                     if this.thread_side_resizing() {
                                         this.thread_side_resize_end(cx);
                                     }
-                                    if this.sidebar_chat_resizing() {
-                                        this.sidebar_chat_resize_end(cx);
-                                    }
+                                    this.sidebar_chat_resize_end(cx);
                                     if event.button == MouseButton::Left {
                                         let mut selection = this.selection.borrow_mut();
                                         if selection.start_chat_drag(event.position) {
@@ -23655,6 +24286,7 @@ impl Render for Root {
             .children(self.members_join_layer(window, cx))
             .children(self.members_filter_layer(window, cx))
             .children(self.members_prune_modal(cx))
+            .children(self.members_list_modal(window, cx))
             .children(self.engagement_select_layer(window, cx))
             .children(self.sound_dialog_modal(cx))
             .children(self.stream_report_modal(cx))
@@ -23714,7 +24346,7 @@ impl Render for Root {
             .children(self.pins_popout(window, cx))
             // The overlays a message opens in the popped-out window are drawn there (`call_popout.rs`).
             .children(
-                (!self.popout_layers.profile.in_popout())
+                self.popout_layers.profile.window().is_none()
                     .then(|| self.profile_layer(window, cx))
                     .flatten(),
             )
@@ -23864,7 +24496,14 @@ impl Render for Root {
                             .is_some_and(|view| Some(view.guild) == self.guild)
                         {
                             chat_page = layout.is_some();
-                            self.member_safety_view(cx)
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .child(self.member_safety_view(cx))
+                                .children(self.mod_view_side(window, cx))
+                                .into_any_element()
                         } else if self.onboarding_flow_active() {
                             self.onboarding_flow_page(window, cx)
                         } else if !self.guild_guide_open
@@ -23902,7 +24541,9 @@ impl Render for Root {
                             chat_page = true;
                             let gating = self.spoiler_gating_channel();
                             let themed = settings::client_theme::active().is_some();
-                            let beside_panel = self.new_thread.is_some() || self.thread_side_docked();
+                            let beside_panel = self.new_thread.is_some()
+                                || self.thread_side_docked()
+                                || self.sidebar_chat_docked();
                             // The New Thread panel sits beside the whole chat column, header included.
                             div()
                                 .flex()
@@ -23917,7 +24558,7 @@ impl Render for Root {
                                             "chat",
                                             [
                                                 1.,
-                                                if self.new_thread.is_some() || self.thread_side_docked() {
+                                                if beside_panel {
                                                     1.
                                                 } else {
                                                     0.
@@ -23932,7 +24573,7 @@ impl Render for Root {
                                         .min_w(px(0.))
                                         .h_full()
                                         .when(plugin_hooks::dragify::allow_chat_body_drop(), |chat| {
-                                            plugin_hooks::dragify::attach_drop_handlers(chat, cx)
+                                            plugin_hooks::dragify::attach_drop_handlers(self, chat, cx)
                                         })
                                         // `.chat_z_gUBg[data-has-border=true]`: a 1px `--app-frame-border` top
                                         // border; only a voice channel showing its call goes without, and that is
@@ -24055,64 +24696,12 @@ impl Render for Root {
                                                             regions::style_of(regions::Kind::Messages),
                                                         ))
                                                         .children(timeout_notice);
-                                                    let composer = match self.chat_blocker() {
-                                                        // `wrapper_ST_Y69` sits where the composer's form does: 8px in
-                                                        // and over the list's last 16px.
-                                                        Some(blocker) => div()
-                                                            .flex_none()
-                                                            .mt(px(-16.))
-                                                            .px(px(8.))
-                                                            .pb(px(8.))
-                                                            .child(match blocker {
-                                                                blocked::ChatBlocker::System {
-                                                                    changelog,
-                                                                } => self
-                                                                    .system_dm_composer(changelog, cx),
-                                                                blocked::ChatBlocker::Blocked(user) => {
-                                                                    self.blocked_composer(user, cx)
-                                                                }
-                                                            })
-                                                            .into_any_element(),
-                                                        // Module 699344 `renderMessageBanner`: a timeout replaces
-                                                        // the whole form, ahead of the gates inside it.
-                                                        None if let Some(until) = timeout_until => {
-                                                            self.timeout_composer(until, cx)
-                                                        }
-                                                        // Module 678655's order: the Follow bar, an account
-                                                        // that is not claimed, rules screening, then the
-                                                        // server's other verification reasons.
-                                                        None if self.follow_blocker_applies() => {
-                                                            self.follow_composer(cx)
-                                                        }
-                                                        None if self.verification_gate()
-                                                            == Some(verification_gate::Gate::NotClaimed) =>
-                                                        {
-                                                            self.verification_composer(
-                                                                verification_gate::Gate::NotClaimed,
-                                                                cx,
-                                                            )
-                                                        }
-                                                        None if self.screening_pending() => {
-                                                            self.screening_composer(cx)
-                                                        }
-                                                        None if let Some(gate) =
-                                                            self.verification_gate() =>
-                                                        {
-                                                            self.verification_composer(gate, cx)
-                                                        }
-                                                        None if let Some(guild) = self
-                                                            .guild
-                                                            .filter(|g| self.is_lurking_guild(*g)) =>
-                                                        {
-                                                            self.lurker_composer(guild, cx)
-                                                        }
-                                                        None => self
-                                                            .regions
-                                                            .place_composer()
-                                                            .unwrap_or_else(|| {
-                                                                self.composer_bar(cx).into_any_element()
-                                                            }),
-                                                    };
+                                                    let composer = self
+                                                        .chat_form(cx)
+                                                        .or_else(|| self.regions.place_composer())
+                                                        .unwrap_or_else(|| {
+                                                            self.composer_bar(cx).into_any_element()
+                                                        });
                                                     let messages = if self.detached_input(layout).is_some() {
                                                         div()
                                                             .flex()
@@ -24163,6 +24752,7 @@ impl Render for Root {
                                                         );
                                                         let separation = Self::member_list_separation();
                                                         let panel = div()
+                                                            .relative()
                                                             .flex_none()
                                                             .w(px(separation + member_w))
                                                             .h_full()
@@ -24194,6 +24784,7 @@ impl Render for Root {
                                                                     .into_any_element(),
                                                                 None => members,
                                                             })
+                                                            .child(self.member_width_handle(cx))
                                                             .into_any_element();
                                                         this.child(motion::side_panel::wrap(
                                                             frame, panel,
@@ -24300,7 +24891,11 @@ impl Render for Root {
                                                 ),
                                         )
                                         .when(beside_panel && themed, |chat| {
-                                            chat.child(themed_chat_borders())
+                                            chat.children(settings::client_theme::frame_corner(
+                                                12.,
+                                                settings::client_theme::Side::Right,
+                                            ))
+                                            .child(themed_chat_borders())
                                         }),
                                 )
                                 .when(beside_panel && themed, |row| {
@@ -24354,7 +24949,7 @@ impl Render for Root {
                                                     w,
                                                 );
                                                 frame.and_then(|frame| {
-                                                    self.thread_side_panel(cx)
+                                                    self.thread_side_panel(window, cx)
                                                         .map(|panel| (Some(frame), panel))
                                                 })
                                             } else {
@@ -24363,7 +24958,7 @@ impl Render for Root {
                                                     true,
                                                     w,
                                                 );
-                                                self.thread_side_panel(cx)
+                                                self.thread_side_panel(window, cx)
                                                     .map(|panel| (None, panel))
                                             }
                                         } else {
@@ -24382,32 +24977,8 @@ impl Render for Root {
                                         })
                                     },
                                 )
-                                .when_some(
-                                    {
-                                        if self.mod_view_here() {
-                                            let frame = motion::side_panel::step(
-                                                motion::side_panel::Slot::ModView,
-                                                true,
-                                                480.,
-                                            );
-                                            frame.and_then(|frame| {
-                                                self.mod_view_panel(window, cx)
-                                                    .map(|panel| (frame, panel))
-                                            })
-                                        } else {
-                                            motion::side_panel::snap(
-                                                motion::side_panel::Slot::ModView,
-                                                false,
-                                                0.,
-                                            );
-                                            None
-                                        }
-                                    },
-                                    |this, (frame, panel)| {
-                                        this.child(motion::side_panel::wrap(frame, panel))
-                                    },
-                                )
-                                .children(self.sidebar_chat_panel(cx))
+                                .children(self.mod_view_side(window, cx))
+                                .children(self.sidebar_chat_panel(window, cx))
                                 .into_any_element()
                         };
                     // A floating-panel theme: a page other than a channel's is one panel; the window keeps a gap
@@ -24476,31 +25047,33 @@ impl Render for Root {
             .children(self.post_media_popout(cx))
             // A message menu opened in the popped-out call window is drawn there (``call_popout.rs``).
             .children(
-                call_popout::menu_drawn_here(self.message_menu_in_popout(), false)
+                self.message_menu_window().is_none()
                     .then(|| self.context_menu(window, cx))
                     .flatten(),
             )
             .children(
-                call_popout::menu_drawn_here(self.message_menu_in_popout(), false)
+                self.message_menu_window().is_none()
                     .then(|| self.menu_submenu(window, cx))
                     .flatten(),
             )
             .children(
-                (!self.popout_layers.delete.in_popout())
+                self.popout_layers.delete.window().is_none()
                     .then(|| self.delete_modal(cx))
                     .flatten(),
             )
             .children(self.leaving_modal(cx))
             .children(self.voice_dialog_layer(cx))
             .children(self.pin_modal(cx))
-            // Not in the pinned client: SendTimestamps' Timestamp Picker (`plugin_hooks/send_timestamps.rs`).
-            .children(self.send_timestamps_modal(cx))
             .children(self.voice_discard_modal(cx))
-            .children(self.too_long_modal(cx))
+            .children(
+                self.layer_of(self.layer_views.too_long, None, |this| this.too_long_modal(cx))
+                    .flatten(),
+            )
             .children(self.search_popout(window, cx))
             .children(
                 (!self.context.in_overlay
-                    && call_popout::menu_drawn_here(self.context.in_popout, false))
+                    && !self.context.in_activity_window
+                    && self.context.window.is_none())
                     .then(|| self.context_menu_layer(window, cx))
                     .flatten(),
             )
@@ -24557,59 +25130,10 @@ impl Render for Root {
             .children(self.mentions_filter_layer(cx))
             .children(self.friend_menu_layer(cx))
             .children(self.remove_friend_modal(cx))
-            // Not in the pinned client: ServerInfo's dialog (`plugin_hooks/server_info.rs`).
-            .children(self.server_info_layer(cx))
-            // Not in the pinned client: MessageTags' tag dialog (`plugin_hooks/message_tags.rs`).
-            .children(self.message_tags_dialog(window, cx))
-            // Not in the pinned client: VoiceMessages' dialog (`plugin_hooks/voice_messages.rs`).
-            .children(self.voice_messages_dialog(cx))
-            // Not in the pinned client: ClipUpload's dialog (`plugin_hooks/clip_upload.rs`).
-            .children(self.clip_upload_dialog(cx))
-            // Not in the pinned client: ScreenRecorder's source picker (`plugin_hooks/screen_recorder.rs`).
-            .children(self.screen_recorder_dialog(cx))
-            // Not in the pinned client: HideServers' modal (`plugin_hooks/hide_servers.rs`).
-            .children(self.hidden_servers_dialog(cx))
             // Not in the pinned client: RecentDMSwitcher's cycling overlay (`plugin_hooks/recent_dm_switcher.rs`).
             .children(self.recent_dm_switcher_layer(cx))
-            .children(self.draft_navigator_layer(cx))
-            .children(self.scheduled_messages_layer(cx))
-            .children(self.command_palette_layer(cx))
-            .children(self.keyboard_navigation_layer(cx))
-            .children(self.gif_collections_dialog(window, cx))
-            .children(self.decode_base64_dialog(cx))
-            .children(self.view_raw_dialog(cx))
-            .children(self.in_role_modal(cx))
-            .children(self.ghosted_dialog(cx))
-            .children(self.voice_channel_log_dialog(cx))
-            .children(self.custom_user_colors_dialog(cx))
-            .children(self.duplicate_category_dialog(cx))
-            // Not in the pinned client: Quoter's dialog (`plugin_hooks/quoter.rs`).
-            .children(self.quoter_dialog(window, cx))
-            // Not in the pinned client: GifMaker's dialog (`plugin_hooks/gif_maker.rs`).
-            .children(self.gif_maker_dialog(window, cx))
-            // Not in the pinned client: UserPFP's Custom Avatar dialog (`plugin_hooks/userpfp.rs`).
-            .children(self.userpfp_dialog(window, cx))
-            // Not in the pinned client: Decor's dialogs (`plugin_hooks/decor.rs`).
-            .children(self.decor_dialog(window, cx))
-            // Not in the pinned client: VoiceMessageTranscriber's dialogs
-            // (`plugin_hooks/voice_message_transcriber.rs`).
-            .children(self.transcriber_layer(window, cx))
-            // Not in the pinned client: ZipPreview's file dialog (`plugin_hooks/zip_preview.rs`).
-            .children(self.zip_preview_dialog(window, cx))
-            // Not in the pinned client: PermissionsViewer's dialog (`plugin_hooks/permissions_viewer.rs`).
-            .children(self.permissions_viewer_dialog(window, cx))
-            // Not in the pinned client: MessageLogger's edit history (`plugin_hooks/message_logger.rs`).
-            .children(self.message_logger_dialog(cx))
-            // Not in the pinned client: MessageLoggerEnhanced's log view (`plugin_hooks/message_logger_enhanced.rs`).
-            .children(self.message_logger_enhanced_dialog(cx))
-            // Not in the pinned client: ExpressionManager's clone dialog and confirmations
-            // (`plugin_hooks/expression_manager.rs`).
-            .children(self.expression_manager_dialogs(cx))
-            .children(self.login_with_qr_dialog(window, cx))
-            .children(self.sekai_stickers_dialog(window, cx))
-            .children(self.song_spotlight_dialog(window, cx))
-            .children(self.better_image_editor_dialog(window, cx))
-            .children(self.remix_revived_dialog(window, cx))
+            // Not in the pinned client: the plugins' dialogs (`plugin_hooks/dialogs.rs`).
+            .children(self.page_plugin_dialogs(window, cx))
             .children(self.not_friend_modal(cx))
             .children(self.favorites_full_modal(cx))
             .children(self.chat_alert_modal(cx))
@@ -24625,11 +25149,11 @@ impl Render for Root {
             .children(self.birthday_layers(window, cx))
             .children(self.library_remove_modal(cx))
             .children(self.library_hide_modal(cx))
-            .children(self.library_game_menu_layer(cx))
+            .children(self.library_game_menu_layer(window, cx))
             .children(self.library_launch_menu_layer(cx))
             .children(self.boost_cancel_modal_layer(cx))
             .children(self.channel_link_modal_layer(cx))
-            .children(self.hub_add_server_modal_layer(cx))
+            .children(self.hub_add_server_modal_layer(window, cx))
             .children(self.role_subscription_modal_layer(cx))
             .children(self.search_feedback_modal_layer(cx))
             .children(self.payment_source_picker_layer(cx))
@@ -24701,7 +25225,10 @@ impl Render for Root {
             .children(self.monetization_onboarding_layer(cx))
             .children(self.sticker_nitro_upsell_layer(cx))
             .children(self.guild_theme_editor_layer(cx))
-            .children(self.content_warning_layer(cx))
+            .children(
+                self.layer_of(self.layer_views.warning, None, |this| this.content_warning_layer(cx))
+                    .flatten(),
+            )
             .children(self.guild_sub_selection_layer(cx))
             .children(self.orb_multiplier_layer(cx))
             .children(self.forum_default_reaction_layer(cx))
@@ -24758,7 +25285,10 @@ impl Render for Root {
             .children(self.interaction_iframe_modal(window, cx))
             .children(self.status_popout_layer(window, cx))
             .children(self.custom_status_modal(cx))
-            .children(self.plus_menu_layer(window, cx))
+            .children(
+                self.layer_of(self.layer_views.plus, None, |this| this.plus_menu_layer(window, cx))
+                    .flatten(),
+            )
             .children(self.leave_modal(cx))
             .children(self.destructive_modal(cx))
             .children(self.mfa_step_modal(window, cx))
@@ -24790,12 +25320,15 @@ impl Render for Root {
             .children(self.claim_before_purchase_layer(cx))
             .children(self.nitro_upload_badge_upsell(cx))
             .children(self.nitro_required_modal(cx))
-            .children(self.template_accept_modal_layer(cx))
+            .children(self.template_accept_modal_layer(window, cx))
             .children(self.activity_invite_modal_layer(cx))
             .children(self.wishlist_nux_overlay(cx))
             .children(self.nitro_upsell_overlay(cx))
             .children(self.gift_ready_overlay(cx))
-            .children(self.modify_attachment_modal(cx))
+            .children(
+                self.layer_of(self.layer_views.attachment, None, |this| this.modify_attachment_modal(cx))
+                    .flatten(),
+            )
             .children(self.report_issue_modal(cx))
             .children(self.game_profile_layer(cx))
             .children(self.clip_participants_popout_layer(cx))
@@ -24807,10 +25340,16 @@ impl Render for Root {
             .children(self.gdm_cleanup_modal(cx))
             .children(self.sent_edit_modal(cx))
             .children(self.snooze_layer(cx))
-            .children(self.poll_modal(cx))
-            .children(self.schedule_modal_layer(window, cx))
+            .children(
+                self.layer_of(self.layer_views.poll, None, |this| this.poll_modal(cx))
+                    .flatten(),
+            )
+            .children(
+                self.layer_of(self.layer_views.schedule, None, |this| this.schedule_modal_layer(window, cx))
+                    .into_iter()
+                    .flatten(),
+            )
             .children(self.badge_modal_layer(cx))
-            .children(self.friendship_rank_modal_layer(cx))
             .children(app_storefront)
             .children(self.frames_announcement_layer(cx))
             .children(self.age_verification_modal_layer(cx))
@@ -24855,25 +25394,20 @@ impl Render for Root {
             .children(self.app_toast_layer())
             .children(self.party_mode_overlay())
             .children(self.equicord_toolbox_popout(cx))
-            .children(self.better_sessions_modal(cx))
-            .children(self.passcode_dialog(cx))
-            .children(self.custom_folder_icon_modal(cx))
-            .children(self.new_plugins_modal(cx))
-            .children(self.profile_sets_modal(cx))
+            .children(self.collapsible_ui_detached_user_area(cx))
+            .children(self.collapsible_ui_restore_pill(cx))
+            .children(self.top_plugin_dialogs(window, cx))
             .children(snowfall)
             .children(self.cursor_buddy_overlay(cx))
             .children(self.toast_notifications_layer(cx))
-            .children(self.invisible_chat_modals(cx))
-            .children(self.timezones_modal(cx))
-            .children(self.translate_modal(cx))
-            .children(self.collapsible_ui_detached_user_area(cx))
-            .children(self.collapsible_ui_restore_pill(cx))
-            .children(self.review_db_modal(window, cx))
             // Not in the pinned client: the plugins' notification card (`plugin_hooks/plugin_notifications.rs`).
             .children(self.plugin_notification_layer(window, cx))
             .children(
-                (!self.popout_layers.picker.in_popout())
-                    .then(|| self.picker_layer(window, cx))
+                self.popout_layers.picker.window().is_none()
+                    .then(|| {
+                        self.in_view(self.layer_views.picker, |this| this.picker_layer(window, cx))
+                            .flatten()
+                    })
                     .flatten(),
             )
             .children(self.soundboard_gift_picker(window, cx))
@@ -24882,9 +25416,9 @@ impl Render for Root {
             // Module 638421: the error page in place of the app when the locale's catalog failed to load.
             .children(locale_error)
             .children(self.splash_layer(window, cx))
-            .when(self.sidebar_resizing.is_some(), |root| {
+            .when(self.sidebar_resizing.is_some() || self.member_width.is_dragging(), |root| {
                 // `.dragging_pog62O` (795186): lock `ew-resize` and suppress pointer/hover hit-testing
-                // across the window while the sidebar edge is dragged.
+                // across the window while the sidebar edge (or the member list's) is dragged.
                 root.child(
                     div()
                         .id("sidebar-resize-shield")
@@ -25065,6 +25599,21 @@ fn bar_button(id: &'static str, name: &'static str, selected: bool) -> gpui::Sta
         )
 }
 
+/// The colour of `status`, its raw token (module 935154, the same in every theme), and the token a CSS theme names it
+/// by.
+fn status_tokens(status: &str) -> (&'static str, &'static str) {
+    match status {
+        "dnd" => ("--red-new-46", "--icon-status-dnd"),
+        "idle" => ("--yellow-new-30", "--icon-status-idle"),
+        "invisible" | "offline" => ("--neutral-34", "--icon-status-offline"),
+        // `PLATFORM_TWITCH` (module 935154).
+        "streaming" => ("--platform-twitch", "--streaming"),
+        _ => ("--green-new-38", "--icon-status-online"),
+    }
+}
+
+/// The status of a 32px avatar. While "Status ring around avatars" is on, this and the other dots here are the ring
+/// (`status_ring.rs`).
 fn status_dot(status: &str, ring: &str) -> impl IntoElement {
     status_dot_sized(status, ring, 10., 3.)
 }
@@ -25075,15 +25624,22 @@ fn status_dot_40(status: &str, ring: &str) -> impl IntoElement {
 }
 
 /// 40px avatar status badge with mobile-online phone silhouette when `status == "online" && mobile`
-/// (module 503062 / `svg-mask-status-online-mobile`).
-pub(super) fn status_dot_40_mobile(status: &str, mobile: bool, ring: &str) -> AnyElement {
+/// (module 503062 / `svg-mask-status-online-mobile`). `corners` is the avatar's radius, for the ring around it
+/// (`status_ring.rs`), which the phone is drawn over.
+pub(super) fn status_dot_40_mobile(
+    status: &str,
+    mobile: bool,
+    ring: &str,
+    corners: f32,
+) -> AnyElement {
+    let around = status_ring::around_corners(status, 12., Some(corners));
     if mobile && matches!(status, "online" | "idle" | "dnd") {
         let tint = match status {
             "idle" => "--yellow-new-30",
             "dnd" => "--red-new-46",
             _ => "--green-new-38",
         };
-        div()
+        let phone = div()
             .absolute()
             .right(px(-2.))
             .bottom(px(-2.))
@@ -25099,7 +25655,7 @@ pub(super) fn status_dot_40_mobile(status: &str, mobile: bool, ring: &str) -> An
                     .w(px(10.))
                     .h(px(14.))
                     .rounded(px(2.))
-                    .bg(color(tint))
+                    .bg(status_ring::corner_tint(status, tint))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -25107,10 +25663,18 @@ pub(super) fn status_dot_40_mobile(status: &str, mobile: bool, ring: &str) -> An
                     .py(px(2.))
                     .child(div().w(px(6.)).h(px(7.)).rounded(px(1.)).bg(color(ring)))
                     .child(div().size(px(2.)).rounded_full().bg(color(ring))),
-            )
-            .into_any_element()
+            );
+        match around {
+            Some(around) => div()
+                .absolute()
+                .inset_0()
+                .child(around)
+                .child(phone)
+                .into_any_element(),
+            None => phone.into_any_element(),
+        }
     } else {
-        status_dot_40(status, ring).into_any_element()
+        around.unwrap_or_else(|| status_dot_40(status, ring).into_any_element())
     }
 }
 
@@ -25137,7 +25701,10 @@ fn status_dot_over(
     cover: &dyn Fn(f32) -> Option<AnyElement>,
     dot: f32,
     out: f32,
-) -> impl IntoElement + use<> {
+) -> AnyElement {
+    if let Some(around) = status_ring::around(status, dot) {
+        return around;
+    }
     let square = theme_radii().square_status;
     let hole = dot + if dot >= 12. { 4. } else { 6. };
     div()
@@ -25152,6 +25719,7 @@ fn status_dot_over(
         .justify_center()
         .children(cover(if square { 0. } else { hole / 2. }))
         .child(status_dot_inner(status, ring, cover, dot))
+        .into_any_element()
 }
 
 /// The dot itself, `dot` px: the dnd bar, offline hole and idle bite cut in the ring colour.
@@ -25162,21 +25730,7 @@ fn status_dot_inner(
     dot: f32,
 ) -> gpui::Div {
     let square = theme_radii().square_status;
-    let tint = match status {
-        "dnd" => "--red-new-46",
-        "idle" => "--yellow-new-30",
-        "invisible" | "offline" => "--neutral-34",
-        // `PLATFORM_TWITCH` (module 935154).
-        "streaming" => "--platform-twitch",
-        _ => "--green-new-38",
-    };
-    let themed_token = match status {
-        "dnd" => "--icon-status-dnd",
-        "idle" => "--icon-status-idle",
-        "invisible" | "offline" => "--icon-status-offline",
-        "streaming" => "--streaming",
-        _ => "--icon-status-online",
-    };
+    let (tint, themed_token) = status_tokens(status);
     let dot_color = if square {
         crate::themes::color_override(themed_token, theme()).unwrap_or_else(|| color(tint))
     } else {
@@ -25299,13 +25853,11 @@ fn header_time(
 }
 
 /// The status of an 80px avatar (`svg-mask-avatar-status-round-80`): a 16px dot at (60, 60) in a 24px hole.
-fn status_dot_large(status: &str, ring: &str) -> impl IntoElement {
-    let tint = match status {
-        "dnd" => "--red-new-46",
-        "idle" => "--yellow-new-30",
-        "invisible" | "offline" => "--neutral-34",
-        _ => "--green-new-38",
-    };
+fn status_dot_large(status: &str, ring: &str) -> AnyElement {
+    if let Some(around) = status_ring::around(status, 16.) {
+        return around;
+    }
+    let (tint, _) = status_tokens(status);
     div()
         .absolute()
         .left(px(56.))
@@ -25334,6 +25886,7 @@ fn status_dot_large(status: &str, ring: &str) -> impl IntoElement {
                 16.,
             )
         })
+        .into_any_element()
 }
 
 #[cfg(feature = "capture")]
@@ -25498,14 +26051,15 @@ impl Root {
                     .flex()
                     .items_start()
                     .justify_between()
-                    .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .size(px(32.))
                                     .rounded(px(8.))
                                     .bg(rgba(0xeb459e33))
@@ -25532,7 +26086,14 @@ impl Root {
                     .child(
                         div()
                             .id("gift-coachmark-close")
+                            .flex_none()
                             .size(px(24.))
+                            // The title of an earned badge is as wide as the card has room for beside the cross
+                            // alone, so the button reaches into the padding.
+                            .when(
+                                matches!(mode, GiftCoachmark::NewGiftingBadgeEarned { .. }),
+                                |close| close.mr(px(-10.)),
+                            )
                             .rounded(px(6.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(0xffffff1a)))
@@ -26450,7 +27011,6 @@ mod tests {
         );
         // Point 1: member list widths, group headers (18 + --space-lg + --space-xxs), member rows.
         assert_eq!(all.map(Density::member_list_width), [256., 264., 268.]);
-        assert_eq!(all.map(Density::member_row_width), [240., 248., 252.]);
         assert_eq!(all.map(Density::member_group_height), [38., 42., 46.]);
         assert_eq!(all.map(|d| d.member_row_height(false)), [42., 42., 42.]);
         assert_eq!(all.map(|d| d.member_row_height(true)), [44., 44., 44.]);

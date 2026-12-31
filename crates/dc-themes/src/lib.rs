@@ -7,6 +7,7 @@
 
 pub mod aliases;
 pub mod color;
+pub mod emoji;
 pub mod layout;
 pub mod loader;
 pub mod meta;
@@ -21,6 +22,7 @@ pub(crate) const MAX_NESTING: usize = 64;
 /// that double each other.
 pub(crate) const MAX_EXPANDED: usize = 8 << 20;
 
+pub use emoji::EmojiRules;
 pub use layout::{
     ChatCard, ComposerBubbles, FrameBox, IconBox, IconTints, LabelStyle, MentionLook, MessageCard, PanelLabel, PanelLabelSlot, PanelLabels,
     ThemeFrame, ThemeLayout, ThemeRadii, ThemeSurfaces, UserDock,

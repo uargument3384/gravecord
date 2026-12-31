@@ -70,7 +70,7 @@ impl Root {
                 username: m.user.username.clone(),
                 tag: m.user.display_name().to_owned(),
                 avatar: m.user.avatar.clone().unwrap_or_default(),
-                extra: format!("Member in {}", guild.name),
+                extra: dc_intl::msg!("plugin.i-remember-you.member-in", name = guild.name),
                 updated_at_ms: now,
             });
         }
@@ -159,7 +159,7 @@ impl Root {
             }
             let ed = cx.new(|cx| {
                 let mut e = Editor::new(super::super::editor_style(), cx);
-                e.set_placeholder("Search saved users by name, ID, or context...".to_owned());
+                e.set_placeholder(dc_intl::tr("Search saved users by name, ID, or context...").to_owned());
                 e
             });
             *slot = Some(ed.clone());
@@ -189,7 +189,7 @@ impl Root {
                         div()
                             .text_size(px(13.))
                             .text_color(color("--text-muted"))
-                            .child(format!("{user_count} saved users • {guild_count} servers")),
+                            .child(dc_intl::msg!("plugin.i-remember-you.saved-users-servers", user_count = user_count, guild_count = guild_count)),
                     )
                     .child(
                         div()
@@ -197,11 +197,11 @@ impl Root {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                super::action_chip("iry-sync", "Sync Now", true, false).on_click(
+                                super::action_chip("iry-sync", dc_intl::tr("Sync Now"), true, false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.i_remember_you_sync_all();
                                         this.put_app_toast(
-                                            "Updated contact backup.".to_owned(),
+                                            dc_intl::tr("Updated contact backup.").to_owned(),
                                             true,
                                             cx,
                                         );
@@ -210,14 +210,14 @@ impl Root {
                                 ),
                             )
                             .child(
-                                super::action_chip("iry-copy", "Copy JSON", false, false).on_click(
+                                super::action_chip("iry-copy", dc_intl::tr("Copy JSON"), false, false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         let json = ensure_data(|data| {
                                             serde_json::to_string_pretty(data).unwrap_or_default()
                                         });
                                         cx.write_to_clipboard(ClipboardItem::new_string(json));
                                         this.put_app_toast(
-                                            "Copied backup JSON to clipboard.".to_owned(),
+                                            dc_intl::tr("Copied backup JSON to clipboard.").to_owned(),
                                             true,
                                             cx,
                                         );
@@ -225,14 +225,14 @@ impl Root {
                                 ),
                             )
                             .child(
-                                super::action_chip("iry-clear", "Clear", false, false).on_click(
+                                super::action_chip("iry-clear", dc_intl::tr("Clear"), false, false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         ensure_data(|data| {
                                             *data = BackupData::default();
                                             flush_data(data);
                                         });
                                         this.put_app_toast(
-                                            "Cleared saved IRememberYou data.".to_owned(),
+                                            dc_intl::tr("Cleared saved IRememberYou data.").to_owned(),
                                             true,
                                             cx,
                                         );
@@ -266,7 +266,7 @@ impl Root {
                                 .py(px(12.))
                                 .text_size(px(12.))
                                 .text_color(color("--text-muted"))
-                                .child("No saved users match your filter."),
+                                .child(dc_intl::tr("No saved users match your filter.")),
                         )
                     })
                     .children(matches.into_iter().map(|u| {
@@ -306,7 +306,7 @@ impl Root {
                             .child(
                                 super::action_chip(
                                     SharedString::from(format!("iry-id-{}", u.id)),
-                                    "Copy ID",
+                                    dc_intl::tr("Copy ID"),
                                     false,
                                     false,
                                 )
@@ -315,7 +315,7 @@ impl Root {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             uid.clone(),
                                         ));
-                                        this.put_app_toast(format!("Copied ID {uid}."), true, cx);
+                                        this.put_app_toast(dc_intl::msg!("plugin.i-remember-you.copied-id", uid = uid), true, cx);
                                     },
                                 )),
                             )

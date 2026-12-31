@@ -928,6 +928,7 @@ impl Root {
             return;
         }
         tracing::debug!(?reason, "memory release");
+        let _step = gpui::turns::step("memory release", gpui::turns::Detail::None);
         // Snapshot on-screen source image ids before `release_all` / sprite-composite drops clear active tables, so
         // `trim_memory_under_pressure` keeps currently visible encoded assets pinned while still freeing decoded pixels.
         let pre_release_protected = if trims_stores(reason) {
@@ -1176,6 +1177,7 @@ impl Root {
         let mode = power_mode(
             !client_unfocused(cx),
             always_animate_shown,
+            self.overlay.shown.is_some(),
             self.call.is_some(),
             self.video_hub.borrow().media_playing(shown),
             crate::sounds::voice_player().status().playing,
@@ -1186,11 +1188,13 @@ impl Root {
     }
 }
 
-/// Power mode decision from window focus, visible `AlwaysAnimate` playback, active voice call, real-time media
+/// Power mode decision from window focus, visible `AlwaysAnimate` playback, the in-game overlay, active voice call, real-time media
 /// playback (including `VoiceMessagesInBackground` and `PictureInPicture`), and active Clips recording.
+#[allow(clippy::too_many_arguments)]
 fn power_mode(
     focused: bool,
     always_animate_shown: bool,
+    overlay_shown: bool,
     voice_connected: bool,
     video_playing: bool,
     voice_message_playing: bool,
@@ -1199,6 +1203,7 @@ fn power_mode(
 ) -> crate::power::Mode {
     crate::power::mode(
         focused || always_animate_shown,
+        overlay_shown,
         voice_connected,
         video_playing || voice_message_playing || pip_playing || clips_recording,
     )
@@ -1299,50 +1304,50 @@ mod tests {
 
         // Focused always stays Full regardless of active call, media, or clip recording.
         assert_eq!(
-            power_mode(true, false, false, false, false, false, false),
+            power_mode(true, false, false, false, false, false, false, false),
             PowerMode::Full
         );
         assert_eq!(
-            power_mode(true, false, true, false, false, false, false),
+            power_mode(true, false, false, true, false, false, false, false),
             PowerMode::Full
         );
         assert_eq!(
-            power_mode(true, false, false, true, true, true, true),
+            power_mode(true, false, false, false, true, true, true, true),
             PowerMode::Full
         );
 
         // Visible window with AlwaysAnimate stays Full even when unfocused.
         assert_eq!(
-            power_mode(false, true, false, false, false, false, false),
+            power_mode(false, true, false, false, false, false, false, false),
             PowerMode::Full
         );
 
         // Background with nothing active (or hidden even with AlwaysAnimate ON) enters IdleBackground.
         assert_eq!(
-            power_mode(false, false, false, false, false, false, false),
+            power_mode(false, false, false, false, false, false, false, false),
             PowerMode::IdleBackground
         );
 
         // Background with a voice call, active video, VoiceMessagesInBackground, PictureInPicture, or
         // standalone Clips recording uses BackgroundMedia (normal priority + per-thread opt-out).
         assert_eq!(
-            power_mode(false, false, true, false, false, false, false),
+            power_mode(false, false, false, true, false, false, false, false),
             PowerMode::BackgroundMedia
         );
         assert_eq!(
-            power_mode(false, false, false, true, false, false, false),
+            power_mode(false, false, false, false, true, false, false, false),
             PowerMode::BackgroundMedia
         );
         assert_eq!(
-            power_mode(false, false, false, false, true, false, false),
+            power_mode(false, false, false, false, false, true, false, false),
             PowerMode::BackgroundMedia
         );
         assert_eq!(
-            power_mode(false, false, false, false, false, true, false),
+            power_mode(false, false, false, false, false, false, true, false),
             PowerMode::BackgroundMedia
         );
         assert_eq!(
-            power_mode(false, false, false, false, false, false, true),
+            power_mode(false, false, false, false, false, false, false, true),
             PowerMode::BackgroundMedia
         );
     }
@@ -1549,6 +1554,8 @@ mod focus_tests {
                 url: None,
                 frame_id: "f".into(),
                 started: std::time::Instant::now(),
+                interactive_pip: false,
+                refreshing: false,
             });
         });
         let look = |front, cx: &mut gpui::VisualTestContext| {

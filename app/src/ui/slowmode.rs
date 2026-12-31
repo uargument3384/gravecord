@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 fn cooldown_label(millis: u64, bypass: bool) -> String {
     if bypass {
-        return "Slowmode Immune".to_owned();
+        return dc_intl::tr("Slowmode Immune").to_owned();
     }
     if millis == 0 {
-        return "Slowmode is enabled.".to_owned();
+        return dc_intl::tr("Slowmode is enabled.").to_owned();
     }
     let seconds = millis / 1000;
     if seconds >= 3600 {
@@ -25,39 +25,20 @@ fn cooldown_label(millis: u64, bypass: bool) -> String {
     }
 }
 
+/// `IWntYg` under a minute, `sY3wlG` under an hour, `3hz51F` from there on.
 fn interval_text(seconds: u64) -> String {
-    let unit =
-        |count: u64, name: &str| format!("{count} {name}{}", if count == 1 { "" } else { "s" });
-    let duration = if seconds < 60 {
-        format!("{}.", unit(seconds, "second"))
+    if seconds < 60 {
+        dc_intl::msg!("IWntYg", seconds = seconds)
     } else if seconds < 3600 {
-        format!(
-            "{} {}",
-            unit(seconds / 60, "minute"),
-            if seconds.is_multiple_of(60) {
-                String::new()
-            } else {
-                unit(seconds % 60, "second")
-            }
-        )
+        dc_intl::msg!("sY3wlG", minutes = seconds / 60, seconds = seconds % 60)
     } else {
-        let minutes = (seconds % 3600) / 60;
-        format!(
-            "{} {} {}",
-            unit(seconds / 3600, "hour"),
-            if minutes == 0 {
-                String::new()
-            } else {
-                unit(minutes, "minute")
-            },
-            if seconds.is_multiple_of(60) {
-                String::new()
-            } else {
-                unit(seconds % 60, "second")
-            }
+        dc_intl::msg!(
+            "3hz51F",
+            hours = seconds / 3600,
+            minutes = (seconds % 3600) / 60,
+            seconds = seconds % 60
         )
-    };
-    format!("Slowmode is enabled. Members can send one message every {duration}")
+    }
 }
 
 impl Root {
@@ -192,7 +173,7 @@ impl Root {
         }
         self.composer
             .update(cx, |composer, _| composer.set_text(text));
-        self.slowmode_emphasis = Some(Instant::now());
+        self.slowmode_emphasis = Some((channel, Instant::now()));
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -277,7 +258,7 @@ impl Root {
         );
         let foreground = if self
             .slowmode_emphasis
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            .is_some_and(|(held, at)| held == channel_id && at.elapsed() < Duration::from_secs(1))
         {
             "--text-feedback-critical"
         } else {
@@ -305,7 +286,7 @@ impl Root {
                     ])))
                     .text_color(color(foreground))
                     .child(icon("slowmode", 12., foreground))
-                    .child(label),
+                    .child(div().min_w_0().child(label)),
             );
         Some(
             // `.cooldownWrapper_bbCgC2`: a flex sibling of the typing text in the footer row, `margin-inline-start:
@@ -350,7 +331,7 @@ pub(super) fn typing_row_layout(
 
 /// The typing sentence as one run of text (`.text_U9Tvvz > strong`: `--text-default`, semibold), so the ellipsis
 /// comes at the end of the whole line.
-pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> gpui::StyledText {
+pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> AnyElement {
     let mut text = String::new();
     let mut bold = Vec::new();
     for (run, tag) in runs {
@@ -360,7 +341,7 @@ pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> gpui::Styled
             bold.push(start..text.len());
         }
     }
-    gpui::StyledText::new(text).with_highlights(bold.into_iter().map(|range| {
+    let bold = bold.into_iter().map(|range| {
         (
             range,
             gpui::HighlightStyle {
@@ -369,7 +350,8 @@ pub(super) fn typing_text(runs: Vec<(String, Option<Box<str>>)>) -> gpui::Styled
                 ..Default::default()
             },
         )
-    }))
+    });
+    crate::emoji_font::name_with(text, bold.collect())
 }
 
 /// Module 620014 `X`: the typing sentence's string for `count` people. One, two and three name them (`lJ9sZX`,
@@ -407,23 +389,28 @@ pub(super) fn typing_overflows(text_width: f32, box_width: f32) -> bool {
 }
 
 thread_local! {
-    /// The last resize check of the typing row (620014's `x` state).
-    static TYPING_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The typing rows (one for each chat on screen) whose last resize check found the names too long (620014's `x`
+    /// state).
+    static TYPING_OVERFLOW: std::cell::RefCell<std::collections::HashSet<&'static str>> =
+        std::cell::RefCell::default();
 }
 
-/// Whether the typing row's names overflowed at its last layout.
-pub(super) fn typing_overflow() -> bool {
-    TYPING_OVERFLOW.with(std::cell::Cell::get)
+/// Whether the names of the typing row `row` overflowed at its last layout.
+pub(super) fn typing_overflow(row: &'static str) -> bool {
+    TYPING_OVERFLOW.with_borrow(|known| known.contains(row))
 }
 
 /// The row is gone: the next one starts unmeasured, as a newly mounted 620014 does.
-pub(super) fn typing_overflow_reset() {
-    TYPING_OVERFLOW.with(|known| known.set(false));
+pub(super) fn typing_overflow_reset(row: &'static str) {
+    TYPING_OVERFLOW.with_borrow_mut(|known| known.remove(row));
 }
 
 /// The resize observer of the `typingDots` box: measures the full sentence (`runs`, bold names at 600) in the row's
 /// text style against the box and redraws when the outcome changes.
-pub(super) fn typing_measure(runs: Vec<(String, Option<Box<str>>)>) -> impl IntoElement {
+pub(super) fn typing_measure(
+    row: &'static str,
+    runs: Vec<(String, Option<Box<str>>)>,
+) -> impl IntoElement {
     gpui::canvas(
         move |bounds, window, _| {
             let style = window.text_style();
@@ -454,7 +441,14 @@ pub(super) fn typing_measure(runs: Vec<(String, Option<Box<str>>)>) -> impl Into
                 .shape_line(crate::inline::one_line(&text), size, &spans, None)
                 .width;
             let overflow = typing_overflows(f32::from(width), f32::from(bounds.size.width));
-            if TYPING_OVERFLOW.with(|known| known.replace(overflow)) != overflow {
+            let changed = TYPING_OVERFLOW.with_borrow_mut(|known| {
+                if overflow {
+                    known.insert(row)
+                } else {
+                    known.remove(row)
+                }
+            });
+            if changed {
                 window.refresh();
             }
         },

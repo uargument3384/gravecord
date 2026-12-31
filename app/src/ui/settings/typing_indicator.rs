@@ -56,7 +56,7 @@ static CATEGORY: Node = Node::Category {
 /// The strings the settings search finds the category by, besides its title.
 const TERMS: &[&str] = &["Emojis", "Animation", "Typing text"];
 
-/// The nodes of a page: Appearance has the category where the account may set an indicator (`listed`).
+/// The nodes of a page: Appearance has the category where the account may set an indicator (`listed`), and Emoji Style.
 pub(super) fn nodes(page: super::Page, listed: bool) -> Vec<&'static Node> {
     let mut nodes: Vec<&'static Node> = super::pages::nodes(page).iter().collect();
     if listed
@@ -67,6 +67,7 @@ pub(super) fn nodes(page: super::Page, listed: bool) -> Vec<&'static Node> {
     {
         nodes.splice(search..search, [&CATEGORY, &Node::Divider]);
     }
+    super::emoji_style::insert(&mut nodes, page);
     nodes
 }
 
@@ -634,7 +635,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-strong"))
-                            .child(title)
+                            .child(div().min_w_0().child(title))
                             .child(mask_icon("nitro_wheel", 16., "--icon-strong")),
                     )
                     .child(

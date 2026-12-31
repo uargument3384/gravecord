@@ -165,35 +165,70 @@ pub(super) fn probe(message: Id, bar: bool) -> gpui::AnyElement {
     .into_any_element()
 }
 
-/// Makes the row the pointer rests on the hovered one. The hover state follows mouse-move events, so a wheel turn or a
-/// list shift that slides another row under a still pointer left the bar on the row that moved away (or on none), while
-/// the row's own tint, which follows the pointer every frame, showed where it was.
-pub(super) fn pointer_probe(message: Id, root: gpui::WeakEntity<Root>) -> gpui::AnyElement {
-    use gpui::{IntoElement, Styled};
-    gpui::canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
-        move |_, hitbox, window, cx| {
-            if !hitbox.is_hovered(window) {
-                return;
+impl Root {
+    /// Makes the row the pointer rests on the hovered one. The hover state follows mouse-move events, so a wheel turn or
+    /// a list shift that slides another row under a still pointer left the bar on the row that moved away (or on none),
+    /// while the row's own tint, which follows the pointer every frame, showed where it was.
+    pub(super) fn pointer_probe(&self, message: Id, cx: &Context<Self>) -> gpui::AnyElement {
+        use gpui::{IntoElement, Styled};
+        let over = self.on_row(cx, move |this, at: &Point<Pixels>, _, cx| {
+            if this.hovered_here() != Some(message) {
+                this.pointer_on_row(message, true, *at, cx);
             }
-            let at = window.mouse_position();
-            let root = root.clone();
-            window.defer(cx, move |_, cx| {
-                let _ = root.update(cx, |this, cx| {
-                    if this.hovered == Some(message) || this.message_hover_locked() {
-                        return;
-                    }
-                    let next = hover_after(message, true, this.hovered, at);
-                    this.hover_row(next, cx);
-                });
-            });
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-    .into_any_element()
+        });
+        gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |_, hitbox, window, cx| {
+                if !hitbox.is_hovered(window) {
+                    return;
+                }
+                let at = window.mouse_position();
+                window.defer(cx, move |window, cx| over(&at, window, cx));
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// The pointer came on the row of `message` in the chat standing in, or left it.
+    pub(super) fn pointer_on_row(
+        &mut self,
+        message: Id,
+        inside: bool,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.message_hover_locked() {
+            return;
+        }
+        let current = self.hovered_here();
+        let next = hover_after(message, inside, current, at);
+        if next != current {
+            self.hover_row(next, cx);
+        }
+    }
+
+    /// The message the pointer is on, for the rows of the chat standing in.
+    pub(super) fn hovered_here(&self) -> Option<Id> {
+        self.hovered.filter(|_| self.rows_are_of(self.hovered_in))
+    }
+
+    /// Whether the open message menu is on `message`, in the chat standing in.
+    pub(super) fn menu_open_on(&self, message: Id) -> bool {
+        self.menu
+            .is_some_and(|open| open.message == message && self.rows_are_of(open.view))
+    }
+
+    /// The reply the composer under the rows being drawn holds: rows are drawn with the main chat's composer in place.
+    pub(super) fn row_reply(&self) -> Option<&Message> {
+        match self.rows_view().filter(|_| self.view().is_none()) {
+            Some(kind) => self.side_view(kind)?.draft.replying.as_ref(),
+            None => self.replying.as_ref(),
+        }
+    }
 }
 
 /// Zero-width inline sentinel placed at the end of a hovered cozy group-start header to measure its right edge.
@@ -641,7 +676,7 @@ impl Root {
     /// `ANIMATE_CHAT_AVATAR` keyed by `<groupId>:<authorId>`, so the group's avatar plays while any of its messages is
     /// hovered).
     pub(super) fn group_hovered(&self, row_ix: usize) -> bool {
-        let Some(hovered) = self.hovered else {
+        let Some(hovered) = self.hovered_here() else {
             return false;
         };
         if row_ix >= self.rows.len() {
@@ -671,19 +706,26 @@ impl Root {
 
     /// The reaction picker is open on this message: its row stays selected (tint and bar) as while its menu is.
     pub(super) fn reaction_picker_on(&self, message: &Message) -> bool {
-        self.picker.as_ref().is_some_and(|open| {
-            open.target
-                == super::picker::Target::Reaction {
-                    channel: message.channel_id,
-                    message: message.id,
-                }
-        })
+        self.rows_are_of(self.layer_views.picker)
+            && self.picker.as_ref().is_some_and(|open| {
+                open.target
+                    == super::picker::Target::Reaction {
+                        channel: message.channel_id,
+                        message: message.id,
+                    }
+            })
     }
 
-    /// Makes `message` the one the pointer is on, and redraws the rows when that changed.
+    /// Makes `message` of the chat standing in the one the pointer is on, and redraws the rows when that changed.
     pub(super) fn hover_row(&mut self, message: Option<Id>, cx: &mut Context<Self>) {
-        if self.hovered != message {
+        let view = if message.is_some() {
+            self.rows_view()
+        } else {
+            self.hovered_in
+        };
+        if (self.hovered, self.hovered_in) != (message, view) {
             self.hovered = message;
+            self.hovered_in = view;
             self.wake_rows(cx);
         }
     }
@@ -710,9 +752,8 @@ impl Root {
             && self
                 .current_dm()
                 .is_some_and(|dm| self.stores.is_system_dm(dm));
-        let can = |permission: u64| {
-            channel.is_some_and(|channel| self.can_in_channel(channel, permission))
-        };
+        // In a thread, too, whose permissions are its parent's.
+        let can = |permission: u64| self.can_in_chat(message.channel_id, permission) == Some(true);
         let channel_type = channel.map(|channel| match channel.kind {
             ChannelKind::Text => 0,
             ChannelKind::Voice => 2,
@@ -743,12 +784,7 @@ impl Root {
         // Module 707985 `disableReactionCreates` with the "Show emoji reactions" setting.
         let can_react = self.pref_on("chat_emoji_render_reactions", true)
             && !system_dm
-            && (private || can(ADD_REACTIONS)
-                || (channel.is_none() && self.current_guild().is_some_and(|guild| {
-                    guild.threads.iter().find(|thread| thread.id == message.channel_id)
-                        .and_then(|thread| guild.channels.iter().find(|c| c.id == thread.parent_id))
-                        .is_some_and(|parent| self.can_in_channel(parent, ADD_REACTIONS))
-                })));
+            && (private || can(ADD_REACTIONS));
         let can_edit = own && user_message;
         Caps {
             developer: self.pref_on("developer_mode", false),
@@ -758,12 +794,13 @@ impl Root {
             pinned: message.pinned,
             can_start_thread,
             can_view_thread,
-            can_forward: FORWARDABLE.contains(&kind),
+            can_forward: FORWARDABLE.contains(&kind) && !message.extra.activity_instance,
             can_reply: REPLYABLE.contains(&kind) && !system_dm,
             can_edit,
             can_react,
             can_publish: self.can_publish(message),
-            can_delete: (own || can(MANAGE_MESSAGES)) && !UNDELETABLE.contains(&kind),
+            can_delete: (own || self.may_delete_as_own(message) || can(MANAGE_MESSAGES))
+                && !UNDELETABLE.contains(&kind),
             expanded: false,
             quick_mention: super::plugin_hooks::quick_mention(private || can(SEND_MESSAGES)),
             download_all: super::plugin_hooks::download_all(message),
@@ -825,20 +862,20 @@ pub(super) fn label_icon(button: Button, caps: Caps) -> (&'static str, &'static 
         Button::Publish => (dc_intl::tr("Publish"), "announcement_channel"),
         Button::Delete => (dc_intl::tr("Delete"), "msg_trash"),
         Button::More => (dc_intl::tr("More"), "msg_more"),
-        Button::QuickMention => ("Quick Mention", "plugin_mention"),
-        Button::DownloadAll => (super::plugin_hooks::DOWNLOAD_ALL, "plugin_cloud_download"),
-        Button::Translate => ("Translate", "plugin_translate"),
-        Button::DecryptInvisible => ("Decrypt Message", "channel_private_lock"),
-        Button::ClearHistory => ("Clear history", "plugin_history"),
-        Button::HideMedia => ("Hide / Show Media", "clips_eye"),
-        Button::HideMessage => ("Hide Message", "eye_slash"),
-        Button::DecodeBase64 => ("Decode Base64", "file_language"),
-        Button::RepeatMessage => ("Repeat (Shift: Reply)", "system_refresh"),
-        Button::ViewRaw => ("View Raw", "clips_copy"),
-        Button::FindReply => ("Jump to Reply", "menu_reply"),
-        Button::UnitConverter => ("Convert Units", "system_refresh"),
+        Button::QuickMention => (dc_intl::tr("Quick Mention"), "plugin_mention"),
+        Button::DownloadAll => (dc_intl::tr(super::plugin_hooks::DOWNLOAD_ALL), "plugin_cloud_download"),
+        Button::Translate => (dc_intl::tr("Translate"), "plugin_translate"),
+        Button::DecryptInvisible => (dc_intl::tr("Decrypt Message"), "channel_private_lock"),
+        Button::ClearHistory => (dc_intl::tr("Clear history"), "plugin_history"),
+        Button::HideMedia => (dc_intl::tr("Hide / Show Media"), "clips_eye"),
+        Button::HideMessage => (dc_intl::tr("Hide Message"), "eye_slash"),
+        Button::DecodeBase64 => (dc_intl::tr("Decode Base64"), "file_language"),
+        Button::RepeatMessage => (dc_intl::tr("Repeat (Shift: Reply)"), "system_refresh"),
+        Button::ViewRaw => (dc_intl::tr("View Raw"), "clips_copy"),
+        Button::FindReply => (dc_intl::tr("Jump to Reply"), "menu_reply"),
+        Button::UnitConverter => (dc_intl::tr("Convert Units"), "system_refresh"),
         Button::Husk => ("Husk", "msg_react"),
-        Button::AddAttachments => ("Add Attachments", "attach"),
+        Button::AddAttachments => (dc_intl::tr("Add Attachments"), "attach"),
     }
 }
 

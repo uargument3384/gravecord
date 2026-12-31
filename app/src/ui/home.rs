@@ -219,6 +219,9 @@ fn far_dm_row(height: gpui::Pixels) -> AnyElement {
 
 impl Root {
     pub(super) fn select_home(&mut self, channel: Option<Id>) {
+        if self.rows_view().is_some() {
+            return self.in_main(|this| this.select_home(channel));
+        }
         let same_channel = channel == self.channel;
         let timed = crate::latency::enabled()
             && channel.is_some_and(|channel| channel != 0)
@@ -635,7 +638,7 @@ impl Root {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(if id == "nitro" { 40. } else { 0. }))
                             .when(id == "message-requests", |this| {
                                 this.parity("message-requests-label")
                             })
@@ -1390,7 +1393,7 @@ impl Root {
                                         discount_percent,
                                         ..
                                     }) => {
-                                        let label = if is_discount {
+                                        let label = dc_intl::uppercase(&if is_discount {
                                             match discount_percent {
                                                 Some(pct) => dc_intl::format(
                                                     "iiLbvu",
@@ -1400,13 +1403,12 @@ impl Root {
                                             }
                                         } else {
                                             dc_intl::t("IBYG5U").to_owned()
-                                        }
-                                        .to_uppercase();
+                                        });
                                         // `.premiumTrialBadge_gLFXov.premiumOfferUnackedBadge_gLFXov`
                                         Some(
                                             div()
                                                 .id("nitro-offer-unacked-pill")
-                                                .flex_none()
+                                                .min_w_0()
                                                 .py(px(1.))
                                                 .px(px(6.))
                                                 .rounded(px(super::theme_radii().round_or(8.)))
@@ -1428,12 +1430,12 @@ impl Root {
                                                 .line_height(px(16.))
                                                 .font_weight(FontWeight(600.))
                                                 .text_color(color("--white"))
-                                                .child(label)
+                                                .child(div().min_w_0().truncate().child(label))
                                                 .into_any_element(),
                                         )
                                     }
                                     Some(dc_state::premium::UserOfferBadge::Acknowledged(cd)) => {
-                                        let label = if cd.is_discount {
+                                        let label = dc_intl::uppercase(&if cd.is_discount {
                                             match cd.discount_percent {
                                                 Some(pct) => dc_intl::format(
                                                     "iiLbvu",
@@ -1443,8 +1445,7 @@ impl Root {
                                             }
                                         } else {
                                             dc_intl::t("IBYG5U").to_owned()
-                                        }
-                                        .to_uppercase();
+                                        });
                                         let tip = if cd.days > 0 {
                                             dc_intl::format(
                                                 "qVGNkU",
@@ -1505,7 +1506,7 @@ impl Root {
                                                         12.,
                                                         "--text-strong",
                                                     ))
-                                                    .child(label),
+                                                    .child(div().min_w_0().child(label)),
                                                 cx,
                                             )
                                             .flex_none()
@@ -1547,7 +1548,7 @@ impl Root {
                                         .line_height(px(16.))
                                         .font_weight(FontWeight(600.))
                                         .text_color(color("--badge-expressive-text"))
-                                        .child(label)
+                                        .child(div().min_w_0().truncate().child(label))
                                         .into_any_element()
                                 });
                                 self.home_link_with_trailing(
